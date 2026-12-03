@@ -31,7 +31,7 @@ The connectrpc-hyper native extension links the following Rust crates, resolved 
 - mio 1.2.4 (MIT): [LICENSE](#text-c804065b0956)
 - once_cell 1.21.4 (MIT OR Apache-2.0): [LICENSE-APACHE](#text-954f335b8baf), [LICENSE-MIT](#text-30fefc3a7d6a)
 - openssl-probe 0.2.2 (MIT OR Apache-2.0): [LICENSE-APACHE](#text-954f335b8baf), [LICENSE-MIT](#text-84e1bbfebd74)
-- pin-project-lite 0.2.17 (Apache-2.0 OR MIT): [LICENSE-APACHE](#text-4bf96504d6e8), [LICENSE-MIT](#text-30fefc3a7d6a)
+- pin-project-lite 0.2.19 (Apache-2.0 OR MIT): [LICENSE-APACHE](#text-4bf96504d6e8), [LICENSE-MIT](#text-30fefc3a7d6a)
 - rb-sys 0.9.130 (MIT OR Apache-2.0): [LICENSE-APACHE](#text-f48942518f9f), [LICENSE-MIT](#text-a663f948db80)
 - rustls 0.23.46 (Apache-2.0 OR ISC OR MIT): [LICENSE-APACHE](#text-954f335b8baf), [LICENSE-ISC](#text-af6da3f3f6b4), [LICENSE-MIT](#text-a3320aa8d192)
 - rustls-native-certs 0.8.5 (Apache-2.0 OR ISC OR MIT): [LICENSE](#text-29fbc81a3f88), [LICENSE-APACHE](#text-954f335b8baf), [LICENSE-ISC](#text-af6da3f3f6b4), [LICENSE-MIT](#text-a3320aa8d192)
