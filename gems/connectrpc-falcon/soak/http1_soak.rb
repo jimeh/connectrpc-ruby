@@ -22,7 +22,8 @@ RSpec.describe "Falcon HTTP/1.1 lifecycle campaign" do
     campaign.task.with_timeout(Soak::SETTLE_SECONDS) do
       status, = wire.head
       expect(status).to eq(200)
-      wire.body
+      # The echoed message, then an end-stream without an error.
+      expect(wire.body).to eq("#{envelope('first')}#{[2, 15].pack('CN')}{\"metadata\":{}}")
       expect(wire.socket.read).to eq("")
     end
     expect(Soak.poll("withheld upload handler end") { campaign.ledger.ended(id) }).to eq(:ok)
@@ -71,9 +72,10 @@ RSpec.describe "Falcon HTTP/1.1 lifecycle campaign" do
         c.perform(clients, :unary)
         # Falcon reads a declared remainder under 256 KiB before its reply, so
         # the Connect deadline bounds this one. Without it the default 60 s
-        # request_body_timeout would hold the reply until the server's 60 s
-        # idle_timeout retired the persistent client's connection. A remainder
-        # of 256 KiB or more is left unread and answered at once.
+        # request_body_timeout would hold the reply for 60 s, long enough for
+        # the server's independent 60 s idle_timeout to retire the persistent
+        # client's idle connection. A remainder of 256 KiB or more is left
+        # unread and answered at once.
         withhold(c, server.origin, 100_000, "Connect-Timeout-Ms: #{Soak::TIMER_HEADROOM * 1000}\r\n")
         withhold(c, server.origin, 1_000_000)
         Soak::Builders::H1_SHAPES.each { |shape| c.perform(clients, shape) }
