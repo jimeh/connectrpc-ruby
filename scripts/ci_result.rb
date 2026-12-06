@@ -135,27 +135,59 @@ module CIResult # rubocop:disable Metrics/ModuleLength
 
   # Lists a workflow run's jobs from every attempt through the REST API.
   class Api
-    def initialize(env)
+    def initialize(env, sleeper: ->(seconds) { sleep(seconds) })
+      @sleeper = sleeper
       @token = env.fetch("GH_TOKEN")
       @base = URI(env.fetch("GITHUB_API_URL", "https://api.github.com"))
       @first = URI("#{@base}/repos/#{env.fetch('GITHUB_REPOSITORY')}/actions/runs/" \
                    "#{env.fetch('GITHUB_RUN_ID')}/jobs?filter=all&per_page=100")
     end
 
+    ATTEMPTS = 3
+    TRANSIENT = [IOError, SystemCallError, SocketError, Timeout::Error, OpenSSL::SSL::SSLError].freeze
+
     def jobs
       url = @first
       jobs = []
       while url
-        response = get(url)
-        raise "GitHub API #{response.code} for #{url}" unless response.is_a?(Net::HTTPSuccess)
-
-        jobs.concat(JSON.parse(response.body).fetch("jobs"))
-        url = CIResult.next_link(response["link"], @base)
+        page_jobs, url = page(url)
+        jobs.concat(page_jobs)
       end
       jobs
     end
 
     private
+
+    # One page of jobs and the next URL. A re-run run's job list can make one
+    # page fail with 502 every time while smaller pages of the same jobs
+    # succeed, so a page that keeps failing is requested again at half size.
+    def page(url)
+      response = fetch(url)
+      if response.is_a?(Net::HTTPSuccess)
+        return [JSON.parse(response.body).fetch("jobs"), CIResult.next_link(response["link"], @base)]
+      end
+
+      smaller = CIResult.half_page(url) if response.is_a?(Net::HTTPServerError)
+      raise "GitHub API #{response.code} for #{url}" unless smaller
+
+      [[], smaller]
+    end
+
+    # Retries a server error or a dropped connection on the same URL, then
+    # returns the last response or raises the last connection error.
+    def fetch(url)
+      1.upto(ATTEMPTS) do |attempt|
+        @sleeper.call(2 * (attempt - 1)) if attempt > 1
+        begin
+          response = get(url)
+        rescue *TRANSIENT
+          raise if attempt == ATTEMPTS
+
+          next
+        end
+        return response unless response.is_a?(Net::HTTPServerError) && attempt < ATTEMPTS
+      end
+    end
 
     def get(url)
       request = Net::HTTP::Get.new(url)
@@ -178,6 +210,19 @@ module CIResult # rubocop:disable Metrics/ModuleLength
     raise "Refusing pagination link to #{url.host}" unless url.scheme == base.scheme && url.host == base.host
 
     url
+  end
+
+  MIN_PAGE = 25
+
+  # The same jobs' URL at half the page size, or nil below MIN_PAGE. Every
+  # earlier page was full, so page p of size s starts where page 2p-1 of s/2 does.
+  def half_page(url)
+    query = URI.decode_www_form(url.query.to_s).to_h
+    size = query.fetch("per_page", "30").to_i / 2
+    return nil if size < MIN_PAGE
+
+    page = (2 * query.fetch("page", "1").to_i) - 1
+    url.dup.tap { |smaller| smaller.query = URI.encode_www_form(query.merge("per_page" => size, "page" => page)) }
   end
 
   def main(env = ENV, out: $stdout, api: Api.new(env), clock: -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) },
