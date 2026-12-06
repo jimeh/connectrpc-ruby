@@ -822,13 +822,12 @@ RSpec.describe "Streaming send-failure arbitration" do
         .to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("unavailable") }
     end
 
-    { timeout: { timeout: 60 }, deadline: { timeout: nil, deadline: ConnectRPC::Deadline.new(60) } }
+    { timeout: -> { { timeout: 60 } }, deadline: -> { { timeout: nil, deadline: ConnectRPC::Deadline.new(60) } } }
       .each do |name, options|
       it "leaves the HTTP tail and transport cleanup to the RPC #{name} alone" do
         core, rpc = tail_client(bytes("{}", 2), finished_at: 5.0)
-        expect(core.bidi_stream(rpc, **options, &:receive)).to be_nil
-        unbounded = ConnectRPC::Deadline::MAX_NATIVE_WAIT
-        expect(waits).to eq([[:read, unbounded], [:finish, unbounded]])
+        expect(core.bidi_stream(rpc, **options.call, &:receive)).to be_nil
+        expect(waits).to eq([[:read, nil], [:finish, nil]])
       end
     end
 

@@ -73,7 +73,7 @@ RSpec.describe "ThreadedTransport and PerCallTransport Connect terminal tail" do
       expect(observing.pop(timeout: 10)).to be(true)
       expect(tail.pop(timeout: 10)).to be(true)
       # Elapsed real time is the behavior under test: EOF later than the
-      # former one-second tail bound, after the client's tail read started.
+      # former one-second tail bound, after the client entered its tail.
       sleep 1.2
       release << true
       expect(caller.join(10)&.value).to eq(["late"])

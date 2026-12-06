@@ -494,11 +494,10 @@ server](../../docs/streaming.md#falcon-http11-server) section describes how
 Falcon reads up to 256 KiB of unread HTTP/1.1 input before it writes its
 response, or before the first output chunk when the headers were published
 early, with the exceptions to that limit. It also describes the cooperative 500
-ms budget for the final close. The client applies a provisional HTTP tail
-policy: after the terminal envelope that ends the stream, the response must
-reach HTTP EOF and the transport must complete within one absolute second. The
-policy applies even with a nil RPC deadline, and it can reject an otherwise
-valid EOF that arrives late or a slow intermediary. See the [support
+ms budget for the final close. The client applies an HTTP tail policy: after
+the terminal envelope that ends the stream, it waits for HTTP EOF and the
+transport's `finish` within the RPC deadline, or within 30 absolute seconds
+when the call has no deadline. See the [support
 contract](../../docs/support.md#native-client-completion).
 
 Use `async:conformance` for the exact official native client and server

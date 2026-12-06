@@ -297,15 +297,14 @@ module ConnectRPC
       def recovered_grpc_error: () -> Error?
       def recovered_error: (String) -> Error?
       def validate_terminal_count: () -> void
-      def verify_tail: (Float) -> void
-      def finish_transport: (Float) -> nil
+      def verify_tail: (Float?) -> void
+      def finish_transport: (Float?) -> nil
       def completion_timeout: (Float) -> Float
       def now: () -> Float
       def check_open!: () -> nil
       def operation: [T] (:reading | :writing) { () -> T } -> T
       def leading: () -> Metadata
       def accept_terminal: (String) -> void
-      def tail_seconds: () -> Float
       def parse_terminal: (String) -> [Error?, Metadata]
     end
   end

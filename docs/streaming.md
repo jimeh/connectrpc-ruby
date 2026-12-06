@@ -489,7 +489,10 @@ remain compatible. Streaming requires explicit `streaming_capabilities` and
 request-head dispatch **before** waiting for response headers. It provides
 `response_head(timeout: nil)`, bounded `read(n, timeout: nil)`, `write(bytes)`,
 `close_send`, `finish(timeout: nil)` and `abort`. Timeouts cap each requested wait;
-the core retains the absolute budget across calls. Core calls an exchange's
+the core retains the absolute budget across calls. Core passes no timeout to a
+wait that only the call's deadline bounds, such as a response read or a Connect
+terminal tail under a deadline, so an exchange applies `StreamRequest#deadline`
+to each wait itself. Core calls an exchange's
 `close_send` at most once, so transports need not make it idempotent. `finish`
 attests owned transport completion and cleanup, never peer receipt. See
 [RBS](rbs.md) for the typed SPI, records, normal package discovery and explicit

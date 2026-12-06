@@ -77,7 +77,10 @@ module ConnectRPC
       def accept_terminal(bytes)
         @remote_error, @trailers = parse_terminal(bytes)
         validate_terminal_count
-        expires = @recovery_expires || (now + tail_seconds)
+        # A call with a deadline drains its tail under that deadline alone, as
+        # connect-go does: core passes no timeout, and the transport applies the
+        # deadline to each wait. Only a call without one keeps a fixed bound.
+        expires = @recovery_expires || (now + TAIL_SECONDS unless @deadline)
         verify_tail(expires)
         finish_transport(expires)
         @eof = true
@@ -86,11 +89,6 @@ module ConnectRPC
 
         nil
       end
-
-      # A call with a deadline drains its tail under that deadline alone, as
-      # connect-go does: each transport wait applies the real deadline. Only a
-      # call without one keeps the fixed absolute tail bound.
-      def tail_seconds = @deadline ? Deadline::MAX_NATIVE_WAIT : TAIL_SECONDS
 
       def parse_terminal(bytes)
         Streaming.parse_terminal(bytes, metadata: @headers || Metadata.new,
@@ -104,7 +102,7 @@ module ConnectRPC
       end
 
       def verify_tail(expires)
-        extra = read(1, timeout: completion_timeout(expires))
+        extra = read(1, timeout: expires && completion_timeout(expires))
         return unless extra && !extra.empty?
 
         raise Error.new(:internal, "Body bytes after streaming terminal"), cause: nil
@@ -113,9 +111,9 @@ module ConnectRPC
       def finish_transport(expires)
         exchange = @input #: _StreamExchange
         close_exchange_send
-        exchange.finish(timeout: completion_timeout(expires))
+        exchange.finish(timeout: expires && completion_timeout(expires))
         @state.check!
-        completion_timeout(expires)
+        completion_timeout(expires) if expires
         nil
       end
 

@@ -368,7 +368,7 @@ RSpec.describe "gRPC public callers and status codec" do
     clock = 0.0
     allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) { clock }
     exchange.define_singleton_method(:finish) do |**|
-      clock = 2.0
+      clock = 31.0
       nil
     end
     expect(core.call(method, "q", timeout: nil).message).to eq("reply")

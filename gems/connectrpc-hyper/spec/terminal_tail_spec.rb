@@ -53,10 +53,11 @@ RSpec.describe "Connect terminal tail over a withheld HTTP/1.1 EOF" do
     call = watch(tail_server, { timeout: 60 })
     expect(tail.pop(timeout: 10)).to be(true)
     # Elapsed real time is the behavior under test: EOF later than the former
-    # one-second tail bound, after the client's tail read started.
+    # one-second tail bound, after the client entered its tail.
     sleep 1.2
     release << :eof
-    expect(call.join(10)&.value).to be_nil
+    expect(call.join(10)).to equal(call)
+    expect(call.value).to be_nil
   end
 
   it "applies core's absolute tail bound to a withheld EOF with a nil RPC deadline" do
@@ -64,7 +65,8 @@ RSpec.describe "Connect terminal tail over a withheld HTTP/1.1 EOF" do
     control_tail([0.0, 29.8])
     call = watch(tail_server, { timeout: nil })
     expect(tail.pop(timeout: 10)).to be(true)
-    error = call.join(10)&.value
+    expect(call.join(10)).to equal(call)
+    error = call.value
     expect(error).to be_a(ConnectRPC::Error)
     expect([error.code, error.message]).to eq(["unavailable", "HTTP transport failed: timed out"])
   end

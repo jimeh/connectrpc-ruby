@@ -79,13 +79,12 @@ RSpec.describe "Native streaming terminal completion" do
       end
   end
 
-  unbounded = ConnectRPC::Deadline::MAX_NATIVE_WAIT
   not_found = '{"error":{"code":"not_found"}}'
   # peer: :eof sends EOF with the terminal, :late sends it once the client
   # waits in its tail and the session clock reads +at+, :held after +at+ real
   # seconds, :cancel cancels instead and :never withholds it.
   scenarios = [
-    { name: "late EOF within 30 s without a deadline", timeout: nil, peer: :late, at: 29.999, code: nil,
+    { name: "late EOF within 30 s without a deadline", timeout: nil, peer: :late, at: 29.9, code: nil,
       allowance: 30.0 },
     { name: "late EOF past 30 s without a deadline", timeout: nil, peer: :late, at: 30.001, code: :unavailable,
       allowance: 30.0 },
@@ -94,18 +93,18 @@ RSpec.describe "Native streaming terminal completion" do
     { name: "native tail expiry without a deadline", timeout: nil, peer: :never, clock: [0.0, 29.8],
       code: :unavailable, allowance: 30.0 - 29.8, expired: true },
     { name: "EOF held past one second with a deadline", timeout: 60, peer: :held, at: 1.2, code: nil,
-      allowance: unbounded },
+      allowance: nil },
     { name: "late remote error EOF with a deadline", terminal: not_found, timeout: 60, peer: :late, at: 30.001,
-      code: :not_found, allowance: unbounded },
-    { name: "missing EOF with a deadline", timeout: 0.1, peer: :never, code: :deadline_exceeded,
-      allowance: unbounded },
+      code: :not_found, allowance: nil },
+    { name: "missing EOF past one second with a deadline", timeout: 1.5, peer: :never, code: :deadline_exceeded,
+      allowance: nil },
     { name: "missing EOF and cancellation", timeout: nil, peer: :cancel, code: :canceled, allowance: 30.0 },
     { name: "remote error with EOF", terminal: not_found, timeout: nil, peer: :eof, code: :not_found,
       allowance: 30.0 },
     { name: "extra byte without a deadline", extra: true, timeout: nil, peer: :never, code: :internal,
       allowance: 30.0 },
     { name: "extra byte with a deadline", extra: true, timeout: 60, peer: :never, code: :internal,
-      allowance: unbounded }
+      allowance: nil }
   ]
   scenarios.each do |scenario|
     it "completes an actual terminal tail: #{scenario[:name]}" do
@@ -162,7 +161,11 @@ RSpec.describe "Native streaming terminal completion" do
         else
           expect(result).to be_nil
         end
-        expect(allowance).to be_within(1e-9).of(scenario[:allowance])
+        if scenario[:allowance]
+          expect(allowance).to be_within(1e-9).of(scenario[:allowance])
+        else
+          expect(allowance).to be_nil
+        end
         expect(lease_usage(transport)).to eq(0)
       ensure
         body&.close

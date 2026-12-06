@@ -313,17 +313,17 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "writer and completion arbitra
         call = watch(transport, origin, task, { timeout: 60 })
         tail.dequeue
         # Elapsed real time is the behavior under test: EOF later than the
-        # former one-second tail bound, after the tail read started.
+        # former one-second tail bound, after the client entered its tail.
         task.sleep(1.2)
         release.resolve(:eof)
         expect(call.wait).to be_nil
       end
     end
 
-    it "fails a tail without EOF with deadline_exceeded at the RPC deadline" do
+    it "fails a tail without EOF past one second with deadline_exceeded at the RPC deadline" do
       control_tail
       with_raw_http1(peer: tail_peer("{}")) do |transport, origin, _accepted, task|
-        call = watch(transport, origin, task, { timeout: 0.3 })
+        call = watch(transport, origin, task, { timeout: 1.5 })
         tail.dequeue
         expect(call.wait.code).to eq("deadline_exceeded")
         expect(transport.instance_variable_get(:@leases)).to be_empty

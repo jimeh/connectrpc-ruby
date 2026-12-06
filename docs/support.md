@@ -380,20 +380,21 @@ follow the ordinary compatibility rules.
 ### Native client completion
 
 After its terminal envelope, a native Connect streaming client reads until HTTP
-EOF and then requires transport completion. Extra bytes fail with `internal`.
-With an RPC deadline, only that deadline bounds the wait, and a peer that never
-sends EOF fails the call with `deadline_exceeded`. Without one, the client
-requires EOF and transport completion within 30 absolute seconds of the
-terminal, and a stalled tail fails with `unavailable`. This is neither a gRPC
-timer nor a NetHTTP unary timeout. The
+EOF and then requires the transport's `finish` to succeed. Extra bytes fail
+with `internal`. With an RPC deadline, only that deadline bounds the tail read
+and `finish`, and a peer that never sends EOF fails the call with
+`deadline_exceeded`. Without one, both must complete within 30 absolute
+seconds of the terminal, and a stalled tail fails with `unavailable`. A
+transport's own cleanup allowance after `finish` is separate. This is neither a
+gRPC timer nor a NetHTTP unary timeout. The
 [streaming guide](streaming.md#completion-policy) defines recovery and cleanup
 budgets.
 
 The deadline behavior is **promised**. connect-go 1.21.1 also drains to EOF
 bounded only by its context deadline, and rejects extra data. The 30-second
-bound for calls without a deadline is **provisional**. connect-go and
-connect-es 2.3.0 wait for EOF without a timer, so a peer that never closes
-holds their stream indefinitely. The bound stops that, and still leaves a
+bound for calls without a deadline is **provisional**. connect-go, and
+connect-es 2.3.0 after a successful terminal, wait for EOF without a timer, so
+a peer that never closes holds their stream indefinitely. The bound stops that, and still leaves a
 correct server time to close: after a successful handler, library servers send
 the terminal envelope before `processing_finished` lifecycle observation, and
 their EOF waits for that observation, which can include a synchronous exporter.
