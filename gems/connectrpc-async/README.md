@@ -721,9 +721,9 @@ set `max_concurrent_streams` lower explicitly.
   padding-only DATA frames do not count. When a wait exceeds it, the server
   resets the stream with `RST_STREAM(CANCEL)`, cancels the call's Context, the
   handler's read fails, and the stream's admission slot is released. The call
-  finishes `canceled` and is not reported to `on_error`. Client-streaming and bidi RPCs are
-  exempt, since they may idle between messages; keepalive and deadlines bound
-  them. The value is finite positive seconds; nil turns the bound off.
+  finishes `canceled` and is not reported to `on_error`. Client-streaming and
+  bidi RPCs are exempt, since they may idle between messages; keepalive and
+  deadlines bound them. The value is finite positive seconds; nil turns the bound off.
 - Since 0.3.0, `response_body_timeout` bounds each wait of a response body on an
   admitted HTTP/2 stream for flow-control credit, like nginx's `send_timeout`.
   A wait starts when the stream's or the connection's window is used up and
