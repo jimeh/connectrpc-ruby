@@ -15,8 +15,8 @@ Appraisal lanes. The optional `gems/connectrpc-async/` package owns the standalo
 transport, independent bundle and `async:` tasks. The optional `gems/connectrpc-falcon/` package composes the shared Async native
 application, TLS manager and server session with real Falcon workers and a local
 HTTP/1 resource. It owns its independent `falcon:` tasks and bundle. Core
-setup/test remain independent. Use `RAILS_LANE=8.0` or
-`8.1` with `mise run test:rails` / `verify:rails`; every Rails bundle process
+setup/test remain independent. Use `RAILS_LANE=8.1` (the default and only lane)
+with `mise run test:rails` / `verify:rails`; every Rails bundle process
 uses `BUNDLE_COOLDOWN=3` and the root `vendor/bundle` cache.
 Core specs live in `spec/`; `Rakefile` and `scripts/` implement tooling behind
 `mise.toml`.

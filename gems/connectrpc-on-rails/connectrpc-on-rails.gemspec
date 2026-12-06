@@ -17,12 +17,13 @@ Gem::Specification.new do |spec|
   spec.metadata["source_code_uri"] = spec.homepage
   spec.metadata["changelog_uri"] = "#{spec.homepage}/blob/main/CHANGELOG.md"
   spec.metadata["bug_tracker_uri"] = "#{spec.homepage}/issues"
+  spec.metadata["documentation_uri"] = "#{spec.homepage}/blob/main/gems/connectrpc-on-rails/README.md"
   spec.files = Dir.chdir(__dir__) do
     Dir.glob("sig/**/*.{rbs,yaml}") + Dir.glob("rbs/**/*.rbs") + Dir.glob("lib/**/*.rb") + %w[LICENSE README.md]
   end
   spec.require_paths = ["lib"]
   local_requirement = "~> #{spec.version.to_s.split('.').first(2).join('.')}.0"
-  spec.add_dependency "actionpack", ">= 8.0.5.1", "< 8.2"
+  spec.add_dependency "actionpack", ">= 8.1.4.1", "< 8.2"
   spec.add_dependency "connectrpc", local_requirement
   spec.add_dependency "connectrpc-rack", local_requirement
 end

@@ -33,11 +33,11 @@ Dir.mktmpdir("appraisals-", File.join(root, "vendor/rails/tmp")) do |temporary| 
   ensure
     ENV["BUNDLE_GEMFILE"] = original
   end
-  %w[8.0 8.1].each do |lane|
+  %w[8.1].each do |lane|
     file = "gemfiles/rails_#{lane}.gemfile"
     expected = File.binread(File.join(adapter, file))
     generated = File.binread(File.join(destination, file))
     abort "Appraisal generation differs: #{file}" unless expected == generated
   end
 end
-puts "Actual Appraisal 2.5.0 generation matches both checked-in lane Gemfiles"
+puts "Actual Appraisal 2.5.0 generation matches the checked-in lane Gemfile"

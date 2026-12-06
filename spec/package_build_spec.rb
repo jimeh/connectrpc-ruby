@@ -96,3 +96,32 @@ RSpec.describe "Canonical package builds" do
     end
   end
 end
+
+RSpec.describe SignatureArchive::Links do
+  it "rejects each relative Markdown link form that leaves the archive" do
+    members = %w[README.md LICENSE lib/connectrpc.rb]
+    {
+      "[guide](docs/unary.md#errors)" => "docs/unary.md#errors",
+      "![logo](../../img/logo.svg)" => "../../img/logo.svg",
+      "[guide]: ../../docs/support.md" => "../../docs/support.md",
+      '<img src="./img/logo.svg" alt="logo">' => "./img/logo.svg",
+      '<a href="examples/">examples</a>' => "examples/"
+    }.each do |markdown, target|
+      expect { described_class.check_markdown("connectrpc", { "README.md" => "#{markdown}\n" }, members) }
+        .to raise_error("Relative link leaves the connectrpc archive: README.md -> #{target}")
+    end
+  end
+
+  it "accepts shipped members, directories, absolute URLs, anchors and fenced code" do
+    markdown = <<~MARKDOWN
+      [license](LICENSE) [library](lib/) [anchor](#usage) [site](https://connectrpc.com)
+      [guide]: https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md
+      <img src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/logo.svg">
+      ```markdown
+      [example](docs/unary.md)
+      ```
+    MARKDOWN
+    expect { described_class.check_markdown("connectrpc", { "README.md" => markdown }, %w[LICENSE lib/connectrpc.rb]) }
+      .not_to raise_error
+  end
+end

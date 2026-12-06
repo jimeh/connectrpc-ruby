@@ -7,6 +7,27 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 ## 0.4.0
 
+### Breaking change: connectrpc-on-rails requires Rails 8.1
+
+`connectrpc-on-rails` now requires `actionpack >= 8.1.4.1, < 8.2`. Rails 8.0
+reached the end of its security support on 2026-11-07, and 8.1.4.1 is the
+current 8.1 security release, so Bundler no longer resolves the adapter with
+Rails 8.0 or with an 8.1 patch older than 8.1.4.1. Upgrade the application to
+Rails 8.1.4.1 or later before upgrading the ConnectRPC gems. The adapter's API
+is unchanged.
+
+### Breaking change: the connectrpc gem no longer ships docs/
+
+The `connectrpc` archive no longer includes `docs/design.md`,
+`docs/development.md`, `docs/grpc.md`, `docs/grpc-web.md`, `docs/rbs.md`,
+`docs/streaming.md` or `docs/unary.md`. Their relative links did not resolve
+in an installed gem. Read the guides on
+[GitHub](https://github.com/jimeh/connectrpc-ruby/tree/main/docs), where the
+gem's new `documentation_uri` metadata points; each other gem's points to its
+README. Every shipped README links to documentation, other gems and images
+with absolute GitHub URLs. Tooling that read the guides from the installed
+gem's directory needs a checkout instead.
+
 ### Behavior changes
 
 - The Google protobuf binding converts only the failures google-protobuf and

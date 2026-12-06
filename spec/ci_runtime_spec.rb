@@ -145,7 +145,7 @@ RSpec.describe "CI check mapping" do
   let(:control_jobs) { %w[scope ci_result] }
   let(:jobs) { all_jobs.except(*hyper_jobs, *control_jobs) }
 
-  it "preserves all 28 existing checks and adds browser, metrics, health, Sentry and lowest-allowed leaves" do
+  it "preserves all 27 existing checks and adds browser, metrics, health, Sentry and lowest-allowed leaves" do
     expect(all_jobs.keys).to include(*hyper_jobs)
     core = %w[static specs package interop conformance]
     backend = %w[async_specs async_interop]
@@ -160,20 +160,20 @@ RSpec.describe "CI check mapping" do
       end
     end
     expect(count.call(core)).to eq(9)
-    expect(count.call(["rails"])).to eq(3)
+    expect(count.call(["rails"])).to eq(2)
     expect(count.call(backend)).to eq(4)
     expect(count.call(falcon)).to eq(4)
     expect(count.call(["rack"])).to eq(2)
     expect(count.call(["testing"])).to eq(2)
     expect(count.call(["rbs"])).to eq(2)
-    expect(count.call(jobs.keys - [*metrics, "health", "sentry", "browser_grpc_web", "examples", "floors"])).to eq(28)
+    expect(count.call(jobs.keys - [*metrics, "health", "sentry", "browser_grpc_web", "examples", "floors"])).to eq(27)
     expect(count.call(["otel"])).to eq(2)
     expect(count.call(["browser_grpc_web"])).to eq(2)
     expect(count.call(metrics)).to eq(4)
     expect(count.call(["health"])).to eq(2)
     expect(count.call(["sentry"])).to eq(2)
     expect(count.call(["floors"])).to eq(10)
-    expect(count.call(jobs.keys - ["examples"])).to eq(48)
+    expect(count.call(jobs.keys - ["examples"])).to eq(47)
     expect(all_jobs.keys).to include(*control_jobs)
     jobs.each do |name, job|
       expect(job.fetch("needs")).to eq("scope")
@@ -232,7 +232,7 @@ RSpec.describe "CI check mapping" do
       expect(task.fetch("run")).to include(a_string_ending_with(" setup"), a_string_ending_with(" floors"),
                                            a_string_ending_with(" test"), a_string_ending_with(" package"))
     end
-    expect(tasks.fetch("floors:rails").fetch("env")).to include("RAILS_LANE=8.0")
+    expect(tasks.fetch("floors:rails").fetch("env")).to include("RAILS_LANE=8.1")
   end
 
   it "runs a floors leaf for every versioned package with third-party runtime dependencies" do
@@ -260,12 +260,9 @@ RSpec.describe "CI check mapping" do
                                                                     "mise run example:verify"])
   end
 
-  it "pins the three Rails Appraisal lanes and caches the selected lane lock" do
+  it "pins the Rails 8.1 Appraisal lane on both Rubies and caches the selected lane lock" do
     rails = jobs.fetch("rails")
-    expected = [
-      { "rails" => "8.0", "ruby" => "3.4.12" }, { "rails" => "8.1", "ruby" => "3.4.12" },
-      { "rails" => "8.1", "ruby" => "4.0.9" }
-    ]
+    expected = [{ "rails" => "8.1", "ruby" => "3.4.12" }, { "rails" => "8.1", "ruby" => "4.0.9" }]
     expect(rails.dig("strategy", "matrix", "include")).to eq(expected)
     expect(rails.fetch("env")).to include("BUNDLE_COOLDOWN" => "3", "RAILS_LANE" => "${{ matrix.rails }}")
     setup = rails.fetch("steps").find { |step| step.fetch("uses", "").start_with?("ruby/setup-ruby@") }

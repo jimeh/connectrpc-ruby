@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-health
 
@@ -20,7 +20,7 @@ update. Kubernetes gRPC probes, `grpc_health_probe`, load balancers and grpc-go
 health clients can query the service, and the generated Ruby client calls it
 over Connect or gRPC.
 
-The package is experimental. See the [supported 0.x contract](../../docs/support.md)
+The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -100,10 +100,10 @@ host; that separate port is also the recommended authentication boundary.
 Kubelet probes the pod IP, so bind the probe host to `0.0.0.0`. The default
 `127.0.0.1` accepts only loopback connections, and every probe would fail.
 `Host#start` also needs an application-owned Async task; see
-[reactor ownership](../connectrpc-async/README.md#reactor-ownership). Both
+[reactor ownership](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#reactor-ownership). Both
 hosts run in the same reactor. `server` is the application server from
 [Usage](#usage), and `tls` is its
-[TLS hash](../connectrpc-async/README.md#tls-and-client-authentication):
+[TLS hash](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#tls-and-client-authentication):
 
 ```ruby
 require "async"
@@ -136,7 +136,7 @@ worker-local. Set statuses inside each worker, for example while building
 
 ### Authentication
 
-Server [interceptors](../../docs/unary.md#interceptors) on the application's
+Server [interceptors](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#interceptors) on the application's
 `Server` cover Check and List through `server_unary` and Watch through
 `server_stream`. To expose health behind authentication, reject before `yield`
 so a denied call never reaches the registry. A denied Watch then reveals no
@@ -263,7 +263,7 @@ target :app do
 end
 ```
 
-See the [RBS guide](../../docs/rbs.md#opt-in-framework-compatibility).
+See the [RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md#opt-in-framework-compatibility).
 
 ## License
 

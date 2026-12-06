@@ -368,12 +368,12 @@ delete the owning ignored lock and re-run its setup task, for example:
 
 ```sh
 rm gems/connectrpc-async/Gemfile.lock && mise run async:setup
-rm gems/connectrpc-on-rails/gemfiles/rails_8.0.gemfile.lock && RAILS_LANE=8.0 mise run setup:rails
+rm gems/connectrpc-on-rails/gemfiles/rails_8.1.gemfile.lock && mise run setup:rails
 ```
 
 `CONNECTRPC_DEPENDENCY_FLOORS=1` selects the lowest-allowed lane. Each launcher
 then writes an ignored wrapper beside the owning Gemfile (`Gemfile.floors`, or
-`gemfiles/rails_8.0.floors.gemfile`). The wrapper evaluates the real Gemfile
+`gemfiles/rails_8.1.floors.gemfile`). The wrapper evaluates the real Gemfile
 through [`scripts/dependency_floors.rb`](../scripts/dependency_floors.rb), which
 pins every third-party runtime dependency of the loaded connectrpc gemspecs to
 the lowest version its requirement admits (`>= 3.3` becomes 3.3.0 and
@@ -388,7 +388,7 @@ checks:
 mise run floors:async
 mise run floors:falcon
 mise run floors:rack
-mise run floors:rails   # Rails 8.0 lane, directly under the wrapper bundle
+mise run floors:rails   # Rails 8.1 lane, directly under the wrapper bundle
 mise run floors:otel
 mise run floors:prometheus
 mise run floors:yabeda
@@ -401,11 +401,9 @@ mise run floors         # all ten
 Floors do not apply to development tools or transitive-only dependencies. A
 launcher can add a floors-only constraint on a transitive gem through
 `DependencyFloors.gemfile(..., constraints: { ... })`; the wrapper declares it,
-and real Gemfiles never do. The OTel and Sentry launchers constrain `json` to
-`< 3` because their tools otherwise resolve json 3.x, which rejects the JSON
-`quirks_mode` option that the Action Pack floor's ActiveSupport (Rails 8.0)
-passes. The installed package checks expect the release RubyGems activates, which can be a
-newer Ruby default gem (for example Ruby 3.4's openssl 3.3.x) than the floor.
+and real Gemfiles never do. No launcher needs one today. The installed package
+checks expect the release RubyGems activates, which can be a newer Ruby default
+gem (for example Ruby 3.4's openssl 3.3.x) than the floor.
 
 A new optional gem under `gems/connectrpc-<name>/` follows the same model:
 
@@ -556,7 +554,6 @@ Root `Gemfile`, lock, runtime dependencies, setup and specs do not require Rails
 Discover adapter commands with `mise tasks`:
 
 ```sh
-RAILS_LANE=8.0 mise run test:rails
 RAILS_LANE=8.1 mise run verify:rails
 MISE_RUBY_VERSION=4.0.9 RAILS_LANE=8.1 mise run verify:rails
 mise run generation:check:rails
@@ -566,15 +563,14 @@ mise run check:package:rails
 
 The launcher prints Ruby, the selected lane, Bundler and Gemfile. Specs assert
 that the loaded Rails belongs to the lane and the actual Bundler. The tested
-combinations are the newest Rails 8.0.x/Ruby 3.4.12 and newest Rails 8.1.x/Ruby
-3.4.12 or 4.0.9, plus the Action Pack floor 8.0.5.1/Ruby 3.4.12 in
-`floors:rails`. The default lane is 8.1.
-`verify` includes the selected Rails lane, not all three combinations; CI runs
-all three independently. Adapter setup depends on `setup:bundler`, not root
+combinations are the newest Rails 8.1.x on Ruby 3.4.12 or 4.0.9, plus the
+Action Pack floor 8.1.4.1/Ruby 3.4.12 in `floors:rails`. 8.1 is the only lane.
+`verify` includes the lane on the current Ruby, not all three combinations; CI
+runs all three independently. Adapter setup depends on `setup:bundler`, not root
 `setup`, and uses the root ABI-specific `vendor/bundle` cache.
 
 Actual Appraisal 2.5.0 generates the lane Gemfiles from `Appraisals`, which
-admit any `~> 8.0.0` or `~> 8.1.0` Rails release. Its parser cannot accept a
+admit any `~> 8.1.0` Rails release. Its parser cannot accept a
 source cooldown keyword, so the adapter development source is plain and tasks
 and CI enforce `BUNDLE_COOLDOWN=3`. There is no adapter base lock: each lane
 resolves its own ignored lane lock for actual `appraisal <lane>` execution. Do
@@ -821,11 +817,10 @@ and `sentry:verify` are discoverable leaves; repeat
 `MISE_RUBY_VERSION=4.0.9 mise run sentry:verify` for the second pinned runtime.
 Coverage lives under `coverage/sentry/<Ruby>/`. `floors:sentry` runs the same
 specs and package checks with sentry-ruby 6.7.0 (sentry-rails and
-sentry-opentelemetry follow it) and constrains `json` to `< 3` like the OTel
-lane. Package checks install the archive offline into a fresh external
-GEM_HOME, require it without Rails and run the copied generated example. See
-the [package guide](../gems/connectrpc-sentry/README.md) for the lifetime model
-and its limits.
+sentry-opentelemetry follow it). Package checks install the archive offline into
+a fresh external GEM_HOME, require it without Rails and run the copied generated
+example. See the [package guide](../gems/connectrpc-sentry/README.md) for the
+lifetime model and its limits.
 
 ## Native streaming verification
 

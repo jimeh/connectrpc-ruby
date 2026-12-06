@@ -34,7 +34,7 @@ RSpec.describe DependencyCanary do
   it "places the ignored wrapper and canary-only bundle state beside the normal ones" do
     expect(described_class.wrapper_path("/repo/gems/connectrpc-async/Gemfile"))
       .to eq("/repo/gems/connectrpc-async/Gemfile.canary")
-    expect { described_class.wrapper_path("/repo/gemfiles/rails_8.0.gemfile") }
+    expect { described_class.wrapper_path("/repo/gemfiles/rails_8.1.gemfile") }
       .to raise_error(/Cannot derive a canary wrapper name/)
     with_environment(described_class::ENVIRONMENT => nil) do
       expect(described_class.bundle_settings("/repo/vendor/async"))

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-testing
 
@@ -23,7 +23,7 @@ Use it to test handlers and clients together through the actual wire encoding,
 without starting a server. It is not a substitute for testing against a real
 host: see [what it does not cover](#what-it-does-not-cover).
 
-The package is experimental. See the [supported 0.x contract](../../docs/support.md)
+The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -123,7 +123,7 @@ Pass `cancellation: source.token` to core or generated client calls, where
 shareable; only `source.cancel` initiates cancellation. `timeout: nil` without
 `deadline:` keeps no RPC deadline or wire timeout. Context offers cooperative `cancelled?`,
 `cancellation_reason` and `check!`. See the
-[unary guide](../../docs/unary.md#cancellation) for listener, arbitration and
+[unary guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#cancellation) for listener, arbitration and
 registration lifetime rules.
 
 Testing forwards the read-only cancellation seam into a distinct server Context.
@@ -132,7 +132,7 @@ are cooperative; Testing does not interrupt a blocked handler.
 
 ## Interceptors
 
-Client and Server [interceptors](../../docs/unary.md#interceptors) both run in
+Client and Server [interceptors](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#interceptors) both run in
 process on the calling thread. The client chain wraps the transport call. The
 server chain runs inside `Transport#call`, after core decodes the request and
 around the invoker. A call passes through the client interceptors, outermost
@@ -154,14 +154,14 @@ interoperability or official conformance evidence.
 
 Manual encoded TransportRequest values can exercise explicitly enabled
 binary/text unary gRPC-Web. This adds no Web Client mode, serializer, network
-or browser conformance claim. See the [Web guide](../../docs/grpc-web.md) for
+or browser conformance claim. See the [Web guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) for
 protocol, CORS, bounds and completion rules.
 
 ## RPC observation
 
 Configure `instrumentation:` on the core Client/Server to enable the fixed
 neutral per-call lifecycle or the optional
-[OpenTelemetry adapter](../connectrpc-otel/README.md). The server always
+[OpenTelemetry adapter](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md). The server always
 extracts serialized propagation headers, even while a client context is
 ambient. Direct processing ends with delivery `unobserved`.
 
@@ -171,7 +171,7 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`
 and `library "connectrpc-testing"` to a strict Steep target with this gem
 installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. See the
-[RBS guide](../../docs/rbs.md) for supported APIs, extension contracts, partial
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs, extension contracts, partial
 records, runtime validation and framework-signature limits. `mise run rbs:check`
 checks application callers for this package; strict core source checking is a
 separate target from backend implementation checking.
@@ -209,4 +209,4 @@ codecs and encodings. Root verification remains independent.
 ## License
 
 Licensed under the [MIT License](LICENSE). It is released with the whole
-[release train](../../docs/releasing.md); its package tasks never publish it.
+[release train](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/releasing.md); its package tasks never publish it.

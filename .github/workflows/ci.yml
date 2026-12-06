@@ -294,7 +294,6 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { rails: "8.0", ruby: "3.4.12" }
           - { rails: "8.1", ruby: "3.4.12" }
           - { rails: "8.1", ruby: "4.0.9" }
     env:

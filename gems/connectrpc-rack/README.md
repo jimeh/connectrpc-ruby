@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-rack
 
@@ -13,15 +13,15 @@
 
 </div>
 
-`connectrpc-rack` serves a [connectrpc](../../README.md) `Server` from any Rack 3
+`connectrpc-rack` serves a [connectrpc](https://github.com/jimeh/connectrpc-ruby/blob/main/README.md) `Server` from any Rack 3
 application or server. Use it when you want Connect unary RPCs in an existing
 Rack stack, or when you want the simplest way to put a service on the network.
 For Rails controller callbacks and `rescue_from`, use
-[connectrpc-on-rails](../connectrpc-on-rails/README.md) instead. For streaming
-or HTTP/2, use [connectrpc-async](../connectrpc-async/README.md) or
-[connectrpc-falcon](../connectrpc-falcon/README.md).
+[connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md) instead. For streaming
+or HTTP/2, use [connectrpc-async](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md) or
+[connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md).
 
-The package is experimental. See the [supported 0.x contract](../../docs/support.md)
+The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -57,8 +57,8 @@ app = ConnectRPC::Rack.new(downstream_app, server: server)
 
 Supply the app to your Rack host, for example with `run app` in `config.ru`.
 This package does not start a production host. The root
-[quick start](../../README.md#quick-start) shows a complete service, and
-[examples/unary.rb](../../examples/unary.rb) hosts one on an ephemeral port.
+[quick start](https://github.com/jimeh/connectrpc-ruby/blob/main/README.md#quick-start) shows a complete service, and
+[examples/unary.rb](https://github.com/jimeh/connectrpc-ruby/blob/main/examples/unary.rb) hosts one on an ephemeral port.
 
 ## Routing and translation
 
@@ -75,7 +75,7 @@ The middleware translates `PATH_INFO`, raw `QUERY_STRING`, request headers and
 
 The core Server owns unary proto/JSON negotiation, identity/opt-in gzip, bounded
 input/output, typed errors and cooperative deadlines. See the
-[unary guide](../../docs/unary.md) for those options.
+[unary guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md) for those options.
 
 ### Unexpected errors
 
@@ -84,26 +84,26 @@ exception that is not a `ConnectRPC::Error`. Since 0.3.0, the middleware writes
 the RPC path and the exception's full message and backtrace to
 `env["rack.errors"]`, prefixed with `[connectrpc.rack]`. For an application
 reporter, pass `on_error:` to the core Server; both run. See
-[errors](../../docs/unary.md#errors).
+[errors](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#errors).
 
 ### Limitations
 
 Synchronous Rack cannot interrupt blocked reads or arbitrary handlers or
 reliably detect disconnects. Rack adds no peer cancellation detection or
 cancellation token env injection. Streaming is rejected before input. See
-[design](../../docs/design.md) for the ownership boundaries.
+[design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md) for the ownership boundaries.
 
 ## gRPC-Web
 
 Explicitly enabled binary/text unary gRPC-Web runs through this middleware,
 including the rackup/WEBrick fixture. Streaming is rejected before input.
 Configure core CORS or keep it nil when outer middleware owns the mount. See
-the [Web guide](../../docs/grpc-web.md) for protocol, CORS, bounds and
+the [Web guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) for protocol, CORS, bounds and
 completion rules.
 
 ## Interceptors
 
-Server [interceptors](../../docs/unary.md#interceptors) configured on the core
+Server [interceptors](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#interceptors) configured on the core
 Server run inside the middleware call for every unary RPC on Connect POST and
 GET and on gRPC-Web. They run after core decodes the request, around the
 invoker, with the first interceptor listed outermost. Rack middleware outside
@@ -116,7 +116,7 @@ they do not receive the Rack env. Streaming is rejected before input, so
 
 Configure `instrumentation:` on the core Client/Server to enable the fixed
 neutral per-call lifecycle or the optional
-[OpenTelemetry adapter](../connectrpc-otel/README.md). A supplied
+[OpenTelemetry adapter](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md). A supplied
 `rack.response_finished` extension takes precedence over body close. Without
 it the observation is only `body_closed`, with no delivery promise. Consumers
 must close bodies or invoke promised callbacks.
@@ -127,7 +127,7 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`
 and `library "connectrpc-rack"` to a strict Steep target with this gem
 installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. See the
-[RBS guide](../../docs/rbs.md) for supported APIs, extension contracts, partial
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs, extension contracts, partial
 records, runtime validation and framework-signature limits. `mise run rbs:check`
 checks application callers for this package; strict core source checking is a
 separate target from backend implementation checking.
@@ -165,4 +165,4 @@ unchanged.
 ## License
 
 This package uses the [MIT license](LICENSE), copyright 2026 Jim Myhrberg. It is
-released with the whole [release train](../../docs/releasing.md).
+released with the whole [release train](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/releasing.md).

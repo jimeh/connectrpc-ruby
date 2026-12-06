@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-otel
 
@@ -19,7 +19,7 @@ and server gRPC-Web RPCs. Use it when your application already configures an
 OpenTelemetry SDK and you want one span per RPC, linked across services by the
 application's propagator.
 
-The package is experimental. See the [supported 0.x contract](../../docs/support.md)
+The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -110,7 +110,7 @@ and, for gRPC and gRPC-Web,
 [gRPC semantic conventions v1.45.0](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/grpc.md).
 The adapter emits these names directly, with no older names alongside them
 and no `OTEL_SEMCONV_STABILITY_OPT_IN` mode; the
-[upgrade guide](../../docs/upgrading.md#breaking-change-opentelemetry-semantic-conventions-1450)
+[upgrade guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/upgrading.md#breaking-change-opentelemetry-semantic-conventions-1450)
 maps the names that 0.2 emitted. Version 1.45.0 keeps the role policy below:
 it lists the same SERVER error codes and treats every non-OK CLIENT code as
 an error, and lets instrumentation use additional context, as the delivery
@@ -180,7 +180,7 @@ baggage stays first, each list member exactly once, followed by the members the
 propagator added, whether the propagator replaces, joins, edits, removes or
 leaves the value alone. Core keeps duplicate members and does not validate W3C
 syntax; see
-[design](../../docs/design.md#rpc-lifecycle-observation) for receiver limits.
+[design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md#rpc-lifecycle-observation) for receiver limits.
 
 ## Processing and delivery
 
@@ -238,7 +238,7 @@ lifecycle observation; delayed callbacks consume that same 500 ms budget.
 Post-delivery discard or grace failure preserves an already completed span,
 while socket/admission ownership continues through retirement and processing join.
 
-The core [streaming guide](../../docs/streaming.md) documents all three scoped
+The core [streaming guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md) documents all three scoped
 Connect streaming shapes, typed generated clients/handlers, early headers,
 per-message limits and bounded ownership. Native Async/Falcon HTTP/2 supports
 both codecs and identity/gzip over h2c/TLS/mTLS. Falcon additionally serves
@@ -274,7 +274,7 @@ Web calls have `Call.protocol=:grpc_web` before subscriber start. The project
 maps them to gRPC semconv 1.45.0 with `rpc.system.name=grpc` and bounded
 `connectrpc.protocol=grpc_web`. Status codes, metadata prefixes, error roles and
 original-task activation follow native gRPC. See the
-[Web guide](../../docs/grpc-web.md) for protocol, CORS, bounds and completion
+[Web guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) for protocol, CORS, bounds and completion
 rules.
 
 ## HTTP instrumentation coexistence
@@ -296,7 +296,7 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`
 and `library "connectrpc-otel"` to a strict Steep target with this gem
 installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. See the
-[RBS guide](../../docs/rbs.md) for supported APIs, extension contracts, partial
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs, extension contracts, partial
 records, runtime validation and framework-signature limits. `mise run rbs:check`
 checks application callers for this package; strict core source checking is a
 separate target from backend implementation checking.

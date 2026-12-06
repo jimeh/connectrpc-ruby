@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-async
 
@@ -29,12 +29,12 @@ Pick the component that matches what you need:
 | [`ThreadedTransport`](#ordinary-threads) | Call Connect unary and server-streaming services, or native gRPC unary and server-streaming services, over HTTP/2 from ordinary threads, such as Puma or Sidekiq workers, without running a reactor yourself |
 | [`PerCallTransport`](#one-off-calls) | Since 0.3.0, make occasional Connect or native gRPC unary and server-streaming calls to many origins over one HTTP/2 connection per call, from any thread or inside a reactor, keeping no connections between calls |
 | [`HTTP1Transport`](#explicit-http11-client) | Call Connect services that only speak HTTP/1.1, including unary, server streaming and client streaming |
-| [`Application`, `ServerSession`](#native-application-and-managed-tls) | Build another host on the native application and session, as [connectrpc-falcon](../connectrpc-falcon/README.md) does |
+| [`Application`, `ServerSession`](#native-application-and-managed-tls) | Build another host on the native application and session, as [connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md) does |
 
 To serve HTTP/1.1 and HTTP/2 from Falcon workers next to a Rack or Rails app, use
-[connectrpc-falcon](../connectrpc-falcon/README.md).
+[connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md).
 
-This package is experimental. See the [supported 0.x contract](../../docs/support.md)
+This package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -80,16 +80,16 @@ ensure
 end
 ```
 
-It uses the repository's [demo schema](../../examples/proto/demo/v1/demo.proto),
+It uses the repository's [demo schema](https://github.com/jimeh/connectrpc-ruby/blob/main/examples/proto/demo/v1/demo.proto),
 whose generated Ruby lives in `examples/gen`. From a repository checkout with
 the gems installed, save it as `quickstart.rb` and run
 `ruby -I examples/gen quickstart.rb`. With your own schema, generate code as
-the [unary guide](../../docs/unary.md#generate-services-from-protobuf)
+the [unary guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#generate-services-from-protobuf)
 describes. The application owns the Async reactor that `Sync` starts here; see
 [Reactor ownership](#reactor-ownership).
 
 In this repository, `mise run async:example` runs the generated localhost
-example. The [runnable examples](../../examples/README.md) include Async
+example. The [runnable examples](https://github.com/jimeh/connectrpc-ruby/blob/main/examples/README.md) include Async
 servers and HTTP/1.1 and HTTP/2 clients, with mutual TLS.
 
 ## Host
@@ -172,7 +172,7 @@ host = ConnectRPC::Async::Host.new(server: server, tls: tls, fallback: metrics_a
 
 Prometheus scrapes a TLS Host over h2. A cleartext h2c Host is not reachable by
 HTTP/1.1 clients, so those still need a separate listener or the
-[Falcon package](../connectrpc-falcon/README.md), which serves HTTP/1.1 and
+[Falcon package](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md), which serves HTTP/1.1 and
 HTTP/2.
 
 ### Supervise with `wait`
@@ -465,7 +465,7 @@ services or authentication policy DSLs.
 
 ## Native streaming
 
-The core [streaming guide](../../docs/streaming.md) documents all three Connect
+The core [streaming guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md) documents all three Connect
 stream kinds in scope (server, client and bidirectional streaming), typed
 generated clients and handlers, early headers, per-message limits and bounded
 ownership. Native HTTP/2 on Async and Falcon supports both codecs and identity
@@ -511,7 +511,7 @@ Native HTTP/2 supports unary, server streaming, client streaming and bidi gRPC
 with protobuf, identity/gzip, h2c, verified TLS and mTLS. Configure the core
 Client with `protocol: :grpc` and the Server with `:grpc` or `:auto`. Generated
 clients and handlers reuse the existing declarations. Portable HTTP/1 execution
-retains its early rejection guard. See the [gRPC guide](../../docs/grpc.md) for
+retains its early rejection guard. See the [gRPC guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md) for
 status codecs, actual final HEADERS, independent status bounds and native field
 retention limits. Connect's terminal tail policy remains Connect-only.
 
@@ -531,7 +531,7 @@ END_HEADERS and END_STREAM.
 
 The native H2 server supports explicitly enabled binary/text unary and
 server-stream gRPC-Web. Browser incremental delivery uses text. See the
-[Web guide](../../docs/grpc-web.md) for protocol, CORS, bounds and completion
+[Web guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) for protocol, CORS, bounds and completion
 rules.
 
 ## Explicit unary cancellation
@@ -542,7 +542,7 @@ be shared between calls. Only `source.cancel` starts cancellation.
 `timeout: nil` without `deadline:` sets no RPC deadline and sends no wire
 timeout. Context offers cooperative checks: `cancelled?`,
 `cancellation_reason` and `check!`. See the
-[unary guide](../../docs/unary.md#cancellation) for listener, arbitration and
+[unary guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#cancellation) for listener, arbitration and
 registration lifetime rules.
 
 The Async transport accepts cancellation from another thread through a
@@ -558,14 +558,14 @@ loss and a hard stop (an expired or zero `close(grace:)`, owner abort), before
 input teardown or the handler's unwind. A normal half-close, normal completion
 and a graceful drain do not cancel. When processing completes, the source is
 detached, whether or not the response has been delivered. See the
-[support contract](../../docs/support.md#delivery-cancellation-and-metadata).
+[support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata).
 
 ## Interceptors
 
 Server interceptors configured on the core Server cover every RPC the native
-host serves: [unary](../../docs/unary.md#interceptors) calls through
+host serves: [unary](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#interceptors) calls through
 `server_unary`, and server, client and bidi
-[streams](../../docs/streaming.md#interceptors) through `server_stream`, on
+[streams](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md#interceptors) through `server_stream`, on
 Connect and native gRPC, plus unary and server-stream gRPC-Web. They run after
 core decodes a unary or server-streaming request, around the handler, with the
 first interceptor listed outermost. They run in the per-request processing
@@ -582,7 +582,7 @@ Client interceptors run on the calling task or thread for `Transport`,
 
 Configure `instrumentation:` on the core Client/Server to enable the fixed
 neutral per-call lifecycle or the optional
-[OpenTelemetry adapter](../connectrpc-otel/README.md). Native hosts create
+[OpenTelemetry adapter](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md). Native hosts create
 explicit handles before a request's handler starts, activate the actual handler
 tasks, and finish after full-write/reset/cleanup evidence. An HTTP/2 stream
 refused while its HEADERS are read, because host admission is full, gets its
@@ -603,7 +603,7 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`
 and `library "connectrpc-async"` to a strict Steep target with this gem
 installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. See the
-[RBS guide](../../docs/rbs.md) for supported APIs, extension contracts, partial
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs, extension contracts, partial
 records, runtime validation and framework-signature limits. `mise run rbs:check`
 checks application callers for this package; strict core source checking is a
 separate target from backend implementation checking.
@@ -1004,7 +1004,7 @@ EOF bound during a takeover. Every write in these steps follows the control
 frame rules above.
 
 Rails and Rack hosts cannot offer any of this; see
-[support](../../docs/support.md#http2-keepalive-and-connection-age).
+[support](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#http2-keepalive-and-connection-age).
 
 `async:interop:keepalive` checks keepalive in both directions against the
 pinned grpc-go peer over h2c, TLS and mTLS. The Ruby client is checked against
@@ -1525,7 +1525,7 @@ error terminal arrived, masking that error. `close_send` never raises writer
 failure; `finish` requires full HTTP EOF and joined cleanup under the supplied
 completion budget. A write-only caller without a deadline can still block when
 a peer neither consumes nor closes. See
-[streaming](../../docs/streaming.md#explicit-http11-client).
+[streaming](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md#explicit-http11-client).
 
 ### HTTP/1.1 evidence
 
@@ -1560,8 +1560,8 @@ ConnectRPC::Async::PerCallTransport.new                     # proxy: :environmen
   trusted, as in NetHTTP, before `NO_PROXY`, `localhost` or loopback is
   considered. Otherwise `NO_PROXY`, `localhost` and loopback addresses connect
   directly, and values are parsed exactly as for
-  [NetHTTP](../../docs/unary.md#nethttp-tls-and-proxies). The runnable
-  [examples](../../examples) keep this default; their default loopback
+  [NetHTTP](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#nethttp-tls-and-proxies). The runnable
+  [examples](https://github.com/jimeh/connectrpc-ruby/tree/main/examples) keep this default; their default loopback
   origins connect directly, except that their `http://` origins fail in a CGI
   process with `HTTP_PROXY` set.
 - A String or URI proxies every call, including loopback and `NO_PROXY` hosts;
@@ -1888,7 +1888,7 @@ publishes a new identity clears it. As during a provider refresh report, calling
 replacement identity. There
 is no maximum staleness setting; established connections retain negotiated
 state until drain/close.
-The [Falcon guide](../connectrpc-falcon/README.md#tls-lifecycle) explains complete
+The [Falcon guide](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#tls-lifecycle) explains complete
 provider semantics and safe diagnostics shared by both hosts.
 
 ### ServerSession hosting SPI
@@ -2190,7 +2190,7 @@ queue once; later DATA is discarded while local output remains live, following
 the pinned backend's finish-input and NO_ERROR policy. Reset/error/owned teardown
 wakes readers and retires input references. A reset or connection teardown
 signals Context cancellation first, as
-[delivery, cancellation and metadata](../../docs/support.md#delivery-cancellation-and-metadata)
+[delivery, cancellation and metadata](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata)
 describes; credit accounting adds no lifecycle instrumentation.
 
 ### Upstream contract guard
@@ -2206,10 +2206,10 @@ guards cover the patch-pinned async-http and protocol-http2 hooks. Async itself
 is not patch-pinned: the retirement joins use only its public task API
 (`Task#wait`, the task state predicates, `children` and `transient?`), so the
 gemspec allows `async >= 2.46.0, < 3`, the floor-and-cap tier in the
-[dependency policy](../../docs/development.md#gem-dependency-constraints).
+[dependency policy](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#gem-dependency-constraints).
 async-http and protocol-http2 stay patch-pinned because the semantics their
 replaced hooks depend on cannot be proven at boot; the daily
-[pins-lifted canary](../../docs/development.md#pins-lifted-canary) runs these
+[pins-lifted canary](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#pins-lifted-canary) runs these
 contracts against their newest releases. Falcon's overrides of the `falcon` gem
 are not checked, because its `>= 0.57.0, < 1` range allows harmless changes a
 shape check would reject.
@@ -2244,11 +2244,11 @@ packages and connect-go interoperability. Core require and core/Rails
 dependencies stay independent. The [backend evidence](#verification-evidence)
 above describes what these checks exercise.
 `async:soak` runs the non-gating long-running lifecycle campaign; see
-[development](../../docs/development.md#lifecycle-campaign).
+[development](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#lifecycle-campaign).
 
 ## License
 
 Original project work is [MIT licensed](LICENSE), copyright 2026 Jim Myhrberg.
 Both archives include the complete license and pin `allowed_push_host` to
-`https://rubygems.org`; only the [release workflow](../../docs/releasing.md)
+`https://rubygems.org`; only the [release workflow](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/releasing.md)
 publishes them.

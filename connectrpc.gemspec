@@ -18,14 +18,12 @@ Gem::Specification.new do |spec|
   spec.metadata["source_code_uri"] = spec.homepage
   spec.metadata["changelog_uri"] = "#{spec.homepage}/blob/main/CHANGELOG.md"
   spec.metadata["bug_tracker_uri"] = "#{spec.homepage}/issues"
+  spec.metadata["documentation_uri"] = "#{spec.homepage}/tree/main/docs"
   spec.files = Dir.glob("lib/**/*.rb", base: __dir__) + Dir.glob("exe/*", base: __dir__) +
                Dir.glob("sig/**/*.{rbs,yaml}", base: __dir__) + Dir.glob("rbs/**/*.rbs", base: __dir__) +
                %w[lib/connectrpc/bindings/descriptors/status.bin
                   third_party/google/rpc/status.proto third_party/google/LICENSE
-                  third_party/protobuf-LICENSE third_party/README.md
-                  docs/grpc.md docs/grpc-web.md LICENSE README.md
-                  docs/development.md docs/design.md docs/rbs.md
-                  docs/streaming.md docs/unary.md]
+                  third_party/protobuf-LICENSE third_party/README.md LICENSE README.md]
   spec.require_paths = ["lib"]
   spec.bindir = "exe"
   spec.executables = ["protoc-gen-connectrpc-ruby"]
