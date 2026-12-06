@@ -204,7 +204,8 @@ spec and the rest of the suite under separate wall-clock deadlines. The job
 summary names the result of each phase: passed, timeout (hang), contract guard
 failure with each broken contract, boot failure, or the failing examples. A red
 canary run is a signal to investigate before bumping a pin, not a CI failure to
-fix on `main`.
+fix on `main`. A failing scheduled run also opens or updates a
+[scheduled run alert](#scheduled-run-alerts) issue.
 
 The hyper leaf has no gem pins to lift. It copies the checkout into
 `vendor/hyper/canary/tree`, runs `cargo update` on that copy's `Cargo.lock`,
@@ -229,9 +230,102 @@ each package setup task installs its own bundle.
 Whatever the outcome, every lane appends the campaign's `summary.md` to the job
 summary and uploads `vendor/<pkg>/soak/<Ruby>/` (the JSON lines and summary) as
 the `soak-<pkg>-ruby-<Ruby>` artifact for 14 days. A red run is an investigation
-signal: download its artifact, then rerun locally with the recorded seed. See
+signal: download its artifact, then rerun locally with the recorded seed. A
+failing scheduled run also opens or updates a
+[scheduled run alert](#scheduled-run-alerts) issue. See
 [development](development.md#lifecycle-campaign). GitHub disables this scheduled
 workflow after 60 days without repository activity.
+
+## Scheduled run alerts
+
+[`scheduled-alerts.yml`](../.github/workflows/scheduled-alerts.yml) watches the
+scheduled runs of CI, the lifecycle campaign and the pins-lifted canary, the
+only workflows with a `schedule` trigger. It runs on every completion of those
+workflows on a branch named `main`, but its `Scheduled run alert` job runs only
+for `schedule` events, so push, dispatch and pull request completions show up as
+skipped alert runs. A pull request run reaches the workflow only from a branch
+named `main`, such as a fork's. The job calls `mise run ci:alert`
+(`scripts/scheduled_alert.rb`), which reads the completed run by id through the
+REST API.
+
+Each workflow has at most one open alert issue, labelled `ci-alert`, with a
+fixed title: `Scheduled CI run failing`, `Scheduled lifecycle campaign failing`
+or `Scheduled pins-lifted canary failing`. The script keys titles by workflow
+path, so renaming a workflow keeps its issue. A duplicate that a race opens is
+closed by a later completion, as described below.
+
+The completed run only tells the script which workflow to check. The script
+then reconciles the issue with that workflow's newest scheduled run, the one
+with the highest run number, using its latest attempt. It finds that run in the
+workflow's list of scheduled runs, counting the completed run even when the
+list omits it, then reads the newest run by id:
+
+- When that run concluded `failure`, `timed_out`, `startup_failure` or
+  `cancelled`, the script opens the issue, creating the label if it is missing,
+  or comments on the open one. The issue and each comment name the run and
+  attempt, the conclusion, the commit and each failed job; an attempt without
+  jobs reads "No jobs ran".
+- When that run succeeded, the script comments on the open issue and closes it
+  as completed.
+- When that run is queued, running or being re-run, the script does nothing.
+  The run's own completion reconciles the issue.
+- Other conclusions change nothing.
+
+Because every completion applies the newest outcome, a delayed completion of an
+older run cannot reopen or close the issue against newer evidence, and a
+completion that GitHub drops from the alert job's queue is covered by the next
+one. GitHub keeps only one pending alert job per workflow, so this can happen
+when completions arrive close together. A successful re-run of the newest run's
+failed jobs closes its own alert.
+
+Each issue body and failure comment ends with a hidden
+`<!-- scheduled-alert run=<id> attempt=<n> -->` marker. The script does not
+comment when the open issue's body, or one of its comments by the issue's
+author, already carries the marker for the newest run and attempt. The newest
+run's own completion therefore does not repeat a report that an older run's
+completion already posted, and a marker someone else pastes does not suppress
+one.
+
+GitHub's issue and run lists can lag behind a change that just happened. The
+script decides on by-id reads of the completed run and the newest run, so a
+run list that omits the completed run, or shows an older state of either run,
+does not change the decision. The issue list can lag a just-created issue, so a
+completion that runs right after another one can open a duplicate issue, or
+miss a just-opened issue and leave it open after a recovery. The next scheduled
+completion of that workflow corrects both: it keeps the oldest open issue and
+closes each newer one as a duplicate of it, even when it has nothing else to
+write, and a success closes the issue.
+
+The lifecycle campaign and the canary, like CI, put the event name in their
+concurrency group, so a manual dispatch on `main` does not cancel a running
+scheduled run. Cancelling a scheduled run by hand still counts as a failing
+outcome and opens or updates the issue until the next successful scheduled
+run.
+
+GitHub notifies new issues only to people who watch the repository's issues
+(Watch, then Custom with Issues, or All Activity); comments notify the issue's
+subscribers. To silence an alert while fixing it, unsubscribe from the issue or
+disable the scheduled workflow in the Actions tab. Closing the issue by hand is
+fine, but the next scheduled completion of that workflow opens a new one while
+its newest scheduled run is still failing.
+
+Preview the decision and text without writing anything. The id of any scheduled
+run of a watched workflow selects that workflow, and the preview reports on its
+newest scheduled run. A push or dispatch run's id previews nothing, because the
+script stops at the event check:
+
+```sh
+GH_TOKEN=$(gh auth token) GITHUB_REPOSITORY=jimeh/connectrpc-ruby \
+  RUN_ID=<run id> ALERT_DRY_RUN=1 mise run ci:alert
+```
+
+`workflow_run` always runs the default branch's copy of the alert workflow, so
+changes to it take effect only after they merge. To watch another scheduled
+workflow, add its `name:` to the `workflows:` list and its path and title to
+`ScheduledAlert::WATCHED`, and put `${{ github.event_name }}` in its
+concurrency group. `spec/scheduled_alert_spec.rb` fails until the list and the
+map match every workflow with a `schedule` trigger and each watched workflow's
+group names the event.
 
 ## Runtime boundary
 
