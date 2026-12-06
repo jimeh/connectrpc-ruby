@@ -363,12 +363,12 @@ RSpec.describe "gRPC public callers and status codec" do
     end.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("resource_exhausted") }
   end
 
-  it "has no Connect one-second tail timer for gRPC completion" do
+  it "has no Connect tail bound for gRPC completion" do
     core, method, exchange, = client(body: envelope("reply"))
     clock = 0.0
     allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) { clock }
     exchange.define_singleton_method(:finish) do |**|
-      clock = 2.0
+      clock = 31.0
       nil
     end
     expect(core.call(method, "q", timeout: nil).message).to eq("reply")

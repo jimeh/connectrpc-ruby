@@ -250,8 +250,9 @@ application-owned reactor.
 
 The streaming guide defines how Falcon reads up to 256 KiB of unread HTTP/1.1
 input before its response and its cooperative 500 ms final-close budget.
-Native Connect streaming clients have a separate, provisional one-second absolute HTTP tail policy. It applies even with a nil
-RPC deadline and can reject otherwise valid late EOF or slow intermediaries.
+Native Connect streaming clients have a separate HTTP tail policy: after the
+terminal envelope they wait for EOF within the RPC deadline, or within 30
+absolute seconds without one.
 
 ## Native gRPC
 

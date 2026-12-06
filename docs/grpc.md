@@ -159,7 +159,7 @@ case-sensitive units and zero as immediately expired. Clients default to 30
 seconds; nil omits the timeout and logical watchdog. Dispatch recomputes remaining
 budget without extending monotonic expiry. gRPC per-operation waits have a
 9,999,999.999-second ceiling, further shortened by real deadlines. Connect Async
-nil waits retain their existing behavior. There is no one-second gRPC tail timer.
+nil waits retain their existing behavior. gRPC has no Connect tail bound.
 Send-I/O terminal recovery has one absolute 100ms budget and allows at most
 262,144 additional body bytes, with separate finite header limits. It skips
 messages without decoding or inflating them and cannot take over an active

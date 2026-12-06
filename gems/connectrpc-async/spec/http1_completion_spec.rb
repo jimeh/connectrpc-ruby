@@ -257,27 +257,110 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "writer and completion arbitra
     end
   end
 
-  it "applies core's absolute tail policy to a withheld HTTP EOF even with a nil RPC deadline" do
-    release = Async::Promise.new
-    terminal = "#{[2, 2].pack('CN')}{}"
-    peer = lambda do |native, socket, *_|
-      incoming = native.read_request
-      incoming.last&.each { |_| nil }
-      socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\nTransfer-Encoding: chunked\r\n\r\n" \
-                   "#{terminal.bytesize.to_s(16)}\r\n#{terminal}\r\n")
-      release.wait
+  describe "core's terminal tail over a withheld chunked EOF" do
+    let(:release) { Async::Promise.new }
+    let(:tail) { Async::Queue.new }
+
+    # Writes the terminal chunk, then ends the body (:eof) or drops the
+    # connection without the last chunk (:truncate) once released.
+    def tail_peer(terminal)
+      release = self.release
+      lambda do |native, socket, *_|
+        incoming = native.read_request
+        incoming.last&.each { |_| nil }
+        body = [2, terminal.bytesize].pack("CN") + terminal
+        socket.write("HTTP/1.1 200 OK\r\nContent-Type: application/connect+proto\r\n" \
+                     "Transfer-Encoding: chunked\r\n\r\n#{body.bytesize.to_s(16)}\r\n#{body}\r\n")
+        case release.wait
+        when :eof then socket.write("0\r\n\r\n")
+        when :truncate then socket.close
+        end
+        Async::Condition.new.wait
+      end
     end
-    with_raw_http1(peer: peer) do |transport, origin|
+
+    # Each completion check after the terminal reads the next session time;
+    # the last one repeats. Enqueues [:tail, expires] once the client enters
+    # its HTTP tail, where nil expires leaves the tail to the RPC deadline.
+    def control_tail(clock = [0.0])
+      allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) do
+        clock.size > 1 ? clock.shift : clock.first
+      end
+      tail = self.tail
+      allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session)
+        .to receive(:verify_tail).and_wrap_original do |original, expires|
+          tail.enqueue([:tail, expires])
+          original.call(expires)
+        end
+    end
+
+    # Enqueues [:finished] when the call ends, so a call that fails before
+    # its tail cannot leave the example waiting for the tail signal.
+    def watch(transport, origin, task, options)
+      tail = self.tail
       method = ConnectRPC::ServerStreamMethod.new(service: "h1.Tail", name: "Watch",
                                                   request_type: AsyncHelpers::MESSAGE, response_type: AsyncHelpers::MESSAGE)
       core = ConnectRPC::Client.new(base_url: origin, binding: ConnectRPC::Bindings::GoogleProtobuf.new,
                                     transport: transport)
-      expect do
-        core.server_stream(method, AsyncHelpers::MESSAGE.new, timeout: nil) { |reader| reader.each { |_| nil } }
-      end.to raise_error(ConnectRPC::Error) { |e| expect(e.code).to eq("unavailable") }
-      expect(transport.instance_variable_get(:@leases)).to be_empty
-    ensure
-      release.resolve(nil)
+      task.async do
+        core.server_stream(method, AsyncHelpers::MESSAGE.new, **options) { |reader| reader.each { |_| nil } }
+      rescue ConnectRPC::Error => e
+        e
+      ensure
+        tail.enqueue([:finished])
+      end
+    end
+
+    after { release.resolve(nil) unless release.resolved? }
+
+    it "accepts EOF held past one second within the RPC deadline" do
+      control_tail
+      with_raw_http1(peer: tail_peer("{}")) do |transport, origin, _accepted, task|
+        call = watch(transport, origin, task, { timeout: 60 })
+        expect(tail.dequeue).to eq([:tail, nil])
+        # Elapsed real time is the behavior under test: EOF later than the
+        # former one-second tail bound, after the client entered its tail.
+        task.sleep(1.2)
+        release.resolve(:eof)
+        expect(call.wait).to be_nil
+      end
+    end
+
+    it "fails a tail without EOF past one second with deadline_exceeded at the RPC deadline" do
+      control_tail
+      with_raw_http1(peer: tail_peer("{}")) do |transport, origin, _accepted, task|
+        call = watch(transport, origin, task, { timeout: 1.5 })
+        expect(tail.dequeue).to eq([:tail, nil])
+        expect(call.wait.code).to eq("deadline_exceeded")
+        expect(transport.instance_variable_get(:@leases)).to be_empty
+      end
+    end
+
+    it "applies core's absolute tail bound to a withheld EOF with a nil RPC deadline" do
+      # The tail's real allowance is the 0.2 s left of its 30 s bound.
+      control_tail([0.0, 29.8])
+      with_raw_http1(peer: tail_peer("{}")) do |transport, origin, _accepted, task|
+        call = watch(transport, origin, task, { timeout: nil })
+        expect(tail.dequeue).to eq([:tail, 30.0])
+        error = call.wait
+        expect(error.code).to eq("unavailable")
+        # The transport's own tail read expired, not core's later check.
+        expect(error.message).to eq("HTTP/1 transport failed: timed out")
+        expect(transport.instance_variable_get(:@leases)).to be_empty
+      end
+    end
+
+    # connect-go ignores an uncoded read error after a complete end-stream
+    # message; core keeps the terminal a candidate until its tail succeeds.
+    it "lets a truncated tail fail a fully received remote error" do
+      control_tail
+      with_raw_http1(peer: tail_peer('{"error":{"code":"not_found"}}')) do |transport, origin, _accepted, task|
+        call = watch(transport, origin, task, { timeout: 60 })
+        expect(tail.dequeue).to eq([:tail, nil])
+        release.resolve(:truncate)
+        expect(call.wait.code).to eq("unavailable")
+        expect(transport.instance_variable_get(:@leases)).to be_empty
+      end
     end
   end
 end

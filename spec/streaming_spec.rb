@@ -770,22 +770,79 @@ RSpec.describe "Streaming send-failure arbitration" do
     expect(allowances.last).to be < 0.011
   end
 
-  it "includes recovered terminal transport cleanup in its one absolute 100ms budget" do
-    core, rpc, _, exchange = stream_client(bytes('{"error":{"code":"not_found"}}', 2))
-    clock = 0.0
-    allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) { clock }
-    exchange.define_singleton_method(:finish) { |**| clock = 0.101 }
-    expect { core.bidi_stream(rpc, timeout: nil) { |duplex| duplex.send_message("q") } }
-      .to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("unavailable") }
+  # A deadline lifts the normal tail bound, never the recovery budget.
+  [nil, 60].each do |timeout|
+    it "includes recovered transport cleanup in its one absolute 100ms budget with timeout #{timeout.inspect}" do
+      core, rpc, _, exchange = stream_client(bytes('{"error":{"code":"not_found"}}', 2))
+      clock = 0.0
+      allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) { clock }
+      exchange.define_singleton_method(:finish) { |**| clock = 0.101 }
+      expect { core.bidi_stream(rpc, timeout: timeout) { |duplex| duplex.send_message("q") } }
+        .to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("unavailable") }
+    end
   end
 
-  it "includes normal transport cleanup in the fixed one second tail policy with a nil RPC deadline" do
-    core, rpc, _, exchange = stream_client(bytes("{}", 2))
-    clock = 0.0
-    allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) { clock }
-    exchange.define_singleton_method(:finish) { |**| clock = 1.001 }
-    expect { core.bidi_stream(rpc, timeout: nil, &:receive) }
-      .to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("unavailable") }
+  describe "after a terminal envelope" do
+    let(:clock) { [0.0] }
+    let(:waits) { [] }
+
+    before do
+      clock = self.clock
+      allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) { clock.first }
+    end
+
+    # Records the tail read's and the finish's allowances, and moves the
+    # session clock to +finished_at+ while the transport finishes.
+    def tail_client(body, finished_at: 0.0)
+      core, rpc, _, exchange = stream_client(body)
+      clock = self.clock
+      waits = self.waits
+      read = exchange.method(:read)
+      exchange.define_singleton_method(:read) do |length, timeout: nil|
+        waits << [:read, timeout] if length == 1
+        read.call(length)
+      end
+      exchange.define_singleton_method(:finish) do |timeout: nil|
+        waits << [:finish, timeout]
+        clock[0] = finished_at
+        nil
+      end
+      [core, rpc]
+    end
+
+    it "bounds the HTTP tail and transport cleanup by 30 absolute seconds with a nil RPC deadline" do
+      core, rpc = tail_client(bytes("{}", 2), finished_at: 29.999)
+      expect(core.bidi_stream(rpc, timeout: nil, &:receive)).to be_nil
+      expect(waits).to eq([[:read, 30.0], [:finish, 30.0]])
+    end
+
+    it "fails a tail that completes past 30 absolute seconds with a nil RPC deadline" do
+      core, rpc = tail_client(bytes("{}", 2), finished_at: 30.001)
+      expect { core.bidi_stream(rpc, timeout: nil, &:receive) }
+        .to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("unavailable") }
+    end
+
+    { timeout: -> { { timeout: 60 } }, deadline: -> { { timeout: nil, deadline: ConnectRPC::Deadline.new(60) } } }
+      .each do |name, options|
+      it "leaves the HTTP tail and transport cleanup to the RPC #{name} alone" do
+        # Past any fixed allowance, including the native wait ceiling.
+        core, rpc = tail_client(bytes("{}", 2), finished_at: ConnectRPC::Deadline::MAX_NATIVE_WAIT + 1)
+        expect(core.bidi_stream(rpc, **options.call, &:receive)).to be_nil
+        expect(waits).to eq([[:read, nil], [:finish, nil]])
+      end
+    end
+
+    [nil, 60].each do |timeout|
+      it "rejects a byte after the terminal with timeout #{timeout.inspect}" do
+        core, rpc = tail_client("#{bytes('{}', 2)}x")
+        expect { core.bidi_stream(rpc, timeout: timeout, &:receive) }
+          .to raise_error(ConnectRPC::Error) { |error|
+                expect(error.code).to eq("internal")
+                expect(error.message).to eq("Body bytes after streaming terminal")
+              }
+        expect(waits.map(&:first)).to eq([:read])
+      end
+    end
   end
 
   it "caps the response head wait by the same recovery budget before reading any terminal bytes" do

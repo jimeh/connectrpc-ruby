@@ -369,7 +369,7 @@ The [#27](https://github.com/jimeh/connectrpc-ruby/issues/27) policy review on
 
 | Policy | Classification | Follow-up |
 | --- | --- | --- |
-| [Native Connect client completion](#native-client-completion) | Provisional | [#102](https://github.com/jimeh/connectrpc-ruby/issues/102) |
+| [Native Connect client completion](#native-client-completion) | Deadline drain promised; bound without a deadline provisional | None |
 | [Native gRPC rich status](#native-grpc-rich-status) | Provisional | None |
 | [Falcon Connect H1 retirement](#falcon-connect-h1-retirement) | Streaming behavior promised; unary and Web read, budgets provisional | None |
 | [Server cancellation signal](#delivery-cancellation-and-metadata) | Provisional | [#103](https://github.com/jimeh/connectrpc-ruby/issues/103) |
@@ -379,24 +379,36 @@ follow the ordinary compatibility rules.
 
 ### Native client completion
 
-Native Connect streaming clients require HTTP EOF and transport completion
-within one absolute second after their terminal envelope, even with a nil RPC
-deadline. Extra bytes fail, and slow valid EOF may be rejected. This is the
-library's interoperability policy, not a Connect requirement. It is neither a
-gRPC timer nor a NetHTTP unary timeout. The
+After its terminal envelope, a native Connect streaming client reads until HTTP
+EOF and then requires the transport's `finish` to succeed. Extra bytes fail
+with `internal`. With an RPC deadline, core adds no tail timer: the deadline
+bounds the tail read and `finish`, and a peer that never sends EOF fails the
+call with `deadline_exceeded`. Without one, both must complete within 30
+absolute seconds of the terminal, and a stalled tail fails with
+`unavailable`. Limits a transport applies to every wait remain, such as the
+HTTP/1.1 transport's 1-second cleanup allowance inside `finish` and
+connectrpc-hyper's native ceiling of about 115 days per wait. This is neither
+a gRPC timer nor a NetHTTP unary timeout. The
 [streaming guide](streaming.md#completion-policy) defines recovery and cleanup
 budgets.
 
-This policy is **provisional**. Neither connect-go nor connect-es has a tail
-timer. connect-go waits for EOF, bounded only by the call's deadline, and
-rejects extra data. connect-es does the same after a successful terminal, but
-reports a terminal error without reading further. The one-second bound stops a nil-deadline client from holding a stream
-whose peer never closes it. It can also turn a fully received result into
-`unavailable` when a server or proxy delays EOF. After a successful handler,
-library servers send the terminal envelope before `processing_finished`
-lifecycle observation, and their EOF waits for that observation to finish. [#102](https://github.com/jimeh/connectrpc-ruby/issues/102)
-evaluates a configurable budget, or returning the received terminal after a
-stalled tail.
+The deadline behavior is **promised**. connect-go 1.21.1 also drains to EOF
+bounded only by its context deadline, and rejects extra data. The 30-second
+bound for calls without a deadline is **provisional**. connect-go, and
+connect-es 2.3.0 after a successful terminal, wait for EOF without a timer, so
+a peer that never closes holds their stream indefinitely. The bound stops that, and still leaves a
+correct server time to close: after a successful handler, library servers send
+the terminal envelope before `processing_finished` lifecycle observation, and
+their EOF waits for that observation, which can include a synchronous exporter.
+Before 0.4.0 the bound was one second and applied even with a deadline;
+[#102](https://github.com/jimeh/connectrpc-ruby/issues/102) relaxed it.
+
+Two differences from the reference clients are deliberate. connect-go ignores
+an uncoded read error after a complete end-stream message. This client fails
+the call with the read's error, usually `unavailable`, because a terminal is
+only a candidate until its HTTP tail and transport cleanup succeed. connect-es
+throws a remote error as soon as it reads the end-stream message. This client
+verifies the tail first, as connect-go does.
 
 Native gRPC requires actual final H2 HEADERS and EOF, as gRPC itself does, and
 has no tail timer. That requirement follows the ordinary compatibility rules.

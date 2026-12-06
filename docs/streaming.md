@@ -137,7 +137,7 @@ type before they read input or invoke handlers, including Rails callbacks.
 Native gRPC reuses the declarations and session engine below, including unary
 calls through the exchange SPI. Its protobuf-only negotiation, final HTTP/2
 HEADERS, status codec and independent bounds are described in [gRPC](grpc.md).
-The Connect terminal envelope and one-second tail policy below apply to Connect.
+The Connect terminal envelope and its tail policy below apply to Connect.
 
 ## Clients and declarations
 
@@ -386,16 +386,25 @@ including a failure after dispatch started but before the stream opened.
 
 ## Completion policy
 
-After a terminal envelope, the client requires HTTP EOF and transport completion
-within one **absolute second**, with at most one extra byte read. Any extra byte
-is a protocol error. A stalled tail is `unavailable`, including with `timeout: nil`.
-A shorter real RPC deadline or explicit cancellation can win first. Otherwise
-valid responses with late EOF or slow intermediaries can be rejected. This is
-this library's interoperability policy, not a Connect requirement, RPC deadline,
-wire timeout header or general stream watchdog. The
-[support contract](support.md#native-client-completion) classifies it as
-provisional, and [#102](https://github.com/jimeh/connectrpc-ruby/issues/102)
-evaluates relaxing it.
+After a terminal envelope, the client reads until HTTP EOF, then requires
+transport completion. Any extra byte is a protocol error (`internal`). With an
+RPC deadline, core adds no tail timer, as in connect-go: the deadline bounds
+the HTTP tail and transport completion, and a peer that never sends EOF fails
+the call with `deadline_exceeded`. Without one (`timeout: nil` and no
+`deadline:`), both must complete within 30 **absolute seconds** of the
+terminal, and a stalled tail is `unavailable`. Explicit cancellation can win
+first in either case. These bounds cover the tail read and the exchange's
+`finish` wait. Limits a transport applies to every wait remain, such as the
+Async packages' 1-second cleanup allowance and connectrpc-hyper's native
+per-wait ceiling. The 30-second bound only stops a client without a deadline
+from holding a stream whose peer never closes it. It is this library's
+interoperability policy, not a Connect requirement, RPC deadline, wire timeout
+header or general stream watchdog, and it leaves a server time to close after
+its terminal, for example while `processing_finished` observers run. The
+[support contract](support.md#native-client-completion) classifies the policy
+and its differences from connect-go and connect-es. Before 0.4.0 the bound was
+one second and applied with a deadline too
+([#102](https://github.com/jimeh/connectrpc-ruby/issues/102)).
 
 An incidental send I/O failure permits terminal-only recovery of at most 262,144
 additional wire body bytes in one absolute 100 ms, including response headers,
@@ -481,7 +490,10 @@ remain compatible. Streaming requires explicit `streaming_capabilities` and
 request-head dispatch **before** waiting for response headers. It provides
 `response_head(timeout: nil)`, bounded `read(n, timeout: nil)`, `write(bytes)`,
 `close_send`, `finish(timeout: nil)` and `abort`. Timeouts cap each requested wait;
-the core retains the absolute budget across calls. Core calls an exchange's
+the core retains the absolute budget across calls. Core passes no timeout to a
+Connect wait that only the call's deadline bounds, such as a response read or
+the terminal tail under a deadline, so an exchange applies
+`StreamRequest#deadline` to each wait itself. Core calls an exchange's
 `close_send` at most once, so transports need not make it idempotent. `finish`
 attests owned transport completion and cleanup, never peer receipt. See
 [RBS](rbs.md) for the typed SPI, records, normal package discovery and explicit

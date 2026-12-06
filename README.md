@@ -248,9 +248,9 @@ These limits apply across the matrix:
   0.3.0, connectrpc-hyper's `Transport` makes every call shape from any
   thread.
 - The standalone Async `Host` is H2-only. Falcon is the Ruby H1 streaming host.
-- Native Connect streaming clients apply a provisional one-second HTTP tail
-  policy, even without an RPC deadline. See the
-  [streaming guide](docs/streaming.md).
+- After a terminal envelope, native Connect streaming clients wait for HTTP
+  EOF within the RPC deadline, or within 30 seconds when the call has no
+  deadline. See the [streaming guide](docs/streaming.md#completion-policy).
 - There is no H1 bidi, HTTP/3, protocol fallback or RPC replay. Faraday is
   unsupported. The Async H2 `Transport` resends a Connect unary call once only
   when the server provably never processed its stream; see

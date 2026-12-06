@@ -739,9 +739,8 @@ application-owned reactor.
 
 The streaming guide defines how Falcon reads unread HTTP/1.1 input before its
 response and its cooperative 500 ms final-close budget. Native Connect streaming
-clients have a separate, provisional one-second absolute HTTP tail policy. It
-applies even with a nil RPC deadline and can reject otherwise valid late EOF or
-slow intermediaries.
+clients have a separate HTTP tail policy: after the terminal envelope they wait
+for EOF within the RPC deadline, or within 30 absolute seconds without one.
 
 ### HTTP/1.1 input retirement
 
@@ -819,7 +818,7 @@ Client with `protocol: :grpc` and the Server with `:grpc` or `:auto`. Generated
 clients and handlers reuse the existing declarations. Portable HTTP/1 execution
 retains its early rejection guard. See the [gRPC guide](../../docs/grpc.md) for
 status codecs, actual final HEADERS, independent status bounds and native field
-retention limits. Connect's one-second terminal tail policy remains Connect-only.
+retention limits. Connect's terminal tail policy remains Connect-only.
 
 Use `falcon:conformance:grpc` for exact official inventories and
 `falcon:interop:grpc` for generated official grpc-go peer checks. Both belong

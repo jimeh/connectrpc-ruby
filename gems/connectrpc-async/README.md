@@ -494,11 +494,10 @@ server](../../docs/streaming.md#falcon-http11-server) section describes how
 Falcon reads up to 256 KiB of unread HTTP/1.1 input before it writes its
 response, or before the first output chunk when the headers were published
 early, with the exceptions to that limit. It also describes the cooperative 500
-ms budget for the final close. The client applies a provisional HTTP tail
-policy: after the terminal envelope that ends the stream, the response must
-reach HTTP EOF and the transport must complete within one absolute second. The
-policy applies even with a nil RPC deadline, and it can reject an otherwise
-valid EOF that arrives late or a slow intermediary. See the [support
+ms budget for the final close. The client applies an HTTP tail policy: after
+the terminal envelope that ends the stream, it waits for HTTP EOF and the
+transport's `finish` within the RPC deadline, or within 30 absolute seconds
+when the call has no deadline. See the [support
 contract](../../docs/support.md#native-client-completion).
 
 Use `async:conformance` for the exact official native client and server
@@ -514,7 +513,7 @@ Client with `protocol: :grpc` and the Server with `:grpc` or `:auto`. Generated
 clients and handlers reuse the existing declarations. Portable HTTP/1 execution
 retains its early rejection guard. See the [gRPC guide](../../docs/grpc.md) for
 status codecs, actual final HEADERS, independent status bounds and native field
-retention limits. Connect's one-second terminal tail policy remains Connect-only.
+retention limits. Connect's terminal tail policy remains Connect-only.
 
 Use `async:conformance:grpc` for exact official inventories and
 `async:interop:grpc` for generated official grpc-go peer checks. Both belong
