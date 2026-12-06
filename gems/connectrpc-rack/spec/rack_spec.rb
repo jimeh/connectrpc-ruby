@@ -134,6 +134,31 @@ RSpec.describe ConnectRPC::Rack do
     expect(headers).not_to have_key("access-control-allow-origin")
   end
 
+  it "answers a conflicting gRPC-Web CORS head with a readable CORS-decorated error under Rack::Lint" do
+    origin = "https://allowed.example"
+    allow(handler).to receive(:call) do |request, context|
+      context.response_metadata["access-control-allow-origin"] = ["*"]
+      context.response_metadata["x-application"] = ["dropped"]
+      request
+    end
+    target = ConnectRPC::Server.new(services: [EchoExample::SERVICE], binding: binding,
+                                    handlers: { method.path => handler }, protocol: :grpc_web,
+                                    cors: ConnectRPC::GRPCWebCORS.new(origins: [origin]))
+    env = Rack::MockRequest.env_for(method.path, method: "POST", input: [0, 0].pack("CN"),
+                                                 "CONTENT_TYPE" => "application/grpc-web", "HTTP_ORIGIN" => origin)
+    status, headers, body = Rack::Lint.new(described_class.new(server: target)).call(env)
+    received = +""
+    body.each { |chunk| received << chunk }
+    body.close if body.respond_to?(:close)
+    expect(status).to eq(200)
+    expect(headers).to include("access-control-allow-origin" => [origin],
+                               "content-type" => ["application/grpc-web+proto"])
+    expect(headers["access-control-expose-headers"]).to eq(["grpc-status, grpc-message, grpc-status-details-bin"])
+    expect(headers).not_to have_key("x-application")
+    terminal = "grpc-status: 13\r\ngrpc-message: Conflicting application CORS policy\r\n"
+    expect(received).to eq([128, terminal.bytesize].pack("CN") + terminal)
+  end
+
   it "uses a bare 405 with Allow for unsupported verbs" do
     status, headers, body = request(REQUEST_METHOD: "PUT", CONTENT_LENGTH: "0")
     expect([status, headers["allow"], body]).to eq([405, ["GET, POST"], ""])

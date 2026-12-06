@@ -296,6 +296,27 @@ RSpec.describe "Backend-neutral metrics" do
       expect(outcomes).to eq([*known.map(&:to_s), "other", "other", "other"])
     end
 
+    it "bounds state labels to the connection states, recording anything else as other" do
+      observer = self.observer
+      known = ConnectRPC::Metrics::CONNECTION_STATES.map(&:to_s)
+      [*ConnectRPC::Metrics::CONNECTION_STATES, :surprise, "ready", nil].each do |state|
+        observer.call(event(:state_changed, state: state))
+      end
+      changes = recorder.calls.filter_map do |op, key, labels|
+        labels.fetch(:state) if op == :increment && key == :client_connection_state_changes_total
+      end
+      expect(changes).to eq([*known, "other", "other", "other"])
+      expect(state_gauge).to eq(known.to_h { |state| [state, 0] }.merge("other" => 1))
+      recorder.calls.clear
+      observer.publish_state
+      expect(state_gauge).to eq(known.to_h { |state| [state, 0] }.merge("other" => 1))
+      # Once seen, other stays in the published set, so a recovery publish zeros it.
+      observer.call(event(:state_changed, state: :ready))
+      recorder.calls.clear
+      observer.publish_state
+      expect(state_gauge).to eq(known.to_h { |state| [state, state == "ready" ? 1 : 0] }.merge("other" => 0))
+    end
+
     it "records nothing for connection_closed events with unchanged counts" do
       observer = self.observer
       %i[keepalive_timeout drain_timeout goaway closed].each do |reason|

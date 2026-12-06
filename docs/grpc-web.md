@@ -94,11 +94,17 @@ ambiguous origins receive 403 before input.
 Allowed-origin policy also decorates RPC errors, negotiation failures and native
 admission 503. Vary merges Origin, Accept and preflight controls without replacing
 application cache, cookie or security fields. Conflicting application
-access-control fields fail closed before publication. A head that cannot be
-published, such as one with a conflicting access-control field or over the field
-limit, fails the call and the host aborts the response; no terminal is sent
-without a head. Set `cors: nil` when outer middleware already owns CORS. CORS
-does not authenticate or replace CSRF checks.
+access-control fields fail closed before publication. When core rejects the
+application's head before the host sees it, because it carries a conflicting
+access-control field or exceeds the field limit, core publishes a replacement
+head instead: status 200 with only the content type, `grpc-accept-encoding`,
+`vary` and the policy's CORS fields, and none of the response or error
+metadata. The trailer frame then carries the handler's error, or the rejection
+when the handler did not fail, so a browser can read it. A handler whose head
+was rejected writes no message. When the host publisher itself fails, the call
+still raises and the host aborts the response; no terminal is sent without a
+head. Set `cors: nil` when outer middleware already owns CORS. CORS does not
+authenticate or replace CSRF checks.
 
 Native Rails overrides stay private:
 

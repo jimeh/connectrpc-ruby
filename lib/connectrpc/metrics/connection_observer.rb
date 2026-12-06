@@ -29,6 +29,7 @@ module ConnectRPC
         @labels = { transport: @transport }.freeze
         @keys = definitions.instruments.transform_values(&:key).freeze
         @state = :idle
+        @states = CONNECTION_STATES
         @counts = { active: 0, draining: 0, pending_calls: 0 }.freeze
         @mutex = Mutex.new
       end
@@ -38,7 +39,7 @@ module ConnectRPC
       # observer). Sinks call this once the metrics exist.
       def publish_state
         @mutex.synchronize do
-          CONNECTION_STATES.each { |state| set_state(state, state == @state ? 1 : 0) }
+          @states.each { |state| set_state(state, state == @state ? 1 : 0) }
           record_counts(@counts, nil)
         end
         nil
@@ -72,11 +73,20 @@ module ConnectRPC
         @mutex.synchronize do
           previous_state = @state
           previous_counts = @counts
-          @state = event.state if changed
+          @state = observed_state(event.state) if changed
           @counts = counts
           record_state(previous_state, @state) if changed
           record_counts(counts, previous_counts)
         end
+      end
+
+      # Records any state outside CONNECTION_STATES as other, which then joins
+      # the published states so publish_state can zero it after recovery.
+      def observed_state(state)
+        return state if CONNECTION_STATES.include?(state)
+
+        @states = [*CONNECTION_STATES, :other].freeze
+        :other
       end
 
       def record_state(previous, state)

@@ -87,6 +87,7 @@ module ConnectRPC
       attr_accessor error: Error?
       attr_accessor published: bool
       attr_accessor head_attempted: bool
+      attr_accessor rejection: Error?
       def initialize: (path: String, headers: headers, representation: representation, publish: _PublishStreamHead | ^(StreamHead) -> void, lifecycle: Instrumentation::Handle?, cancellation: _Cancellation?, ?on_error: (^(StandardError) -> void | _ServerErrorHandler)?) -> void
     end
   end
@@ -102,6 +103,12 @@ module ConnectRPC
     def web_context: (GRPCWeb::ServerState, ?declaration?, ?headers: headers) -> Context
     def publish_web_head: (GRPCWeb::ServerState) -> void
     def publish_web_snapshot: (GRPCWeb::ServerState, Metadata) -> nil
+    def web_head: (GRPCWeb::ServerState, headers) -> StreamHead
     def render_grpc_web_terminal: (GRPCWeb::ServerState, GRPCWeb::Output) -> void
+    def check_web_head: (GRPCWeb::ServerState, Context) -> void
+    def web_terminal: (GRPCWeb::ServerState, Context) -> [String, Error?, headers]
+    def publish_web_terminal_head: (GRPCWeb::ServerState) -> bool
+    def adopt_web_rejection: (GRPCWeb::ServerState) -> void
+    def publish_web_fallback: (GRPCWeb::ServerState) -> void
   end
 end

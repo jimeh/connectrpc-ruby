@@ -97,34 +97,173 @@ RSpec.describe "Server stream terminal head and error metadata" do
   end
 
   describe "M-2: a failed head publication" do
-    [[:explicit, lambda(&:send_headers)], [:implicit, ->(writer) { writer.send_message("reply") }]]
-      .each do |publication, publish|
-      it "aborts a gRPC-Web stream on a conflicting CORS head (#{publication}) instead of a headless terminal" do
-        target = server(:grpc_web, cors: ConnectRPC::GRPCWebCORS.new(origins: [origin])) do |_, writer, context|
+    let(:conflict) { ["internal", "Conflicting application CORS policy"] }
+    let(:web_cors) { { cors: ConnectRPC::GRPCWebCORS.new(origins: [origin]) } }
+
+    # Records the head status beside the fields so a fallback head's 200 is observable.
+    def web_publisher(events, statuses)
+      lambda do |head|
+        statuses << head.status
+        events << [:head, head.headers]
+      end
+    end
+
+    def web_terminal(events)
+      trailers = web_trailers(events.find { |event| event.first == :finish }.last.fetch(:terminal))
+      [trailers.fetch("grpc-status").first.to_i, trailers["grpc-message"]&.first]
+    end
+
+    def expect_protocol_head(events, statuses, cors: false)
+      expect(events.map(&:first)).to eq(%i[head finish])
+      expect(statuses).to eq([200])
+      head = heads(events).first
+      fields = { "content-type" => ["application/grpc-web+proto"], "grpc-accept-encoding" => ["identity"] }
+      if cors
+        fields["access-control-allow-origin"] = [origin]
+        fields["access-control-expose-headers"] = ["grpc-status, grpc-message, grpc-status-details-bin"]
+      end
+      expect(head.except("vary")).to eq(fields)
+      expect(head["vary"]).to contain_exactly(*(cors ? %w[Accept Origin] : %w[Accept]))
+    end
+
+    [[:explicit, lambda(&:send_headers)], [:implicit, ->(writer) { writer.send_message("reply") }],
+     [:terminal, ->(_) {}]].each do |publication, publish|
+      it "answers a conflicting gRPC-Web CORS head (#{publication}) with a protocol head and error terminal" do
+        target = server(:grpc_web, **web_cors) do |_, writer, context|
           context.response_metadata["access-control-allow-origin"] = ["*"]
+          context.response_metadata["x-application"] = ["dropped"]
           publish.call(writer)
         end
         events = []
-        expect { dispatch(target, :grpc_web, events, headers: { "origin" => [origin] }) }
-          .to raise_error(ConnectRPC::Error) { |error|
-            expect([error.code, error.message]).to eq(["internal", "Conflicting application CORS policy"])
-          }
-        expect(events).to eq([[:abort]])
+        statuses = []
+        expect(dispatch(target, :grpc_web, events, headers: { "origin" => [origin] },
+                                                   publish: web_publisher(events, statuses))).to be_nil
+        expect_protocol_head(events, statuses, cors: true)
+        expect(web_terminal(events)).to eq([13, conflict.last])
         expect(outcomes.map(&:code)).to eq(["internal"])
       end
 
-      it "aborts a gRPC-Web stream whose head exceeds the field limit (#{publication})" do
+      it "answers a gRPC-Web head over the field limit (#{publication}) with a protocol head and error terminal" do
         target = server(:grpc_web) do |_, writer, context|
           context.response_metadata["x-large"] = ["x" * 70_000]
           publish.call(writer)
         end
         events = []
-        expect { dispatch(target, :grpc_web, events) }.to raise_error(ConnectRPC::Error) { |error|
-          expect(error.code).to eq("resource_exhausted")
-        }
-        expect(events).to eq([[:abort]])
+        statuses = []
+        expect(dispatch(target, :grpc_web, events, publish: web_publisher(events, statuses))).to be_nil
+        expect_protocol_head(events, statuses)
+        expect(web_terminal(events)).to eq([8, "gRPC field block exceeds byte limit"])
         expect(outcomes.map(&:code)).to eq(["resource_exhausted"])
       end
+    end
+
+    it "sends the gRPC-Web head rejection when a handler rescues it and returns" do
+      rescued = []
+      target = server(:grpc_web, **web_cors) do |_, writer, context|
+        context.response_metadata["access-control-allow-origin"] = ["*"]
+        begin
+          writer.send_headers
+        rescue ConnectRPC::Error => e
+          rescued << e
+        end
+      end
+      events = []
+      statuses = []
+      expect(dispatch(target, :grpc_web, events, headers: { "origin" => [origin] },
+                                                 publish: web_publisher(events, statuses))).to be_nil
+      expect(rescued.map { |error| [error.code, error.message] }).to eq([conflict])
+      expect_protocol_head(events, statuses, cors: true)
+      expect(web_terminal(events)).to eq([13, conflict.last])
+      expect(outcomes.map(&:code)).to eq(["internal"])
+    end
+
+    it "writes no gRPC-Web message after a handler rescues a rejected head and keeps sending" do
+      rescued = []
+      target = server(:grpc_web, **web_cors) do |_, writer, context|
+        context.response_metadata["access-control-allow-origin"] = ["*"]
+        begin
+          writer.send_headers
+        rescue ConnectRPC::Error => e
+          rescued << e
+        end
+        writer.send_message("reply")
+      end
+      events = []
+      statuses = []
+      expect(dispatch(target, :grpc_web, events, headers: { "origin" => [origin] },
+                                                 publish: web_publisher(events, statuses))).to be_nil
+      expect(rescued.map { |error| [error.code, error.message] }).to eq([conflict])
+      expect_protocol_head(events, statuses, cors: true)
+      expect(web_terminal(events)).to eq([13, "gRPC-Web headers were not published"])
+      expect(outcomes.map(&:code)).to eq(["internal"])
+    end
+
+    it "sends a gRPC-Web handler error whose metadata conflicts with CORS behind a protocol head" do
+      raised = ConnectRPC::Error.new(:aborted, "handler failed",
+                                     metadata: { "access-control-allow-origin" => ["*"], "x-err-meta" => ["meta"] },
+                                     trailers: { "x-err-trailer" => ["trailer"] })
+      target = server(:grpc_web, **web_cors) do |_, _, context|
+        context.response_trailers["x-context-trailer"] = ["context"]
+        raise raised
+      end
+      events = []
+      statuses = []
+      expect(dispatch(target, :grpc_web, events, headers: { "origin" => [origin] },
+                                                 publish: web_publisher(events, statuses))).to be_nil
+      expect_protocol_head(events, statuses, cors: true)
+      trailers = web_trailers(events.last.last.fetch(:terminal))
+      expect(trailers).to include("grpc-status" => ["10"], "grpc-message" => ["handler failed"],
+                                  "x-context-trailer" => ["context"], "x-err-trailer" => ["trailer"])
+      expect(trailers.keys).not_to include("access-control-allow-origin", "x-err-meta")
+      expect(outcomes.map(&:code)).to eq(["aborted"])
+    end
+
+    # Error-path observation runs before the terminal publishes the head, so a
+    # subscriber can make the first, rejected publication attempt.
+    it "sends the computed gRPC-Web terminal behind a protocol head when processing_finished is rejected" do
+      handler_error = ConnectRPC::Error.new(:aborted, "handler failed")
+      retained = nil
+      observed = []
+      observer = Object.new
+      observer.define_singleton_method(:start) { |_| observer }
+      observer.define_singleton_method(:processing_finished) do |outcome|
+        observed << outcome
+        retained.send_headers
+      end
+      isolated = []
+      target = server(:grpc_web, **web_cors, instrumentation: ConnectRPC::Instrumentation.new(
+        subscribers: [observer], on_error: ->(error) { isolated << error }
+      )) do |_, _, context|
+        retained = context
+        context.response_metadata["access-control-allow-origin"] = ["*"]
+        raise handler_error
+      end
+      events = []
+      statuses = []
+      expect(dispatch(target, :grpc_web, events, headers: { "origin" => [origin] },
+                                                 publish: web_publisher(events, statuses))).to be_nil
+      expect(isolated.map { |error| [error.code, error.message] }).to eq([conflict])
+      expect_protocol_head(events, statuses, cors: true)
+      expect(web_terminal(events)).to eq([10, "handler failed"])
+      expect(observed.map(&:code)).to eq(["aborted"])
+    end
+
+    it "aborts with the gRPC-Web head rejection when the host publisher rejects the fallback head" do
+      target = server(:grpc_web, **web_cors) do |_, writer, context|
+        context.response_metadata["access-control-allow-origin"] = ["*"]
+        writer.send_message("reply")
+      end
+      events = []
+      calls = 0
+      publish = lambda do |_|
+        calls += 1
+        raise ConnectRPC::Error.new(:unavailable, "host publication failed")
+      end
+      expect { dispatch(target, :grpc_web, events, headers: { "origin" => [origin] }, publish: publish) }
+        .to raise_error(ConnectRPC::Error) { |error| expect([error.code, error.message]).to eq(conflict) }
+      expect(calls).to eq(1)
+      expect(events).to eq([[:abort]])
+      expect(outcomes.map(&:code)).to eq(["internal"])
     end
 
     %i[connect grpc grpc_web].each do |protocol|

@@ -219,6 +219,9 @@ at publication; trailers remain mutable until terminal serialization, then freez
 There is no synthetic nil message for publishing headers. Core invokes the host
 publisher at most once per call. If publication fails, the call raises and the
 host aborts the response; core never finishes a stream with a terminal but no head.
+A gRPC-Web head that core rejects before the host publisher runs gets a
+replacement head and an error terminal instead; see
+[gRPC-Web CORS](grpc-web.md#cors-and-rails).
 
 Only actual peer RST_STREAM(CANCEL) signals explicit server
 Context cancellation. EOF, half-close, other reset codes and host shutdown do not.
