@@ -118,6 +118,36 @@ RSpec.describe ConnectRPC::Deadline do
       expect { deadline.check! }.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("deadline_exceeded") }
     end
   end
+
+  describe "#monotonic_expiry" do
+    def monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    it "returns the absolute expiry on the default monotonic clock" do
+      before = monotonic
+      deadline = described_class.new(2.5)
+      after = monotonic
+      expect(deadline.monotonic_expiry).to be_between(before + 2.5, after + 2.5)
+    end
+
+    it "returns nil for a custom clock without calling it again" do
+      reads = 0
+      clock = lambda do
+        reads += 1
+        raise "clock read after creation" if reads > 1
+
+        0.0
+      end
+      expect(described_class.new(1, clock: clock).monotonic_expiry).to be_nil
+      expect(reads).to eq(1)
+    end
+
+    it "returns the expiry of an already expired default-clock deadline" do
+      before = monotonic
+      deadline = described_class.send(:expired)
+      expect(deadline.monotonic_expiry).to be_between(before, monotonic)
+      expect(described_class.new(-1).monotonic_expiry).to be < monotonic
+    end
+  end
 end
 
 RSpec.describe "ConnectRPC::Protocol.call_deadline" do

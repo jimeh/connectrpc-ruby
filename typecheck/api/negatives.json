@@ -27,6 +27,7 @@
   "get_query_limit": "Ruby::ArgumentTypeMismatch",
   "get_query": "Ruby::ArgumentTypeMismatch",
   "start_call_http_method": "Ruby::ArgumentTypeMismatch",
+  "request_protocol_http_method": "Ruby::ArgumentTypeMismatch",
   "cancellation_source": "Ruby::ArgumentTypeMismatch",
   "cancellation_readonly": "Ruby::NoMethod",
   "cancellation_context": "Ruby::ArgumentTypeMismatch",

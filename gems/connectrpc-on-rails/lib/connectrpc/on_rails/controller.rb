@@ -50,7 +50,7 @@ module ConnectRPC
                             interceptors: connect_interceptors,
                             protocol: connect_protocol, status_codec: connect_status_codec, cors: connect_cors,
                             **connect_limits)
-        ConnectRPC::Rack.new(server: server).__send__(:transfer_response, env) do |result, cors_owned|
+        ConnectRPC::Rack.new(server: server).transfer_response(env) do |result, cors_owned|
           connect_apply_response(result, cors_owned: cors_owned)
         end
       end

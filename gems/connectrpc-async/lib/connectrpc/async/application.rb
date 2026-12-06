@@ -42,9 +42,9 @@ module ConnectRPC
         return false unless @server.handles?(path)
 
         headers = Internal.headers(request)
-        protocol = @server.send(:request_protocol, headers, request.method)
+        protocol = @server.request_protocol(headers: headers, http_method: request.method)
         protocol == :grpc_web ||
-          (protocol != :grpc && @server.instance_variable_get(:@methods)[path].is_a?(BidiStreamMethod)) ||
+          (protocol != :grpc && @server.rpc_for(path).is_a?(BidiStreamMethod)) ||
           (request.method == "POST" && protocol == :connect &&
             !Streaming.codec(Protocol.single(headers, "content-type")).nil?) ||
           http1_streaming_route?(request)
@@ -56,9 +56,9 @@ module ConnectRPC
         path = request.path&.split("?", 2)&.first
         return false unless path && @server.handles?(path)
 
-        declaration = @server.instance_variable_get(:@methods)[path]
+        declaration = @server.rpc_for(path)
         headers = Internal.headers(request)
-        protocol = @server.send(:request_protocol, headers, request.method)
+        protocol = @server.request_protocol(headers: headers, http_method: request.method)
         return false if protocol == :grpc_web
 
         (declaration && !declaration.is_a?(Method)) ||
@@ -74,7 +74,7 @@ module ConnectRPC
         path = request.path&.split("?", 2)&.first
         return false unless path && @server.handles?(path)
 
-        @server.send(:request_protocol, Internal.headers(request), request.method) == :connect &&
+        @server.request_protocol(headers: Internal.headers(request), http_method: request.method) == :connect &&
           !http1_streaming_route?(request)
       end
 
@@ -83,7 +83,7 @@ module ConnectRPC
         path = request.path&.split("?", 2)&.first
         return false unless path && @server.handles?(path)
 
-        declaration = @server.instance_variable_get(:@methods)[path]
+        declaration = @server.rpc_for(path)
         declaration.is_a?(ClientStreamMethod) || declaration.is_a?(BidiStreamMethod)
       end
 
@@ -92,7 +92,7 @@ module ConnectRPC
         path = request.path&.split("?", 2)&.first
         return false unless path && @server.handles?(path)
 
-        declaration = @server.instance_variable_get(:@methods)[path]
+        declaration = @server.rpc_for(path)
         declaration.is_a?(ServerStreamMethod) || declaration.is_a?(BidiStreamMethod)
       end
 
@@ -112,8 +112,8 @@ module ConnectRPC
       def call_with_publication(request, publication:, lifecycle: nil, resource: nil)
         path, = request.path.split("?", 2)
         headers = call_headers(request)
-        # This source-coupled host shares core's selection before choosing output.
-        protocol = @server.send(:request_protocol, headers, request.method)
+        # Core's protocol selection chooses the output before dispatch.
+        protocol = @server.request_protocol(headers: headers, http_method: request.method)
         h1_connect = !request.respond_to?(:stream) && http1_streaming_route?(request)
         return call(request, lifecycle: lifecycle) if !h1_connect && request.method == "GET" && protocol == :connect
 
@@ -127,9 +127,7 @@ module ConnectRPC
         early = @server.cors_response(path: path, http_method: request.method, headers: headers)
         h1_input&.close if early
         return ::Protocol::HTTP::Response[early.status, Internal.fields(early.headers), nil] if early
-        if h1_connect && @server.instance_variable_get(:@methods)[path].is_a?(BidiStreamMethod)
-          return ::Protocol::HTTP::Response[505, {}, nil]
-        end
+        return ::Protocol::HTTP::Response[505, {}, nil] if h1_connect && @server.rpc_for(path).is_a?(BidiStreamMethod)
         return call(request, lifecycle: lifecycle) if grpc && !stream
         if h1_connect && request.method == "POST" && request.version != "HTTP/1.1" &&
            Streaming.codec(Protocol.single(headers, "content-type"))

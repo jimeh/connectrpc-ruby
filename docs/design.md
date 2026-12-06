@@ -61,7 +61,11 @@ A transport provides `call(request)` with these host-neutral value objects:
 
 `TransportRequest.deadline` is a `Deadline` or `nil`. Custom transports must
 enforce a supplied deadline and read-only `cancellation` SPI during their owned
-I/O and bound the body incrementally.
+I/O and bound the body incrementally. `Deadline#monotonic_expiry` returns the
+absolute expiry on the default clock,
+`Process.clock_gettime(Process::CLOCK_MONOTONIC)`, so a transport can place
+its own monotonic cutoffs. It returns nil for a custom clock and never calls
+the clock.
 An absent deadline means no aggregate RPC expiry or wire timeout. Client validation checks their output again but
 cannot undo an oversized allocation or interrupt their work.
 
@@ -731,6 +735,13 @@ start, regardless of ignored POST content headers. It resolves a known method
 and starts observers without reading input or validating protocol. The default
 preserves POST behavior for existing callers; subclass overrides must accept
 and forward the new keyword.
+Hosts that choose an output path before dispatch use two routing SPIs.
+`Server#request_protocol(headers:, http_method:)` returns `:connect`, `:grpc` or
+`:grpc_web` by the same rule `start_call` records: a GET is Connect when
+Connect is enabled, then a gRPC-Web content type, then a gRPC content type,
+else Connect. It does not check that the Server enables that protocol;
+dispatch still rejects it. `Server#rpc_for(path)` returns the declared unary or
+streaming method for an exact path, or nil, and says nothing about handlers.
 `Server#call(..., lifecycle: handle)` consumes that Server/path-bound handle once
 and leaves terminal ownership to the host. `handle.activate { ... }` scopes
 context to the executing task; `handle.finish(delivery:, error: nil,

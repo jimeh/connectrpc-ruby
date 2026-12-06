@@ -43,6 +43,8 @@ reporting = ConnectRPC::Server.new(services: [service], binding: binding, on_err
 })
 reporting.call(path: method.path, http_method: "POST", headers: {}, input: nil,
                on_error: ->(failure) { failure.backtrace&.first }).status.succ
+server.request_protocol(headers: {}, http_method: "POST").to_s
+server.rpc_for(method.path)&.path&.size
 handle = server.start_call(path: method.path, headers: {})
 if handle
   handle.activate { "value" }.size
@@ -67,6 +69,7 @@ ConnectRPC::Transports::NetHTTP.new(ca_file: nil, certificate_chain: nil, privat
 ConnectRPC::Transports::NetHTTP.new(proxy: :environment)
 
 ConnectRPC::Deadline.new(1, clock: APIClock.new).remaining
+ConnectRPC::Deadline.new(1).monotonic_expiry&.positive?
 call = ConnectRPC::Instrumentation::Call.new(:client, :connect, method, nil, nil, {})
 call.carrier["traceparent"] = ["application-carrier"]
 call.method&.path

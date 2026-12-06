@@ -17,9 +17,9 @@ RSpec.describe "Rack lifecycle ownership on nonlocal exits" do
     ConnectRPC::Instrumentation.new(subscribers: [observer])
   end
 
-  def middleware(&handler)
+  def middleware(**, &handler)
     target = ConnectRPC::Server.new(services: [EchoExample::SERVICE], binding: EchoExample::BINDING,
-                                    instrumentation: bus, handlers: { EchoExample::ECHO.path => handler })
+                                    instrumentation: bus, handlers: { EchoExample::ECHO.path => handler }, **)
     ConnectRPC::Rack.new(server: target)
   end
 
@@ -70,7 +70,7 @@ RSpec.describe "Rack lifecycle ownership on nonlocal exits" do
       value = Object.new
       returned = nil
       result = catch(:escape) do
-        app.send(:transfer_response, env) do |response, _|
+        app.transfer_response(env) do |response, _|
           returned = response
           expect(completions).to be_empty
           throw :escape, value
@@ -88,6 +88,47 @@ RSpec.describe "Rack lifecycle ownership on nonlocal exits" do
       end
       expect(completions.size).to eq(1)
     end
+  end
+
+  it "returns the transfer block's value and leaves completion to the delivered body" do
+    app = middleware { |request, _| request }
+    env = environment
+    yielded = nil
+    value = Object.new
+    result = app.transfer_response(env) do |response, cors_owned|
+      yielded = [response, cors_owned]
+      value
+    end
+    expect(result).to equal(value)
+    (status, _headers, body), cors_owned = yielded
+    expect([status, cors_owned]).to eq([200, false])
+    expect(completions).to be_empty
+    body.close
+    expect(completions).to contain_exactly(have_attributes(delivery: :body_closed))
+  end
+
+  it "reports a response decorated by core's CORS policy as CORS-owned" do
+    origin = "https://allowed.example"
+    app = middleware(protocol: %i[connect grpc_web], cors: ConnectRPC::GRPCWebCORS.new(origins: [origin])) do |r, _|
+      r
+    end
+    env = Rack::MockRequest.env_for(EchoExample::ECHO.path, method: "POST", input: [0, 0].pack("CN"),
+                                                            "CONTENT_TYPE" => "application/grpc-web",
+                                                            "HTTP_ORIGIN" => origin)
+    status, headers, cors_owned = app.transfer_response(env) do |(code, fields, body), owned|
+      body.close
+      [code, fields, owned]
+    end
+    expect([status, cors_owned]).to eq([200, true])
+    expect(headers).to include("access-control-allow-origin" => [origin])
+  end
+
+  it "discards the body with a transfer block's exception and re-raises it" do
+    app = middleware { |request, _| request }
+    failure = RuntimeError.new("merge failed")
+    expect { app.transfer_response(environment) { raise failure } }
+      .to(raise_error { |error| expect(error).to equal(failure) })
+    expect(completions).to contain_exactly(have_attributes(delivery: :aborted, error: failure))
   end
 
   it "preserves an original fatal exception and completes it once" do

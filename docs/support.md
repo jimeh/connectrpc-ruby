@@ -334,8 +334,12 @@ interfaces are shared with streaming and gRPC execution.
 - Streaming and gRPC: `_StreamingTransport`, `_StreamExchange`, streaming I/O,
   `_GRPCTransport`, `_GRPCStreamExchange` and `_GRPCStatusCodec`.
 - Server hosting and observation: native publication/output interfaces,
-  including `_GRPCWebOutput`, host lifecycle handles and subscriber/observer
-  callbacks.
+  including `_GRPCWebOutput`, host lifecycle handles, subscriber/observer
+  callbacks, the host `Server#start_call`, `Server#cors_response`,
+  `Server#request_protocol` and `Server#rpc_for` methods
+  ([design](design.md#rpc-lifecycle-observation)), `Deadline#monotonic_expiry`
+  for transports, and the Rack framework adapter `transfer_response`
+  ([connectrpc-rack](../gems/connectrpc-rack/README.md#framework-adapters)).
 
 Rails' private configuration hooks are also deliberate extension points. The
 inventory classifies the Web protocol/status/CORS hooks as `supported`, and the

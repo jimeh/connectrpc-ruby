@@ -58,6 +58,24 @@ module ConnectRPC
       services.any? { |service| path == "/#{service.name}" || path.start_with?("/#{service.name}/") }
     end
 
+    # The protocol a request intends, for hosts that route before dispatch: a
+    # Connect GET when Connect is enabled, then gRPC-Web, then gRPC, else
+    # Connect. It reads only the method and content type and does not check
+    # that this Server enables the result; dispatch still rejects that.
+    def request_protocol(headers:, http_method:)
+      # Query controls own Connect GET, including rejection before header work.
+      return :connect if http_method == "GET" && @protocol.include?(:connect)
+
+      headers = Protocol.headers(headers)
+      return :grpc_web if GRPCWeb.intent?(headers)
+
+      GRPCProtocol.intent?(headers) ? :grpc : :connect
+    end
+
+    # The declaration for an exact RPC path, or nil. It says nothing about
+    # whether a handler is registered.
+    def rpc_for(path) = @methods[path]
+
     def start_call(path:, headers:, http_method: "POST")
       instrumentation = @instrumentation
       return unless instrumentation
@@ -66,7 +84,7 @@ module ConnectRPC
       address, port = request_authority(carrier["host"])
       instrumentation.start(owner: self, path: path.dup.freeze, role: :server, method: @methods[path],
                             carrier: carrier, server_address: address, server_port: port,
-                            protocol: request_protocol(headers, http_method))
+                            protocol: request_protocol(headers: headers, http_method: http_method))
     end
 
     # Keep processing and terminal ensures adjacent to their owner.
@@ -77,7 +95,7 @@ module ConnectRPC
       if @protocol.include?(:grpc_web)
         early = cors_response(path: path, http_method: http_method, headers: headers)
         return early if early
-        if request_protocol(headers, http_method) == :grpc_web
+        if request_protocol(headers: headers, http_method: http_method) == :grpc_web
           return call_grpc_web_unary(path, http_method, headers, input, lifecycle, cancellation, on_error)
         end
       end
@@ -143,16 +161,6 @@ module ConnectRPC
       IPAddr.new(text).ipv6?
     rescue ArgumentError
       false
-    end
-
-    def request_protocol(headers, http_method)
-      # Query controls own Connect GET, including rejection before header work.
-      return :connect if http_method == "GET" && @protocol.include?(:connect)
-
-      headers = Protocol.headers(headers)
-      return :grpc_web if GRPCWeb.intent?(headers)
-
-      GRPCProtocol.intent?(headers) ? :grpc : :connect
     end
 
     def process_call(path:, http_method:, headers:, input:, query:, lifecycle: nil, cancellation: nil, on_error: nil)

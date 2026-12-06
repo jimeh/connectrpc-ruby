@@ -47,6 +47,14 @@ module ConnectRPC
       [remaining * 1000, 9_999_999_999].min.ceil.clamp(1, 9_999_999_999).to_s
     end
 
+    # The absolute expiry, live or past, on the default clock,
+    # Process.clock_gettime(Process::CLOCK_MONOTONIC), or nil for a custom
+    # clock. It never calls the clock.
+    def monotonic_expiry
+      shared = clock #: (^() -> Numeric | _Clock) & _IdentityProbe
+      expires_at if shared.equal?(MONOTONIC)
+    end
+
     protected
 
     attr_reader :clock, :expires_at

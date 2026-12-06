@@ -68,7 +68,9 @@ module ConnectRPC
       policy = @cors
       return response unless policy && @protocol.include?(:grpc_web) && handles?(path)
 
-      return response if http_method != "OPTIONS" && request_protocol(headers, http_method) != :grpc_web
+      if http_method != "OPTIONS" && request_protocol(headers: headers, http_method: http_method) != :grpc_web
+        return response
+      end
 
       values = Protocol.headers(headers)
       preflight = http_method == "OPTIONS" &&

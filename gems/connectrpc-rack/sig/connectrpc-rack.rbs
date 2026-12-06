@@ -27,5 +27,8 @@ module ConnectRPC
     end
     def initialize: (?(_App | ^(env) -> response)?, server: Server) -> void
     def call: (env) -> response
+    # Framework adapter SPI: yields the response and whether core's CORS policy
+    # decorated it; a block that raises or throws discards the response body.
+    def transfer_response: [T] (env) { (response, bool) -> T } -> T
   end
 end

@@ -93,6 +93,17 @@ reliably detect disconnects. Rack adds no peer cancellation detection or
 cancellation token env injection. Streaming is rejected before input. See
 [design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md) for the ownership boundaries.
 
+### Framework adapters
+
+A framework that merges the RPC response into its own response object calls
+`transfer_response(env) { |response, cors_owned| ... }` instead of `call`. It
+yields the Rack triple and whether core's CORS policy decorated it, and returns
+the block's value. Ownership transfers only when the block returns. If the
+block raises or throws, the middleware's lifecycle-owning body finishes the call
+as aborted with that error; `rack.response_finished` callbacks stay with the
+host. [connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md)
+uses it this way. This is an extension SPI, not an application API.
+
 ## gRPC-Web
 
 Explicitly enabled binary/text unary gRPC-Web runs through this middleware,
