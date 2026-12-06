@@ -177,7 +177,7 @@ integrations you use:
 | Gem | Use it when | Require |
 | --- | --- | --- |
 | [`connectrpc`](https://rubygems.org/gems/connectrpc) | Always. Core client, Net::HTTP transport, host-neutral server, Google protobuf binding and the `protoc-gen-connectrpc-ruby` generator | `connectrpc`, `connectrpc/bindings/google_protobuf` |
-| [`connectrpc-rack`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md) | You serve unary RPCs from any Rack 3 application or server | `connectrpc/rack` |
+| [`connectrpc-rack`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md) | You serve unary RPCs as Rack 3 middleware | `connectrpc/rack` |
 | [`connectrpc-on-rails`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md) | You want handlers to run as Rails controller actions, with callbacks, `rescue_from` and Rails instrumentation | `connectrpc/on_rails` |
 | [`connectrpc-async`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md) | You need a standalone HTTP/2 host, streaming, gRPC, a pooled HTTP/2 or HTTP/1.1 client, or a shared HTTP/2 client for threaded apps such as Puma and Sidekiq | `connectrpc/async` |
 | [`connectrpc-falcon`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md) | You host on Falcon workers and want native HTTP/1.1 and HTTP/2 RPC next to an ordinary Rack or Rails app, with managed TLS | `connectrpc/falcon` |
