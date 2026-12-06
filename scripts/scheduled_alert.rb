@@ -6,9 +6,9 @@ require "uri"
 require_relative "ci_result"
 
 # Opens, comments on or closes one alert issue per scheduled workflow. A
-# completed run attempt (RUN_ID, RUN_ATTEMPT) only selects the workflow: the
-# issue is reconciled with that workflow's newest scheduled run, so a delayed,
-# dropped or re-run completion cannot leave the issue behind newer evidence.
+# completed run (RUN_ID) only selects the workflow: the issue is reconciled
+# with that workflow's newest scheduled run, so a delayed, dropped or re-run
+# completion cannot leave the issue behind newer evidence.
 # decide is pure; main reads only what the decision needs and writes nothing
 # under ALERT_DRY_RUN=1.
 module ScheduledAlert # rubocop:disable Metrics/ModuleLength
@@ -23,13 +23,11 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
   FAILING = %w[failure timed_out startup_failure cancelled].freeze
   PASSED_JOBS = %w[success skipped neutral].freeze
 
-  Decision = Struct.new(:action, :reason, keyword_init: true) do
-    def write? = action != :none
-  end
+  Decision = Struct.new(:action, :reason, keyword_init: true)
 
   module_function
 
-  # trigger: the completed attempt that started this handler. target: the
+  # trigger: the run whose completion started this handler. target: the
   # workflow's newest scheduled run (its latest attempt) or nil. issue: the
   # open alert or nil. reported: whether the issue already reports the
   # target's run and attempt.
@@ -126,17 +124,25 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
   # otherwise comment. Returns the decision, the target run, the issue and the
   # duplicates to close. The issue list can lag a just-created issue, so a
   # racing completion may open a second one: the oldest is the alert and the
-  # newer ones are its duplicates. Only a writing decision returns duplicates
-  # to close; :none leaves them for the next write.
+  # newer ones are its duplicates, closed whatever the decision.
   def resolve(api, trigger)
     skipped = skip(trigger)
     return [skipped, nil, nil, []] if skipped
 
-    target = api.newest_scheduled(trigger["workflow_id"])
+    target = newest(api, trigger)
     issue, *duplicates = api.open_issues(title(trigger))
     decision = decide(trigger, target: target, issue: issue, reported: reported?([issue&.dig("body")], target))
     decision = recheck(api, trigger, target, issue) if decision.action == :comment
-    [decision, target, issue, decision.write? ? duplicates : []]
+    [decision, target, issue, duplicates]
+  end
+
+  # The scheduled run with the highest run number, read by id. The runs list
+  # can lag: it may omit the trigger or show an older state of any run, so the
+  # trigger's own read replaces its entry and any other newest run is re-read.
+  def newest(api, trigger)
+    runs = api.scheduled_runs(trigger["workflow_id"]).reject { |run| run["id"] == trigger["id"] }
+    candidate = [trigger, *runs].max_by { |run| run["run_number"] }
+    candidate.equal?(trigger) ? trigger : api.run(candidate.fetch("id"))
   end
 
   # A comment is due only when no earlier comment reports the target already.
@@ -172,7 +178,7 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
     end
   end
 
-  # Reads and writes the REST API for one triggering run attempt.
+  # Reads and writes the REST API for one triggering run.
   class Api
     COLOR = "b60205"
 
@@ -180,11 +186,13 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
       @token = env.fetch("GH_TOKEN")
       @base = URI(env.fetch("GITHUB_API_URL", "https://api.github.com"))
       @repo = "#{@base}/repos/#{env.fetch('GITHUB_REPOSITORY')}"
-      @run = "#{@repo}/actions/runs/#{Integer(env.fetch('RUN_ID'), 10)}"
-      @attempt = Integer(env.fetch("RUN_ATTEMPT"), 10)
+      @trigger = Integer(env.fetch("RUN_ID"), 10)
     end
 
-    def attempt = json(call(:get, "#{@run}/attempts/#{@attempt}"))
+    def trigger = run(@trigger)
+
+    # A run as of its latest attempt.
+    def run(id) = json(call(:get, "#{@repo}/actions/runs/#{Integer(id)}"))
 
     # The given run's jobs in its latest attempt. A re-run of failed jobs
     # lists the jobs it did not repeat under the new attempt too.
@@ -202,11 +210,11 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
 
     def comments(number) = pages("#{@repo}/issues/#{Integer(number)}/comments?per_page=100") { |body| body }
 
-    # The scheduled run with the highest run number, in any status, or nil.
-    # Its fields describe its latest attempt.
-    def newest_scheduled(workflow_id)
+    # The workflow's most recent scheduled runs in any status, in no
+    # guaranteed order.
+    def scheduled_runs(workflow_id)
       url = "#{@repo}/actions/workflows/#{Integer(workflow_id)}/runs?event=schedule&per_page=20"
-      json(call(:get, url)).fetch("workflow_runs").max_by { |run| run["run_number"] }
+      json(call(:get, url)).fetch("workflow_runs")
     end
 
     # Creates the label when it is missing; 422 means another writer won.
@@ -276,7 +284,7 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
   end
 
   def main(env = ENV, out: $stdout, api: Api.new(env))
-    trigger = api.attempt
+    trigger = api.trigger
     decision, target, issue, duplicates = resolve(api, trigger)
     body = text(decision, target, api)
     dry = env["ALERT_DRY_RUN"] == "1"

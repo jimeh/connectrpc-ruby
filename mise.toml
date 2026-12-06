@@ -79,7 +79,7 @@ description = "Decide the aggregate CI result from the scope, every job's result
 run = "ruby scripts/ci_result.rb"
 
 [tasks."ci:alert"]
-description = "Open, update or close the alert issue for a scheduled workflow run (RUN_ID, RUN_ATTEMPT)"
+description = "Open, update or close the alert issue for a scheduled workflow run (RUN_ID)"
 run = "ruby scripts/scheduled_alert.rb"
 
 [tasks."check:static"]

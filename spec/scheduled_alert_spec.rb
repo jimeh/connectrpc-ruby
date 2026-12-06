@@ -110,16 +110,18 @@ RSpec.describe ScheduledAlert do
     let(:fake_api) do
       Class.new do
         attr_reader :reads, :writes
-        attr_accessor :attempt, :target, :issues, :notes
+        attr_accessor :trigger, :scheduled, :runs, :issues, :notes
 
         def initialize
           @reads = []
           @writes = []
+          @runs = {}
           @issues = []
           @notes = []
         end
 
-        def newest_scheduled(workflow_id) = (reads << [:newest_scheduled, workflow_id]) && target
+        def scheduled_runs(workflow_id) = (reads << [:scheduled_runs, workflow_id]) && scheduled
+        def run(id) = (reads << [:run, id]) && runs.fetch(id)
         def open_issues(title) = (reads << [:open_issues, title]) && issues
         def comments(number) = (reads << [:comments, number]) && notes
 
@@ -137,8 +139,8 @@ RSpec.describe ScheduledAlert do
     end
     let(:api) do
       fake_api.new.tap do |fake|
-        fake.attempt = soak
-        fake.target = soak
+        fake.trigger = soak
+        fake.scheduled = [soak]
       end
     end
     let(:duplicate) { { "number" => 9, "html_url" => "https://github.com/owner/repo/issues/9" } }
@@ -155,18 +157,46 @@ RSpec.describe ScheduledAlert do
       expect(body).to include("actions/runs/900/attempts/1", "`abc123`", "`Lifecycle campaign async / run 12`",
                               "scheduled-alerts.yml", "https://github.com/owner/repo/blob/HEAD/docs/ci.md#scheduled-run-alerts")
       expect(body).to end_with("\n#{marker}")
-      expect(api.reads).to eq([[:newest_scheduled, 55], [:open_issues, title], [:jobs, 900]])
+      expect(api.reads).to eq([[:scheduled_runs, 55], [:open_issues, title], [:jobs, 900]])
       expect(out.string).to include("open", "https://x/issues/8")
     end
 
-    it "reports the newest run's outcome from an older run's handler" do
-      api.attempt = soak.merge("conclusion" => "success")
-      api.target = newer
+    it "reports the newest run's outcome, read by id, from an older run's handler" do
+      api.trigger = soak.merge("conclusion" => "success")
+      api.scheduled = [newer.merge("status" => "in_progress", "conclusion" => nil), soak]
+      api.runs = { 901 => newer }
       expect(run.action).to eq(:open)
       body = api.writes.last.last
       expect(body).to include("actions/runs/901/attempts/1", "[#13]", "`def456`", "`Lifecycle campaign async / run 13`")
       expect(body).to end_with("<!-- scheduled-alert run=901 attempt=1 -->")
+      expect(api.reads).to include([:run, 901])
       expect(api.reads.last).to eq([:jobs, 901])
+    end
+
+    it "uses the trigger's own read when the runs list still shows it running" do
+      api.scheduled = [soak.merge("status" => "in_progress", "conclusion" => nil),
+                       soak.merge("id" => 899, "run_number" => 11)]
+      expect(run.action).to eq(:open)
+      expect(api.writes.last.last).to include("`failure`")
+      expect(api.reads.map(&:first)).not_to include(:run)
+    end
+
+    it "closes on the trigger's success when the runs list omits it and shows an older failure" do
+      api.trigger = newer.merge("conclusion" => "success")
+      api.issues = [issue]
+      expect(run.to_h).to eq(action: :close, reason: "run #13 attempt 1 success with open alert #7")
+      expect(api.writes.map { |write| write.first(2) }).to eq([[:close, 7]])
+      expect(api.writes.last.last).to include("actions/runs/901/attempts/1")
+      expect(api.reads.map(&:first)).not_to include(:run)
+    end
+
+    it "waits when a newer run that the list shows completed is being re-run" do
+      api.issues = [issue]
+      api.scheduled = [newer.merge("conclusion" => "success"), soak.merge("id" => 899, "run_number" => 11), soak]
+      api.runs = { 901 => newer.merge("status" => "in_progress", "conclusion" => nil, "run_attempt" => 2) }
+      expect(run.to_h).to eq(action: :none, reason: "run #13 attempt 2 is in_progress")
+      expect(api.reads).to include([:run, 901])
+      expect(api.writes).to eq([])
     end
 
     it "posts one comment ending with its marker on an alert that does not report the run yet" do
@@ -179,20 +209,27 @@ RSpec.describe ScheduledAlert do
       expect(api.reads).to include([:comments, 7])
     end
 
-    it "writes nothing when the alert's body already reports the newest run's attempt, without reading comments" do
+    it "only closes duplicates when the alert's body already reports the newest run's attempt" do
       api.issues = [issue.merge("body" => "Report\n\n#{marker}"), duplicate]
       expect(run.to_h).to eq(action: :none, reason: "run #12 attempt 1 failure already reported on #7")
       expect(api.reads).not_to include([:comments, 7])
-      expect(api.writes).to eq([])
-      expect(out.string).not_to include("duplicate")
+      expect(api.writes).to eq([[:duplicate, 9, 7]])
+      expect(out.string).to include("already reported on #7); closed duplicates #9")
     end
 
-    it "writes nothing when a comment already reports the newest run's attempt" do
+    it "only closes duplicates when a comment already reports the newest run's attempt" do
       api.issues = [issue, duplicate]
       api.notes = [{ "body" => "First", "user" => bot }, { "body" => "Report\n\n#{marker}", "user" => bot }]
       expect(run.to_h).to eq(action: :none, reason: "run #12 attempt 1 failure already reported on #7")
       expect(api.reads).to include([:comments, 7])
+      expect(api.writes).to eq([[:duplicate, 9, 7]])
+    end
+
+    it "writes nothing when the newest run is already reported and no duplicate is open" do
+      api.issues = [issue.merge("body" => marker)]
+      expect(run.action).to eq(:none)
       expect(api.writes).to eq([])
+      expect(out.string).not_to include("duplicate")
     end
 
     it "ignores a marker in a comment by anyone but the alert's author" do
@@ -204,14 +241,14 @@ RSpec.describe ScheduledAlert do
 
     it "comments again for a newer attempt of a reported run" do
       api.issues = [issue.merge("body" => marker)]
-      api.target = soak.merge("run_attempt" => 2)
+      api.trigger = soak.merge("run_attempt" => 2)
       expect(run.action).to eq(:comment)
       expect(api.writes.last.last).to end_with("<!-- scheduled-alert run=900 attempt=2 -->")
     end
 
     it "closes the alert with a comment when the newest run succeeded" do
       api.issues = [issue]
-      api.target = soak.merge("conclusion" => "success")
+      api.trigger = soak.merge("conclusion" => "success")
       expect(run.action).to eq(:close)
       expect(api.writes.map { |write| write.first(2) }).to eq([[:close, 7]])
       expect(api.writes.first.last).to include("succeeded", "`abc123`", "actions/runs/900/attempts/1")
@@ -228,23 +265,28 @@ RSpec.describe ScheduledAlert do
 
     it "closes the oldest alert and each newer duplicate when the newest run succeeded" do
       api.issues = [issue, duplicate]
-      api.target = soak.merge("conclusion" => "success")
+      api.trigger = soak.merge("conclusion" => "success")
       expect(run.action).to eq(:close)
       expect(api.writes.map { |write| write.first(2) }).to eq([[:close, 7], [:duplicate, 9]])
       expect(api.writes.last).to eq([:duplicate, 9, 7])
     end
 
-    it "writes nothing while the newest run is being re-run, leaving duplicates for the next write" do
+    it "only closes duplicates while the newest run is being re-run" do
       api.issues = [issue, duplicate]
-      api.attempt = soak.merge("conclusion" => "success")
-      api.target = newer.merge("status" => "in_progress", "conclusion" => nil, "run_attempt" => 2)
+      api.trigger = newer.merge("status" => "in_progress", "conclusion" => nil, "run_attempt" => 2)
       expect(run.to_h).to eq(action: :none, reason: "run #13 attempt 2 is in_progress")
+      expect(api.writes).to eq([[:duplicate, 9, 7]])
+    end
+
+    it "names the duplicates it would close in a dry run of a decision that writes nothing else" do
+      api.issues = [issue.merge("body" => marker), duplicate]
+      expect(run("ALERT_DRY_RUN" => "1").action).to eq(:none)
       expect(api.writes).to eq([])
-      expect(out.string).not_to include("duplicate")
+      expect(out.string).to include("already reported on #7); would close duplicates #9")
     end
 
     it "reads nothing more and writes nothing for a non-scheduled run" do
-      api.attempt = soak.merge("event" => "workflow_dispatch")
+      api.trigger = soak.merge("event" => "workflow_dispatch")
       expect(run.action).to eq(:none)
       expect(api.reads).to eq([])
       expect(api.writes).to eq([])
@@ -271,7 +313,7 @@ RSpec.describe ScheduledAlert do
 
   describe ScheduledAlert::Api do
     let(:env) do
-      { "GH_TOKEN" => "token", "GITHUB_REPOSITORY" => "owner/repo", "RUN_ID" => "900", "RUN_ATTEMPT" => "2" }
+      { "GH_TOKEN" => "token", "GITHUB_REPOSITORY" => "owner/repo", "RUN_ID" => "900" }
     end
     let(:api) { described_class.new(env) }
     let(:repo) { "https://api.github.com/repos/owner/repo" }
@@ -294,10 +336,11 @@ RSpec.describe ScheduledAlert do
       requests
     end
 
-    it "reads the triggering attempt" do
-      requests = serve(response(200, "id" => 900, "run_attempt" => 2))
-      expect(api.attempt).to include("run_attempt" => 2)
-      expect(requests).to eq([[:get, "#{repo}/actions/runs/900/attempts/2"]])
+    it "reads the triggering run and any other run by id, as of their latest attempts" do
+      requests = serve(response(200, "id" => 900, "run_attempt" => 2), response(200, "id" => 901))
+      expect(api.trigger).to include("run_attempt" => 2)
+      expect(api.run(901)).to eq("id" => 901)
+      expect(requests).to eq([[:get, "#{repo}/actions/runs/900"], [:get, "#{repo}/actions/runs/901"]])
     end
 
     it "lists the given run's jobs in its latest attempt across pages" do
@@ -327,14 +370,11 @@ RSpec.describe ScheduledAlert do
       expect(requests).to eq([[:get, "#{repo}/issues/7/comments?per_page=100"], [:get, second]])
     end
 
-    it "takes the scheduled run with the highest run number in any status, whatever the response order" do
-      runs = [{ "run_number" => 12, "status" => "completed" }, { "run_number" => 14, "status" => "in_progress" },
-              { "run_number" => 13, "status" => "completed" }]
+    it "lists the workflow's scheduled runs in any status" do
+      runs = [{ "run_number" => 12, "status" => "completed" }, { "run_number" => 14, "status" => "in_progress" }]
       requests = serve(response(200, "workflow_runs" => runs))
-      expect(api.newest_scheduled(55)).to eq("run_number" => 14, "status" => "in_progress")
+      expect(api.scheduled_runs(55)).to eq(runs)
       expect(requests).to eq([[:get, "#{repo}/actions/workflows/55/runs?event=schedule&per_page=20"]])
-      serve(response(200, "workflow_runs" => []))
-      expect(api.newest_scheduled(55)).to be_nil
     end
 
     it "creates a missing label and accepts one that already exists" do
@@ -373,7 +413,7 @@ RSpec.describe ScheduledAlert do
 
     it "raises with the status and URL for any other response" do
       serve(response(403, "message" => "Forbidden"))
-      expect { api.attempt }.to raise_error(RuntimeError, %r{GitHub API 403 for #{repo}/actions/runs/900/attempts/2})
+      expect { api.trigger }.to raise_error(RuntimeError, %r{GitHub API 403 for #{repo}/actions/runs/900\z})
       serve(response(500))
       expect { api.ensure_label }.to raise_error(RuntimeError, /GitHub API 500/)
     end
@@ -429,7 +469,6 @@ RSpec.describe "Scheduled run alerts workflow" do
     expect(runs.join).not_to include("${{")
     step = job.fetch("steps").find { |entry| entry["run"] }
     expect(step.fetch("env")).to eq("RUN_ID" => "${{ github.event.workflow_run.id }}",
-                                    "RUN_ATTEMPT" => "${{ github.event.workflow_run.run_attempt }}",
                                     "GH_TOKEN" => "${{ github.token }}")
   end
 

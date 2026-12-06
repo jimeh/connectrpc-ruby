@@ -58,7 +58,7 @@ Mise owns setup ordering and verification composition.
 | `mise run lint:workflows` | Run actionlint and offline zizmor. |
 | `mise run ci:scope -- BASE HEAD` | Print the CI jobs and lowest-allowed leaves a commit range selects, with each file's class; see [scoped jobs](ci.md#scoped-jobs). In CI it reads the event range instead. |
 | `mise run ci:result` | CI only: decide the aggregate `CI result` check from `NEEDS` and the run's job list. |
-| `mise run ci:alert` | Open, comment on or close the alert issue of the workflow that ran `RUN_ID` attempt `RUN_ATTEMPT`, matching its newest scheduled run; `ALERT_DRY_RUN=1` previews. See [scheduled run alerts](ci.md#scheduled-run-alerts). |
+| `mise run ci:alert` | Open, comment on or close the alert issue of the scheduled workflow that ran `RUN_ID`, matching its newest scheduled run; `ALERT_DRY_RUN=1` previews. See [scheduled run alerts](ci.md#scheduled-run-alerts). |
 | `mise run check:static` | Run format, lint, and workflow checks once. |
 | `mise run check` | Run static checks and Ruby syntax checks. |
 | `mise run build` | Build `pkg/connectrpc-<version>.gem`. |

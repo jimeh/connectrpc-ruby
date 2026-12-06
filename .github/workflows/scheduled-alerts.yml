@@ -9,7 +9,8 @@ on:
   # and reads that run only by id through the REST API.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI, Lifecycle campaign, Pins-lifted canary]
-    # Scheduled runs use the default branch; this skips pull request runs.
+    # Scheduled runs use the default branch. This skips most pull request runs;
+    # one from a branch named main, such as a fork's, reaches the job's if.
     branches: [main]
     types: [completed]
 
@@ -56,6 +57,5 @@ jobs:
       - name: Open, update or close the alert issue
         env:
           RUN_ID: ${{ github.event.workflow_run.id }}
-          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
           GH_TOKEN: ${{ github.token }}
         run: mise run ci:alert
