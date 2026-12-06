@@ -75,10 +75,11 @@ module ConnectRPC
     # Framework adapter SPI: runs call(env) and yields the Rack triple and
     # whether core's CORS policy decorated it, then returns the block's value.
     # The adapter has not accepted ownership until its own response merge in
-    # the block returns. If the block raises or exits early, a Body this
-    # middleware returned finishes the call as aborted with that error, or
-    # with none for a throw. Callbacks registered on rack.response_finished
-    # remain host-owned and are not run.
+    # the block returns. If the block raises or exits early, a lifecycle-owning
+    # Body in the response, including one from a nested ConnectRPC::Rack
+    # fallback, finishes its call as aborted with that error, or with none for
+    # a throw. Callbacks registered on rack.response_finished remain
+    # host-owned and are not run.
     def transfer_response(env) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
       transferred = false
       error = nil

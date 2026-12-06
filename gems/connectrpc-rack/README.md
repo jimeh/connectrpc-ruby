@@ -99,10 +99,13 @@ Since 0.4.0, a framework that merges the RPC response into its own response
 object calls `transfer_response(env) { |response, cors_owned| ... }` instead of
 `call`. It yields the Rack triple and whether core's CORS policy decorated it,
 and returns the block's value. Ownership transfers only when the block returns.
-If the block raises, a body this middleware returned for an RPC finishes the
-call as aborted with that error. A throw finishes it as aborted with no error.
-Any other body, such as the fallback application's, stays with the adapter, and
-`rack.response_finished` callbacks stay with the host. [connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md)
+Without `rack.response_finished` callbacks in `env`, a ConnectRPC::Rack
+middleware returns an RPC response with a lifecycle-owning body. If the block
+raises or throws first, `transfer_response` finishes that body's call as
+aborted, with the block's exception or with no error for a throw. This also
+applies to such a body from a nested ConnectRPC::Rack used as the fallback.
+With callbacks, the call finishes when the host runs them. Any other body stays
+with the adapter. [connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md)
 uses it this way. This is an extension SPI, not an application API.
 
 ## gRPC-Web

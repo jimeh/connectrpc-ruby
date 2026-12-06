@@ -335,9 +335,9 @@ interfaces are shared with streaming and gRPC execution.
   `_GRPCTransport`, `_GRPCStreamExchange` and `_GRPCStatusCodec`.
 - Server hosting and observation: native publication/output interfaces,
   including `_GRPCWebOutput`, host lifecycle handles, subscriber/observer
-  callbacks, the host `Server#start_call` and `Server#cors_response` methods,
-  and since 0.4.0 the host `Server#request_protocol` and `Server#rpc_for`
-  methods ([design](design.md#rpc-lifecycle-observation)),
+  callbacks, and the host `Server#start_call` and `Server#cors_response`
+  methods. Since 0.4.0 it also covers the host `Server#request_protocol` and
+  `Server#rpc_for` methods ([design](design.md#rpc-lifecycle-observation)),
   `Deadline#monotonic_expiry` for transports, and the Rack framework adapter
   `transfer_response`
   ([connectrpc-rack](../gems/connectrpc-rack/README.md#framework-adapters)).

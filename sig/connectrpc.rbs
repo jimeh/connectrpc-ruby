@@ -214,8 +214,9 @@ module ConnectRPC
     attr_reader services: Array[Service]
     def handles?: (String path) -> bool
     # Since 0.4.0. Host routing SPI: the request's protocol intent, which
-    # dispatch may still reject, and the declaration for an exact path.
+    # dispatch may still reject.
     def request_protocol: (headers: headers, http_method: String) -> (:connect | :grpc | :grpc_web)
+    # Since 0.4.0. Host routing SPI: the declaration for an exact path, or nil.
     def rpc_for: (String path) -> declaration?
     def start_call: (path: String, headers: headers, ?http_method: String) -> Instrumentation::Handle?
     def call: (path: String, http_method: String, headers: headers, input: _Input?, ?query: String, ?lifecycle: Instrumentation::Handle?, ?cancellation: _Cancellation?, ?on_error: (^(StandardError) -> void | _ServerErrorHandler)?) -> TransportResponse
