@@ -85,7 +85,7 @@ module ConnectRPC
       result = call(env)
       status, headers, body = result
       response = TransportResponse.new(status: status, headers: headers, body: "")
-      decorated = @server.cors_response(path: env.fetch("PATH_INFO"), http_method: env.fetch("REQUEST_METHOD"),
+      decorated = @server.cors_response(path: env.fetch("PATH_INFO", ""), http_method: env.fetch("REQUEST_METHOD"),
                                         headers: request_headers(env), response: response)
       value = yield result, !decorated.equal?(response)
       transferred = true

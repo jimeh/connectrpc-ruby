@@ -17,10 +17,10 @@ RSpec.describe "Rack lifecycle ownership on nonlocal exits" do
     ConnectRPC::Instrumentation.new(subscribers: [observer])
   end
 
-  def middleware(**, &handler)
+  def middleware(fallback = nil, **, &handler)
     target = ConnectRPC::Server.new(services: [EchoExample::SERVICE], binding: EchoExample::BINDING,
                                     instrumentation: bus, handlers: { EchoExample::ECHO.path => handler }, **)
-    ConnectRPC::Rack.new(server: target)
+    ConnectRPC::Rack.new(fallback, server: target)
   end
 
   def environment(callbacks: false)
@@ -121,6 +121,15 @@ RSpec.describe "Rack lifecycle ownership on nonlocal exits" do
     end
     expect([status, cors_owned]).to eq([200, true])
     expect(headers).to include("access-control-allow-origin" => [origin])
+  end
+
+  it "yields the fallback response for a mount-root request without PATH_INFO" do
+    fallback = middleware(->(_env) { [204, {}, []] })
+    env = Rack::MockRequest.env_for("/", method: "GET").merge("SCRIPT_NAME" => "/mount")
+    env.delete("PATH_INFO")
+    yielded = fallback.transfer_response(env) { |(status, _headers, _body), cors_owned| [status, cors_owned] }
+    expect(yielded).to eq([204, false])
+    expect(completions).to be_empty
   end
 
   it "discards the body with a transfer block's exception and re-raises it" do

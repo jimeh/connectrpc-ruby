@@ -61,8 +61,8 @@ A transport provides `call(request)` with these host-neutral value objects:
 
 `TransportRequest.deadline` is a `Deadline` or `nil`. Custom transports must
 enforce a supplied deadline and read-only `cancellation` SPI during their owned
-I/O and bound the body incrementally. `Deadline#monotonic_expiry` returns the
-absolute expiry on the default clock,
+I/O and bound the body incrementally. Since 0.4.0, `Deadline#monotonic_expiry`
+returns the absolute expiry on the default clock,
 `Process.clock_gettime(Process::CLOCK_MONOTONIC)`, so a transport can place
 its own monotonic cutoffs. It returns nil for a custom clock and never calls
 the clock.
@@ -735,7 +735,8 @@ start, regardless of ignored POST content headers. It resolves a known method
 and starts observers without reading input or validating protocol. The default
 preserves POST behavior for existing callers; subclass overrides must accept
 and forward the new keyword.
-Hosts that choose an output path before dispatch use two routing SPIs.
+Since 0.4.0, hosts that choose an output path before dispatch use two routing
+SPIs.
 `Server#request_protocol(headers:, http_method:)` returns `:connect`, `:grpc` or
 `:grpc_web` by the same rule `start_call` records: a GET is Connect when
 Connect is enabled, then a gRPC-Web content type, then a gRPC content type,

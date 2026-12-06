@@ -234,10 +234,10 @@ are an explicit bridge described [below](#opt-in-framework-compatibility).
 | Owner | Supported API and extension SPI |
 | --- | --- |
 | Core | Method, non-generic Service, Client/Server options and calls, records, Metadata, CancellationSource/Token/Registration, Deadline/Context, Error/ErrorDetail, `Keepalive` (since 0.3.0), explicit NetHTTP (since 0.3.0 with `ca_file:`, `certificate_chain:`, `private_key:` and `proxy:`) and Google binding entry points |
-| Core shared, unary and observation SPI | `_Cancellation`, `_Binding`, `_Transport`, `_Input`, `_Handler`, `_Invoker`, callable clocks/error handlers, `Deadline#monotonic_expiry`, `_Subscriber`, six separate optional observer callback capabilities, host lifecycle Handle, `Server#start_call`, `Server#request_protocol` and `Server#rpc_for` |
+| Core shared, unary and observation SPI | `_Cancellation`, `_Binding`, `_Transport`, `_Input`, `_Handler`, `_Invoker`, callable clocks/error handlers, `Deadline#monotonic_expiry` (since 0.4.0), `_Subscriber`, six separate optional observer callback capabilities, host lifecycle Handle, `Server#start_call`, and `Server#request_protocol` and `Server#rpc_for` (since 0.4.0) |
 | Core metrics (`connectrpc/metrics`) | `Metrics::Definitions`, `Instrument`, `Subscriber` and `ConnectionObserver` (custom sinks call its `publish_state` once their metrics exist); the `Metrics::_Recorder` sink SPI and the structural `Metrics::_ConnectionEvent` shape |
 | Core streaming and gRPC/Web SPI | `_StreamingTransport`, `_StreamExchange`, streaming input/output, `_GRPCTransport`, `_GRPCStreamExchange`, `_GRPCStatusCodec`, native server publication/output interfaces including `_GRPCWebOutput`; see the protocol-specific sections below |
-| Rack | Middleware constructor/call and shared `_App`, `_Body`, `_CallableBody`, `_Stream`, env and response contracts; the framework adapter `transfer_response` SPI |
+| Rack | Middleware constructor/call and shared `_App`, `_Body`, `_CallableBody`, `_Stream`, env and response contracts; the framework adapter `transfer_response` SPI (since 0.4.0) |
 | Testing | In-process Transport constructor/call, reusable as the core transport |
 | Rails | Controller inclusion and `connect`; documented private overrides for service, binding, handlers, limits, instrumentation, interceptors and Web protocol/status/CORS; nullable request/context/method readers |
 | Async | Application/native HTTP capabilities, Host, Transport, ThreadedTransport, PerCallTransport (since 0.3.0), HTTP1Transport, client `proxy:` options (since 0.3.0), ServerSession/accepted handles, TLSConfiguration, complete static/provider record shapes, status/error callbacks, rotation/drain/identity |
@@ -274,8 +274,8 @@ Rack and native hosts forward it. Server subclasses overriding `start_call`
 must accept and forward `http_method:` (or compatible keyword arguments);
 external overrides with narrower keyword signatures require an update.
 The method fixes `Call.protocol` before subscribers start while preserving the
-raw immutable header carrier. Native hosts route with the same selection
-through the `Server#request_protocol(headers:, http_method:)` SPI, which returns
+raw immutable header carrier. Since 0.4.0, native hosts route with the same
+selection through the `Server#request_protocol(headers:, http_method:)` SPI, which returns
 the request's protocol intent without checking that the Server enables it, and
 `Server#rpc_for(path)`, which returns the declaration for an exact path or nil.
 

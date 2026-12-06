@@ -213,8 +213,8 @@ module ConnectRPC
     def initialize: (services: Array[Service], ?binding: _Binding?, ?handlers: Hash[String, registered_handler], ?invoker: (^(Method[untyped, untyped], untyped, Context) -> untyped | _Invoker)?, ?request_limit: Integer, ?response_limit: Integer, ?request_wire_limit: Integer, ?response_wire_limit: Integer, ?protocol: server_protocol_selection, ?mode: :unary, ?encoding: :identity | :gzip, ?instrumentation: Instrumentation?, ?get_query_limit: Integer?, ?terminal_wire_limit: Integer, ?terminal_limit: Integer, ?status_codec: _GRPCStatusCodec?, ?grpc_status_wire_limit: Integer, ?grpc_status_limit: Integer, ?cors: GRPCWebCORS?, ?interceptors: Array[server_interceptor], ?on_error: (^(StandardError) -> void | _ServerErrorHandler)?) -> void
     attr_reader services: Array[Service]
     def handles?: (String path) -> bool
-    # Host routing SPI: the request's protocol intent, which dispatch may still
-    # reject, and the declaration for an exact path.
+    # Since 0.4.0. Host routing SPI: the request's protocol intent, which
+    # dispatch may still reject, and the declaration for an exact path.
     def request_protocol: (headers: headers, http_method: String) -> (:connect | :grpc | :grpc_web)
     def rpc_for: (String path) -> declaration?
     def start_call: (path: String, headers: headers, ?http_method: String) -> Instrumentation::Handle?
@@ -560,8 +560,8 @@ module ConnectRPC
     def native_timeout: () -> Numeric
     def check!: () -> nil
     def timeout_ms: () -> String
-    # Transport SPI: the absolute expiry on the default monotonic clock, or nil
-    # for a custom clock.
+    # Since 0.4.0. Transport SPI: the absolute expiry on the default monotonic
+    # clock, or nil for a custom clock.
     def monotonic_expiry: () -> Numeric?
   end
 

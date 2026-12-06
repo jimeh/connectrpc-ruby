@@ -116,7 +116,9 @@ RSpec.describe ConnectRPC::Server do
       [without_connect, "GET", "application/grpc-web", :grpc_web],
       [without_connect, "GET", nil, :connect],
       [without_connect, "POST", "application/proto", :connect],
-      [without_connect, "POST", "application/grpc", :grpc]
+      [without_connect, "POST", "application/grpc", :grpc],
+      [:connect, "POST", "application/grpc", :grpc],
+      [:connect, "POST", "application/grpc-web", :grpc_web]
     ].each do |protocols, http_method, content_type, expected|
       it "classifies #{http_method} #{content_type.inspect} as #{expected} with #{protocols}" do
         target = ConnectRPC::Server.new(services: [EchoExample::SERVICE], binding: binding, protocol: protocols)

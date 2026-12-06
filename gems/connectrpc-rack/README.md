@@ -95,13 +95,14 @@ cancellation token env injection. Streaming is rejected before input. See
 
 ### Framework adapters
 
-A framework that merges the RPC response into its own response object calls
-`transfer_response(env) { |response, cors_owned| ... }` instead of `call`. It
-yields the Rack triple and whether core's CORS policy decorated it, and returns
-the block's value. Ownership transfers only when the block returns. If the
-block raises or throws, the middleware's lifecycle-owning body finishes the call
-as aborted with that error; `rack.response_finished` callbacks stay with the
-host. [connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md)
+Since 0.4.0, a framework that merges the RPC response into its own response
+object calls `transfer_response(env) { |response, cors_owned| ... }` instead of
+`call`. It yields the Rack triple and whether core's CORS policy decorated it,
+and returns the block's value. Ownership transfers only when the block returns.
+If the block raises, a body this middleware returned for an RPC finishes the
+call as aborted with that error. A throw finishes it as aborted with no error.
+Any other body, such as the fallback application's, stays with the adapter, and
+`rack.response_finished` callbacks stay with the host. [connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md)
 uses it this way. This is an extension SPI, not an application API.
 
 ## gRPC-Web
