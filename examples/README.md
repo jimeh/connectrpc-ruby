@@ -90,8 +90,8 @@ also accept `--mtls`; see [Mutual TLS](#mutual-tls).
 | `async` | [servers/async.rb](servers/async.rb) | `async:setup` | `ConnectRPC::Async::Host` in an application-owned reactor | HTTP/2: Connect and gRPC, all four shapes |
 | `falcon` | [servers/falcon.rb](servers/falcon.rb) | `falcon:setup` | `ConnectRPC::Falcon::Server` on a pre-bound endpoint | HTTP/1.1: Connect unary, server and client streaming. HTTP/2: Connect and gRPC, all four shapes |
 
-The Rails server runs in the lane selected by `RAILS_LANE` (`8.1` by default, or
-`8.0`). The Falcon file runs one in-process server so it can bind port 0; real
+The Rails server runs in the lane selected by `RAILS_LANE` (`8.1`, the only
+lane). The Falcon file runs one in-process server so it can bind port 0; real
 deployments usually use `falcon host` with the service DSL, as in
 [the Falcon configuration example](../gems/connectrpc-falcon/examples/falcon.rb).
 

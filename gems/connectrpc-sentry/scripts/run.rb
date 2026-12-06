@@ -4,13 +4,10 @@ require "rbconfig"
 require_relative "../../../scripts/dependency_floors"
 
 root = File.expand_path("../../..", __dir__)
-# The Action Pack floor's ActiveSupport (Rails 8.0) passes JSON `quirks_mode`,
-# which json 3.x rejects, and this bundle's tools otherwise resolve json 3.x.
-floors_constraints = { "json" => "< 3" }
 package = File.join(root, "gems/connectrpc-sentry")
 environment = {
   "RUBOCOP_CACHE_ROOT" => File.join(root, "vendor/sentry/rubocop"),
-  "BUNDLE_GEMFILE" => DependencyFloors.gemfile(File.join(package, "Gemfile"), constraints: floors_constraints),
+  "BUNDLE_GEMFILE" => DependencyFloors.gemfile(File.join(package, "Gemfile")),
   "BUNDLE_LOCKFILE" => nil, "BUNDLE_IGNORE_CONFIG" => "true",
   "BUNDLE_COOLDOWN" => "3", "BUNDLE_VERSION" => "4.0.23",
   "BUNDLE_PATH" => File.join(root, "vendor/sentry/bundle"), "BUNDLE_DISABLE_SHARED_GEMS" => "true",

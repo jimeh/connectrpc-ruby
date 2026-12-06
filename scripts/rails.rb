@@ -8,10 +8,10 @@ require_relative "dependency_floors"
 root = File.expand_path("..", __dir__)
 adapter = File.join(root, "gems/connectrpc-on-rails")
 lane = ENV.fetch("RAILS_LANE", "8.1")
-abort "Unknown RAILS_LANE #{lane.inspect}; use 8.0 or 8.1" unless %w[8.0 8.1].include?(lane)
+abort "Unknown RAILS_LANE #{lane.inspect}; use 8.1" unless %w[8.1].include?(lane)
 floors = DependencyFloors.enabled?
-# The gemspec's lowest allowed Action Pack release belongs to the 8.0 lane.
-abort "The lowest-allowed Rails bundle uses RAILS_LANE=8.0" if floors && lane != "8.0"
+# The gemspec's lowest allowed Action Pack release belongs to the 8.1 lane.
+abort "The lowest-allowed Rails bundle uses RAILS_LANE=8.1" if floors && lane != "8.1"
 # Check before Appraisal's legacy fallback can try installing Bundler globally.
 abort "Bundler 4.0.23 is required" unless system(RbConfig.ruby, "-S", "gem", "list", "--silent", "-i", "bundler", "-v",
                                                  "4.0.23")

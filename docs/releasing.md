@@ -182,13 +182,11 @@ MISE_RUBY_VERSION=4.0.9 mise run verify
 MISE_RUBY_VERSION=4.0.9 mise run rack:verify
 ```
 
-These cover core generation/installation, selected Rails (8.1 by default),
+These cover core generation/installation, Rails 8.1,
 Async and Falcon. Add the distinct missing leaves, rather than re-running all
 of `release:candidate` after them:
 
 ```sh
-RAILS_LANE=8.0 mise run generation:check:rails
-RAILS_LANE=8.0 mise run check:package:rails
 mise run testing:package
 mise run otel:package
 mise run prometheus:package
@@ -250,11 +248,10 @@ for the source gem). Run `mise run release:hyper:collect` with no arguments to
 collect those outputs. A host can only smoke its own platform, so a complete
 local candidate still needs the other platforms' archives and evidence from CI.
 
-The supported Rails 8.0 evidence lane is Ruby 3.4.12. Hosted CI owns its clean
-matrix evidence; it is separate from local results. Preserve unexplained
-failures and resolve them before broadening validation. Run `release:candidate`
-instead when starting a bounded package-only qualification, not as an extra
-duplicate graph after full verification.
+Hosted CI owns its clean matrix evidence; it is separate from local results.
+Preserve unexplained failures and resolve them before broadening validation.
+Run `release:candidate` instead when starting a bounded package-only
+qualification, not as an extra duplicate graph after full verification.
 
 The existing package checks validate independently reviewed exact manifests,
 MIT notices, third-party notices and descriptor bytes, signatures and push hosts.

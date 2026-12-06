@@ -2,7 +2,7 @@
 
 The workflow runs on pull requests, pushes to `main`, manual dispatch and a
 daily schedule (04:37 UTC), on Ubuntu 24.04 unless a row names another runner.
-It has 87 checks: `CI scope`, nine core, three optional Rails, four optional
+It has 86 checks: `CI scope`, nine core, two optional Rails, four optional
 HTTP/2, two optional Rack, two optional in-process testing, two optional RBS,
 four Falcon, two OpenTelemetry, two Prometheus, two Yabeda, two health, two
 Sentry, two browser gRPC-Web, ten lowest-allowed dependency checks, one
@@ -21,8 +21,7 @@ Windows job wait for other jobs, because they need the cross-built gems:
 | Package | 3.4.12, 4.0.9 | `mise run generation:check`, then `mise run check:package` |
 | Go interoperability | 3.4.12, 4.0.9 | `mise run fixture:check`, then `mise run test:interop` |
 | Official conformance | 3.4.12, 4.0.9 | `mise run test:conformance` |
-| Rails 8.0 | 3.4.12 | `mise run test:rails`, `generation:check:rails`, `check:package:rails` with `RAILS_LANE=8.0` |
-| Rails 8.1 | 3.4.12, 4.0.9 | Same Rails commands with `RAILS_LANE=8.1` |
+| Rails 8.1 | 3.4.12, 4.0.9 | `mise run test:rails`, `generation:check:rails`, `check:package:rails` with `RAILS_LANE=8.1` |
 | Lowest allowed async, falcon, rack, rails, otel, prometheus, yabeda, health, sentry, hyper | 3.4.12 | `mise run floors:<leaf>` |
 | Async specs/package | 3.4.12, 4.0.9 | `mise run async:test`, `mise run async:package`, `mise run async:conformance`, `async:conformance:grpc`, `async:conformance:http1`, `async:conformance:threaded`, `async:conformance:per-call` |
 | Async Go interoperability | 3.4.12, 4.0.9 | `mise run async:interop`, `mise run async:interop:streaming`, `async:interop:http1`, `async:interop:grpc`, `async:interop:keepalive` |
@@ -178,12 +177,12 @@ public repository after 60 days without repository activity; if that happens,
 re-enable the workflow in the Actions tab.
 
 The lowest-allowed matrix runs `floors:async`, `floors:falcon`, `floors:rack`,
-`floors:rails` (Rails 8.0 lane), `floors:otel`, `floors:prometheus`,
+`floors:rails` (Rails 8.1 lane), `floors:otel`, `floors:prometheus`,
 `floors:yabeda`, `floors:health`, `floors:sentry` and `floors:hyper` on Ruby
 3.4.12. Each task sets
 `CONNECTRPC_DEPENDENCY_FLOORS=1`, generates its ignored wrapper Gemfile,
 installs it, asserts every runtime dependency resolved exactly at its declared
-floor (the OTel and Sentry leaves also constrain `json` to `< 3`; see development), then runs
+floor, then runs
 that package's specs and installed-package check. Because the
 wrapper does not exist before the task runs, these jobs disable the setup-ruby
 bundle cache and install from the registry each time. The hyper leaf alone adds
@@ -450,7 +449,7 @@ behavior or clean exact-head CI success.
 ## Optional HTTP/2 lanes
 
 Two independent Ruby matrix jobs add four checks, preserving the nine core and
-three Rails lanes explicitly. Backend specs/package and independent connect-go
+two Rails checks explicitly. Backend specs/package and independent connect-go
 interop run on both exact Rubies. They reuse the pinned official Ruby/Bundler
 and Go actions, with lock-keyed native backend caches under
 `vendor/async/bundle` and the existing pinned module/build caches. Their selected

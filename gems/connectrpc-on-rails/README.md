@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-on-rails
 
@@ -19,7 +19,7 @@ controllers. Handlers execute through Rails' real `process_action` chain, so
 instrumentation all apply. Use it when your RPCs need the authentication,
 error handling and request context your Rails controllers already have. To
 mount a service in front of Rails without controller callbacks, use
-[connectrpc-rack](../connectrpc-rack/README.md) instead.
+[connectrpc-rack](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md) instead.
 
 The core gem remains independent of Rails and has zero runtime dependencies.
 This adapter reuses its Server invoker and the connectrpc-rack translation. It
@@ -27,7 +27,7 @@ does not add another protocol implementation. Streaming, native gRPC and
 production hosting are outside this adapter.
 
 The package is experimental and not production ready. See the
-[supported 0.x contract](../../docs/support.md) for the target support profile,
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) for the target support profile,
 matched package versions, compatibility policy and adoption gates.
 
 ## Installation
@@ -41,7 +41,7 @@ gem "google-protobuf", ">= 4.36.2", "< 5"
 ```
 
 Runtime dependencies are `connectrpc ~> 0.3.0`, `connectrpc-rack ~> 0.3.0`, and
-`actionpack >= 8.0.5.1, < 8.2`. The Rack package supplies the
+`actionpack >= 8.1.4.1, < 8.2`. The Rack package supplies the
 `rack >= 3.2.7, < 4` requirement. The application chooses its controller base,
 binding, authentication, and security policy.
 
@@ -54,7 +54,7 @@ loads the same entry point through `connectrpc-on-rails`.
 ### 1. Generate code outside Zeitwerk
 
 Generate official protobuf messages and Connect service glue as described in
-the [unary guide](../../docs/unary.md#generate-services-from-protobuf). Keep
+the [unary guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#generate-services-from-protobuf). Keep
 generated files outside Zeitwerk's managed paths. For example, use
 `generated/rpc`, add that directory to `$LOAD_PATH`, and require `echo_connect`
 from an initializer.
@@ -144,7 +144,7 @@ There is no render helper or routing DSL.
 `encoding:` keywords; omitted options use core's 4 MiB defaults. The concern
 splats the returned Hash into `ConnectRPC::Server.new`, so it also accepts any
 other Server keyword, such as the gRPC-Web `grpc_status_wire_limit:` and
-`grpc_status_limit:` that the [Web guide](../../docs/grpc-web.md#cors-and-rails)
+`grpc_status_limit:` that the [Web guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md#cors-and-rails)
 shows. Do not return the keywords the concern sets itself: `services`,
 `binding`, `handlers`, `invoker`, `instrumentation`, `interceptors`, `protocol`,
 `status_codec` and `cors`. A duplicate silently replaces the concern's value.
@@ -233,11 +233,11 @@ responses unless the application explicitly adapts them.
 
 This adapter's controllers are ordinary Rails controllers. When Falcon serves
 the Rails application as the fallback of
-[connectrpc-falcon](../connectrpc-falcon/README.md), their RPCs reach Rails
+[connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md), their RPCs reach Rails
 through the fallback like any other Rails request. connectrpc-falcon completes
 fallback requests on their own request fiber, so Rails' executor finishes there
 under `:fiber` isolation.
-[Rack fallback completion](../connectrpc-falcon/README.md#rack-fallback-completion)
+[Rack fallback completion](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#rack-fallback-completion)
 describes how, and the cases where completion runs on another fiber.
 
 Native handlers registered in connectrpc-falcon's `connectrpc_server` never
@@ -248,7 +248,7 @@ service](#3-route-the-service), is a different path and still reaches Rails.
 Native handlers bypass the Rails executor and reloader, so they get no query
 cache of their own, no return of a leased connection, no `CurrentAttributes`
 reset and no development reloading. [Rails on
-Falcon](../connectrpc-falcon/README.md#rails-on-falcon) in the Falcon README
+Falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#rails-on-falcon) in the Falcon README
 explains the details. Its interceptor and `:fiber` isolation setting restore the
 query cache, the connection return and the `CurrentAttributes` reset, and reload
 code that handlers look up per call. A change to a handler's own class still
@@ -257,7 +257,7 @@ needs a worker restart.
 ## Interceptors
 
 Override private `connect_interceptors` to run core
-[server interceptors](../../docs/unary.md#interceptors) around every Connect
+[server interceptors](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#interceptors) around every Connect
 and gRPC-Web call of the controller. The hook defaults to `[]`. The controller
 reads it for each request, and concurrent requests share the interceptor
 objects, so return a frozen list built once and keep per-call state in the call
@@ -339,14 +339,14 @@ Private `connect_protocol`, `connect_status_codec` and `connect_cors` hooks
 enable binary/text unary gRPC-Web through the real controller invoker.
 POST/OPTIONS routes are explicit; auth, callbacks, cookies, security headers and
 Rails CSRF/origin controls remain active. See the
-[Web guide](../../docs/grpc-web.md) for protocol, CORS, bounds and completion
+[Web guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) for protocol, CORS, bounds and completion
 rules.
 
 ## RPC observation
 
 Configure `instrumentation:` on the core Client/Server to enable the fixed
 neutral per-call lifecycle or the optional
-[OpenTelemetry adapter](../connectrpc-otel/README.md). Native controllers
+[OpenTelemetry adapter](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md). Native controllers
 override private `connect_instrumentation` (default nil), separately from
 `connect_limits`. Escaping original failures are captured before
 reporting/normalization; successfully handled `rescue_from` exceptions are not
@@ -358,48 +358,33 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`
 and `library "connectrpc-on-rails"` to a strict Steep target with this gem
 installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. See the
-[RBS guide](../../docs/rbs.md) for supported APIs, extension contracts, partial
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs, extension contracts, partial
 records, runtime validation and framework-signature limits. `mise run rbs:check`
 checks application callers for this package; strict core source checking is a
 separate target from backend implementation checking.
 
 The finite upstream compatibility signatures in `rbs/action_controller_8` are
 explicit opt-ins, separate from normal gem discovery. See the
-[RBS guide](../../docs/rbs.md#opt-in-framework-compatibility) for tested
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md#opt-in-framework-compatibility) for tested
 versions, supported framework forms and how to avoid duplicate
 application-owned declarations.
 
 ## Tested combinations
 
-The target supported Rails profile is 8.1. Rails 8.0 remains compatibility
-evidence outside that profile. The tested combinations use Linux x64 and
+The supported Rails profile is 8.1. The tested combinations use Linux x64 and
 Bundler 4.0.23:
 
 | Rails | Ruby | Target profile status |
 | --- | --- | --- |
 | Newest 8.1.x | 3.4.12 and 4.0.9 | Supported framework profile |
-| Newest 8.0.x | 3.4.12 | Compatibility evidence only |
-| 8.0.5.1 (Action Pack floor) | 3.4.12 | Lowest-allowed evidence (`floors:rails`) |
+| 8.1.4.1 (Action Pack floor) | 3.4.12 | Lowest-allowed evidence (`floors:rails`) |
 
 These rows do not promise every framework/runtime combination. As checked on
 2026-11-17, Rails'
 [maintenance policy](https://rubyonrails.org/maintenance) lists security support
 for 8.0 as ended on 2026-11-07, and security support for 8.1 until 2027-10-10.
-The gemspec still allows 8.0, and the 8.0 lane remains compatibility evidence
-only. Upstream no longer ships 8.0 security fixes, so use 8.1.
-
-Rails 8.0 and Rails 8.1 before 8.1.4 draw routes lazily in development and
-test when `config.eager_load` is false, and the first draw is not
-thread-safe. Concurrent first requests, such as those a multi-threaded server
-or a threaded test sends, can then fail with `No route matches` for any valid
-route, including ConnectRPC routes. Rails 8.1.4 fixed this upstream ("Make
-lazy route loading thread-safe"). On earlier versions, set
-`config.eager_load = true` in the affected environment so routes are drawn at
-boot. Otherwise, each server process must complete one request that reaches the
-Rails router before it receives concurrent traffic. A file that
-`ActionDispatch::Static` serves does not count, because it never reaches the
-router. Other environments, including production, draw routes at boot and are
-not affected.
+Since 0.4.0 the gemspec requires Action Pack 8.1.4.1 or later, the 8.1 security
+release of 2026-11-04.
 
 ## Development
 
@@ -407,7 +392,6 @@ From the repository root:
 
 ```sh
 mise tasks
-RAILS_LANE=8.0 mise run test:rails
 RAILS_LANE=8.1 mise run verify:rails
 MISE_RUBY_VERSION=4.0.9 RAILS_LANE=8.1 mise run test:rails
 mise run generation:check:rails
@@ -426,10 +410,10 @@ Pinned Bundler must exist before Appraisal can run, preventing its legacy
 installer fallback. Never use `appraisal install` in CI. Generation is checked
 in a temporary relative-layout copy, without rewriting tracked files.
 
-`Appraisals` admits any `~> 8.0.0` or `~> 8.1.0` release, and each lane resolves
-an ignored local lane lock with the newest allowed versions. `floors:rails`
-instead runs specs and package checks directly under an ignored wrapper of the
-8.0 lane Gemfile, with Action Pack and Rack at their gemspec floors. Runtime cache
+`Appraisals` admits any `~> 8.1.0` release, and the lane resolves an ignored
+local lane lock with the newest allowed versions. `floors:rails` instead runs
+specs and package checks directly under an ignored wrapper of the 8.1 lane
+Gemfile, with Action Pack and Rack at their gemspec floors. Runtime cache
 uses root `vendor/bundle` by ABI; adapter artifacts and coverage live under
 `vendor/rails`. SimpleCov starts before adapter requires and includes every
 adapter library file, independently of core coverage.
@@ -439,7 +423,7 @@ manifests and metadata, and installs them with conventional offline dependency
 resolution into fresh GEM_HOME/GEM_PATH outside the checkout. Installed
 generated clients perform binary/JSON success and structured error calls
 through a real Rails application and Rack::Lint, loading integration code only
-from the installed archive. See [development](../../docs/development.md) for the
+from the installed archive. See [development](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md) for the
 separate core protocol, generation, Go interoperability and official
 conformance evidence.
 
@@ -447,5 +431,5 @@ conformance evidence.
 
 Original project work is [MIT licensed](LICENSE), copyright 2026 Jim Myhrberg.
 Both gem archives include the complete license and pin `allowed_push_host` to
-`https://rubygems.org`; only the [release workflow](../../docs/releasing.md)
+`https://rubygems.org`; only the [release workflow](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/releasing.md)
 publishes them. Verification authorizes no publication.

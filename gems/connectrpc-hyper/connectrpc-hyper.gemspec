@@ -17,6 +17,7 @@ Gem::Specification.new do |spec|
   spec.metadata["source_code_uri"] = spec.homepage
   spec.metadata["changelog_uri"] = "#{spec.homepage}/blob/main/CHANGELOG.md"
   spec.metadata["bug_tracker_uri"] = "#{spec.homepage}/issues"
+  spec.metadata["documentation_uri"] = "#{spec.homepage}/blob/main/gems/connectrpc-hyper/README.md"
   spec.files = %w[LICENSE README.md THIRD_PARTY_NOTICES.md Cargo.toml Cargo.lock
                   ext/connectrpc_hyper/Cargo.toml ext/connectrpc_hyper/extconf.rb
                   lib/connectrpc/hyper.rb lib/connectrpc/hyper/errors.rb lib/connectrpc/hyper/exchange.rb

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="196px" width="196px" src="./img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="196px" width="196px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-ruby
 
@@ -19,8 +19,8 @@ connectrpc-ruby is an unofficial Ruby implementation of the
 [Connect protocol](https://connectrpc.com/docs/protocol/). You describe a
 service in a `.proto` file, generate typed Ruby clients and handler maps, and
 serve the same handlers from Rack, Rails, Async or Falcon. The same
-declarations also speak native [gRPC](docs/grpc.md) and server-side
-[gRPC-Web](docs/grpc-web.md).
+declarations also speak native [gRPC](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md) and server-side
+[gRPC-Web](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md).
 
 - **Typed on both sides.** `protoc-gen-connectrpc-ruby` generates service
   modules alongside Google's official `_pb.rb` messages, so clients and
@@ -40,7 +40,7 @@ declarations also speak native [gRPC](docs/grpc.md) and server-side
 > [!WARNING]
 > This project is experimental. Every gem is published on RubyGems, but no
 > release is declared supported or production ready yet. The
-> [supported 0.x contract](docs/support.md) defines the target profile.
+> [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) defines the target profile.
 > Adoption depends on the open
 > [#26 findings](https://github.com/jimeh/connectrpc-ruby/issues/26) and release
 > qualification.
@@ -160,14 +160,14 @@ Handlers raise `ConnectRPC::Error` to return a typed error code to the caller.
 
 Next steps:
 
-- The [unary guide](docs/unary.md) covers generation options, GET, gzip,
+- The [unary guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md) covers generation options, GET, gzip,
   metadata, errors, limits, deadlines and cancellation.
 - Unexpected handler exceptions reach the client only as a generic `internal`
   error. Since 0.3.0, pass `on_error:` to the Server to log or report them;
-  see [errors](docs/unary.md#errors).
-- The [runnable examples](examples/README.md) pair Rack, Rails, Async and
+  see [errors](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#errors).
+- The [runnable examples](https://github.com/jimeh/connectrpc-ruby/blob/main/examples/README.md) pair Rack, Rails, Async and
   Falcon servers with Net::HTTP and Async clients, including mutual TLS.
-- The [streaming guide](docs/streaming.md) covers server, client and
+- The [streaming guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md) covers server, client and
   bidirectional streaming.
 
 ## Packages
@@ -178,21 +178,21 @@ integrations you use:
 | Gem | Use it when | Require |
 | --- | --- | --- |
 | [`connectrpc`](https://rubygems.org/gems/connectrpc) | Always. Core client, Net::HTTP transport, host-neutral server, Google protobuf binding and the `protoc-gen-connectrpc-ruby` generator | `connectrpc`, `connectrpc/bindings/google_protobuf` |
-| [`connectrpc-rack`](gems/connectrpc-rack/README.md) | You serve unary RPCs from any Rack 3 application or server | `connectrpc/rack` |
-| [`connectrpc-on-rails`](gems/connectrpc-on-rails/README.md) | You want handlers to run as Rails controller actions, with callbacks, `rescue_from` and Rails instrumentation | `connectrpc/on_rails` |
-| [`connectrpc-async`](gems/connectrpc-async/README.md) | You need a standalone HTTP/2 host, streaming, gRPC, a pooled HTTP/2 or HTTP/1.1 client, or a shared HTTP/2 client for threaded apps such as Puma and Sidekiq | `connectrpc/async` |
-| [`connectrpc-falcon`](gems/connectrpc-falcon/README.md) | You host on Falcon workers and want native HTTP/1.1 and HTTP/2 RPC next to an ordinary Rack or Rails app, with managed TLS | `connectrpc/falcon` |
-| [`connectrpc-testing`](gems/connectrpc-testing/README.md) | You want real encoded client/server round trips in tests without opening sockets | `connectrpc/testing` |
-| [`connectrpc-otel`](gems/connectrpc-otel/README.md) | You want OpenTelemetry CLIENT and SERVER spans for each RPC | `connectrpc/otel` |
-| [`connectrpc-prometheus`](gems/connectrpc-prometheus/README.md) | You want go-grpc-prometheus compatible server, client and Async connection metrics in a prometheus-client registry | `connectrpc/prometheus` |
-| [`connectrpc-yabeda`](gems/connectrpc-yabeda/README.md) | You want the same metrics through Yabeda and any of its adapters | `connectrpc/yabeda` |
-| [`connectrpc-health`](gems/connectrpc-health/README.md) | You want the standard `grpc.health.v1` service (Check, List and Watch) for Kubernetes probes, `grpc_health_probe` and load balancers | `connectrpc/health` |
-| [`connectrpc-sentry`](gems/connectrpc-sentry/README.md) | You use the Sentry Ruby SDK and want one native Sentry transaction or span per RPC side, plus reports of unexpected handler exceptions | `connectrpc/sentry` |
-| [`connectrpc-hyper`](gems/connectrpc-hyper/README.md) | Since 0.3.0: you want a pooled HTTP/2 client for any thread, with every call shape and native gRPC, without an Async reactor. A Rust extension, with prebuilt platform gems | `connectrpc/hyper` |
+| [`connectrpc-rack`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md) | You serve unary RPCs from any Rack 3 application or server | `connectrpc/rack` |
+| [`connectrpc-on-rails`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md) | You want handlers to run as Rails controller actions, with callbacks, `rescue_from` and Rails instrumentation | `connectrpc/on_rails` |
+| [`connectrpc-async`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md) | You need a standalone HTTP/2 host, streaming, gRPC, a pooled HTTP/2 or HTTP/1.1 client, or a shared HTTP/2 client for threaded apps such as Puma and Sidekiq | `connectrpc/async` |
+| [`connectrpc-falcon`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md) | You host on Falcon workers and want native HTTP/1.1 and HTTP/2 RPC next to an ordinary Rack or Rails app, with managed TLS | `connectrpc/falcon` |
+| [`connectrpc-testing`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-testing/README.md) | You want real encoded client/server round trips in tests without opening sockets | `connectrpc/testing` |
+| [`connectrpc-otel`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md) | You want OpenTelemetry CLIENT and SERVER spans for each RPC | `connectrpc/otel` |
+| [`connectrpc-prometheus`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-prometheus/README.md) | You want go-grpc-prometheus compatible server, client and Async connection metrics in a prometheus-client registry | `connectrpc/prometheus` |
+| [`connectrpc-yabeda`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-yabeda/README.md) | You want the same metrics through Yabeda and any of its adapters | `connectrpc/yabeda` |
+| [`connectrpc-health`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-health/README.md) | You want the standard `grpc.health.v1` service (Check, List and Watch) for Kubernetes probes, `grpc_health_probe` and load balancers | `connectrpc/health` |
+| [`connectrpc-sentry`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-sentry/README.md) | You use the Sentry Ruby SDK and want one native Sentry transaction or span per RPC side, plus reports of unexpected handler exceptions | `connectrpc/sentry` |
+| [`connectrpc-hyper`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-hyper/README.md) | Since 0.3.0: you want a pooled HTTP/2 client for any thread, with every call shape and native gRPC, without an Async reactor. A Rust extension, with prebuilt platform gems | `connectrpc/hyper` |
 
 Use the same version of `connectrpc` and every ConnectRPC gem in an
 application. Their `~>` dependency ranges allow patch versions to differ, but the
-[support policy](docs/support.md#match-the-connectrpc-package-versions)
+[support policy](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#match-the-connectrpc-package-versions)
 requires matching versions.
 
 ### Pick packages by scenario
@@ -203,13 +203,13 @@ what each host and transport supports.
 
 | Scenario | Add | How |
 | --- | --- | --- |
-| A Rails app serves RPCs | `connectrpc-on-rails` | [Rails controller usage](gems/connectrpc-on-rails/README.md#usage). Rails serves Connect and gRPC-Web unary only, not native gRPC or streaming. |
-| Puma or Sidekiq calls a Go service (connect-go or grpc-go) | `connectrpc-async` | [`ThreadedTransport`](gems/connectrpc-async/README.md#ordinary-threads) from any thread, with `protocol: :grpc` for grpc-go. Core's Net::HTTP transport is enough for Connect unary calls to connect-go. Since 0.3.0, [`connectrpc-hyper`](gems/connectrpc-hyper/README.md#which-transport) covers every call shape from any thread. |
-| You run a gRPC server | `connectrpc-async` | The [gRPC quick start](docs/grpc.md#quick-start) serves Connect and native gRPC from one Async `Host`. |
-| Kubernetes health checks | `connectrpc-health`, plus `connectrpc-async` or `connectrpc-falcon` | [Health hosts](gems/connectrpc-health/README.md#hosts). Kubernetes `grpc:` probes need native gRPC over HTTP/2. |
-| RPCs run next to a Rack or Rails app on Falcon | `connectrpc-falcon` | [Run a service](gems/connectrpc-falcon/README.md#run-a-service) with the app as the Rack fallback. |
-| Browser clients call the server | The host's package | [gRPC-Web](docs/grpc-web.md) for grpc-web clients. Cross-origin Connect clients such as connect-es need [outer CORS middleware](docs/grpc-web.md#cors-and-rails). |
-| Tests call handlers without sockets | `connectrpc-testing` | [Testing usage](gems/connectrpc-testing/README.md#usage). |
+| A Rails app serves RPCs | `connectrpc-on-rails` | [Rails controller usage](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md#usage). Rails serves Connect and gRPC-Web unary only, not native gRPC or streaming. |
+| Puma or Sidekiq calls a Go service (connect-go or grpc-go) | `connectrpc-async` | [`ThreadedTransport`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#ordinary-threads) from any thread, with `protocol: :grpc` for grpc-go. Core's Net::HTTP transport is enough for Connect unary calls to connect-go. Since 0.3.0, [`connectrpc-hyper`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-hyper/README.md#which-transport) covers every call shape from any thread. |
+| You run a gRPC server | `connectrpc-async` | The [gRPC quick start](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md#quick-start) serves Connect and native gRPC from one Async `Host`. |
+| Kubernetes health checks | `connectrpc-health`, plus `connectrpc-async` or `connectrpc-falcon` | [Health hosts](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-health/README.md#hosts). Kubernetes `grpc:` probes need native gRPC over HTTP/2. |
+| RPCs run next to a Rack or Rails app on Falcon | `connectrpc-falcon` | [Run a service](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#run-a-service) with the app as the Rack fallback. |
+| Browser clients call the server | The host's package | [gRPC-Web](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) for grpc-web clients. Cross-origin Connect clients such as connect-es need [outer CORS middleware](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md#cors-and-rails). |
+| Tests call handlers without sockets | `connectrpc-testing` | [Testing usage](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-testing/README.md#usage). |
 | You need traces, metrics or error reports | `connectrpc-otel`, `connectrpc-prometheus` or `connectrpc-yabeda`, `connectrpc-sentry` | Each package README, linked in the table above. |
 
 ## Protocol and host support
@@ -250,13 +250,13 @@ These limits apply across the matrix:
 - The standalone Async `Host` is H2-only. Falcon is the Ruby H1 streaming host.
 - After a terminal envelope, native Connect streaming clients wait for HTTP
   EOF within the RPC deadline, or within 30 seconds when the call has no
-  deadline. See the [streaming guide](docs/streaming.md#completion-policy).
+  deadline. See the [streaming guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md#completion-policy).
 - There is no H1 bidi, HTTP/3, protocol fallback or RPC replay. Faraday is
   unsupported. The Async H2 `Transport` resends a Connect unary call once only
   when the server provably never processed its stream; see
-  [client connection management](gems/connectrpc-async/README.md#reroutes-and-the-refused-stream-retry).
+  [client connection management](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#reroutes-and-the-refused-stream-retry).
 
-The [support contract](docs/support.md#protocol-and-host-matrix) lists the
+The [support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#protocol-and-host-matrix) lists the
 evidence behind each row, the qualified Ruby and dependency versions, and the
 remaining adoption gates. CRuby 3.4 or newer is required; project verification
 targets Ruby 3.4.12 and 4.0.9 on Linux x64.
@@ -270,17 +270,17 @@ version, browse the repository at its tag, such as
 
 | Guide | Covers |
 | --- | --- |
-| [Unary RPC](docs/unary.md) | Code generation, manual declarations, GET, gzip, metadata, errors, limits, deadlines, cancellation and instrumentation |
-| [Streaming](docs/streaming.md) | Server, client and bidirectional streaming, completion policy and bounds |
-| [Native gRPC](docs/grpc.md) | gRPC clients and servers on the Async and Falcon HTTP/2 hosts |
-| [gRPC-Web](docs/grpc-web.md) | Server-side gRPC-Web, CORS and browser clients |
-| [Signatures (RBS)](docs/rbs.md) | Shipped RBS signatures, generated `.rbs` files and Steep setup |
-| [Support contract](docs/support.md) | Target 0.x protocol, host, platform and API compatibility |
-| [Upgrading](docs/upgrading.md) | Migration notes for releases with breaking changes |
-| [Design](docs/design.md) | Internal boundaries, wire behavior and extension seams |
-| [Runnable examples](examples/README.md) | Two-terminal servers and clients for every host and transport |
-| [Development](docs/development.md) | Setup, verification tiers, coverage, updates and PR guidance |
-| [Releasing](docs/releasing.md) | The synchronized release train and trusted publishing |
+| [Unary RPC](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md) | Code generation, manual declarations, GET, gzip, metadata, errors, limits, deadlines, cancellation and instrumentation |
+| [Streaming](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md) | Server, client and bidirectional streaming, completion policy and bounds |
+| [Native gRPC](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md) | gRPC clients and servers on the Async and Falcon HTTP/2 hosts |
+| [gRPC-Web](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) | Server-side gRPC-Web, CORS and browser clients |
+| [Signatures (RBS)](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) | Shipped RBS signatures, generated `.rbs` files and Steep setup |
+| [Support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) | Target 0.x protocol, host, platform and API compatibility |
+| [Upgrading](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/upgrading.md) | Migration notes for releases with breaking changes |
+| [Design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md) | Internal boundaries, wire behavior and extension seams |
+| [Runnable examples](https://github.com/jimeh/connectrpc-ruby/blob/main/examples/README.md) | Two-terminal servers and clients for every host and transport |
+| [Development](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md) | Setup, verification tiers, coverage, updates and PR guidance |
+| [Releasing](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/releasing.md) | The synchronized release train and trusted publishing |
 
 ## Development
 
@@ -295,12 +295,12 @@ mise run verify
 mise run rack:verify
 ```
 
-[The example](examples/unary.rb) starts Rack on an ephemeral loopback port,
+[The example](https://github.com/jimeh/connectrpc-ruby/blob/main/examples/unary.rb) starts Rack on an ephemeral loopback port,
 calls a typed handler through real Net::HTTP in both codecs, prints the results,
 and closes the host and its workers. Its schema comes from the shared
-[descriptor fixture](spec/fixtures/echo.proto). Go is needed only for interop
+[descriptor fixture](https://github.com/jimeh/connectrpc-ruby/blob/main/spec/fixtures/echo.proto). Go is needed only for interop
 and final verification, and those tasks install its project pin separately.
-`mise tasks` lists every task, and the [development guide](docs/development.md)
+`mise tasks` lists every task, and the [development guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md)
 explains the verification tiers.
 
 ## License and releases
@@ -309,9 +309,9 @@ Original project work is licensed under the [MIT License](LICENSE), copyright
 2026 Jim Myhrberg. Every gem archive includes the complete license.
 Third-party dependencies and imported fixtures retain their own licenses and
 notices, including the separately licensed
-[conformance schemas](conformance/README.md).
+[conformance schemas](https://github.com/jimeh/connectrpc-ruby/blob/main/conformance/README.md).
 
 The gems pin `allowed_push_host` to `https://rubygems.org` and require MFA for
 manual pushes. Releases are published only by the tag-triggered
-[release workflow](docs/releasing.md), using RubyGems trusted publishing with
+[release workflow](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/releasing.md), using RubyGems trusted publishing with
 Sigstore attestations.

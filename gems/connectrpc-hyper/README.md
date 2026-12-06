@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-hyper
 
@@ -22,7 +22,7 @@ the aws-lc-rs provider and tokio owns connections, streams and blocking waits.
 Ruby keeps the protocol logic, deadlines, cancellation and error phrases.
 
 The package is experimental and follows the release train's version. See the
-[supported 0.x contract](../../docs/support.md) for the support profile and the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) for the support profile and the
 platforms that were built, installed and exercised.
 
 ## Installation
@@ -45,8 +45,8 @@ Rust or a compiler:
 | `x86_64-linux-musl`, `aarch64-linux-musl` | musl with `libgcc_s` (Alpine: the `libgcc` package) |
 | `arm64-darwin` | macOS 11 or later |
 | `x86_64-darwin` | Intel macOS; the binaries declare macOS 10.13, and CI smoke-tests them on macOS 15 |
-| `x64-mingw-ucrt` | Windows x64, provisional (see [support](../../docs/support.md)) |
-| `aarch64-mingw-ucrt` | Windows arm64, provisional (see [support](../../docs/support.md)) |
+| `x64-mingw-ucrt` | Windows x64, provisional (see [support](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)) |
+| `aarch64-mingw-ucrt` | Windows arm64, provisional (see [support](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)) |
 
 ### Source gem
 
@@ -350,7 +350,7 @@ HTTP/1.1. Cleartext `http://` with HTTP/2 uses prior knowledge (h2c).
 ## Proxies
 
 `proxy:` follows core NetHTTP's rules (Since 0.3.0); the
-[NetHTTP proxy guide](../../docs/unary.md#nethttp-tls-and-proxies) has the full
+[NetHTTP proxy guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#nethttp-tls-and-proxies) has the full
 environment and `NO_PROXY` semantics.
 
 - `proxy: :environment`, the default, snapshots `HTTP_PROXY`, `HTTPS_PROXY`,

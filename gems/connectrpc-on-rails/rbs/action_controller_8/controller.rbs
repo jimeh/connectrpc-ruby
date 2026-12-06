@@ -1,5 +1,5 @@
 # Opt in only when the application has no Action Controller signatures.
-# Tested with the newest allowed actionpack 8.0 and 8.1 releases. This is a
+# Tested with the newest allowed actionpack 8.1 release. This is a
 # nominal inheritance seam and the named callback form, not a declaration of
 # the complete Rails API.
 module ActionController

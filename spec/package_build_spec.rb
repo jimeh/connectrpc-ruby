@@ -7,6 +7,7 @@ require "rbconfig"
 require "rubygems/package"
 require "stringio"
 require "tmpdir"
+require_relative "../scripts/release_train"
 require_relative "../typecheck/archive"
 
 RSpec.describe "Canonical package builds" do
@@ -94,5 +95,71 @@ RSpec.describe "Canonical package builds" do
         end
       end
     end
+  end
+end
+
+RSpec.describe SignatureArchive::Links do
+  members = %w[README.md LICENSE lib/connectrpc.rb proto/README.md]
+
+  def check(markdown, members, member: "README.md")
+    described_class.check_markdown("connectrpc", { member => markdown }, members)
+  end
+
+  it "rejects each relative link form that leaves the archive" do
+    {
+      "[guide](docs/unary.md#errors)" => "docs/unary.md#errors",
+      "See the [support\ncontract](../../docs/support.md#native) for details." => "../../docs/support.md#native",
+      "![logo](../../img/logo.svg)" => "../../img/logo.svg",
+      "[![ci](img/badge.svg)](https://example.com/ci)" => "img/badge.svg",
+      "[guide]: ../../docs/support.md" => "../../docs/support.md",
+      "[guide]:\n  ../../docs/support.md" => "../../docs/support.md",
+      "[guide](<docs/my guide.md>)" => "docs/my guide.md",
+      '<img src="./img/logo.svg" alt="logo">' => "./img/logo.svg",
+      "<img src='img/logo.svg'>" => "img/logo.svg",
+      "<img src=img/logo.svg>" => "img/logo.svg",
+      '<img srcset="https://example.com/a.svg 1x, img/logo@2x.svg 2x">' => "img/logo@2x.svg",
+      '<a href="examples/">examples</a>' => "examples/",
+      "[license](../LICENSE)" => "../LICENSE",
+      "[root](/LICENSE)" => "/LICENSE",
+      "[license](LICENSE/)" => "LICENSE/"
+    }.each do |markdown, target|
+      expect { check("#{markdown}\n", members) }
+        .to raise_error("Relative link leaves the connectrpc archive: README.md -> #{target}")
+    end
+    expect { check("[up](../../README.md)\n", members, member: "proto/README.md") }
+      .to raise_error("Relative link leaves the connectrpc archive: proto/README.md -> ../../README.md")
+  end
+
+  it "accepts shipped members, directories, queries, absolute URLs, anchors and code" do
+    markdown = <<~MARKDOWN
+      [license](LICENSE) [library](lib/) [plain](LICENSE?plain=1#L1) [anchor](#usage) [site](https://connectrpc.com)
+      [notice](proto/README.md) [schema][guide] `[code](docs/unary.md)`
+      [guide]: https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md
+      <img src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/logo.svg">
+      <!-- [draft](docs/draft.md) -->
+      ````markdown
+      ```ruby
+      ```
+      [example](docs/unary.md)
+      ````
+      ~~~
+      <img src="img/example.svg">
+      ~~~
+    MARKDOWN
+    expect { check(markdown, members) }.not_to raise_error
+    expect { check("[up](../LICENSE)\n", members, member: "proto/README.md") }.not_to raise_error
+  end
+
+  it "keeps every relative link in each gem's shipped Markdown inside its manifest" do
+    root = File.expand_path("..", __dir__)
+    gemspecs = [File.join(root, "connectrpc.gemspec"), *Dir.glob(File.join(root, "gems/*/*.gemspec"))]
+    names = gemspecs.map do |gemspec|
+      directory = File.dirname(gemspec)
+      specification = Dir.chdir(directory) { Gem::Specification.load(gemspec) }
+      markdown = specification.files.grep(/\.md\z/).to_h { |file| [file, File.read(File.join(directory, file))] }
+      expect { described_class.check_markdown(specification.name, markdown, specification.files) }.not_to raise_error
+      specification.name
+    end
+    expect(names).to match_array(ReleaseTrain::NAMES)
   end
 end

@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-falcon
 
@@ -29,9 +29,9 @@ supports:
 - worker-local, versioned TLS providers with live refresh and drain
 
 For a standalone HTTP/2 host without Falcon, use
-[connectrpc-async](../connectrpc-async/README.md), which this package builds on.
+[connectrpc-async](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md), which this package builds on.
 
-The API is experimental. See the [supported 0.x contract](../../docs/support.md)
+The API is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -130,12 +130,12 @@ up from 128, and a worker at its cap stops taking peers from the shared listen
 backlog, so a sibling worker accepts them, or the peer waits until a slot frees.
 Before 0.3.0 a full worker accepted the peer and closed it. Idle connections
 hold their slot until `idle_timeout` (default 60 seconds); the
-[Async guide](../connectrpc-async/README.md#host) explains that trade-off for
+[Async guide](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#host) explains that trade-off for
 long-lived gRPC clients. The cap bounds resources and is not denial-of-service
 protection; limit connections per client in a proxy.
 
 Since 0.3.0, accept errors follow the
-[Async Host policy](../connectrpc-async/README.md#accept-errors): `EMFILE`,
+[Async Host policy](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#accept-errors): `EMFILE`,
 `ENFILE`, `ENOBUFS` and `ENOMEM` retry with a warning and a delay from 5 ms
 doubling to 1 second, and `ECONNABORTED` and `EINTR` retry at once, instead of
 ending the worker's accept loop. `ConnectRPC::Falcon::Endpoint#bound` binds
@@ -169,7 +169,7 @@ Handlers and the Rack fallback app run as fibers in the worker's reactor. Stop
 their work with RPC deadlines, Async task cancellation, `with_timeout`, or
 `Timeout.timeout` from inside the request's task. `Thread#raise` from a
 watchdog thread, as Rack::Timeout uses, is not supported. See
-[Interrupts inside a reactor](../connectrpc-async/README.md#interrupts-inside-a-reactor).
+[Interrupts inside a reactor](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#interrupts-inside-a-reactor).
 
 ## Routing and protocols
 
@@ -216,7 +216,7 @@ and ordinary Rack fallback input. Slow or nonreading Rack consumers withhold
 stream credit while healthy same-connection streams can advance. Connect
 HTTP/1.1 early responses use the bounded
 [input retirement policy](#http11-input-retirement). See the
-[Async ingress bounds](../connectrpc-async/README.md#backend-boundaries-and-verification)
+[Async ingress bounds](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#backend-boundaries-and-verification)
 for padding, cleanup, allocation layers and the limits of this guarantee.
 
 ## Rails on Falcon
@@ -311,13 +311,13 @@ end
 The `ConnectRPC::Error` rescue keeps the executor from reporting deliberate RPC
 errors, such as `not_found`, to `Rails.error` as unhandled exceptions. An
 unexpected exception that a handler raises is still reported, once. Like any core
-[interceptor](../../docs/unary.md#interceptors) or
-[stream interceptor](../../docs/streaming.md#interceptors), it covers every RPC
+[interceptor](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#interceptors) or
+[stream interceptor](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md#interceptors), it covers every RPC
 the host serves: unary and all stream kinds on Connect and native gRPC, plus
 unary and server-stream gRPC-Web, which has no client or bidi streaming.
 
 It does not cover RPCs that a
-[connectrpc-on-rails](../connectrpc-on-rails/README.md#rails-on-falcon)
+[connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md#rails-on-falcon)
 controller serves. Those go through the Rails application's own middleware
 stack, like any other Rails request on this listener.
 [Rack fallback completion](#rack-fallback-completion) describes how the listener
@@ -580,7 +580,7 @@ shutdown nor the drain, so close still returns the drain's result. Each failure 
 only its class, such as `ConnectRPC teardown error: Errno::EBADF`. A managed
 worker that failed keeps its own failure when its `abort` or `close` then
 meets a teardown failure. See
-[Close and cleanup](../connectrpc-async/README.md#close-and-cleanup).
+[Close and cleanup](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#close-and-cleanup).
 
 Since 0.3.0, managed worker stop uses the service's `connectrpc_close_grace`
 (default 5 seconds). Keep it below the Falcon container's graceful stop
@@ -640,7 +640,7 @@ joined it before raising. A later `close` joins the drain, `close(grace: 0)`
 forces it, and cancelling the session owner still forces it. A managed worker
 stop that is cancelled while it closes therefore forces the drain when the
 worker's task ends. See
-[Interrupted server close](../connectrpc-async/README.md#interrupted-server-close).
+[Interrupted server close](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#interrupted-server-close).
 
 Private task joins wait until a task and its non-transient descendants have
 settled: each task's block, `ensure` included, has returned. A join keeps every
@@ -658,7 +658,7 @@ hard cleanup timer. Non-yielding application/native work can delay retirement
 indefinitely. Ordinary owner cancellation leaves independent cleanup running
 while an external waiter or lifetime guard keeps the tree alive; terminating the
 reactor cannot guarantee completion. H2 client pool cleanup can also outlast an
-RPC deadline, as described in the [Async guide](../connectrpc-async/README.md).
+RPC deadline, as described in the [Async guide](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md).
 
 Falcon's local HTTP/1 resource and the shared Async session use source-coupled
 private completion and lifetime-anchor operations. Use matched Async/Falcon
@@ -673,7 +673,7 @@ connections exactly as the Async `Host` does: server PINGs, grpc-go PING
 enforcement with `too_many_pings`, and the graceful age drain. `idle_timeout`
 drains idle HTTP/2 connections gracefully. HTTP/1 connections have no keepalive
 and are still closed once idle. See
-[Server keepalive](../connectrpc-async/README.md#server-keepalive).
+[Server keepalive](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#server-keepalive).
 
 Since 0.3.0, `max_concurrent_streams:` (default 100) and `request_body_timeout:`
 (default 60 seconds) also apply to native HTTP/2 connections as on the Async
@@ -684,7 +684,7 @@ is reset with `CANCEL`. On HTTP/1.1, `request_body_timeout` bounds only the
 [read of unread input](#http11-input-retirement) before a Connect or rejected
 gRPC-Web response. A
 refusal for full admission counts once in `requests_total`. See [Stream
-admission](../connectrpc-async/README.md#stream-admission). HTTP/1 requests keep
+admission](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission). HTTP/1 requests keep
 the bare 503 when admission is full.
 
 Since 0.3.0, `stream_receive_window:` (default 65,536) and
@@ -693,7 +693,7 @@ uploads as on the Async `Host`, with the same memory and throughput trade-off.
 `dynamic_receive_windows:` (default true) grows them at run time from BDP PINGs
 up to `max_receive_window:` (default 1 MiB, below grpc-go's 16 MiB to bound
 unread request payload), as on the `Host`.
-See [Flow-control windows](../connectrpc-async/README.md#flow-control-windows).
+See [Flow-control windows](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#flow-control-windows).
 They do not apply to HTTP/1.
 
 Since 0.3.0, native HTTP/2 responses are bounded in the same way as on the Async
@@ -710,7 +710,7 @@ of its last progress and the blocked write's start, much like grpc-go's
 a fixed deadline, which a slow reader can miss because a blocked write waits for
 the peer to drain about 950 KB; raise `frame_write_timeout:` there. Neither
 grpc-go nor Go's net/http has such a bound by default. See [Stream
-admission](../connectrpc-async/README.md#stream-admission). Neither bound
+admission](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission). Neither bound
 applies to HTTP/1 connections.
 
 `falcon:interop:grpc` also runs a grpc-go bidi stream through an age drain on
@@ -727,7 +727,7 @@ end
 
 ## Native streaming
 
-The core [streaming guide](../../docs/streaming.md) documents all three scoped
+The core [streaming guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md) documents all three scoped
 Connect streaming shapes, typed generated clients/handlers, early headers,
 per-message limits and bounded ownership. Native Async/Falcon HTTP/2 supports
 both codecs and identity/gzip over h2c/TLS/mTLS. Falcon additionally serves
@@ -794,7 +794,7 @@ Timers are cooperative and may overshoot under scheduler delay. Holding
 admission during the read and the remaining grace increases resource retention.
 This is best effort reset avoidance, with no arbitrary network-delivery
 guarantee. The [support
-contract](../../docs/support.md#falcon-connect-h1-retirement) promises this
+contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#falcon-connect-h1-retirement) promises this
 behavior and treats the 256 KiB and 500 ms values as provisional tuning values.
 
 ### Streaming conformance
@@ -804,7 +804,7 @@ all 174 identity and 160 gzip cases on Ruby 3.4.12 and 4.0.9, with unchanged
 assertions and inventories. Web rejection-head ordering is repaired separately,
 with its gate excluded from Connect delivery. Historical Web
 failures and the baseline repair remain recorded in the
-[conformance status](../../conformance/README.md#connect-http11-server-profiles).
+[conformance status](https://github.com/jimeh/connectrpc-ruby/blob/main/conformance/README.md#connect-http11-server-profiles).
 
 `falcon:conformance` runs actual server profiles. `falcon:interop:streaming`
 exercises real workers with the pinned Go streaming client. Both belong to
@@ -816,7 +816,7 @@ Native HTTP/2 supports unary, server streaming, client streaming and bidi gRPC
 with protobuf, identity/gzip, h2c, verified TLS and mTLS. Configure the core
 Client with `protocol: :grpc` and the Server with `:grpc` or `:auto`. Generated
 clients and handlers reuse the existing declarations. Portable HTTP/1 execution
-retains its early rejection guard. See the [gRPC guide](../../docs/grpc.md) for
+retains its early rejection guard. See the [gRPC guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md) for
 status codecs, actual final HEADERS, independent status bounds and native field
 retention limits. Connect's terminal tail policy remains Connect-only.
 
@@ -832,7 +832,7 @@ reproduces private Any/Status descriptors.
 Native H1 and H2 support explicitly enabled binary/text unary and server-stream
 gRPC-Web. H1 retains original processor identity and admission through
 wire/callback completion. Browser incremental delivery uses text. See the
-[Web guide](../../docs/grpc-web.md) for protocol, CORS, bounds and completion
+[Web guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) for protocol, CORS, bounds and completion
 rules.
 
 ### Rejected HTTP/1 Web input
@@ -875,7 +875,7 @@ Before 0.3.1 the read had one absolute 100 ms allowance with no byte limit, and
 expiry or malformed framing reset the connection, so a client that paused its
 upload for longer saw a reset instead of the error. The support contract
 classifies this read as
-[provisional](../../docs/support.md#falcon-connect-h1-retirement).
+[provisional](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#falcon-connect-h1-retirement).
 
 ## Explicit unary cancellation
 
@@ -884,7 +884,7 @@ Pass `cancellation: source.token` to core or generated client calls, where
 shareable; only `source.cancel` initiates cancellation. `timeout: nil` without
 `deadline:` keeps no RPC deadline or wire timeout. Context offers cooperative `cancelled?`,
 `cancellation_reason` and `check!`. See the
-[unary guide](../../docs/unary.md#cancellation) for listener, arbitration and
+[unary guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#cancellation) for listener, arbitration and
 registration lifetime rules.
 
 The Async transport accepts foreign-thread cancellation through a Promise;
@@ -895,7 +895,7 @@ Context observes a peer RST_STREAM of any code, an abnormal local reset,
 connection loss and a hard stop, before input teardown or the handler's unwind.
 A normal half-close, normal completion and a graceful drain do not cancel.
 Processing completion detaches the source independently of delivery. See the
-[support contract](../../docs/support.md#delivery-cancellation-and-metadata).
+[support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata).
 
 Falcon HTTP/1 and portable Rack/Rails do not add peer detection or application
 token env injection. Application handlers remain cooperative.
@@ -904,8 +904,8 @@ token env injection. Application handlers remain cooperative.
 
 Server interceptors configured on the core Server from `connectrpc_server` run
 for every native RPC, on HTTP/2 and HTTP/1.1:
-[unary](../../docs/unary.md#interceptors) calls through `server_unary`, and
-[streams](../../docs/streaming.md#interceptors) through `server_stream`. They
+[unary](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md#interceptors) calls through `server_unary`, and
+[streams](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md#interceptors) through `server_stream`. They
 run after core decodes a unary or server-streaming request, around the handler,
 with the first interceptor listed outermost. They run in the session's
 processing task, so `peer_certificate` works inside them as it does in the
@@ -914,17 +914,17 @@ handler.
 The native Server's interceptors do not apply to the explicit Rack fallback. A
 Rack mount behind it configures its own Server, and a Rails application uses
 its controllers'
-[`connect_interceptors`](../connectrpc-on-rails/README.md#interceptors) hook.
+[`connect_interceptors`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md#interceptors) hook.
 
 ## RPC observation
 
 Configure `instrumentation:` on the core Client/Server to enable the fixed
 neutral per-call lifecycle or the optional
-[OpenTelemetry adapter](../connectrpc-otel/README.md). Native hosts create
+[OpenTelemetry adapter](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md). Native hosts create
 explicit handles before a request's handler starts, activate the actual handler
 tasks, and finish after full-write/reset/cleanup evidence. An HTTP/2 stream
 refused at HEADERS because admission is full is observed once after the refusal,
-as on the [Async Host](../connectrpc-async/README.md#rpc-observation).
+as on the [Async Host](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#rpc-observation).
 Connection-level setup/admission before an RPC exists is outside this
 lifecycle.
 
@@ -934,14 +934,14 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`,
 `library "connectrpc-async"` and `library "connectrpc-falcon"` to a strict Steep
 target with this gem installed. The manifest lists only standard libraries, so
 name each connectrpc library explicitly; this also works with `rbs collection`.
-See the [RBS guide](../../docs/rbs.md) for supported APIs, extension contracts,
+See the [RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs, extension contracts,
 partial records, runtime validation and framework-signature limits.
 `mise run rbs:check` checks application callers for this package; strict core
 source checking is a separate target from backend implementation checking.
 
 The finite upstream compatibility signatures in `rbs/async_service_0_25` are
 explicit opt-ins, separate from normal gem discovery. See the
-[RBS guide](../../docs/rbs.md#opt-in-framework-compatibility) for tested
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md#opt-in-framework-compatibility) for tested
 versions, supported framework forms and how to avoid duplicate
 application-owned declarations.
 
@@ -966,9 +966,9 @@ mise run falcon:verify
 localhost protocols and workers. The Go peer uses the repository's independently
 pinned Connect/Go graph. This is unary subset evidence, not full conformance.
 `falcon:soak` runs the non-gating long-running lifecycle campaign; see
-[development](../../docs/development.md#lifecycle-campaign).
+[development](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#lifecycle-campaign).
 
 ## License
 
 This package is [MIT licensed](LICENSE), copyright 2026 Jim Myhrberg. It is
-released with the whole [release train](../../docs/releasing.md).
+released with the whole [release train](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/releasing.md).

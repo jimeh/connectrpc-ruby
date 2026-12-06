@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-prometheus
 
@@ -19,10 +19,10 @@ latency, message counts and encoded sizes, server rejections and connection
 health. Names and labels follow
 [go-grpc-middleware `providers/prometheus`](https://github.com/grpc-ecosystem/go-grpc-middleware/tree/main/providers/prometheus),
 so dashboards built on go-grpc-prometheus queries keep working. Use the
-[Yabeda package](../connectrpc-yabeda/README.md) instead when your application
+[Yabeda package](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-yabeda/README.md) instead when your application
 records metrics through Yabeda.
 
-The package is experimental. See the [supported 0.x contract](../../docs/support.md)
+The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -251,7 +251,7 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`
 and `library "connectrpc-prometheus"` to a strict Steep target with this gem
 installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. The registry is typed
-through narrow structural capabilities. See the [RBS guide](../../docs/rbs.md)
+through narrow structural capabilities. See the [RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md)
 for supported APIs and extension contracts.
 
 ## License

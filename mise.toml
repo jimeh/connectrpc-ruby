@@ -193,7 +193,7 @@ run = "mise exec -- ruby scripts/example_verify.rb"
 
 # Optional Rails bundle, independent of the root development bundle.
 [tasks."setup:rails"]
-description = "Install the selected Rails Appraisal lane (RAILS_LANE=8.0 or 8.1)"
+description = "Install the selected Rails Appraisal lane (RAILS_LANE=8.1)"
 depends = ["setup:bundler"]
 env.BUNDLE_COOLDOWN = "3"
 run = "mise exec -- ruby scripts/rails.rb setup"
@@ -1039,11 +1039,11 @@ run = [
 ]
 
 [tasks."floors:rails"]
-description = "Run Rails 8.0 specs and package checks with runtime dependencies at their declared floors"
+description = "Run Rails 8.1 specs and package checks with runtime dependencies at their declared floors"
 depends = ["setup:bundler"]
-env = { RAILS_LANE = "8.0", CONNECTRPC_DEPENDENCY_FLOORS = "1", BUNDLE_COOLDOWN = "3" }
+env = { RAILS_LANE = "8.1", CONNECTRPC_DEPENDENCY_FLOORS = "1", BUNDLE_COOLDOWN = "3" }
 run = [
-  "rm -f gems/connectrpc-on-rails/gemfiles/rails_8.0.floors.gemfile.lock",
+  "rm -f gems/connectrpc-on-rails/gemfiles/rails_8.1.floors.gemfile.lock",
   "mise exec -- ruby scripts/rails.rb setup",
   "mise exec -- ruby scripts/rails.rb floors",
   "mise exec -- ruby scripts/rails.rb test",

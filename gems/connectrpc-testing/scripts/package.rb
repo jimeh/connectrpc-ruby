@@ -19,8 +19,7 @@ testing_archive = File.join(output, "connectrpc-testing-#{version}.gem")
 core = Gem::Package.new(core_archive)
 testing = Gem::Package.new(testing_archive)
 expected_core = %w[
-  LICENSE README.md docs/development.md docs/design.md docs/rbs.md docs/streaming.md exe/protoc-gen-connectrpc-ruby
-  docs/unary.md
+  LICENSE README.md exe/protoc-gen-connectrpc-ruby
   sig/connectrpc.rbs sig/manifest.yaml rbs/google_protobuf_4_36/runtime.rbs
   lib/connectrpc/generator/rbs_renderer.rb lib/connectrpc/generator/streaming_methods.rb
   lib/connectrpc/streaming/method.rb lib/connectrpc/streaming/framing.rb lib/connectrpc/streaming/streams.rb
@@ -33,7 +32,7 @@ expected_core = %w[
   lib/connectrpc/grpc.rb lib/connectrpc/grpc_client.rb lib/connectrpc/grpc_server.rb
   lib/connectrpc/grpc_web.rb lib/connectrpc/grpc_web_io.rb lib/connectrpc/grpc_web_cors.rb
   lib/connectrpc/grpc_web_server.rb
-  lib/connectrpc/streaming/strategy.rb lib/connectrpc/bindings/descriptors/status.bin docs/grpc.md docs/grpc-web.md
+  lib/connectrpc/streaming/strategy.rb lib/connectrpc/bindings/descriptors/status.bin
   third_party/google/rpc/status.proto third_party/google/LICENSE third_party/protobuf-LICENSE third_party/README.md
   lib/connectrpc.rb lib/connectrpc/version.rb lib/connectrpc/method.rb lib/connectrpc/metadata.rb
   lib/connectrpc/error.rb lib/connectrpc/cancellation.rb

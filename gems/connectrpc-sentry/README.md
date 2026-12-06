@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-sentry
 
@@ -20,7 +20,7 @@ application already uses the Sentry Ruby SDK, with or without `sentry-rails`,
 and you want one Sentry observation per RPC side, linked across services by
 `sentry-trace` and `baggage`.
 
-The package is experimental. See the [supported 0.x contract](../../docs/support.md)
+The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -297,7 +297,7 @@ installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. The supported API is
 `Subscriber.new(capture_exceptions: bool)` and `Subscriber#start`; observers are
 private. The signatures do not describe the Sentry SDK. See the
-[RBS guide](../../docs/rbs.md) for supported APIs and extension contracts.
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs and extension contracts.
 
 ## Development
 
@@ -313,8 +313,7 @@ coverage is in `coverage/sentry/<Ruby>/`. Both pinned Ruby 3.4.12 and 4.0.9 CI
 leaves run `sentry:verify`.
 
 `floors:sentry` repeats specs and package checks with `sentry-ruby` 6.7.0 and
-every other local package's runtime dependency at its gemspec floor. That lane
-constrains `json` to `< 3` for the Rails floor, as the OpenTelemetry lane does.
+every other local package's runtime dependency at its gemspec floor.
 
 On Ruby 3.4, `require "connectrpc/sentry"` also loads `cgi/util` when nothing
 else has: `sentry-ruby` parses incoming baggage with `CGI.unescape` after

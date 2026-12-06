@@ -1,6 +1,6 @@
 <div align="center">
 
-<img height="128px" width="128px" src="../../img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
+<img height="128px" width="128px" src="https://raw.githubusercontent.com/jimeh/connectrpc-ruby/main/img/connectrpc-ruby.svg" alt="connectrpc-ruby logo">
 
 # connectrpc-yabeda
 
@@ -14,12 +14,12 @@
 </div>
 
 `connectrpc-yabeda` declares the same RPC, message, rejection and Async
-connection metrics as [connectrpc-prometheus](../connectrpc-prometheus/README.md)
+connection metrics as [connectrpc-prometheus](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-prometheus/README.md)
 through [Yabeda](https://github.com/yabeda-rb/yabeda), so any Yabeda adapter
 (Prometheus, Datadog, StatsD and others) receives them. Use it when your
 application already records metrics through Yabeda.
 
-The package is experimental. See the [supported 0.x contract](../../docs/support.md)
+The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
 for the target support profile, matched package versions, compatibility policy
 and adoption gates.
 
@@ -89,7 +89,7 @@ connectrpc-prometheus names, for example `grpc_server_handled_total`,
 `grpc_server_handling_seconds` and `grpc_client_msg_sent_bytes`. Yabeda metric
 keys omit the unit: `Yabeda.grpc_server_handling` is the latency histogram.
 
-The [connectrpc-prometheus README](../connectrpc-prometheus/README.md#metrics)
+The [connectrpc-prometheus README](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-prometheus/README.md#metrics)
 is the reference for metrics, labels (tags), completion classification, message
 size semantics, buckets and the `rpc_protocol` compatibility note. Both packages
 record through the core `ConnectRPC::Metrics` layer, so values are identical.
@@ -98,7 +98,7 @@ record through the core `ConnectRPC::Metrics` layer, so values are identical.
 
 With yabeda-prometheus, follow its exporter setup (`Yabeda::Prometheus::Exporter`
 or yabeda-rails). The connectrpc-prometheus
-[multi-process guidance](../connectrpc-prometheus/README.md#multi-process)
+[multi-process guidance](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-prometheus/README.md#multi-process)
 applies: the default store is correct for one process with any number of
 threads; use `DirectFileStore` only for forked workers that share one
 `/metrics` endpoint. Under `DirectFileStore`, build connection observers per
@@ -133,7 +133,7 @@ This package owns `sig/` and its discovery manifest. Add `library "connectrpc"`
 and `library "connectrpc-yabeda"` to a strict Steep target with this gem
 installed. The manifest lists only standard libraries, so name each connectrpc
 library explicitly; this also works with `rbs collection`. See the
-[RBS guide](../../docs/rbs.md) for supported APIs and extension contracts.
+[RBS guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) for supported APIs and extension contracts.
 
 ## License
 
