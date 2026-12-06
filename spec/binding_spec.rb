@@ -78,9 +78,12 @@ RSpec.describe ConnectRPC::Bindings::GoogleProtobuf do
        Google::Protobuf::Timestamp.new(seconds: 2**62)].each do |message|
         expect_codec_error(Google::Protobuf::ParseError) { binding.encode(message, type: message.class, codec: :json) }
       end
-      # The FFI backend reports a failed binary encode with its own message.
-      allow(type).to receive(:encode).and_raise(RuntimeError, "Encoding failed due to MissingRequired")
-      expect_codec_error(RuntimeError) { binding.encode(type.new, type: type, codec: :proto) }
+      # The FFI backend reports a failed binary encode with its own message: a
+      # depth failure as MissingRequired and the 2 GiB size limit as 11.
+      %w[MissingRequired 11].each do |status|
+        allow(type).to receive(:encode).and_raise(RuntimeError, "Encoding failed due to #{status}")
+        expect_codec_error(RuntimeError) { binding.encode(type.new, type: type, codec: :proto) }
+      end
     end
 
     it "lets a RuntimeError raised inside protobuf, such as Thread#raise, propagate unchanged" do
@@ -101,14 +104,14 @@ RSpec.describe ConnectRPC::Bindings::GoogleProtobuf do
 
     it "converts only protobuf's own binary encode RuntimeError" do
       depth = "Exceeded maximum depth (possibly cycle)"
-      subclass = Class.new(RuntimeError)
-      [[:proto, subclass.new(depth)], [:json, RuntimeError.new(depth)],
-       [:proto, RuntimeError.new("\xff interrupt".b)], [:proto, RuntimeError.new("interrupt".encode("UTF-16LE"))]]
-        .each do |codec, interrupt|
-          allow(type).to receive(:encode).and_raise(interrupt)
-          allow(type).to receive(:encode_json).and_raise(interrupt)
-          expect { binding.encode(type.new, type: type, codec: codec) }.to raise_error(be(interrupt))
-        end
+      invalid_utf8 = (+"\xff interrupt").force_encoding(Encoding::UTF_8)
+      cases = [[:proto, Class.new(RuntimeError).new(depth)], [:json, RuntimeError.new(depth)],
+               [:proto, RuntimeError.new(invalid_utf8)], [:proto, RuntimeError.new("interrupt".encode("UTF-16LE"))]]
+      cases.each do |codec, interrupt|
+        allow(type).to receive(:encode).and_raise(interrupt)
+        allow(type).to receive(:encode_json).and_raise(interrupt)
+        expect { binding.encode(type.new, type: type, codec: codec) }.to raise_error(be(interrupt))
+      end
     end
   end
 

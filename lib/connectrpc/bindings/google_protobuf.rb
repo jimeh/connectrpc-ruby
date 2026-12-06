@@ -21,11 +21,12 @@ module ConnectRPC
       ].freeze
       STATUS_LOCK = Mutex.new
       # google-protobuf reports a failed binary encode, such as one past its
-      # nesting limit, as a bare RuntimeError with one of these messages: the
-      # native backend's, then the FFI backend's for each encode status.
+      # nesting or 2 GiB size limit, as a bare RuntimeError with one of these
+      # messages: the native backend's, then the FFI backend's. FFI names upb
+      # encode statuses 0 to 3 and interpolates any other status as a number.
       ENCODE_FAILURES = [
         "Exceeded maximum depth (possibly cycle)",
-        *%w[OutOfMemory MaxDepthExceeded MissingRequired].map { |status| "Encoding failed due to #{status}" }
+        *%w[OutOfMemory MaxDepthExceeded MissingRequired 10 11].map { |status| "Encoding failed due to #{status}" }
       ].freeze
       private_constant :STATUS_LOCK, :ENCODE_FAILURES
 
