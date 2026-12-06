@@ -106,7 +106,8 @@ RSpec.describe ConnectRPC::Bindings::GoogleProtobuf do
       depth = "Exceeded maximum depth (possibly cycle)"
       invalid_utf8 = (+"\xff interrupt").force_encoding(Encoding::UTF_8)
       cases = [[:proto, Class.new(RuntimeError).new(depth)], [:json, RuntimeError.new(depth)],
-               [:proto, RuntimeError.new(invalid_utf8)], [:proto, RuntimeError.new("interrupt".encode("UTF-16LE"))]]
+               [:proto, RuntimeError.new(invalid_utf8)], [:proto, RuntimeError.new("interrupt".encode("UTF-16LE"))],
+               [:proto, RuntimeError.new("Encoding failed due to 10")]]
       cases.each do |codec, interrupt|
         allow(type).to receive(:encode).and_raise(interrupt)
         allow(type).to receive(:encode_json).and_raise(interrupt)
