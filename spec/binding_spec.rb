@@ -69,14 +69,17 @@ RSpec.describe ConnectRPC::Bindings::GoogleProtobuf do
       expect_codec_error(RuntimeError) do
         binding.encode(nested_value(60), type: Google::Protobuf::Value, codec: :proto)
       end
-      singleton = type.new.tap(&:singleton_class)
-      expect_codec_error(ArgumentError) { binding.encode(singleton, type: type, codec: :proto) }
+      if Google::Protobuf::IMPLEMENTATION == :NATIVE
+        # Only the native encoder compares exact classes; FFI encodes this message.
+        singleton = type.new.tap(&:singleton_class)
+        expect_codec_error(ArgumentError) { binding.encode(singleton, type: type, codec: :proto) }
+      end
       [Google::Protobuf::Any.new(type_url: "type.googleapis.com/missing.Type"), Google::Protobuf::Value.new,
        Google::Protobuf::Timestamp.new(seconds: 2**62)].each do |message|
         expect_codec_error(Google::Protobuf::ParseError) { binding.encode(message, type: message.class, codec: :json) }
       end
       # The FFI backend reports a failed binary encode with its own message.
-      allow(type).to receive(:encode).and_raise(RuntimeError, "Encoding failed due to MaxDepthExceeded")
+      allow(type).to receive(:encode).and_raise(RuntimeError, "Encoding failed due to MissingRequired")
       expect_codec_error(RuntimeError) { binding.encode(type.new, type: type, codec: :proto) }
     end
 
@@ -94,6 +97,18 @@ RSpec.describe ConnectRPC::Bindings::GoogleProtobuf do
                -> { binding.encode_status(ConnectRPC::Error.new(:internal, "boom")) },
                -> { binding.decode_status("".b, code: 13) }]
       calls.each { |call| expect(&call).to raise_error(be(interrupt)) }
+    end
+
+    it "converts only protobuf's own binary encode RuntimeError" do
+      depth = "Exceeded maximum depth (possibly cycle)"
+      subclass = Class.new(RuntimeError)
+      [[:proto, subclass.new(depth)], [:json, RuntimeError.new(depth)],
+       [:proto, RuntimeError.new("\xff interrupt".b)], [:proto, RuntimeError.new("interrupt".encode("UTF-16LE"))]]
+        .each do |codec, interrupt|
+          allow(type).to receive(:encode).and_raise(interrupt)
+          allow(type).to receive(:encode_json).and_raise(interrupt)
+          expect { binding.encode(type.new, type: type, codec: codec) }.to raise_error(be(interrupt))
+        end
     end
   end
 

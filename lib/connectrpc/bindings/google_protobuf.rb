@@ -20,11 +20,14 @@ module ConnectRPC
         google.protobuf.BytesValue
       ].freeze
       STATUS_LOCK = Mutex.new
-      # google-protobuf raises a bare RuntimeError when binary encoding fails,
-      # such as past its nesting limit: the first message is the native
-      # backend's, the second the FFI backend's.
-      ENCODE_FAILURE = /\A(?:Exceeded maximum depth \(possibly cycle\)|Encoding failed due to \w+)\z/
-      private_constant :STATUS_LOCK, :ENCODE_FAILURE
+      # google-protobuf reports a failed binary encode, such as one past its
+      # nesting limit, as a bare RuntimeError with one of these messages: the
+      # native backend's, then the FFI backend's for each encode status.
+      ENCODE_FAILURES = [
+        "Exceeded maximum depth (possibly cycle)",
+        *%w[OutOfMemory MaxDepthExceeded MissingRequired].map { |status| "Encoding failed due to #{status}" }
+      ].freeze
+      private_constant :STATUS_LOCK, :ENCODE_FAILURES
 
       # Built once per process. The pool is intentionally detached from
       # generated_pool and public constants.
@@ -41,17 +44,21 @@ module ConnectRPC
       end
       private_class_method :status_types
 
-      def encode(message, type:, codec:)
+      def encode(message, type:, codec:) # rubocop:disable Metrics/MethodLength
         Protocol.codec!(codec)
         raise CodecError, "Wrong protobuf message type" unless message.is_a?(type)
 
-        codec == :proto ? type.encode(message) : type.encode_json(message)
-      rescue Google::Protobuf::Error, ArgumentError => e
-        raise CodecError, e.message
-      rescue RuntimeError => e
-        # Any other RuntimeError, such as one from Thread#raise, is not a codec failure.
-        raise unless ENCODE_FAILURE.match?(e.message)
+        return type.encode_json(message) unless codec == :proto
 
+        begin
+          type.encode(message)
+        rescue RuntimeError => e
+          # Any other RuntimeError, such as one from Thread#raise, is not a codec failure.
+          raise unless e.instance_of?(RuntimeError) && ENCODE_FAILURES.include?(e.message)
+
+          raise CodecError, e.message
+        end
+      rescue Google::Protobuf::Error, ArgumentError => e
         raise CodecError, e.message
       end
 
@@ -73,7 +80,7 @@ module ConnectRPC
           any.new(type_url: "type.googleapis.com/#{detail.type}", value: detail.value)
         end
         status.encode(status.new(code: GRPCProtocol::CODES.index(error.code), message: error.message, details: details))
-      rescue Google::Protobuf::Error, TypeError, ArgumentError => e
+      rescue Google::Protobuf::Error, ArgumentError => e
         raise CodecError, e.message
       end
 
@@ -93,7 +100,7 @@ module ConnectRPC
           ErrorDetail.new(type: name, value: detail.value)
         end
         Error.new(GRPCProtocol::CODES[code] || :unknown, decoded.message, details: details)
-      rescue Google::Protobuf::Error, TypeError, ArgumentError => e
+      rescue Google::Protobuf::Error, ArgumentError => e
         raise CodecError, e.message
       end
 

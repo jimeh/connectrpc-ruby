@@ -11,12 +11,15 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 - The Google protobuf binding converts only the failures google-protobuf and
   `JSON` raise for bad input into `CodecError`: `Google::Protobuf::Error`,
-  `ArgumentError`, `JSON::JSONError` and the `RuntimeError` a binary encode
-  raises past protobuf's nesting limit. Any other `RuntimeError` raised while
-  encoding or decoding a message or gRPC status, such as one a timeout library
-  delivers with `Thread#raise`, now reaches the caller unchanged instead of
-  failing the call with `invalid_argument` or `internal`, and so does a
-  `TypeError` raised while encoding or decoding a message. A `CodecError`
+  `ArgumentError`, `JSON::JSONError` and the `RuntimeError` protobuf raises
+  when a binary encode fails, such as past its nesting limit. Any other
+  `RuntimeError` or `TypeError` raised while the binding encodes or decodes a
+  message or gRPC status, such as one a timeout library delivers with
+  `Thread#raise`, now leaves the binding unchanged. A client call raises it to
+  its caller instead of an `invalid_argument` or `internal` `Error`. A server
+  treats it like any other unexpected exception: the response is `internal`
+  and `on_error` receives the original exception. A gRPC or gRPC-Web status
+  that cannot be encoded still ends the call with `internal`. A `CodecError`
   keeps the protobuf or JSON error as its `cause`.
 
 ## 0.3.1
