@@ -1,7 +1,7 @@
 # Design and implemented profile
 
-The [supported 0.x contract](support.md) defines the target compatibility
-boundary and the remaining adoption gates.
+The [supported 0.x contract](support.md) defines the compatibility boundary
+that 0.4.0 and later releases follow.
 
 The gem implements typed Connect RPCs and native HTTP/2 gRPC in all four RPC shapes.
 Falcon also serves Connect HTTP/1.1 server/client streaming. The explicit Async
@@ -9,8 +9,7 @@ HTTP1Transport supports Connect unary and server/client streaming; standalone
 Async Host remains H2-only. The streaming guide records the read of unread input
 before the response and the cooperative 500 ms total final-close policy. Shared
 protocol code is independent of HTTP hosting and concrete protobuf classes. The
-public require is `connectrpc`, and the Ruby namespace is `ConnectRPC`. The API
-is experimental.
+public require is `connectrpc`, and the Ruby namespace is `ConnectRPC`.
 
 ## Shared boundaries
 
@@ -385,9 +384,8 @@ profiles. Typed [interceptors](unary.md#interceptors) wrap Client dispatch and
 the Server invoker on every unary protocol, and the client stream scope and
 server stream handler on every streaming protocol
 ([streaming interceptors](streaming.md#interceptors)); Faraday remains future
-work. Production readiness remains subject to the
-support contract's adoption gates. Unsupported modes/options are rejected
-rather than represented as buffered streaming.
+work. Unsupported modes/options are rejected rather than represented as
+buffered streaming.
 
 Interceptors are application code inside core's call ownership. A client chain
 runs inside the lifecycle activation and the call's deadline and cancellation

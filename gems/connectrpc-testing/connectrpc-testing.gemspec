@@ -8,8 +8,9 @@ Gem::Specification.new do |spec|
   spec.summary = "In-process transport for real ConnectRPC unary round trips in tests"
   spec.description = "Synchronous transport that passes fully encoded Connect unary requests from a connectrpc " \
                      "client to an application-owned server without sockets, exercising codecs, errors, metadata, " \
-                     "safe GET and compression. Part of the unofficial connectrpc-ruby project. Experimental and " \
-                     "not production ready."
+                     "safe GET and compression. Part of the unofficial connectrpc-ruby project. " \
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"

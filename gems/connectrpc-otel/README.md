@@ -19,9 +19,9 @@ and server gRPC-Web RPCs. Use it when your application already configures an
 OpenTelemetry SDK and you want one span per RPC, linked across services by the
 application's propagator.
 
-The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
-for the target support profile, matched package versions, compatibility policy
-and adoption gates.
+Since 0.4.0 the package follows the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
+the qualified environment, matched package versions and compatibility policy.
 
 ## Installation
 

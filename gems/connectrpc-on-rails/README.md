@@ -26,9 +26,9 @@ This adapter reuses its Server invoker and the connectrpc-rack translation. It
 does not add another protocol implementation. Streaming, native gRPC and
 production hosting are outside this adapter.
 
-The package is experimental and not production ready. See the
-[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) for the target support profile,
-matched package versions, compatibility policy and adoption gates.
+Since 0.4.0 the package follows the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
+the qualified environment, matched package versions and compatibility policy.
 
 ## Installation
 
@@ -374,7 +374,7 @@ application-owned declarations.
 The supported Rails profile is 8.1. The tested combinations use Linux x64 and
 Bundler 4.0.23:
 
-| Rails | Ruby | Target profile status |
+| Rails | Ruby | Profile status |
 | --- | --- | --- |
 | Newest 8.1.x | 3.4.12 and 4.0.9 | Supported framework profile |
 | 8.1.4.1 (Action Pack floor) | 3.4.12 | Lowest-allowed evidence (`floors:rails`) |

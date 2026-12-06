@@ -8,7 +8,9 @@ Gem::Specification.new do |spec|
   spec.summary = "Rack middleware for serving ConnectRPC unary services"
   spec.description = "Serves connectrpc services from any Rack 3 application or server, falling through to an " \
                      "existing app for unrelated paths. Supports Connect unary POST and GET and opt-in unary gRPC-" \
-                     "Web. Part of the unofficial connectrpc-ruby project. Experimental and not production ready."
+                     "Web. Part of the unofficial connectrpc-ruby project. " \
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"

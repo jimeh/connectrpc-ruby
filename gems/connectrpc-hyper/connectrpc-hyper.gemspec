@@ -8,7 +8,9 @@ Gem::Specification.new do |spec|
   spec.summary = "Optional reactor-free ConnectRPC client transport on Rust hyper, h2 and rustls"
   spec.description = "Connect and native gRPC calls of every shape from any Ruby thread, over one shared HTTP/2 " \
                      "connection per origin, without an Async reactor. Interrupts, deadlines and cancellation " \
-                     "stop a call at any stage. Experimental."
+                     "stop a call at any stage. " \
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"
