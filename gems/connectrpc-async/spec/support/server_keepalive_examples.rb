@@ -2979,20 +2979,20 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           keeper = fixture.client.raw.dup
           resource = fixture.resource
           # TLS reads never call raw's readpartial, so only the final discard
-          # does. Retirement starts by marking the resource finished, so a read
-          # that ends records whether it was already in flight when retirement
-          # started, rather than starting after it.
-          discard = { reading: false, ended: nil }
+          # does. Retirement starts by marking the resource finished, so the
+          # observer records whether any read was already in flight when it
+          # started, and whether retirement or the peer ended the discard. A
+          # read in flight can still return bytes before the next one ends.
+          discard = { reading: false, spanned: false, ended: nil }
           allow(resource.raw).to receive(:readpartial).and_wrap_original do |read, *args|
-            late = resource.finished?
+            live = !resource.finished?
             discard[:reading] = true
             read.call(*args)
           rescue IOError, SystemCallError
-            discard[:ended] = if late then :started_after_retirement
-                              elsif resource.finished? then :retired
-                              else :peer_left
-                              end
+            discard[:ended] = resource.finished? ? :retired : :peer_left
             raise
+          ensure
+            discard[:spanned] ||= live && resource.finished?
           end
           fixture.host.reload_tls(**host_tls)
           draining = task.async { fixture.host.drain_tls(grace: 0.5) }
@@ -3002,7 +3002,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           started = AsyncHelpers::INTERNAL.now
           closed = fixture.host.close(grace: 5)
           expect(AsyncHelpers::INTERNAL.now - started).to be < 1
-          expect(discard[:ended]).to eq(:retired)
+          expect(discard.values_at(:spanned, :ended)).to eq([true, :retired])
           # The streams had finished before either deadline (docs/design.md, rule 5).
           expect([drained, closed]).to eq([true, true])
         ensure
