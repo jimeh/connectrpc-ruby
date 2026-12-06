@@ -388,18 +388,19 @@ including a failure after dispatch started but before the stream opened.
 
 After a terminal envelope, the client reads until HTTP EOF, then requires
 transport completion. Any extra byte is a protocol error (`internal`). With an
-RPC deadline, only that deadline bounds the HTTP tail and transport completion,
-as in connect-go: a peer that never sends EOF fails the call with
-`deadline_exceeded`. Without one (`timeout: nil` and no `deadline:`), both must
-complete within 30 **absolute seconds** of the terminal, and a stalled tail is
-`unavailable`. Explicit cancellation can win first in either case. These bounds
-cover the tail read and the exchange's `finish` wait; a transport's own cleanup
-allowance, such as the Async packages' 1 second, still applies after them. The
-30-second bound only stops a client without a deadline from holding a stream
-whose peer never closes it. It is this library's interoperability policy, not a
-Connect requirement, RPC deadline, wire timeout header or general stream
-watchdog, and it leaves a server time to close after its terminal, for example
-while `processing_finished` observers run. The
+RPC deadline, core adds no tail timer, as in connect-go: the deadline bounds
+the HTTP tail and transport completion, and a peer that never sends EOF fails
+the call with `deadline_exceeded`. Without one (`timeout: nil` and no
+`deadline:`), both must complete within 30 **absolute seconds** of the
+terminal, and a stalled tail is `unavailable`. Explicit cancellation can win
+first in either case. These bounds cover the tail read and the exchange's
+`finish` wait. Limits a transport applies to every wait remain, such as the
+Async packages' 1-second cleanup allowance and connectrpc-hyper's native
+per-wait ceiling. The 30-second bound only stops a client without a deadline
+from holding a stream whose peer never closes it. It is this library's
+interoperability policy, not a Connect requirement, RPC deadline, wire timeout
+header or general stream watchdog, and it leaves a server time to close after
+its terminal, for example while `processing_finished` observers run. The
 [support contract](support.md#native-client-completion) classifies the policy
 and its differences from connect-go and connect-es. Before 0.4.0 the bound was
 one second and applied with a deadline too
@@ -490,9 +491,9 @@ request-head dispatch **before** waiting for response headers. It provides
 `response_head(timeout: nil)`, bounded `read(n, timeout: nil)`, `write(bytes)`,
 `close_send`, `finish(timeout: nil)` and `abort`. Timeouts cap each requested wait;
 the core retains the absolute budget across calls. Core passes no timeout to a
-wait that only the call's deadline bounds, such as a response read or a Connect
-terminal tail under a deadline, so an exchange applies `StreamRequest#deadline`
-to each wait itself. Core calls an exchange's
+Connect wait that only the call's deadline bounds, such as a response read or
+the terminal tail under a deadline, so an exchange applies
+`StreamRequest#deadline` to each wait itself. Core calls an exchange's
 `close_send` at most once, so transports need not make it idempotent. `finish`
 attests owned transport completion and cleanup, never peer receipt. See
 [RBS](rbs.md) for the typed SPI, records, normal package discovery and explicit

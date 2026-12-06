@@ -381,12 +381,14 @@ follow the ordinary compatibility rules.
 
 After its terminal envelope, a native Connect streaming client reads until HTTP
 EOF and then requires the transport's `finish` to succeed. Extra bytes fail
-with `internal`. With an RPC deadline, only that deadline bounds the tail read
-and `finish`, and a peer that never sends EOF fails the call with
-`deadline_exceeded`. Without one, both must complete within 30 absolute
-seconds of the terminal, and a stalled tail fails with `unavailable`. A
-transport's own cleanup allowance after `finish` is separate. This is neither a
-gRPC timer nor a NetHTTP unary timeout. The
+with `internal`. With an RPC deadline, core adds no tail timer: the deadline
+bounds the tail read and `finish`, and a peer that never sends EOF fails the
+call with `deadline_exceeded`. Without one, both must complete within 30
+absolute seconds of the terminal, and a stalled tail fails with
+`unavailable`. Limits a transport applies to every wait remain, such as the
+HTTP/1.1 transport's 1-second cleanup allowance inside `finish` and
+connectrpc-hyper's native ceiling of about 115 days per wait. This is neither
+a gRPC timer nor a NetHTTP unary timeout. The
 [streaming guide](streaming.md#completion-policy) defines recovery and cleanup
 budgets.
 
