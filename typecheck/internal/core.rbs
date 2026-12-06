@@ -216,7 +216,6 @@ module ConnectRPC
     def empty_get_body?: (headers, _Input?, _Check?) -> bool
     def get_headers: (headers, Hash[String, String]) -> headers
     def vary_get: (TransportResponse) -> void
-    def request_protocol: (headers, String) -> (:connect | :grpc | :grpc_web)
     AUTHORITY: Regexp
     def request_authority: (Array[String]?) -> [String?, Integer?]
     def ipv6_address?: (String) -> bool

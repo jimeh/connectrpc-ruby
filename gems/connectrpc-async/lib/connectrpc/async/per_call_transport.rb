@@ -16,9 +16,7 @@ module ConnectRPC
       # fails the call.
       POLICY = ConnectionPolicy.new(backoff: nil, max_pending_bytes: nil)
       INVALID_URL = "Request URL must be HTTP(S) with a host and no userinfo"
-      # ConnectRPC::Deadline's default clock.
-      DEADLINE_CLOCK = Deadline.const_get(:MONOTONIC)
-      private_constant :POLICY, :INVALID_URL, :DEADLINE_CLOCK
+      private_constant :POLICY, :INVALID_URL
 
       # The H2 Transport for one inline call. The wrapper's scope task, rather
       # than the caller's task, owns its guard, watcher, closer and every
@@ -174,9 +172,9 @@ module ConnectRPC
       def close_plan(deadline)
         return [Internal::CLEANUP_SECONDS, nil] unless deadline
 
-        if deadline.__send__(:clock).equal?(DEADLINE_CLOCK)
+        cutoff = deadline.monotonic_expiry
+        if cutoff
           now = Internal.now
-          cutoff = deadline.__send__(:expires_at)
         else
           remaining = deadline.remaining
           now = Internal.now
@@ -254,7 +252,7 @@ module ConnectRPC
       # timeout. A StandardError raised into the caller while a custom clock
       # runs looks the same and is taken for a clock failure.
       def clock_failure?(deadline, error)
-        return false unless deadline && !deadline.__send__(:clock).equal?(DEADLINE_CLOCK)
+        return false unless deadline && deadline.monotonic_expiry.nil?
 
         error.is_a?(StandardError) && !Internal.foreign_timeout?(error)
       end

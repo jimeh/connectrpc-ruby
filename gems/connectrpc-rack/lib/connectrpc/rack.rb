@@ -72,17 +72,21 @@ module ConnectRPC
     end
     private_constant :Body
 
-    private
-
-    # Rails has not accepted ownership until its final header/body merge returns.
-    # Only our body owns disposal here; response_finished remains host-owned.
+    # Framework adapter SPI: runs call(env) and yields the Rack triple and
+    # whether core's CORS policy decorated it, then returns the block's value.
+    # The adapter has not accepted ownership until its own response merge in
+    # the block returns. If the block raises or exits early, a lifecycle-owning
+    # Body in the response, including one from a nested ConnectRPC::Rack
+    # fallback, finishes its call as aborted with that error, or with none for
+    # a throw. Callbacks registered on rack.response_finished remain
+    # host-owned and are not run.
     def transfer_response(env) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
       transferred = false
       error = nil
       result = call(env)
       status, headers, body = result
       response = TransportResponse.new(status: status, headers: headers, body: "")
-      decorated = @server.cors_response(path: env.fetch("PATH_INFO"), http_method: env.fetch("REQUEST_METHOD"),
+      decorated = @server.cors_response(path: env.fetch("PATH_INFO", ""), http_method: env.fetch("REQUEST_METHOD"),
                                         headers: request_headers(env), response: response)
       value = yield result, !decorated.equal?(response)
       transferred = true
@@ -93,6 +97,8 @@ module ConnectRPC
     ensure
       body.discard(error) if !transferred && body.is_a?(Body)
     end
+
+    private
 
     # The host's error stream records exceptions that become a generic internal
     # error. Server on_error remains the application's reporter.

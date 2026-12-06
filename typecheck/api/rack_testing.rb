@@ -5,6 +5,9 @@ app = ConnectRPC::Rack.new(APIApp.new, server: server)
 status, headers, _body = app.call("PATH_INFO" => "/ordinary", "REQUEST_METHOD" => "GET")
 status.succ
 headers.each_key(&:size)
+app.transfer_response("PATH_INFO" => "/ordinary", "REQUEST_METHOD" => "GET") do |response, cors_owned|
+  cors_owned ? 0 : response.first
+end.succ
 ConnectRPC::Rack.new(->(env) { [404, {}, [env.fetch("PATH_INFO").to_s]] }, server: server)
 transport = ConnectRPC::Testing::Transport.new(server: server)
 client = ConnectRPC::Client.new(base_url: "https://in-process.invalid", binding: APIBinding.new, transport: transport)

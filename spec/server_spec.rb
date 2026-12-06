@@ -99,6 +99,60 @@ RSpec.describe ConnectRPC::Server do
     expect(response.status).to eq(200)
     expect(EchoExample::Message.decode(response.body).name).to eq("invoked")
   end
+
+  describe "#request_protocol" do
+    every = %i[connect grpc grpc_web]
+    without_connect = %i[grpc grpc_web]
+    [
+      [every, "POST", "application/proto", :connect],
+      [every, "POST", "application/connect+proto", :connect],
+      [every, "GET", nil, :connect],
+      [every, "POST", "application/grpc", :grpc],
+      [every, "POST", "application/grpc+proto", :grpc],
+      [every, "POST", "application/grpc-web", :grpc_web],
+      [every, "POST", "application/grpc-web-text", :grpc_web],
+      [every, "POST", "application/grpc-web+proto", :grpc_web],
+      [every, "GET", "application/grpc-web", :connect],
+      [without_connect, "GET", "application/grpc-web", :grpc_web],
+      [without_connect, "GET", nil, :connect],
+      [without_connect, "POST", "application/proto", :connect],
+      [without_connect, "POST", "application/grpc", :grpc],
+      [:connect, "POST", "application/grpc", :grpc],
+      [:connect, "POST", "application/grpc-web", :grpc_web]
+    ].each do |protocols, http_method, content_type, expected|
+      it "classifies #{http_method} #{content_type.inspect} as #{expected} with #{protocols}" do
+        target = ConnectRPC::Server.new(services: [EchoExample::SERVICE], binding: binding, protocol: protocols)
+        headers = content_type ? { "content-type" => [content_type] } : {}
+        expect(target.request_protocol(headers: headers, http_method: http_method)).to eq(expected)
+      end
+    end
+  end
+
+  describe "#rpc_for" do
+    let(:declarations) do
+      options = { service: "routing.v1.Routes", request_type: String, response_type: String }
+      [ConnectRPC::Method.new(name: "Unary", **options),
+       ConnectRPC::ServerStreamMethod.new(name: "Server", **options),
+       ConnectRPC::ClientStreamMethod.new(name: "Client", **options),
+       ConnectRPC::BidiStreamMethod.new(name: "Bidi", **options)]
+    end
+    let(:routes) do
+      service = ConnectRPC::Service.new(name: "routing.v1.Routes", rpcs: declarations)
+      ConnectRPC::Server.new(services: [service, EchoExample::SERVICE], binding: binding)
+    end
+
+    it "returns the declaration of each kind for its exact path" do
+      declarations.each { |declaration| expect(routes.rpc_for(declaration.path)).to equal(declaration) }
+      expect(routes.rpc_for(method.path)).to equal(method)
+    end
+
+    ["/routing.v1.Routes/Missing", "/routing.v1.Unknown/Unary", "/routing.v1.Routes/Unary?x=1",
+     "/routing.v1.Routes/Unary/", "/routing.v1.Routes", ""].each do |path|
+      it "returns nil for #{path.inspect}" do
+        expect(routes.rpc_for(path)).to be_nil
+      end
+    end
+  end
 end
 
 RSpec.describe "Nil server responses" do
