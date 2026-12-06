@@ -4,14 +4,14 @@ module ConnectRPC
   class Client
     private
 
-    def new_client_stream_session(method, state, exchange, lifecycle)
+    def new_client_stream_session(method, state, exchange, lifecycle, deadline)
       Streaming::Session.new(binding: @binding, method: method, codec: @codec, state: state,
                              input: exchange, output: exchange, request_limit: @request_limit,
                              response_limit: @response_limit, request_wire_limit: @request_wire_limit,
                              response_wire_limit: @response_wire_limit, request_encoding: @encoding,
                              response_encoding: :identity, accept_encoding: @accept_encoding,
                              terminal_wire_limit: @terminal_wire_limit, terminal_limit: @terminal_limit,
-                             lifecycle: lifecycle, strategy: client_stream_strategy(lifecycle))
+                             lifecycle: lifecycle, strategy: client_stream_strategy(lifecycle), deadline: deadline)
     end
 
     # The stream chain runs like the unary one. Its innermost continuation

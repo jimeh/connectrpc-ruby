@@ -514,7 +514,7 @@ Client with `protocol: :grpc` and the Server with `:grpc` or `:auto`. Generated
 clients and handlers reuse the existing declarations. Portable HTTP/1 execution
 retains its early rejection guard. See the [gRPC guide](../../docs/grpc.md) for
 status codecs, actual final HEADERS, independent status bounds and native field
-retention limits. Connect's one-second terminal tail policy remains Connect-only.
+retention limits. Connect's terminal tail policy remains Connect-only.
 
 Use `async:conformance:grpc` for exact official inventories and
 `async:interop:grpc` for generated official grpc-go peer checks. Both belong

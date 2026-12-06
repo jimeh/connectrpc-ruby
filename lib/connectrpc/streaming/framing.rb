@@ -9,7 +9,7 @@ module ConnectRPC
     FRAGMENT_SIZE = 16_384
     RECOVERY_LIMIT = 262_144
     RECOVERY_SECONDS = 0.1
-    TAIL_SECONDS = 1.0
+    TAIL_SECONDS = 30.0
 
     def self.codec(content_type)
       return :proto if content_type&.match?(%r{\Aapplication/connect\+proto\z}i)

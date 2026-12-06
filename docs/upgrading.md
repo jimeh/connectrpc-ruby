@@ -21,6 +21,19 @@ The [changelog](../CHANGELOG.md) lists every change.
   and `on_error` receives the original exception. A gRPC or gRPC-Web status
   that cannot be encoded still ends the call with `internal`. A `CodecError`
   keeps the protobuf or JSON error as its `cause`.
+- After a terminal envelope, a native Connect streaming client no longer
+  requires HTTP EOF and transport completion within one second. With an RPC
+  deadline, which streaming calls have by default (`timeout: 30`), only the
+  deadline bounds that wait, as in connect-go: a server or proxy that sends EOF
+  late but before the deadline now succeeds instead of failing with
+  `unavailable`, and a peer that never sends EOF fails with
+  `deadline_exceeded` when the deadline expires. Without a deadline
+  (`timeout: nil` and no `deadline:`), the bound is 30 seconds instead of 1,
+  and a stalled tail still fails with `unavailable`. A call that relied on the
+  one-second bound to fail fast should set a shorter deadline. Extra bytes
+  after the terminal still fail with `internal`. This applies to every
+  transport that uses core's streaming session, and gRPC is unchanged. See the
+  streaming guide's [completion policy](streaming.md#completion-policy).
 
 ## 0.3.1
 

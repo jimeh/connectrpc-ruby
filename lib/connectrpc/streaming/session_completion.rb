@@ -77,7 +77,7 @@ module ConnectRPC
       def accept_terminal(bytes)
         @remote_error, @trailers = parse_terminal(bytes)
         validate_terminal_count
-        expires = @recovery_expires || (now + TAIL_SECONDS)
+        expires = @recovery_expires || (now + tail_seconds)
         verify_tail(expires)
         finish_transport(expires)
         @eof = true
@@ -86,6 +86,11 @@ module ConnectRPC
 
         nil
       end
+
+      # A call with a deadline drains its tail under that deadline alone, as
+      # connect-go does: each transport wait applies the real deadline. Only a
+      # call without one keeps the fixed absolute tail bound.
+      def tail_seconds = @deadline ? Deadline::MAX_NATIVE_WAIT : TAIL_SECONDS
 
       def parse_terminal(bytes)
         Streaming.parse_terminal(bytes, metadata: @headers || Metadata.new,

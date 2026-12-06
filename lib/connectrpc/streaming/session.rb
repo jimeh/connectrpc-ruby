@@ -29,9 +29,10 @@ module ConnectRPC
       def initialize(binding:, method:, codec:, state:, input:, output:, request_limit:, response_limit:,
                      request_wire_limit:, response_wire_limit:, request_encoding:, response_encoding:,
                      terminal_wire_limit:, terminal_limit:, server: false, context: nil, lifecycle: nil,
-                     accept_encoding: [:identity], strategy: ConnectStrategy.new, publish: nil)
+                     accept_encoding: [:identity], strategy: ConnectStrategy.new, publish: nil, deadline: nil)
         @strategy = strategy
         @publish = publish
+        @deadline = deadline
         initialize_owner(binding, method, codec, state)
         initialize_channels(input, output, server, context, lifecycle)
         @accept_encoding = accept_encoding

@@ -860,8 +860,8 @@ do not weaken their original assertions or inventories.
 `rbs:check` includes concrete generated streaming positives and exact negative
 fixtures. `rbs:package` runs generated streaming network callers and a custom
 streaming SPI under normal installed discovery outside the checkout, in both
-package load orders. The [streaming guide](streaming.md) documents the fixed
-one-second tail policy and its compatibility tradeoff.
+package load orders. The [streaming guide](streaming.md#completion-policy)
+documents the Connect tail policy and its compatibility tradeoff.
 
 ## Lifecycle campaign
 

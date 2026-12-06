@@ -55,24 +55,74 @@ RSpec.describe "Native streaming terminal completion" do
     end
   end
 
-  scenarios = [[:nil_deadline, "{}", false, :unavailable], [:deadline, "{}", false, :deadline_exceeded],
-               [:token, "{}", false, :canceled], [:nil_deadline, '{"error":{"code":"not_found"}}', false, :unavailable],
-               [:eof, '{"error":{"code":"not_found"}}', true, :not_found], [:extra, "{}", true, :internal]]
-  scenarios.each do |mode, terminal, eof, code|
-    it "verifies #{mode}/#{code} through an actual terminal and HTTP tail with original deadline policy" do
+  # Each completion check after the terminal reads the next session time; the
+  # last one repeats. Shortening the gap between the first two shortens the
+  # transport's real tail wait.
+  def session_clock(times)
+    allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session).to receive(:now) do
+      times.size > 1 ? times.shift : times.first
+    end
+  end
+
+  # Reports the tail read's allowance once the client enters its HTTP tail.
+  def observe_tail(queue)
+    tail = false
+    allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session)
+      .to receive(:verify_tail).and_wrap_original do |original, expires|
+        tail = true
+        original.call(expires)
+      end
+    allow_any_instance_of(AsyncHelpers::INTERNAL::StreamExchange)
+      .to receive(:read).and_wrap_original do |original, length, **options|
+        queue.enqueue(options[:timeout]) if tail && length == 1
+        original.call(length, **options)
+      end
+  end
+
+  unbounded = ConnectRPC::Deadline::MAX_NATIVE_WAIT
+  not_found = '{"error":{"code":"not_found"}}'
+  # peer: :eof sends EOF with the terminal, :late sends it once the client
+  # waits in its tail and the session clock reads +at+, :held after +at+ real
+  # seconds, :cancel cancels instead and :never withholds it.
+  scenarios = [
+    { name: "late EOF within 30 s without a deadline", timeout: nil, peer: :late, at: 29.999, code: nil,
+      allowance: 30.0 },
+    { name: "late EOF past 30 s without a deadline", timeout: nil, peer: :late, at: 30.001, code: :unavailable,
+      allowance: 30.0 },
+    { name: "late remote error EOF past 30 s without a deadline", terminal: not_found, timeout: nil, peer: :late,
+      at: 30.001, code: :unavailable, allowance: 30.0 },
+    { name: "native tail expiry without a deadline", timeout: nil, peer: :never, clock: [0.0, 29.8],
+      code: :unavailable, allowance: 30.0 - 29.8, expired: true },
+    { name: "EOF held past one second with a deadline", timeout: 60, peer: :held, at: 1.2, code: nil,
+      allowance: unbounded },
+    { name: "late remote error EOF with a deadline", terminal: not_found, timeout: 60, peer: :late, at: 30.001,
+      code: :not_found, allowance: unbounded },
+    { name: "missing EOF with a deadline", timeout: 0.1, peer: :never, code: :deadline_exceeded,
+      allowance: unbounded },
+    { name: "missing EOF and cancellation", timeout: nil, peer: :cancel, code: :canceled, allowance: 30.0 },
+    { name: "remote error with EOF", terminal: not_found, timeout: nil, peer: :eof, code: :not_found,
+      allowance: 30.0 },
+    { name: "extra byte without a deadline", extra: true, timeout: nil, peer: :never, code: :internal,
+      allowance: 30.0 },
+    { name: "extra byte with a deadline", extra: true, timeout: 60, peer: :never, code: :internal,
+      allowance: unbounded }
+  ]
+  scenarios.each do |scenario|
+    it "completes an actual terminal tail: #{scenario[:name]}" do
       reactor do |task|
         bound = IO::Endpoint.tcp("127.0.0.1", 0).bound
         tail = Async::Queue.new
         body = AsyncHelpers::INTERNAL::OutputBody.new
+        terminal = scenario.fetch(:terminal, "{}")
         peer = task.async(finished: false) do
           raw, = bound.sockets.first.accept
           connection = Async::HTTP::Protocol::HTTP2.server(raw)
           incoming = connection.requests.dequeue
           incoming.send_response(Protocol::HTTP::Response[200, { "content-type" => "application/connect+proto" }, body])
           bytes = [2, terminal.bytesize].pack("CN") + terminal
-          bytes += "x" if mode == :extra
+          bytes += "x" if scenario[:extra]
           body.write(bytes)
-          body.close_write if eof
+          body.close_write if scenario[:peer] == :eof
           Async::Condition.new.wait
         ensure
           connection&.close
@@ -82,31 +132,38 @@ RSpec.describe "Native streaming terminal completion" do
         transport = ConnectRPC::Async::Transport.new(origin: origin)
         core = ConnectRPC::Client.new(base_url: origin, transport: transport,
                                       binding: ConnectRPC::Bindings::GoogleProtobuf.new)
-        exchange_type = AsyncHelpers::INTERNAL::StreamExchange
-        allow_any_instance_of(exchange_type).to receive(:read).and_wrap_original do |original, length, **options|
-          tail.enqueue(options[:timeout]) if length == 1
-          original.call(length, **options)
-        end
+        clock = scenario.fetch(:clock, [0.0])
+        session_clock(clock)
+        observe_tail(tail)
         source = ConnectRPC::CancellationSource.new
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
         call = task.async do
-          core.bidi_stream(rpc, timeout: mode == :deadline ? 0.1 : nil, cancellation: source.token, &:receive)
+          core.bidi_stream(rpc, timeout: scenario[:timeout], cancellation: source.token, &:receive)
         rescue ConnectRPC::Error => e
           e
         end
         allowance = tail.dequeue
-        expect(allowance.positive?).to be(true)
-        expect(allowance).to be <= 1.0
-        source.cancel if mode == :token
-        error = call.wait
-        expect(error.code).to eq(code.to_s)
-        # Only the transport's own operation expiry is a local failure with a cause.
-        expect(error.cause).to(code == :unavailable ? be_a(AsyncHelpers::INTERNAL::Expired) : be_nil)
-        if mode == :nil_deadline
-          # Elapsed time is the external native tail policy under test; readiness
-          # was established above by the actual one-byte transport read.
-          expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be >= 0.9
+        case scenario[:peer]
+        when :late
+          clock.replace([scenario[:at]])
+          body.close_write
+        when :held
+          # Elapsed real time is the behavior under test: EOF later than the
+          # former one-second tail bound. The tail read above has started.
+          task.sleep(scenario[:at])
+          body.close_write
+        when :cancel then source.cancel
         end
+        result = call.wait
+        if scenario[:code]
+          expect(result).to be_a(ConnectRPC::Error)
+          expect(result.code).to eq(scenario[:code].to_s)
+          # Only the transport's own operation expiry is a local failure with a cause.
+          expect(result.cause).to(scenario[:expired] ? be_a(AsyncHelpers::INTERNAL::Expired) : be_nil)
+        else
+          expect(result).to be_nil
+        end
+        expect(allowance).to be_within(1e-9).of(scenario[:allowance])
+        expect(lease_usage(transport)).to eq(0)
       ensure
         body&.close
         transport&.close(grace: 0)
