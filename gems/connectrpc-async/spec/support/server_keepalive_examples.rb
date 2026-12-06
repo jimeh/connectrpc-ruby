@@ -2979,18 +2979,23 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           keeper = fixture.client.raw.dup
           resource = fixture.resource
           # TLS reads never call raw's readpartial, so only the final discard
-          # does. A read that ends records whether retirement had started.
+          # does. Retirement starts by marking the resource finished, so a read
+          # that ends records whether it was already in flight when retirement
+          # started, rather than starting after it.
           discard = { reading: false, ended: nil }
           allow(resource.raw).to receive(:readpartial).and_wrap_original do |read, *args|
+            late = resource.finished?
             discard[:reading] = true
             read.call(*args)
           rescue IOError, SystemCallError
-            discard[:ended] = resource.finished? ? :retired : :peer_left
+            discard[:ended] = if late then :started_after_retirement
+                              elsif resource.finished? then :retired
+                              else :peer_left
+                              end
             raise
           end
           fixture.host.reload_tls(**host_tls)
           draining = task.async { fixture.host.drain_tls(grace: 0.5) }
-          # The drain yields only inside the read, so it is parked there.
           wait_until(task, "final discard read") { discard[:reading] }
           drained = draining.wait
           wait_until(task, "timed-out drain retired the connection") { retired?(resource) }
