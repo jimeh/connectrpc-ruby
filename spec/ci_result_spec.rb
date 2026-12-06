@@ -188,7 +188,7 @@ RSpec.describe CIResult do
     end
 
     it "lists every attempt's jobs across pages" do
-      api = described_class.new("GH_TOKEN" => "token", "GITHUB_REPOSITORY" => "owner/repo", "GITHUB_RUN_ID" => "7")
+      api = described_class.new({ "GH_TOKEN" => "token", "GITHUB_REPOSITORY" => "owner/repo", "GITHUB_RUN_ID" => "7" })
       second = "https://api.github.com/repositories/1/actions/runs/7/jobs?filter=all&per_page=100&page=2"
       pages = { 1 => response([{ "id" => 1 }], "<#{second}>; rel=\"next\""), 2 => response([{ "id" => 2 }]) }
       requested = []
@@ -199,6 +199,61 @@ RSpec.describe CIResult do
       expect(api.jobs).to eq([{ "id" => 1 }, { "id" => 2 }])
       expect(requested).to eq(["https://api.github.com/repos/owner/repo/actions/runs/7/jobs?filter=all&per_page=100",
                                second])
+    end
+
+    describe "failed pages" do
+      let(:first) { "https://api.github.com/repos/owner/repo/actions/runs/7/jobs?filter=all&per_page=100" }
+      let(:slept) { [] }
+      let(:api) do
+        described_class.new({ "GH_TOKEN" => "token", "GITHUB_REPOSITORY" => "owner/repo", "GITHUB_RUN_ID" => "7" },
+                            sleeper: ->(seconds) { slept << seconds })
+      end
+
+      def failure(status = "502") = Net::HTTPResponse::CODE_TO_OBJ.fetch(status).new("1.1", status, "Failed")
+
+      # Answers each URL with the next response queued for it, recording every request.
+      def serve(api, answers)
+        requested = []
+        api.define_singleton_method(:get) do |url|
+          requested << url.to_s
+          answer = answers.fetch(url.to_s).shift
+          answer.is_a?(Exception) ? raise(answer) : answer
+        end
+        requested
+      end
+
+      it "retries a server error or a dropped connection on the same page" do
+        requested = serve(api, first => [failure, EOFError.new, response([{ "id" => 1 }])])
+        expect(api.jobs).to eq([{ "id" => 1 }])
+        expect(requested).to eq([first] * 3)
+        expect(slept).to eq([2, 4])
+      end
+
+      it "halves the page size and resumes at the same jobs when a page keeps failing" do
+        second = "https://api.github.com/repos/owner/repo/actions/runs/7/jobs?filter=all&per_page=100&page=2"
+        third = "https://api.github.com/repos/owner/repo/actions/runs/7/jobs?filter=all&per_page=50&page=3"
+        fourth = "https://api.github.com/repos/owner/repo/actions/runs/7/jobs?filter=all&per_page=50&page=4"
+        requested = serve(api, first => [response([{ "id" => 1 }], "<#{second}>; rel=\"next\"")],
+                               second => [failure] * 3,
+                               third => [response([{ "id" => 2 }], "<#{fourth}>; rel=\"next\"")],
+                               fourth => [response([{ "id" => 3 }])])
+        expect(api.jobs).to eq([{ "id" => 1 }, { "id" => 2 }, { "id" => 3 }])
+        expect(requested).to eq([first, second, second, second, third, fourth])
+      end
+
+      it "gives up once the page size would drop below 25" do
+        half = "https://api.github.com/repos/owner/repo/actions/runs/7/jobs?filter=all&per_page=50&page=1"
+        quarter = "https://api.github.com/repos/owner/repo/actions/runs/7/jobs?filter=all&per_page=25&page=1"
+        serve(api, first => [failure] * 3, half => [failure] * 3, quarter => [failure] * 3)
+        expect { api.jobs }.to raise_error(RuntimeError, "GitHub API 502 for #{quarter}")
+      end
+
+      it "reports a client error without retrying" do
+        requested = serve(api, first => [failure("404")])
+        expect { api.jobs }.to raise_error(RuntimeError, "GitHub API 404 for #{first}")
+        expect(requested).to eq([first])
+        expect(slept).to be_empty
+      end
     end
   end
 

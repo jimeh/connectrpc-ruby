@@ -149,7 +149,11 @@ job's newest attempt counts. Records older than the newest `CI scope` attempt
 are ignored, because re-running the scope re-runs or re-skips every gated job.
 It re-reads that
 list for up to 60 seconds while jobs are still pending, then fails with the
-last observed state. The table it prints, also in the job summary, shows each
+last observed state. Each page request is retried twice after a server error
+or a dropped connection. A page that still fails with a server error is
+requested again at half the page size, down to 25 jobs per page, because a
+re-run run's list can make one page of 100 fail every time while smaller pages
+of the same jobs succeed. The table it prints, also in the job summary, shows each
 job's selection, result and verdict.
 
 To force a full run, dispatch the workflow manually or change a path that
