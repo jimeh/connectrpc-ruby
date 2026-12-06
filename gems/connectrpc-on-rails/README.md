@@ -248,7 +248,7 @@ service](#3-route-the-service), is a different path and still reaches Rails.
 Native handlers bypass the Rails executor and reloader, so they get no query
 cache of their own, no return of a leased connection, no `CurrentAttributes`
 reset and no development reloading. [Rails on
-Falcon](../connectrpc-falcon/README.md#rails-on-falcon) in the Falcon README
+Falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#rails-on-falcon) in the Falcon README
 explains the details. Its interceptor and `:fiber` isolation setting restore the
 query cache, the connection return and the `CurrentAttributes` reset, and reload
 code that handlers look up per call. A change to a handler's own class still
@@ -410,10 +410,10 @@ Pinned Bundler must exist before Appraisal can run, preventing its legacy
 installer fallback. Never use `appraisal install` in CI. Generation is checked
 in a temporary relative-layout copy, without rewriting tracked files.
 
-`Appraisals` admits any `~> 8.0.0` or `~> 8.1.0` release, and each lane resolves
-an ignored local lane lock with the newest allowed versions. `floors:rails`
-instead runs specs and package checks directly under an ignored wrapper of the
-8.0 lane Gemfile, with Action Pack and Rack at their gemspec floors. Runtime cache
+`Appraisals` admits any `~> 8.1.0` release, and the lane resolves an ignored
+local lane lock with the newest allowed versions. `floors:rails` instead runs
+specs and package checks directly under an ignored wrapper of the 8.1 lane
+Gemfile, with Action Pack and Rack at their gemspec floors. Runtime cache
 uses root `vendor/bundle` by ABI; adapter artifacts and coverage live under
 `vendor/rails`. SimpleCov starts before adapter requires and includes every
 adapter library file, independently of core coverage.

@@ -445,7 +445,7 @@ behavior or clean exact-head CI success.
 ## Optional HTTP/2 lanes
 
 Two independent Ruby matrix jobs add four checks, preserving the nine core and
-three Rails lanes explicitly. Backend specs/package and independent connect-go
+two Rails checks explicitly. Backend specs/package and independent connect-go
 interop run on both exact Rubies. They reuse the pinned official Ruby/Bundler
 and Go actions, with lock-keyed native backend caches under
 `vendor/async/bundle` and the existing pinned module/build caches. Their selected

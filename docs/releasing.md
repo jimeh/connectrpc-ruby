@@ -182,7 +182,7 @@ MISE_RUBY_VERSION=4.0.9 mise run verify
 MISE_RUBY_VERSION=4.0.9 mise run rack:verify
 ```
 
-These cover core generation/installation, selected Rails (8.1 by default),
+These cover core generation/installation, Rails 8.1,
 Async and Falcon. Add the distinct missing leaves, rather than re-running all
 of `release:candidate` after them:
 

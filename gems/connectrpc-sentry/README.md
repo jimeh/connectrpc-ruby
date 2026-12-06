@@ -313,8 +313,7 @@ coverage is in `coverage/sentry/<Ruby>/`. Both pinned Ruby 3.4.12 and 4.0.9 CI
 leaves run `sentry:verify`.
 
 `floors:sentry` repeats specs and package checks with `sentry-ruby` 6.7.0 and
-every other local package's runtime dependency at its gemspec floor. That lane
-constrains `json` to `< 3` for the Rails floor, as the OpenTelemetry lane does.
+every other local package's runtime dependency at its gemspec floor.
 
 On Ruby 3.4, `require "connectrpc/sentry"` also loads `cgi/util` when nothing
 else has: `sentry-ruby` parses incoming baggage with `CGI.unescape` after

@@ -490,7 +490,7 @@ A request that `close_send` ended first finishes with END_STREAM and no reset.
 HTTP/1.1 is unchanged.
 
 The streaming guide's [Falcon HTTP/1.1
-server](../../docs/streaming.md#falcon-http11-server) section describes how
+server](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md#falcon-http11-server) section describes how
 Falcon reads up to 256 KiB of unread HTTP/1.1 input before it writes its
 response, or before the first output chunk when the headers were published
 early, with the exceptions to that limit. It also describes the cooperative 500
@@ -498,7 +498,7 @@ ms budget for the final close. The client applies an HTTP tail policy: after
 the terminal envelope that ends the stream, it waits for HTTP EOF and the
 transport's `finish` within the RPC deadline, or within 30 absolute seconds
 when the call has no deadline. See the [support
-contract](../../docs/support.md#native-client-completion).
+contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#native-client-completion).
 
 Use `async:conformance` for the exact official native client and server
 inventories, and `async:interop:streaming` for the independent pinned Go

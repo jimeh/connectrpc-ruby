@@ -87,7 +87,7 @@ During Ruby iteration, use focused tests and relevant static checks. Run
 final implementation handoff. Run `mise run verify` and then `mise run rack:verify`
 for final handoff; moved middleware specs have their own canonical gate.
 [CI](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/ci.md) splits the same
-canonical component tasks into nine core, three Rails, four optional HTTP/2,
+canonical component tasks into nine core, two Rails, four optional HTTP/2,
 two optional Rack, two optional testing, two optional RBS and four optional Falcon
 checks, plus the optional OTel, metrics, health, Sentry and hyper leaves, with syntax, specs, package isolation,
 interop and official conformance on both Rubies. A `CI scope` job runs only the
@@ -355,7 +355,7 @@ this list.
 ### Fresh resolution and the lowest-allowed lane
 
 Own-gem development locks (`Gemfile.lock`, each optional package's
-`Gemfile.lock` and both Rails lane locks) are ignored. A fresh checkout and
+`Gemfile.lock` and the Rails lane lock) are ignored. A fresh checkout and
 every CI run resolve the newest versions the Gemfiles and gemspecs allow. Only
 tools keep exact Gemfile pins: rake, rspec, rubocop, simplecov, appraisal,
 webrick, rackup, and google-protobuf 4.36.2, which matches pinned protoc 36.2

@@ -10,8 +10,8 @@ The [changelog](../CHANGELOG.md) lists every change.
 ### Breaking change: connectrpc-on-rails requires Rails 8.1
 
 `connectrpc-on-rails` now requires `actionpack >= 8.1.4.1, < 8.2`. Rails 8.0
-reached the end of its security support on 2026-11-07, and 8.1.4.1 is the
-current 8.1 security release, so Bundler no longer resolves the adapter with
+reached the end of its security support on 2026-11-07, and 8.1.4.1 is the 8.1
+security release of 2026-11-04, so Bundler no longer resolves the adapter with
 Rails 8.0 or with an 8.1 patch older than 8.1.4.1. Upgrade the application to
 Rails 8.1.4.1 or later before upgrading the ConnectRPC gems. The adapter's API
 is unchanged.

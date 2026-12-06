@@ -684,7 +684,7 @@ is reset with `CANCEL`. On HTTP/1.1, `request_body_timeout` bounds only the
 [read of unread input](#http11-input-retirement) before a Connect or rejected
 gRPC-Web response. A
 refusal for full admission counts once in `requests_total`. See [Stream
-admission](../connectrpc-async/README.md#stream-admission). HTTP/1 requests keep
+admission](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission). HTTP/1 requests keep
 the bare 503 when admission is full.
 
 Since 0.3.0, `stream_receive_window:` (default 65,536) and
@@ -710,7 +710,7 @@ of its last progress and the blocked write's start, much like grpc-go's
 a fixed deadline, which a slow reader can miss because a blocked write waits for
 the peer to drain about 950 KB; raise `frame_write_timeout:` there. Neither
 grpc-go nor Go's net/http has such a bound by default. See [Stream
-admission](../connectrpc-async/README.md#stream-admission). Neither bound
+admission](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission). Neither bound
 applies to HTTP/1 connections.
 
 `falcon:interop:grpc` also runs a grpc-go bidi stream through an age drain on
@@ -794,7 +794,7 @@ Timers are cooperative and may overshoot under scheduler delay. Holding
 admission during the read and the remaining grace increases resource retention.
 This is best effort reset avoidance, with no arbitrary network-delivery
 guarantee. The [support
-contract](../../docs/support.md#falcon-connect-h1-retirement) promises this
+contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#falcon-connect-h1-retirement) promises this
 behavior and treats the 256 KiB and 500 ms values as provisional tuning values.
 
 ### Streaming conformance

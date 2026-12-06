@@ -3,17 +3,27 @@
 require "digest"
 require "rubygems/package"
 require "stringio"
+require "uri"
 require "zlib"
 
 module SignatureArchive
   # An installed gem holds only its archive members, so each relative link in
-  # shipped Markdown must name a member or a directory that holds one.
+  # shipped Markdown must name a member, or a directory holding one, without
+  # leaving the archive root.
   module Links
-    # Inline links and images, reference definitions and HTML src/href attributes.
-    TARGET = /!?\[(?:[^\[\]]|\[[^\]]*\])*\]\(<?([^)\s>]+)|^ {0,3}\[[^\]]+\]:\s*<?([^>\s]+)|\b(?:src|href)="([^"]+)"/
+    # The destination after any `](`: inline links and images, however their
+    # text wraps or nests.
+    INLINE = /\]\(\s*(?:<([^<>\n]*)>|([^\s)]+))/
+    # Reference definitions, whose destination may start on the next line.
+    REFERENCE = /^ {0,3}\[[^\]\n]+\]:[ \t]*\n?[ \t]*(?:<([^<>\n]*)>|(\S+))/
+    TAG = /<[a-z][^>]*>/i
+    ATTRIBUTE = /\b(src|href|srcset)\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'>]+))/i
+    # Code spans stay inside one paragraph.
+    CODE_SPAN = /(?<!`)(`+)(?!`)(?:(?!\n[ \t]*\n).)+?(?<!`)\1(?!`)/m
+    COMMENT = /<!--.*?-->/m
+    FENCE = /\A {0,3}(`{3,}|~{3,})/
     # Absolute and scheme-relative URLs and in-page anchors resolve outside the archive.
     EXTERNAL = %r{\A(?:[a-z][a-z0-9+.-]*:|//|#)}i
-    FENCE = /\A {0,3}(?:```|~~~)/
 
     module_function
 
@@ -25,27 +35,57 @@ module SignatureArchive
     def check_markdown(name, markdown, members)
       markdown.each do |member, text|
         relative(text).each do |target|
-          path = target.split("#", 2).first.delete_suffix("/")
-          resolved = File.expand_path(path, File.join("/", File.dirname(member))).delete_prefix("/")
-          next if members.include?(resolved) || members.any? { |entry| entry.start_with?("#{resolved}/") }
+          next if inside?(member, target, members)
 
           raise "Relative link leaves the #{name} archive: #{member} -> #{target}"
         end
       end
     end
 
-    # Relative link targets outside fenced code blocks.
+    # Relative link targets outside code blocks, code spans and HTML comments.
     def relative(text)
-      fenced = false
-      text.each_line.flat_map do |line|
-        if line.match?(FENCE)
-          fenced = !fenced
-          next []
+      prose = rendered(text).gsub(COMMENT, "").gsub(CODE_SPAN, "")
+      targets = prose.scan(INLINE).map(&:compact) + prose.scan(REFERENCE).map(&:compact)
+      prose.scan(TAG) do |tag|
+        tag.scan(ATTRIBUTE) do |attribute, *values|
+          value = values.compact.first
+          targets << (attribute.casecmp?("srcset") ? value.split(",").map { |entry| entry.split.first } : value)
         end
-        next [] if fenced
-
-        line.scan(TARGET).flat_map(&:compact).grep_v(EXTERNAL)
       end
+      targets.flatten.compact.grep_v(EXTERNAL)
+    end
+
+    # Drops fenced code blocks; a fence closes only on its own character with
+    # at least its own length.
+    def rendered(text)
+      fence = nil
+      text.each_line.reject do |line|
+        marker = line[FENCE, 1]
+        if fence
+          fence = nil if marker && marker[0] == fence[0] && marker.length >= fence.length && line.strip == marker
+          true
+        elsif marker
+          fence = marker
+          true
+        end
+      end.join
+    end
+
+    def inside?(member, target, members)
+      path = URI.decode_uri_component(target.sub(/[?#].*\z/m, ""))
+      return true if path.empty?
+      return false if path.start_with?("/")
+
+      segments = File.dirname(member).split("/") - ["."]
+      path.split("/").each do |segment|
+        next if segment.empty? || segment == "."
+        return false if segment == ".." && segments.empty?
+
+        segment == ".." ? segments.pop : segments << segment
+      end
+      resolved = segments.join("/")
+      directory = members.any? { |entry| resolved.empty? || entry.start_with?("#{resolved}/") }
+      path.end_with?("/") ? directory : members.include?(resolved) || directory
     end
 
     def markdown(archive)
