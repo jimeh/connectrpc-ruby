@@ -598,8 +598,10 @@ module ConnectRPC
             Internal.cancel(timer)
             @cutoff_written.resolve(false)
           end
-          # A listener's escape skips none of the decision above.
-          Internal::Teardown.finish(escapes)
+        ensure
+          # A listener's escape skips none of the decision above, and is
+          # raised even when a later step of it failed.
+          Internal::Teardown.finish(escapes) if escapes
         end
 
         def write_reset(stream_id, code)

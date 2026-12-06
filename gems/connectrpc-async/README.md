@@ -719,8 +719,9 @@ set `max_concurrent_streams` lower explicitly.
   request body bytes on an admitted HTTP/2 stream, like nginx's
   `client_body_timeout`. Each wait starts again when body bytes arrive; empty or
   padding-only DATA frames do not count. When a wait exceeds it, the server
-  resets the stream with `RST_STREAM(CANCEL)`, the handler's read fails, and the
-  stream's admission slot is released. Client-streaming and bidi RPCs are
+  resets the stream with `RST_STREAM(CANCEL)`, cancels the call's Context, the
+  handler's read fails, and the stream's admission slot is released. The call
+  finishes `canceled` and is not reported to `on_error`. Client-streaming and bidi RPCs are
   exempt, since they may idle between messages; keepalive and deadlines bound
   them. The value is finite positive seconds; nil turns the bound off.
 - Since 0.3.0, `response_body_timeout` bounds each wait of a response body on an
@@ -2187,8 +2188,10 @@ without changing these ingress limits.
 Normal producer EOF drains preceding payload. Closing the consumer releases its
 queue once; later DATA is discarded while local output remains live, following
 the pinned backend's finish-input and NO_ERROR policy. Reset/error/owned teardown
-wakes readers and retires input references. Only peer CANCEL signals explicit
-RPC cancellation; credit accounting adds no lifecycle instrumentation.
+wakes readers and retires input references. A reset or connection teardown
+signals Context cancellation first, as
+[delivery, cancellation and metadata](../../docs/support.md#delivery-cancellation-and-metadata)
+describes; credit accounting adds no lifecycle instrumentation.
 
 ### Upstream contract guard
 

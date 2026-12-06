@@ -58,14 +58,19 @@ The [changelog](../CHANGELOG.md) lists every change.
   unchanged.
 - Processing outcomes shift with it. A handler that keeps running after such a
   reset and then reaches a commit point or `check!` now finishes `canceled`,
-  where it finished `OK` but undelivered before. A handler that retirement
-  interrupts still records its `Async::Cancel`, now with its Context already
+  where it finished `OK` but undelivered before. A request read that such a
+  reset fails, for example a body stalled past `request_body_timeout`, a
+  flow-control violation or a non-`CANCEL` peer reset during the read, now
+  finishes `canceled` where it finished `internal`, and is no longer reported
+  to `on_error`; alerts on `internal` rates or captured exceptions see fewer of
+  them. A handler that retirement interrupts still records its `Async::Cancel`
+  as the error, usually without a status code, now with its Context already
   cancelled. Tracing, metrics and health Watch observe the same change: a Watch
   whose peer resets its stream with any code now releases its watcher at once.
-- `on_cancel` listeners may now run in a connection's or the host's cleanup
-  task. Keep them short and nonblocking, as the listener contract already
-  requires; one that calls a blocking host API, such as `close`, from there
-  breaks it. See
+- `on_cancel` listeners may now run in a host task, such as the connection
+  reader, a request body timer, or a connection's or the host's cleanup task.
+  Keep them short and nonblocking, as the listener contract already requires;
+  one that calls a blocking host API, such as `close`, from there breaks it. See
   [delivery, cancellation and metadata](support.md#delivery-cancellation-and-metadata).
 
 ## 0.3.1

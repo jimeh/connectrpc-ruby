@@ -605,11 +605,13 @@ finishes within its grace never cancel, and neither does the
 which cancels a handler on any peer reset and when its transport closes, and
 Go's `net/http`, which connect-go uses. Cancellation stays cooperative: a reset
 does not stop the handler task. A handler that reaches a commit point or
-`check!` after the signal finishes `canceled`. A handler that retirement
-interrupts records its `Async::Cancel` with that exception's code. Listeners
-must stay short and nonblocking; they may now run in a connection's or the
-host's cleanup task, so a listener that calls a blocking host API, such as
-`close`, breaks that rule.
+`check!` after the signal finishes `canceled`, and so does a request read that
+the reset fails, which is not reported to `on_error`. A handler that retirement
+interrupts records its `Async::Cancel` as the error, usually without a status
+code. Listeners must stay short and nonblocking. They may now run in a host
+task, such as the connection reader, a request body timer, or a connection's
+or the host's cleanup task, so a listener that calls a blocking host API, such
+as `close`, breaks that rule.
 
 HTTP/1.1 hosts (Falcon HTTP/1.1, the Async host's HTTP/1.1, Rack and Rails)
 have no peer disconnect signal: EOF, disconnect and host shutdown do not cancel

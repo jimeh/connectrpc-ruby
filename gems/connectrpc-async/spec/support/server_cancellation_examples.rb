@@ -113,6 +113,12 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
 
   def served(host) = cancellation_session(host).instance_variable_get(:@resources)
 
+  # The drain's cutoff GOAWAY reached the wire, so the drain has done all it
+  # does before its grace decides between completion and abort.
+  def cutoff_written?(resource)
+    resource.upkeep.instance_variable_get(:@cutoff_written).then { |written| written.resolved? && written.value }
+  end
+
   def envelope(name)
     bytes = AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: name))
     [0, bytes.bytesize].pack("CN") + bytes
@@ -268,8 +274,8 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
       call = task.async(finished: false) { typed.echo(AsyncHelpers::MESSAGE.new(name: "hold-grace"), timeout: nil) }
       expect(probe[:entered].dequeue).to eq("hold-grace")
       resource = served(host).first
-      closing = task.async { host.close(grace: 0.3) }
-      wait_until(task, "drain started") { resource.draining }
+      closing = task.async { host.close(grace: 1) }
+      wait_until(task, "drain cutoff written") { cutoff_written?(resource) }
       expect(probe[:contexts]["hold-grace"]).not_to be_cancelled
       expect(closing.wait).to be(false)
       expect(call_trace(probe, "hold-grace")).to eq(cancelled_first("hold-grace"))
@@ -289,7 +295,8 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
       expect(probe[:entered].dequeue).to eq("hold-drain")
       resource = served(host).first
       closing = task.async { host.close(grace: 5) }
-      wait_until(task, "drain started") { resource.draining }
+      wait_until(task, "drain cutoff written") { cutoff_written?(resource) }
+      expect(probe[:contexts]["hold-drain"]).not_to be_cancelled
       probe[:release]["hold-drain"].enqueue(true)
       expect(call.wait.message.name).to eq("hold-drain")
       expect(closing.wait).to be(true)
