@@ -241,31 +241,57 @@ workflow after 60 days without repository activity.
 [`scheduled-alerts.yml`](../.github/workflows/scheduled-alerts.yml) watches the
 scheduled runs of CI, the lifecycle campaign and the pins-lifted canary, the
 only workflows with a `schedule` trigger. It runs on every completion of those
-workflows, but its `Scheduled run alert` job runs only for `schedule` events, so
-pull request, push and dispatch completions show up as skipped alert runs. The
-job calls `mise run ci:alert` (`scripts/scheduled_alert.rb`), which reads the
+workflows on `main`, but its `Scheduled run alert` job runs only for `schedule`
+events, so push and dispatch completions show up as skipped alert runs. The job
+calls `mise run ci:alert` (`scripts/scheduled_alert.rb`), which reads the
 completed run attempt by id through the REST API.
 
-Each workflow has at most one open issue, labelled `ci-alert`, with a fixed
-title: `Scheduled CI run failing`, `Scheduled lifecycle campaign failing` or
+Each workflow has one alert issue, labelled `ci-alert`, with a fixed title:
+`Scheduled CI run failing`, `Scheduled lifecycle campaign failing` or
 `Scheduled pins-lifted canary failing`. The script keys titles by workflow
-path, so renaming a workflow keeps its issue. A `failure`, `timed_out`,
-`startup_failure` or `cancelled` attempt opens the issue, creating the label if
-it is missing, or comments on the open one. The issue and each comment name the
-run and attempt, the conclusion, the commit and each failed job; an attempt
-without jobs reads "No jobs ran". A `success` attempt comments on the open
-issue and closes it as completed. Other conclusions change nothing.
+path, so renaming a workflow keeps its issue.
 
-Only the newest outcome acts. An attempt does nothing when its run has a newer
-attempt, or when a completed scheduled run of the same workflow has a higher run
-number, so a delayed or re-run older completion cannot reopen or close an issue
-against newer evidence. A successful re-run of the newest run's failed jobs
-closes its own alert. The job serializes completions per workflow; GitHub keeps
-only one pending completion per workflow, and the next completion reconciles
-any it dropped. GitHub's issue list can lag behind a just-created issue, so a
-completion that runs right after another one can open a duplicate. The next
-comment or close keeps the oldest open issue and closes each newer one as a
-duplicate of it.
+The completed run only tells the script which workflow to check. The script
+then reconciles the issue with that workflow's newest scheduled run, the one
+with the highest run number, using its latest attempt:
+
+- When that run concluded `failure`, `timed_out`, `startup_failure` or
+  `cancelled`, the script opens the issue, creating the label if it is missing,
+  or comments on the open one. The issue and each comment name the run and
+  attempt, the conclusion, the commit and each failed job; an attempt without
+  jobs reads "No jobs ran".
+- When that run succeeded, the script comments on the open issue and closes it
+  as completed.
+- When that run is queued, running or being re-run, the script does nothing.
+  The run's own completion reconciles the issue.
+- Other conclusions change nothing.
+
+Because every completion applies the newest outcome, a delayed completion of an
+older run cannot reopen or close the issue against newer evidence, and a
+completion that GitHub drops from the alert job's queue is covered by the next
+one. GitHub keeps only one pending alert job per workflow, so this can happen
+when completions arrive close together. A successful re-run of the newest run's
+failed jobs closes its own alert.
+
+Each issue body and failure comment ends with a hidden
+`<!-- scheduled-alert run=<id> attempt=<n> -->` marker. The script does not
+comment when the open issue's body, or one of its comments by the issue's
+author, already carries the marker for the newest run and attempt. The newest
+run's own completion therefore does not repeat a report that an older run's
+completion already posted, and a marker someone else pastes does not suppress
+one.
+
+GitHub's issue and run lists can lag behind a change that just happened. A
+completion that runs right after another one can then open a duplicate issue,
+or miss a recovery and leave the issue open. The next completion of that
+workflow corrects both: a comment or close keeps the oldest open issue and
+closes each newer one as a duplicate of it, and a success closes the issue.
+
+The lifecycle campaign and the canary, like CI, put the event name in their
+concurrency group, so a manual dispatch on `main` does not cancel a running
+scheduled run. Cancelling a scheduled run by hand still counts as a failing
+outcome and opens or updates the issue until the next successful scheduled
+run.
 
 GitHub notifies new issues only to people who watch the repository's issues
 (Watch, then Custom with Issues, or All Activity); comments notify the issue's
@@ -273,7 +299,9 @@ subscribers. To silence an alert while fixing it, unsubscribe from the issue or
 disable the scheduled workflow in the Actions tab. Closing the issue by hand is
 fine: the next failing scheduled run opens a new one.
 
-Preview the decision and text for any run attempt without writing anything:
+Preview the decision and text without writing anything. Any run attempt of a
+watched workflow selects that workflow; the preview reports on its newest
+scheduled run:
 
 ```sh
 GH_TOKEN=$(gh auth token) GITHUB_REPOSITORY=jimeh/connectrpc-ruby \
@@ -283,8 +311,10 @@ GH_TOKEN=$(gh auth token) GITHUB_REPOSITORY=jimeh/connectrpc-ruby \
 `workflow_run` always runs the default branch's copy of the alert workflow, so
 changes to it take effect only after they merge. To watch another scheduled
 workflow, add its `name:` to the `workflows:` list and its path and title to
-`ScheduledAlert::WATCHED`; `spec/scheduled_alert_spec.rb` fails until both
-match every workflow with a `schedule` trigger.
+`ScheduledAlert::WATCHED`, and put `${{ github.event_name }}` in its
+concurrency group. `spec/scheduled_alert_spec.rb` fails until the list and the
+map match every workflow with a `schedule` trigger and each watched workflow's
+group names the event.
 
 ## Runtime boundary
 

@@ -9,6 +9,8 @@ on:
   # and reads that run only by id through the REST API.
   workflow_run: # zizmor: ignore[dangerous-triggers]
     workflows: [CI, Lifecycle campaign, Pins-lifted canary]
+    # Scheduled runs use the default branch; this skips pull request runs.
+    branches: [main]
     types: [completed]
 
 permissions: {}
@@ -28,7 +30,8 @@ jobs:
       contents: read
       issues: write
     # Serializes completions of one workflow so two cannot both open an issue.
-    # A displaced pending completion is fine: the next one reconciles state.
+    # A displaced pending completion is fine: every completion reconciles the
+    # issue with the workflow's newest scheduled run, whichever run it came from.
     concurrency:
       group: scheduled-alerts-${{ github.event.workflow_run.workflow_id }}
       cancel-in-progress: false

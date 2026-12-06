@@ -5,9 +5,12 @@ require "net/http"
 require "uri"
 require_relative "ci_result"
 
-# Opens, comments on or closes one alert issue per scheduled workflow from a
-# completed run attempt (RUN_ID, RUN_ATTEMPT). decide is pure; main reads only
-# what the decision needs and writes nothing under ALERT_DRY_RUN=1.
+# Opens, comments on or closes one alert issue per scheduled workflow. A
+# completed run attempt (RUN_ID, RUN_ATTEMPT) only selects the workflow: the
+# issue is reconciled with that workflow's newest scheduled run, so a delayed,
+# dropped or re-run completion cannot leave the issue behind newer evidence.
+# decide is pure; main reads only what the decision needs and writes nothing
+# under ALERT_DRY_RUN=1.
 module ScheduledAlert # rubocop:disable Metrics/ModuleLength
   LABEL = "ci-alert"
   # Keyed by path so renaming a workflow keeps its issue. The spec ties these
@@ -26,83 +29,88 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
 
   module_function
 
-  # attempt: the run attempt from the REST API. issue: the open alert or nil.
-  # latest_attempt: the run's newest attempt number. newest_completed: the
-  # highest run_number among the workflow's completed scheduled runs. Either
-  # number may be nil when not yet read, which never supersedes.
-  def decide(attempt, issue:, latest_attempt:, newest_completed:)
-    skip(attempt) || superseded(attempt, latest_attempt, newest_completed) || act(attempt, issue)
+  # trigger: the completed attempt that started this handler. target: the
+  # workflow's newest scheduled run (its latest attempt) or nil. issue: the
+  # open alert or nil. reported: whether the issue already reports the
+  # target's run and attempt.
+  def decide(trigger, target:, issue:, reported:)
+    skip(trigger) || pending(target) || act(target, issue, reported)
   end
 
-  # The decision for an attempt that can never write, whatever the issue state.
-  def skip(attempt)
-    event, path, status, conclusion = attempt.values_at("event", "path", "status", "conclusion")
-    reason = if event != "schedule" then "not a scheduled run (#{event})"
-             elsif !WATCHED.key?(path) then "not a watched workflow (#{path})"
-             elsif status != "completed" then "attempt #{attempt['run_attempt']} is #{status}"
-             elsif !actionable?(conclusion) then "conclusion #{conclusion || 'none'} does not alert"
-             end
-    reason && none(reason)
-  end
-
-  def actionable?(conclusion) = conclusion == "success" || FAILING.include?(conclusion)
-
-  # A newer attempt of this run, or a newer completed scheduled run, decides
-  # instead, so a delayed handler cannot undo what a later one did.
-  def superseded(attempt, latest_attempt, newest_completed)
-    if latest_attempt.to_i > attempt["run_attempt"].to_i
-      none("superseded by attempt #{latest_attempt}")
-    elsif newest_completed.to_i > attempt["run_number"].to_i
-      none("superseded by run ##{newest_completed}")
+  # The decision for a trigger that can never write, whatever the run state.
+  def skip(trigger)
+    event, path = trigger.values_at("event", "path")
+    if event != "schedule" then none("not a scheduled run (#{event})")
+    elsif !WATCHED.key?(path) then none("not a watched workflow (#{path})")
     end
   end
 
-  def act(attempt, issue)
-    conclusion = attempt["conclusion"]
-    if conclusion == "success"
-      return none("success with no open alert") unless issue
+  # A newest run that is queued, running or being re-run decides when its own
+  # attempt completes.
+  def pending(target)
+    return none("no scheduled run found") unless target
 
-      Decision.new(action: :close, reason: "success with open alert ##{issue['number']}")
-    elsif issue
-      Decision.new(action: :comment, reason: "#{conclusion} with open alert ##{issue['number']}")
-    else
-      Decision.new(action: :open, reason: "#{conclusion} with no open alert")
-    end
+    none("#{label(target)} is #{target['status']}") unless target["status"] == "completed"
+  end
+
+  def act(target, issue, reported)
+    conclusion = target["conclusion"]
+    run = "#{label(target)} #{conclusion || 'without a conclusion'}"
+    return recovered(run, issue) if conclusion == "success"
+    return none("#{run} does not alert") unless FAILING.include?(conclusion)
+    return Decision.new(action: :open, reason: "#{run} with no open alert") unless issue
+    return none("#{run} already reported on ##{issue['number']}") if reported
+
+    Decision.new(action: :comment, reason: "#{run} with open alert ##{issue['number']}")
+  end
+
+  def recovered(run, issue)
+    return none("#{run} with no open alert") unless issue
+
+    Decision.new(action: :close, reason: "#{run} with open alert ##{issue['number']}")
   end
 
   def none(reason) = Decision.new(action: :none, reason: reason)
 
-  def title(attempt) = WATCHED.fetch(attempt["path"])
+  def label(run) = "run ##{run['run_number']} attempt #{run['run_attempt']}"
 
-  def attempt_url(attempt)
-    "#{attempt['html_url'].to_s.sub(%r{/attempts/\d+\z}, '')}/attempts/#{attempt['run_attempt']}"
+  def title(trigger) = WATCHED.fetch(trigger["path"])
+
+  # Ends every issue body and failure comment, so a later handler can tell
+  # that this run attempt was already reported.
+  def marker(run) = "<!-- scheduled-alert run=#{Integer(run['id'])} attempt=#{Integer(run['run_attempt'])} -->"
+
+  def attempt_url(run)
+    "#{run['html_url'].to_s.sub(%r{/attempts/\d+\z}, '')}/attempts/#{run['run_attempt']}"
   end
 
-  def run_line(attempt, outcome)
-    "The scheduled #{attempt['name']} run [##{attempt['run_number']}](#{attempt_url(attempt)}) " \
-      "attempt #{attempt['run_attempt']} #{outcome} at commit #{code(attempt['head_sha'])}."
+  def run_line(run, outcome)
+    "The scheduled #{run['name']} run [##{run['run_number']}](#{attempt_url(run)}) " \
+      "attempt #{run['run_attempt']} #{outcome} at commit #{code(run['head_sha'])}."
   end
 
   # Failure text shared by the issue body and later comments.
-  def report(attempt, jobs)
+  def report(run, jobs)
     failed = jobs.reject { |job| PASSED_JOBS.include?(job["conclusion"]) }
     details = if jobs.empty? then ["No jobs ran."]
               elsif failed.empty? then ["No job reported a failure; see the run."]
               else ["Failed jobs:", "", *failed.map { |job| job_line(job) }]
               end
-    [run_line(attempt, "concluded #{code(attempt['conclusion'])}"), "", *details].join("\n")
+    [run_line(run, "concluded #{code(run['conclusion'])}"), "", *details].join("\n")
   end
 
   def job_line(job) = "- #{code(job['name'])} (#{job['conclusion'] || job['status']})"
 
-  def issue_body(attempt, jobs)
-    docs = "#{attempt.dig('repository', 'html_url')}/blob/HEAD/docs/ci.md#scheduled-run-alerts"
-    [report(attempt, jobs), "", "---", "",
+  def comment_body(run, jobs) = [report(run, jobs), "", marker(run)].join("\n")
+
+  def issue_body(run, jobs)
+    docs = "#{run.dig('repository', 'html_url')}/blob/HEAD/docs/ci.md#scheduled-run-alerts"
+    [report(run, jobs), "", "---", "",
      "Managed by `.github/workflows/scheduled-alerts.yml` ([docs](#{docs})). Later failing scheduled runs " \
-     "comment here; the next successful scheduled run closes this issue."].join("\n")
+     "comment here; the next successful scheduled run closes this issue.", "", marker(run)].join("\n")
   end
 
-  def close_text(attempt) = "#{run_line(attempt, 'succeeded')} Closing."
+  def close_text(run) = "#{run_line(run, 'succeeded')} Closing."
 
   # A Markdown code span that holds any text, so job names cannot add markup
   # or mentions.
@@ -113,39 +121,50 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
     "#{fence}#{pad}#{text}#{pad}#{fence}"
   end
 
-  # Reads the issues and the newer-run facts only when they can change the
-  # outcome, so a skipped attempt costs only the attempt read. The issue list
-  # can lag a just-created issue, so a racing completion may open a second
-  # one: the oldest is the alert and the newer ones are its duplicates. Only a
-  # writing decision returns duplicates to close; :none leaves them for the
-  # next write.
-  def resolve(api, attempt)
-    skipped = skip(attempt)
-    return [skipped, nil, []] if skipped
+  # Reads the newest scheduled run and the open issues only for a watched
+  # scheduled trigger, and the issue's comments only when the decision would
+  # otherwise comment. Returns the decision, the target run, the issue and the
+  # duplicates to close. The issue list can lag a just-created issue, so a
+  # racing completion may open a second one: the oldest is the alert and the
+  # newer ones are its duplicates. Only a writing decision returns duplicates
+  # to close; :none leaves them for the next write.
+  def resolve(api, trigger)
+    skipped = skip(trigger)
+    return [skipped, nil, nil, []] if skipped
 
-    issue, *duplicates = api.open_issues(title(attempt))
-    decision = decide(attempt, issue: issue, latest_attempt: nil, newest_completed: nil)
-    return [decision, issue, []] unless decision.write?
-
-    decision = decide(attempt, issue: issue, latest_attempt: api.latest_attempt,
-                               newest_completed: api.newest_completed(attempt["workflow_id"]))
-    [decision, issue, decision.write? ? duplicates : []]
+    target = api.newest_scheduled(trigger["workflow_id"])
+    issue, *duplicates = api.open_issues(title(trigger))
+    decision = decide(trigger, target: target, issue: issue, reported: reported?([issue&.dig("body")], target))
+    decision = recheck(api, trigger, target, issue) if decision.action == :comment
+    [decision, target, issue, decision.write? ? duplicates : []]
   end
 
-  def text(decision, attempt, api)
+  # A comment is due only when no earlier comment reports the target already.
+  # Only the alert's author writes markers; anyone else's copy does not count.
+  def recheck(api, trigger, target, issue)
+    author = issue.dig("user", "login")
+    notes = api.comments(issue.fetch("number")).filter_map do |comment|
+      comment["body"] if comment.dig("user", "login") == author
+    end
+    decide(trigger, target: target, issue: issue, reported: reported?(notes, target))
+  end
+
+  def reported?(texts, target) = !target.nil? && texts.any? { |text| text.to_s.include?(marker(target)) }
+
+  def text(decision, run, api)
     case decision.action
-    when :open then issue_body(attempt, api.jobs)
-    when :comment then report(attempt, api.jobs)
-    when :close then close_text(attempt)
+    when :open then issue_body(run, api.jobs(run))
+    when :comment then comment_body(run, api.jobs(run))
+    when :close then close_text(run)
     end
   end
 
   # Returns the URL of the issue or comment written.
-  def apply(api, decision, attempt, issue, body)
+  def apply(api, decision, trigger, issue, body)
     case decision.action
     when :open
       api.ensure_label
-      api.create_issue(title(attempt), body).fetch("html_url")
+      api.create_issue(title(trigger), body).fetch("html_url")
     when :comment then api.comment(issue.fetch("number"), body).fetch("html_url")
     when :close
       api.close(issue.fetch("number"), body)
@@ -153,7 +172,7 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
     end
   end
 
-  # Reads and writes the REST API for one run attempt.
+  # Reads and writes the REST API for one triggering run attempt.
   class Api
     COLOR = "b60205"
 
@@ -167,9 +186,12 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
 
     def attempt = json(call(:get, "#{@run}/attempts/#{@attempt}"))
 
-    def latest_attempt = json(call(:get, @run)).fetch("run_attempt")
-
-    def jobs = pages("#{@run}/attempts/#{@attempt}/jobs?per_page=100") { |body| body.fetch("jobs") }
+    # The given run's jobs in its latest attempt. A re-run of failed jobs
+    # lists the jobs it did not repeat under the new attempt too.
+    def jobs(run)
+      url = "#{@repo}/actions/runs/#{Integer(run['id'])}/attempts/#{Integer(run['run_attempt'])}/jobs?per_page=100"
+      pages(url) { |body| body.fetch("jobs") }
+    end
 
     # Open issues with the alert label and this exact title, oldest first.
     def open_issues(title)
@@ -178,9 +200,13 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
       matches.sort_by { |issue| issue["number"] }
     end
 
-    def newest_completed(workflow_id)
-      url = "#{@repo}/actions/workflows/#{Integer(workflow_id)}/runs?event=schedule&status=completed&per_page=20"
-      json(call(:get, url)).fetch("workflow_runs").map { |run| run["run_number"] }.max
+    def comments(number) = pages("#{@repo}/issues/#{Integer(number)}/comments?per_page=100") { |body| body }
+
+    # The scheduled run with the highest run number, in any status, or nil.
+    # Its fields describe its latest attempt.
+    def newest_scheduled(workflow_id)
+      url = "#{@repo}/actions/workflows/#{Integer(workflow_id)}/runs?event=schedule&per_page=20"
+      json(call(:get, url)).fetch("workflow_runs").max_by { |run| run["run_number"] }
     end
 
     # Creates the label when it is missing; 422 means another writer won.
@@ -250,21 +276,21 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
   end
 
   def main(env = ENV, out: $stdout, api: Api.new(env))
-    attempt = api.attempt
-    decision, issue, duplicates = resolve(api, attempt)
-    body = text(decision, attempt, api)
+    trigger = api.attempt
+    decision, target, issue, duplicates = resolve(api, trigger)
+    body = text(decision, target, api)
     dry = env["ALERT_DRY_RUN"] == "1"
-    url = write(api, decision, attempt, body, issue: issue, duplicates: duplicates) unless dry
+    url = write(api, decision, trigger, body, issue: issue, duplicates: duplicates) unless dry
     line = outcome(decision, url, dry, duplicates)
-    out.puts(line, *(["", title(attempt), "", body] if dry && body))
+    out.puts(line, *(["", title(trigger), "", body] if dry && body))
     summarize(env, line)
     decision
   end
 
   # Applies the decision, then closes each duplicate of its issue. Returns the
   # URL apply returns.
-  def write(api, decision, attempt, body, issue:, duplicates:)
-    url = apply(api, decision, attempt, issue, body)
+  def write(api, decision, trigger, body, issue:, duplicates:)
+    url = apply(api, decision, trigger, issue, body)
     duplicates.each { |duplicate| api.close_duplicate(duplicate.fetch("number"), issue.fetch("number")) }
     url
   end
