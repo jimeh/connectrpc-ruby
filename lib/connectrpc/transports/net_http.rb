@@ -133,14 +133,23 @@ module ConnectRPC
       end
       private_constant :ClientTLS
 
-      # Records the first read. A one-request connection reads nothing before
-      # the response head, so Connection can tell head parsing from writing.
+      # Tells Connection when Net::HTTP is parsing what it read: after a line
+      # read has returned and before the next read or write starts. A one-
+      # request connection reads nothing before the response head. An error
+      # raised into a blocked read or write is not a parse failure.
       class ResponseIO < Net::BufferedIO
-        def read_started? = @read_started || false
+        def parsing? = @parsing || false
 
         # readline and Net::HTTPResponse's header reads both go through here.
         def readuntil(...)
-          @read_started = true
+          @parsing = false
+          line = super
+          @parsing = true
+          line
+        end
+
+        def write(...)
+          @parsing = false
           super
         end
       end
@@ -294,8 +303,8 @@ module ConnectRPC
         end
 
         # Net::HTTPResponse.read_new raises a plain ArgumentError for a header
-        # value with a bare CR. Once reading has started and before the
-        # response reaches the block, that is a malformed head. The fixed
+        # value with a bare CR. Raised while the socket is parsing and before
+        # the response reaches the block, that is a malformed head. The fixed
         # message keeps response bytes out; the cause is Net::HTTP's error.
         def transport_request(request)
           delivered = false
@@ -304,7 +313,7 @@ module ConnectRPC
             yield response if block_given?
           end
         rescue ArgumentError
-          raise if delivered || !@socket&.read_started?
+          raise if delivered || !@socket&.parsing?
 
           raise Net::HTTPBadResponse, "malformed response head"
         end

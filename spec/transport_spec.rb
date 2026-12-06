@@ -544,5 +544,38 @@ RSpec.describe ConnectRPC::Transports::NetHTTP do
         end
       end
     end
+
+    it "propagates a request header value with a bare CR from the call" do
+      request = transport_request("http://127.0.0.1:9")
+      request.headers = request.headers.merge("x-bad" => ["a\rb"])
+      expect(Socket).not_to receive(:new)
+      expect { described_class.new(proxy: nil).call(request) }
+        .to raise_error(ArgumentError, "header field value cannot include CR/LF")
+    end
+
+    it "propagates one raised into the call while it waits for the response head" do
+      application_timeout = Class.new(ArgumentError)
+      received = Queue.new
+      release = Queue.new
+      peer = lambda do |socket|
+        read_request(socket)
+        received << true
+        release.pop(timeout: 5)
+      end
+      with_peer(peer) do |url|
+        call = Thread.new { described_class.new(proxy: nil).call(transport_request(url, timeout: 5)) }
+        call.report_on_exception = false
+        raise "Peer never received the request" unless received.pop(timeout: 5)
+
+        # Once the request has arrived, a sleeping caller is waiting for the head.
+        limit = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+        Thread.pass until call.status == "sleep" || Process.clock_gettime(Process::CLOCK_MONOTONIC) > limit
+        expect(call.status).to eq("sleep")
+        call.raise(application_timeout, "application timeout")
+        expect { call.value }.to raise_error(application_timeout, "application timeout")
+      ensure
+        release << true
+      end
+    end
   end
 end
