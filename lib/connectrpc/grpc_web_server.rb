@@ -4,7 +4,7 @@ module ConnectRPC
   module GRPCWeb
     class ServerState
       attr_reader :headers, :publish, :lifecycle, :cancellation, :representation, :path, :on_error
-      attr_accessor :context, :session, :error, :published, :head_attempted
+      attr_accessor :context, :session, :error, :published, :head_attempted, :rejection
 
       def initialize(path:, headers:, representation:, publish:, lifecycle:, cancellation:, on_error: nil)
         @path = path
@@ -160,7 +160,10 @@ module ConnectRPC
       StreamingContext.new(publish: ->(snapshot) { publish_web_snapshot(state, snapshot) }, **options)
     end
 
-    def publish_web_head(state)
+    # A send after core rejected the head raises the call's error or that
+    # rejection, even once the fallback head is published.
+    def publish_web_head(state) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
+      raise(state.error || state.rejection) if state.rejection
       return if state.published
 
       context = state.context #: Context
@@ -174,22 +177,59 @@ module ConnectRPC
       raise(state.error || Error.new(:internal, "gRPC-Web headers were not published")) unless state.published
     end
 
-    def publish_web_snapshot(state, metadata) # rubocop:disable Metrics/AbcSize
-      fields = metadata.to_h.merge("content-type" => [GRPCWeb::CONTENT_TYPES.fetch(state.representation)],
-                                   "grpc-accept-encoding" => ["identity"])
+    def publish_web_snapshot(state, metadata)
+      head = begin
+        web_head(state, metadata.to_h)
+      rescue Error => e
+        # Core rejected the head before the host saw it, so the terminal can
+        # still publish a protocol-only head that carries the error.
+        state.rejection = e
+        raise
+      end
+      state.publish.call(head)
+      state.published = true
+      nil
+    end
+
+    def web_head(state, fields)
+      fields = fields.merge("content-type" => [GRPCWeb::CONTENT_TYPES.fetch(state.representation)],
+                            "grpc-accept-encoding" => ["identity"])
       GRPCWeb.vary(fields, "Accept")
       response = TransportResponse.new(status: 200, headers: fields, body: "")
       response = cors_response(path: state.path, http_method: "POST", headers: state.headers,
                                response: response) || response
       GRPCProtocol.check_fields!(response.headers.merge(":status" => [response.status.to_s]))
-      state.publish.call(StreamHead.new(status: response.status, headers: response.headers))
-      state.published = true
-      nil
+      StreamHead.new(status: response.status, headers: response.headers)
     end
 
-    def render_grpc_web_terminal(state, output) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+    def render_grpc_web_terminal(state, output) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength
       context = state.context ||= web_context(state, headers: {})
-      fail_unpublished_head(state, "gRPC-Web") if grpc_head_failed?(state, context)
+      check_web_head(state, context)
+      failed = state.error
+      bytes, effective, trailers = web_terminal(state, context)
+      observe_stream_result(state, effective, trailers) if failed
+      if publish_web_terminal_head(state) && !state.error
+        # The head of a successful call was rejected only now, so the terminal
+        # still to be observed after delivery reports the rejection instead.
+        adopt_web_rejection(state)
+        bytes, effective, trailers = web_terminal(state, context)
+      end
+      publish_web_fallback(state) if state.rejection
+      output.finish(terminal: bytes)
+      context.commit! unless state.error
+      observe_stream_result(state, effective, trailers) unless failed
+    end
+
+    # A head the host publisher failed to publish is not retried. A head core
+    # rejected is replaced when the terminal publishes.
+    def check_web_head(state, context)
+      return unless grpc_head_failed?(state, context)
+
+      fail_unpublished_head(state, "gRPC-Web") unless state.rejection
+      adopt_web_rejection(state)
+    end
+
+    def web_terminal(state, context) # rubocop:disable Metrics/MethodLength
       codec = @status_codec #: _GRPCStatusCodec
       trailers = stream_trailers(state.error, context)
       bytes, effective = GRPCWeb.terminal(
@@ -200,12 +240,45 @@ module ConnectRPC
           state.lifecycle&.record_failure(error)
         }
       )
-      trailers = emitted_fields(trailers, state.error, effective)
-      observe_stream_result(state, effective, trailers) if state.error
-      publish_web_head(state)
-      output.finish(terminal: bytes)
-      context.commit! unless state.error
-      observe_stream_result(state, effective, trailers) unless state.error
+      [bytes, effective, emitted_fields(trailers, state.error, effective)]
+    end
+
+    # Returns true when core rejected the application head, including a first
+    # attempt that an error-path processing_finished subscriber made.
+    def publish_web_terminal_head(state)
+      publish_web_head(state) unless state.rejection
+      !state.rejection.nil?
+    rescue Error => e
+      raise unless e.equal?(state.rejection)
+
+      true
+    end
+
+    # A call whose handler did not fail with its own error fails with the
+    # rejection of its head.
+    def adopt_web_rejection(state)
+      return if state.error
+
+      rejection = state.rejection #: Error
+      state.lifecycle&.record_failure(rejection)
+      state.error = terminal_error(rejection, state.context, state.cancellation)
+    end
+
+    # The rejected head never reached the host publisher, so this is its only
+    # invocation. The fallback carries no application metadata. When it fails
+    # too, the call aborts with its own error.
+    def publish_web_fallback(state)
+      failure = begin
+        state.publish.call(web_head(state, {}))
+        state.published = true
+        nil
+      rescue StandardError => e
+        e
+      end
+      return unless failure
+
+      state.lifecycle&.record_failure(failure)
+      raise(state.error || failure)
     end
   end
 end

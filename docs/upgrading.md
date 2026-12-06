@@ -36,6 +36,16 @@ The [changelog](../CHANGELOG.md) lists every change.
   applies to every transport that uses core's streaming session, and gRPC is
   unchanged. See the streaming guide's
   [completion policy](streaming.md#completion-policy).
+- A gRPC-Web call whose response head core rejects before handing it to the
+  host, because application metadata conflicts with the server's CORS policy
+  or the head exceeds the 64 KiB field limit, no longer raises and aborts the
+  response, which Rack app servers turned into a 500 without CORS fields. The
+  client now receives status 200 with protocol and CORS fields only and a
+  trailer frame carrying the error: `internal` "Conflicting application CORS
+  policy", `resource_exhausted` "gRPC field block exceeds byte limit", or the
+  handler's own error when it failed. Application response and error metadata
+  from the rejected head is not sent. See
+  [CORS and Rails](grpc-web.md#cors-and-rails).
 
 ## 0.3.1
 

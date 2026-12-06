@@ -25,6 +25,10 @@ Gem::Specification.new do |spec|
   # Every dependency follows the floor policy: the tested release as floor, capped below 1. The
   # async-http coupling (HTTP1Connection subclasses its HTTP1::Server; Endpoint hooks are checked
   # by Falcon's UpstreamContract at require) is held by connectrpc-async's async-http patch pin.
+  # HTTP1Connection also overrides protocol-http1's public read_request_body, close_read,
+  # write_body, write_response and write_interim_response, and calls only its public read_body,
+  # receive_end_stream!, state and persistent=. It relies on protocol-http1's reader and writer
+  # calling those overrides; the Falcon suite exercises them on every fresh resolution.
   {
     "connectrpc-async" => local_requirement, "falcon" => [">= 0.57.0", "< 1"], "protocol-rack" => [">= 0.23.0", "< 1"],
     "async-service" => [">= 0.25.0", "< 1"], "async-utilization" => [">= 0.5.0", "< 1"],

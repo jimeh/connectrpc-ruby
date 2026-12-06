@@ -403,17 +403,22 @@ RSpec.describe "gRPC-Web server" do
                                 }, response: response).headers).to eq(response.headers)
   end
 
-  it "fails closed on conflicting application CORS without replacing other security fields" do
+  it "answers conflicting application CORS with a readable error and only policy and protocol fields" do
     policy = ConnectRPC::GRPCWebCORS.new(origins: ["https://app.example"])
     target = server(cors: policy) do |message, context|
       context.response_metadata["access-control-allow-origin"] = ["*"]
+      context.response_metadata["x-frame-options"] = ["DENY"]
       message
     end
-    expect do
-      call(target, headers: { "origin" => ["https://app.example"] })
-    end.to raise_error(ConnectRPC::Error) { |error|
-             expect(error.code).to eq("internal")
-           }
+    response = call(target, headers: { "origin" => ["https://app.example"] })
+    expect(response.status).to eq(200)
+    expect(response.headers.except("vary")).to eq(
+      "content-type" => ["application/grpc-web+proto"], "grpc-accept-encoding" => ["identity"],
+      "access-control-allow-origin" => ["https://app.example"],
+      "access-control-expose-headers" => ["grpc-status, grpc-message, grpc-status-details-bin"]
+    )
+    expect(response.headers["vary"]).to contain_exactly("Accept", "Origin")
+    expect(response.body).to eq(frame("grpc-status: 13\r\ngrpc-message: Conflicting application CORS policy\r\n", 128))
   end
 
   it "validates and deep-freezes CORS configuration and requires explicit Web enablement" do

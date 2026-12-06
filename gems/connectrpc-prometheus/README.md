@@ -194,6 +194,12 @@ histogram; average messages per stream is `msg_*_total / handled_total`.
 - `rpc_protocol` is `connect`, `grpc` or `grpc_web`.
 - `grpc_code` uses Go `codes.Code` strings (`OK`, `Canceled`, `InvalidArgument`,
   ..., `Unauthenticated`); anything else is `Unknown`.
+- The connection state label is `idle`, `connecting`, `ready`,
+  `transient_failure`, `closing` or `closed`
+  (`ConnectRPC::Metrics::CONNECTION_STATES`); a transport that publishes any
+  other state is recorded as `other`. An attempt `outcome` is
+  `ready`, `refused`, `timeout`, `tls`, `protocol`, `closed` or `other`, and
+  anything else is recorded as `other`.
 - There are no peer, address, path, metadata or error-text labels.
 - Since 0.3.0, `grpc_client_connections{state="active"}` counts connections that
   accept new calls; `state="draining"` counts connections that no longer do
