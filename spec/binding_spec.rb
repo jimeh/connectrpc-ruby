@@ -34,6 +34,88 @@ RSpec.describe ConnectRPC::Bindings::GoogleProtobuf do
     expect { binding.encode("wrong", type: type, codec: :proto) }.to raise_error(ConnectRPC::CodecError)
   end
 
+  describe "protobuf and JSON failures" do
+    before do
+      require "google/protobuf/struct_pb"
+      require "google/protobuf/wrappers_pb"
+    end
+
+    def nested_value(depth)
+      depth.times.reduce(Google::Protobuf::Value.new(string_value: "leaf")) do |inner, _|
+        Google::Protobuf::Value.new(list_value: Google::Protobuf::ListValue.new(values: [inner]))
+      end
+    end
+
+    def expect_codec_error(cause, &)
+      expect(&).to raise_error(ConnectRPC::CodecError) { |error| expect(error.cause).to be_a(cause) }
+    end
+
+    it "maps every malformed decode input to CodecError and keeps the original as its cause" do
+      deep = Google::Protobuf::Value.encode(nested_value(60), recursion_limit: 300)
+      cases = [[type, :proto, "\xff".b, Google::Protobuf::ParseError],
+               [Google::Protobuf::Value, :proto, deep, Google::Protobuf::ParseError],
+               [type, :json, "{", Google::Protobuf::ParseError],
+               [type, :json, '{"count":"not an integer"}', Google::Protobuf::ParseError],
+               [Google::Protobuf::Int32Value, :json, "{", JSON::ParserError],
+               [Google::Protobuf::Int32Value, :json, ("[" * 101) + ("]" * 101), JSON::NestingError],
+               [Google::Protobuf::Int32Value, :json, '"abc"', Google::Protobuf::ParseError],
+               [Google::Protobuf::StringValue, :json, "\"\xc3\x28\"".b, JSON::GeneratorError]]
+      cases.each do |klass, codec, input, cause|
+        expect_codec_error(cause) { binding.decode(input, type: klass, codec: codec) }
+      end
+    end
+
+    it "maps every unencodable message to CodecError and keeps the original as its cause" do
+      expect_codec_error(RuntimeError) do
+        binding.encode(nested_value(60), type: Google::Protobuf::Value, codec: :proto)
+      end
+      if Google::Protobuf::IMPLEMENTATION == :NATIVE
+        # Only the native encoder compares exact classes; FFI encodes this message.
+        singleton = type.new.tap(&:singleton_class)
+        expect_codec_error(ArgumentError) { binding.encode(singleton, type: type, codec: :proto) }
+      end
+      [Google::Protobuf::Any.new(type_url: "type.googleapis.com/missing.Type"), Google::Protobuf::Value.new,
+       Google::Protobuf::Timestamp.new(seconds: 2**62)].each do |message|
+        expect_codec_error(Google::Protobuf::ParseError) { binding.encode(message, type: message.class, codec: :json) }
+      end
+      # The FFI backend reports a failed binary encode with its own message: a
+      # depth failure as MissingRequired and the 2 GiB size limit as 11.
+      %w[MissingRequired 11].each do |status|
+        allow(type).to receive(:encode).and_raise(RuntimeError, "Encoding failed due to #{status}")
+        expect_codec_error(RuntimeError) { binding.encode(type.new, type: type, codec: :proto) }
+      end
+    end
+
+    it "lets a RuntimeError raised inside protobuf, such as Thread#raise, propagate unchanged" do
+      interrupt = RuntimeError.new("interrupt")
+      status = described_class.send(:status_types).first
+      [type, Google::Protobuf::Any, status].each do |klass|
+        %i[encode decode encode_json decode_json].each { |name| allow(klass).to receive(name).and_raise(interrupt) }
+      end
+      calls = [-> { binding.decode("\x0a\x01x".b, type: type, codec: :proto) },
+               -> { binding.decode("{}", type: type, codec: :json) },
+               -> { binding.decode("1", type: Google::Protobuf::Int32Value, codec: :json) },
+               -> { binding.encode(type.new, type: type, codec: :proto) },
+               -> { binding.encode(type.new, type: type, codec: :json) },
+               -> { binding.encode_status(ConnectRPC::Error.new(:internal, "boom")) },
+               -> { binding.decode_status("".b, code: 13) }]
+      calls.each { |call| expect(&call).to raise_error(be(interrupt)) }
+    end
+
+    it "converts only protobuf's own binary encode RuntimeError" do
+      depth = "Exceeded maximum depth (possibly cycle)"
+      invalid_utf8 = (+"\xff interrupt").force_encoding(Encoding::UTF_8)
+      cases = [[:proto, Class.new(RuntimeError).new(depth)], [:json, RuntimeError.new(depth)],
+               [:proto, RuntimeError.new(invalid_utf8)], [:proto, RuntimeError.new("interrupt".encode("UTF-16LE"))],
+               [:proto, RuntimeError.new("Encoding failed due to 10")]]
+      cases.each do |codec, interrupt|
+        allow(type).to receive(:encode).and_raise(interrupt)
+        allow(type).to receive(:encode_json).and_raise(interrupt)
+        expect { binding.encode(type.new, type: type, codec: codec) }.to raise_error(be(interrupt))
+      end
+    end
+  end
+
   it "rejects a zero-length JSON payload like connect-go while binary stays an empty message" do
     expect { binding.decode("", type: type, codec: :json) }.to raise_error(ConnectRPC::CodecError)
     expect(binding.decode("", type: type, codec: :proto)).to eq(type.new)
