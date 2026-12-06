@@ -160,7 +160,8 @@ module ConnectRPC
       StreamingContext.new(publish: ->(snapshot) { publish_web_snapshot(state, snapshot) }, **options)
     end
 
-    def publish_web_head(state)
+    # A send after core rejected the head raises that rejection again.
+    def publish_web_head(state) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
       return if state.published
 
       context = state.context #: Context
@@ -171,7 +172,9 @@ module ConnectRPC
         context.response_metadata.freeze
         publish_web_snapshot(state, context.response_metadata)
       end
-      raise(state.error || Error.new(:internal, "gRPC-Web headers were not published")) unless state.published
+      return if state.published
+
+      raise(state.error || state.rejection || Error.new(:internal, "gRPC-Web headers were not published"))
     end
 
     def publish_web_snapshot(state, metadata)
@@ -202,19 +205,19 @@ module ConnectRPC
     def render_grpc_web_terminal(state, output) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength
       context = state.context ||= web_context(state, headers: {})
       check_web_head(state, context)
+      failed = state.error
       bytes, effective, trailers = web_terminal(state, context)
-      observe_stream_result(state, effective, trailers) if state.error
+      observe_stream_result(state, effective, trailers) if failed
       if publish_web_terminal_head(state) && !state.error
         # The head of a successful call was rejected only now, so the terminal
-        # still to be observed reports the rejection instead.
+        # still to be observed after delivery reports the rejection instead.
         adopt_web_rejection(state)
         bytes, effective, trailers = web_terminal(state, context)
-        observe_stream_result(state, effective, trailers)
       end
       publish_web_fallback(state) if state.rejection
       output.finish(terminal: bytes)
       context.commit! unless state.error
-      observe_stream_result(state, effective, trailers) unless state.error
+      observe_stream_result(state, effective, trailers) unless failed
     end
 
     # A head the host publisher failed to publish is not retried. A head core

@@ -706,8 +706,9 @@ that the rendered terminal carries. When processing has already recorded a
 failure as terminal rendering begins, including one raised after the handler
 returned, such as a response over its limit, the outcome is observed before the
 head and terminal are written. Otherwise, including when rendering itself
-replaces the terminal for its byte limit, it is observed after the terminal is
-handed to the output. gRPC and gRPC-Web write one field line per value, so they
+replaces the terminal for its byte limit or a gRPC-Web head that core rejects
+only at the terminal, it is observed after the terminal is handed to the
+output. gRPC and gRPC-Web write one field line per value, so they
 omit a trailer name without values, which the Connect stream terminal JSON
 keeps. A terminal replaced for its byte limit or a status codec failure carries
 none, and a stream that fails before its terminal is serialized has none.

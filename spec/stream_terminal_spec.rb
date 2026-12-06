@@ -194,7 +194,7 @@ RSpec.describe "Server stream terminal head and error metadata" do
                                                  publish: web_publisher(events, statuses))).to be_nil
       expect(rescued.map { |error| [error.code, error.message] }).to eq([conflict])
       expect_protocol_head(events, statuses, cors: true)
-      expect(web_terminal(events)).to eq([13, "gRPC-Web headers were not published"])
+      expect(web_terminal(events)).to eq([13, conflict.last])
       expect(outcomes.map(&:code)).to eq(["internal"])
     end
 
@@ -246,6 +246,25 @@ RSpec.describe "Server stream terminal head and error metadata" do
       expect_protocol_head(events, statuses, cors: true)
       expect(web_terminal(events)).to eq([10, "handler failed"])
       expect(observed.map(&:code)).to eq(["aborted"])
+    end
+
+    # A successful call observes its outcome only after the terminal reaches
+    # the output, so an aborted fallback leaves processing unrendered.
+    it "observes no rendered gRPC-Web outcome when a terminal-time rejection's fallback head fails" do
+      target = server(:grpc_web, **web_cors) do |_, _, context|
+        context.response_metadata["access-control-allow-origin"] = ["*"]
+      end
+      events = []
+      calls = 0
+      publish = lambda do |_|
+        calls += 1
+        raise ConnectRPC::Error.new(:unavailable, "host publication failed")
+      end
+      expect { dispatch(target, :grpc_web, events, headers: { "origin" => [origin] }, publish: publish) }
+        .to raise_error(ConnectRPC::Error) { |error| expect([error.code, error.message]).to eq(conflict) }
+      expect(calls).to eq(1)
+      expect(events).to eq([[:abort]])
+      expect(outcomes.map { |outcome| [outcome.code, outcome.http_status] }).to eq([[nil, nil]])
     end
 
     it "aborts with the gRPC-Web head rejection when the host publisher rejects the fallback head" do
