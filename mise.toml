@@ -78,6 +78,10 @@ run = "ruby scripts/ci_scope.rb"
 description = "Decide the aggregate CI result from the scope, every job's result and the run's job list"
 run = "ruby scripts/ci_result.rb"
 
+[tasks."ci:alert"]
+description = "Open, update or close the alert issue for a scheduled workflow run (RUN_ID, RUN_ATTEMPT)"
+run = "ruby scripts/scheduled_alert.rb"
+
 [tasks."check:static"]
 description = "Run platform-independent format, lint, and workflow checks"
 depends = ["format:check", "lint", "lint:workflows", "release:check"]

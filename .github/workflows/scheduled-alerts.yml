@@ -1,0 +1,58 @@
+name: Scheduled run alerts
+
+# Opens, comments on or closes one ci-alert issue per scheduled workflow when
+# one of its scheduled runs fails or recovers (scripts/scheduled_alert.rb).
+# Only the default branch's copy of this file runs. See docs/ci.md.
+on:
+  # The job runs only for schedule events, checks out this workflow's
+  # default-branch ref without credentials, never the triggering run's head,
+  # and reads that run only by id through the REST API.
+  workflow_run: # zizmor: ignore[dangerous-triggers]
+    workflows: [CI, Lifecycle campaign, Pins-lifted canary]
+    types: [completed]
+
+permissions: {}
+
+env:
+  MISE_ENV: ci
+  MISE_LOCKED: "1"
+
+jobs:
+  alert:
+    name: Scheduled run alert
+    if: github.event.workflow_run.event == 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      actions: read
+      contents: read
+      issues: write
+    # Serializes completions of one workflow so two cannot both open an issue.
+    # A displaced pending completion is fine: the next one reconciles state.
+    concurrency:
+      group: scheduled-alerts-${{ github.event.workflow_run.workflow_id }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: "3.4.12"
+          bundler: "4.0.23"
+          bundler-cache: false
+          cache-version: bundler-4.0.23-v1
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+        with:
+          version: "2026.10.19"
+          add_shims_to_path: false
+          env: false
+          export_path: false
+          install: false
+          cache: false
+      - name: Open, update or close the alert issue
+        env:
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          GH_TOKEN: ${{ github.token }}
+        run: mise run ci:alert

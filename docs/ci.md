@@ -204,7 +204,8 @@ spec and the rest of the suite under separate wall-clock deadlines. The job
 summary names the result of each phase: passed, timeout (hang), contract guard
 failure with each broken contract, boot failure, or the failing examples. A red
 canary run is a signal to investigate before bumping a pin, not a CI failure to
-fix on `main`.
+fix on `main`. A failing scheduled run also opens or updates a
+[scheduled run alert](#scheduled-run-alerts) issue.
 
 The hyper leaf has no gem pins to lift. It copies the checkout into
 `vendor/hyper/canary/tree`, runs `cargo update` on that copy's `Cargo.lock`,
@@ -229,9 +230,61 @@ each package setup task installs its own bundle.
 Whatever the outcome, every lane appends the campaign's `summary.md` to the job
 summary and uploads `vendor/<pkg>/soak/<Ruby>/` (the JSON lines and summary) as
 the `soak-<pkg>-ruby-<Ruby>` artifact for 14 days. A red run is an investigation
-signal: download its artifact, then rerun locally with the recorded seed. See
+signal: download its artifact, then rerun locally with the recorded seed. A
+failing scheduled run also opens or updates a
+[scheduled run alert](#scheduled-run-alerts) issue. See
 [development](development.md#lifecycle-campaign). GitHub disables this scheduled
 workflow after 60 days without repository activity.
+
+## Scheduled run alerts
+
+[`scheduled-alerts.yml`](../.github/workflows/scheduled-alerts.yml) watches the
+scheduled runs of CI, the lifecycle campaign and the pins-lifted canary, the
+only workflows with a `schedule` trigger. It runs on every completion of those
+workflows, but its `Scheduled run alert` job runs only for `schedule` events, so
+pull request, push and dispatch completions show up as skipped alert runs. The
+job calls `mise run ci:alert` (`scripts/scheduled_alert.rb`), which reads the
+completed run attempt by id through the REST API.
+
+Each workflow has at most one open issue, labelled `ci-alert`, with a fixed
+title: `Scheduled CI run failing`, `Scheduled lifecycle campaign failing` or
+`Scheduled pins-lifted canary failing`. The script keys titles by workflow
+path, so renaming a workflow keeps its issue. A `failure`, `timed_out`,
+`startup_failure` or `cancelled` attempt opens the issue, creating the label if
+it is missing, or comments on the open one. The issue and each comment name the
+run and attempt, the conclusion, the commit and each failed job; an attempt
+without jobs reads "No jobs ran". A `success` attempt comments on the open
+issue and closes it as completed. Other conclusions change nothing.
+
+Only the newest outcome acts. An attempt does nothing when its run has a newer
+attempt, or when a completed scheduled run of the same workflow has a higher run
+number, so a delayed or re-run older completion cannot reopen or close an issue
+against newer evidence. A successful re-run of the newest run's failed jobs
+closes its own alert. The job serializes completions per workflow; GitHub keeps
+only one pending completion per workflow, and the next completion reconciles
+any it dropped. GitHub's issue list can lag behind a just-created issue, so a
+completion that runs right after another one can open a duplicate. The next
+comment or close keeps the oldest open issue and closes each newer one as a
+duplicate of it.
+
+GitHub notifies new issues only to people who watch the repository's issues
+(Watch, then Custom with Issues, or All Activity); comments notify the issue's
+subscribers. To silence an alert while fixing it, unsubscribe from the issue or
+disable the scheduled workflow in the Actions tab. Closing the issue by hand is
+fine: the next failing scheduled run opens a new one.
+
+Preview the decision and text for any run attempt without writing anything:
+
+```sh
+GH_TOKEN=$(gh auth token) GITHUB_REPOSITORY=jimeh/connectrpc-ruby \
+  RUN_ID=<run id> RUN_ATTEMPT=1 ALERT_DRY_RUN=1 mise run ci:alert
+```
+
+`workflow_run` always runs the default branch's copy of the alert workflow, so
+changes to it take effect only after they merge. To watch another scheduled
+workflow, add its `name:` to the `workflows:` list and its path and title to
+`ScheduledAlert::WATCHED`; `spec/scheduled_alert_spec.rb` fails until both
+match every workflow with a `schedule` trigger.
 
 ## Runtime boundary
 
