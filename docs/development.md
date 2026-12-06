@@ -335,11 +335,12 @@ into one of three tiers, and internal gems follow the train:
    retirement; `write_body`, which observes the response body's final flush;
    `write_response`, which can read the unread request input before writing
    the head and refuses a 101 status; and `write_interim_response`, which also
-   refuses a 101 status. The overrides also use the public `read_body` and
-   `receive_end_stream!` and the `state` and `persistent` attributes. All of
-   these are public, so protocol-http1 keeps its floor and cap. The overrides
-   rely on protocol-http1's reader and writer calling them, which the Falcon
-   suite, including `upgrade_spec.rb`, `rejected_input_spec.rb` and
+   refuses a 101 status. The overrides also call the public `read_body`,
+   `receive_end_stream!`, `state` and `persistent=`, and touch no
+   protocol-http1 instance variables. All of these are public, so
+   protocol-http1 keeps its floor and cap. The overrides rely on
+   protocol-http1's reader and writer calling them, which the Falcon suite,
+   including `upgrade_spec.rb`, `rejected_input_spec.rb` and
    `upstream_contract_spec.rb`, exercises on every fresh resolution.
 4. **Internal gems** keep the train's `~> M.m.0` requirement.
 

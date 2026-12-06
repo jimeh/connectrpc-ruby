@@ -248,6 +248,29 @@ RSpec.describe "Server stream terminal head and error metadata" do
       expect(observed.map(&:code)).to eq(["aborted"])
     end
 
+    it "writes no gRPC-Web message from a processing_finished subscriber after a fallback head" do
+      retained = nil
+      sent = []
+      observer = Object.new
+      observer.define_singleton_method(:start) { |_| observer }
+      observer.define_singleton_method(:processing_finished) do |_|
+        retained.send_message("late")
+      rescue ConnectRPC::Error => e
+        sent << e
+      end
+      instrumentation = ConnectRPC::Instrumentation.new(subscribers: [observer])
+      target = server(:grpc_web, **web_cors, instrumentation: instrumentation) do |_, writer, context|
+        retained = writer
+        context.response_metadata["access-control-allow-origin"] = ["*"]
+      end
+      events = []
+      statuses = []
+      expect(dispatch(target, :grpc_web, events, headers: { "origin" => [origin] },
+                                                 publish: web_publisher(events, statuses))).to be_nil
+      expect_protocol_head(events, statuses, cors: true)
+      expect(sent.map { |error| [error.code, error.message] }).to eq([conflict])
+    end
+
     # A successful call observes its outcome only after the terminal reaches
     # the output, so an aborted fallback leaves processing unrendered.
     it "observes no rendered gRPC-Web outcome when a terminal-time rejection's fallback head fails" do

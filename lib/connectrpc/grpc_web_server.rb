@@ -160,8 +160,10 @@ module ConnectRPC
       StreamingContext.new(publish: ->(snapshot) { publish_web_snapshot(state, snapshot) }, **options)
     end
 
-    # A send after core rejected the head raises that rejection again.
-    def publish_web_head(state) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+    # A send after core rejected the head raises the call's error or that
+    # rejection, even once the fallback head is published.
+    def publish_web_head(state) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
+      raise(state.error || state.rejection) if state.rejection
       return if state.published
 
       context = state.context #: Context
@@ -172,9 +174,7 @@ module ConnectRPC
         context.response_metadata.freeze
         publish_web_snapshot(state, context.response_metadata)
       end
-      return if state.published
-
-      raise(state.error || state.rejection || Error.new(:internal, "gRPC-Web headers were not published"))
+      raise(state.error || Error.new(:internal, "gRPC-Web headers were not published")) unless state.published
     end
 
     def publish_web_snapshot(state, metadata)

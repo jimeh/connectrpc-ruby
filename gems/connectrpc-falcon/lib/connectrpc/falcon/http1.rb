@@ -93,7 +93,7 @@ module ConnectRPC
       def read_request_body(method, headers)
         return super if method == ::Protocol::HTTP::Methods::CONNECT || !headers[::Protocol::HTTP1::UPGRADE]
 
-        @persistent = false
+        self.persistent = false
         read_body(headers)
       end
 
@@ -179,10 +179,10 @@ module ConnectRPC
       private
 
       def end_read
-        return if @state == :closed
+        return if state == :closed
 
-        @persistent = false
-        receive_end_stream! if %i[open half_closed_local].include?(@state)
+        self.persistent = false
+        receive_end_stream! if %i[open half_closed_local].include?(state)
       end
     end
     private_constant :HTTP1Connection
