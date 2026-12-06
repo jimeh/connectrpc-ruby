@@ -46,6 +46,32 @@ The [changelog](../CHANGELOG.md) lists every change.
   handler's own error when it failed. Application response and error metadata
   from the rejected head is not sent. See
   [CORS and Rails](grpc-web.md#cors-and-rails).
+- On the native HTTP/2 hosts (the Async `Host` and Falcon over HTTP/2), a
+  server Context is now cancelled, with reason `:canceled`, by a peer
+  `RST_STREAM` of any code, not only `CANCEL`; by an abnormal local stream
+  reset, such as a stalled request body or a flow-control violation; and by
+  connection loss or a hard stop (`close(grace:)` after its grace expires or
+  with `grace: 0`, a keepalive or frame write abort, a `too_many_pings`
+  decision, owner abort). `on_cancel` listeners run, and `cancelled?` is true,
+  before the handler unwinds. A client half-close, normal completion and a
+  graceful drain within its grace still never cancel. HTTP/1.1 hosts are
+  unchanged.
+- Processing outcomes shift with it. A handler that keeps running after such a
+  reset and then reaches a commit point or `check!` now finishes `canceled`,
+  where it finished `OK` but undelivered before. A request read that such a
+  reset fails, for example a body stalled past `request_body_timeout`, a
+  flow-control violation or a non-`CANCEL` peer reset during the read, now
+  finishes `canceled` where it finished `internal`, and is no longer reported
+  to `on_error`; alerts on `internal` rates or captured exceptions see fewer of
+  them. A handler that retirement interrupts still records its `Async::Cancel`
+  as the error, usually without a status code, now with its Context already
+  cancelled. Tracing, metrics and health Watch observe the same change: a Watch
+  whose peer resets its stream with any code now releases its watcher at once.
+- `on_cancel` listeners may now run in a host task, such as the connection
+  reader, a request body timer, or a connection's or the host's cleanup task.
+  Keep them short and nonblocking, as the listener contract already requires;
+  one that calls a blocking host API, such as `close`, from there breaks it. See
+  [delivery, cancellation and metadata](support.md#delivery-cancellation-and-metadata).
 
 ## 0.3.1
 

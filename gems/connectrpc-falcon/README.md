@@ -890,10 +890,12 @@ registration lifetime rules.
 The Async transport accepts foreign-thread cancellation through a Promise;
 only the owner reactor stops private SDK tasks and performs stream cleanup.
 Healthy multiplexed siblings survive. A stuck frame retains the one 1-second
-raw-first whole-connection cleanup fallback. Native HTTP/2 Context observes
-only an actual peer RST_STREAM(CANCEL), before input teardown. Other resets,
-normal half-close, connection loss and host shutdown do not fabricate explicit
-cancellation. Processing completion detaches the source independently of delivery.
+raw-first whole-connection cleanup fallback. Native HTTP/2
+Context observes a peer RST_STREAM of any code, an abnormal local reset,
+connection loss and a hard stop, before input teardown or the handler's unwind.
+A normal half-close, normal completion and a graceful drain do not cancel.
+Processing completion detaches the source independently of delivery. See the
+[support contract](../../docs/support.md#delivery-cancellation-and-metadata).
 
 Falcon HTTP/1 and portable Rack/Rails do not add peer detection or application
 token env injection. Application handlers remain cooperative.

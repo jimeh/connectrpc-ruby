@@ -552,11 +552,13 @@ caller task resets the call's stream with `RST_STREAM(CANCEL)`, including
 while its upload waits for flow-control credit. Healthy calls multiplexed on
 the same connection keep running. A stuck frame still gets the one
 [cleanup allowance](#cleanup-allowance), and the fallback that fails the whole
-connection, raw socket first. On a native HTTP/2 host, Context observes only
-an actual RST_STREAM(CANCEL) from the peer, and observes it before input
-teardown. Other resets, a normal half-close, connection loss and host shutdown
-do not create an explicit cancellation. When processing completes, the source
-is detached, whether or not the response has been delivered.
+connection, raw socket first. On a native HTTP/2 host, Context
+observes a peer RST_STREAM of any code, an abnormal local reset, connection
+loss and a hard stop (an expired or zero `close(grace:)`, owner abort), before
+input teardown or the handler's unwind. A normal half-close, normal completion
+and a graceful drain do not cancel. When processing completes, the source is
+detached, whether or not the response has been delivered. See the
+[support contract](../../docs/support.md#delivery-cancellation-and-metadata).
 
 ## Interceptors
 
@@ -717,10 +719,11 @@ set `max_concurrent_streams` lower explicitly.
   request body bytes on an admitted HTTP/2 stream, like nginx's
   `client_body_timeout`. Each wait starts again when body bytes arrive; empty or
   padding-only DATA frames do not count. When a wait exceeds it, the server
-  resets the stream with `RST_STREAM(CANCEL)`, the handler's read fails, and the
-  stream's admission slot is released. Client-streaming and bidi RPCs are
-  exempt, since they may idle between messages; keepalive and deadlines bound
-  them. The value is finite positive seconds; nil turns the bound off.
+  resets the stream with `RST_STREAM(CANCEL)`, cancels the call's Context, the
+  handler's read fails, and the stream's admission slot is released. The call
+  finishes `canceled` and is not reported to `on_error`. Client-streaming and
+  bidi RPCs are exempt, since they may idle between messages; keepalive and
+  deadlines bound them. The value is finite positive seconds; nil turns the bound off.
 - Since 0.3.0, `response_body_timeout` bounds each wait of a response body on an
   admitted HTTP/2 stream for flow-control credit, like nginx's `send_timeout`.
   A wait starts when the stream's or the connection's window is used up and
@@ -2185,8 +2188,10 @@ without changing these ingress limits.
 Normal producer EOF drains preceding payload. Closing the consumer releases its
 queue once; later DATA is discarded while local output remains live, following
 the pinned backend's finish-input and NO_ERROR policy. Reset/error/owned teardown
-wakes readers and retires input references. Only peer CANCEL signals explicit
-RPC cancellation; credit accounting adds no lifecycle instrumentation.
+wakes readers and retires input references. A reset or connection teardown
+signals Context cancellation first, as
+[delivery, cancellation and metadata](../../docs/support.md#delivery-cancellation-and-metadata)
+describes; credit accounting adds no lifecycle instrumentation.
 
 ### Upstream contract guard
 

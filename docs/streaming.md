@@ -223,10 +223,12 @@ A gRPC-Web head that core rejects before the host publisher runs gets a
 replacement head and an error terminal instead; see
 [gRPC-Web CORS](grpc-web.md#cors-and-rails).
 
-Only actual peer RST_STREAM(CANCEL) signals explicit server
-Context cancellation. EOF, half-close, other reset codes and host shutdown do not.
-A long-lived handler that blocks on application state can register
-`context.on_cancel { ... }` to wake itself on that signal; the
+On the native HTTP/2 hosts, any peer RST_STREAM, an abnormal local reset,
+connection loss and a hard stop cancel server Context, as the
+[support contract](support.md#delivery-cancellation-and-metadata) describes.
+Half-close, normal completion and a graceful drain do not, and HTTP/1.1 hosts
+signal no disconnect. A long-lived handler that blocks on application state can
+register `context.on_cancel { ... }` to wake itself on that signal; the
 [health service](../gems/connectrpc-health/README.md) Watch uses it this way.
 
 ## Interceptors

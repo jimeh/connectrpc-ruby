@@ -338,12 +338,19 @@ preserves the shared connection and siblings; a stuck deferred frame retains the
 1-second cleanup budget and raw-first whole-connection fallback.
 
 Native HTTP/2 creates a request cancellation source before processing,
-independently of instrumentation. Only peer RST_STREAM with CANCEL (0x8) signals
-it, before upstream input teardown can resume reads. Exceptional input paths
-record their original failure and check cancellation before normalization.
-Processing detaches this source at completion; delivery observation continues
-independently. NO_ERROR/other resets, END_STREAM, half-close, EOF, connection loss
-and host/fatal-owner abort add no explicit cancellation guarantee. Portable
+independently of instrumentation. A peer RST_STREAM of any code signals it, and
+so does an abnormal local reset (any code but the NO_ERROR that ends a stream
+after both sides finished), before upstream input teardown can resume reads. A
+connection that closes with the stream open signals it too. Hard connection
+teardown (peer EOF or reset, keepalive or write abort, `too_many_pings`, an
+expired or zero grace, owner abort) signals every open stream of the connection
+before raw failure, a task cancel or a join can resume a handler; session abort
+signals every connection's streams first. Each stream is signalled separately,
+so one listener's escape skips no sibling or retirement step. A graceful drain
+does not signal. Exceptional input paths record their original failure and check
+cancellation before normalization. Processing detaches this source at
+completion; delivery observation continues independently, and a signal after
+commit changes nothing. END_STREAM and half-close add no signal. Portable
 Rack/Rails and native Falcon HTTP/1 add no token injection or peer detection.
 
 ## Evidence and future direction

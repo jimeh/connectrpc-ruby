@@ -173,8 +173,10 @@ cleanup has a separate 1-second
 [allowance](../gems/connectrpc-async/README.md#cleanup-allowance). A stuck frame
 can fail its connection and siblings during that cleanup.
 
-Only actual peer CANCEL resets signal server Context cancellation. Half-close,
-EOF, other resets, connection loss and shutdown do not. No retry or replay occurs.
+On the native HTTP/2 hosts, any peer reset, an abnormal local reset,
+connection loss and a hard stop signal server Context cancellation, as grpc-go
+does. Half-close, normal completion and a graceful drain do not. No retry or
+replay occurs.
 Client reset mapping follows grpc-go 1.85.0: FLOW_CONTROL_ERROR and
 ENHANCE_YOUR_CALM map to resource_exhausted, REFUSED_STREAM to unavailable,
 CANCEL to canceled, and INADEQUATE_SECURITY to permission_denied. Other resets

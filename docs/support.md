@@ -372,7 +372,7 @@ The [#27](https://github.com/jimeh/connectrpc-ruby/issues/27) policy review on
 | [Native Connect client completion](#native-client-completion) | Deadline drain promised; bound without a deadline provisional | None |
 | [Native gRPC rich status](#native-grpc-rich-status) | Provisional | None |
 | [Falcon Connect H1 retirement](#falcon-connect-h1-retirement) | Streaming behavior promised; unary and Web read, budgets provisional | None |
-| [Server cancellation signal](#delivery-cancellation-and-metadata) | Provisional | [#103](https://github.com/jimeh/connectrpc-ruby/issues/103) |
+| [Server cancellation signal](#delivery-cancellation-and-metadata) | Promised on native HTTP/2 hosts; HTTP/1.1 hosts have no disconnect signal | None |
 
 The other entries in this section describe scope and accepted limitations, and
 follow the ordinary compatibility rules.
@@ -581,29 +581,53 @@ specs.
 ### Delivery, cancellation and metadata
 
 Processing, delivery, cleanup and admission are independent facts. Full native
-write and cleanup do not prove peer receipt or TLS close_notify. Only actual H2
-CANCEL signals peer cancellation to Context. H1 EOF/disconnect, other resets and
-shutdown do not. `Context#on_cancel` listeners therefore observe only those
-signals and an observed deadline. A stuck H2 frame may fail its connection and
-siblings during bounded cleanup. Retention and byte limits do not bound total RSS, parser/HPACK
-allocation, codec work or application CPU.
+write and cleanup do not prove peer receipt or TLS close_notify. A stuck H2
+frame may fail its connection and siblings during bounded cleanup. Retention and
+byte limits do not bound total RSS, parser/HPACK allocation, codec work or
+application CPU.
 
-The cancellation signal is **provisional**. grpc-go 1.85.0 cancels a handler on
-any peer reset and on connection loss, and Go's `net/http`, which connect-go
-uses, cancels the request context when the client's connection closes. A
-library handler whose peer has gone keeps running until it finishes, a send
-fails or its deadline expires.
-[#103](https://github.com/jimeh/connectrpc-ruby/issues/103) evaluates observing
-those signals; a change would land in a minor release.
+The server cancellation signal is **promised** on the native HTTP/2 hosts: the
+Async `Host` and Falcon over HTTP/2. A call's Context is cancelled,
+with reason `:canceled`, while its handler still runs when:
+
+- the peer resets the stream with `RST_STREAM`, whatever its code;
+- the host resets the stream abnormally, for example a stalled request body, a
+  flow-control violation or a failed response write;
+- the connection is lost or torn down: peer EOF or reset, a keepalive or frame
+  write abort, a `too_many_pings` decision, `close(grace:)` once its grace
+  expires or with `grace: 0`, and owner abort.
+
+Context observes the signal before teardown resumes or stops the handler, so
+`on_cancel` listeners have run and `cancelled?` is true when the handler
+unwinds. A client half-close, normal completion and a graceful drain that
+finishes within its grace never cancel, and neither does the
+`RST_STREAM(NO_ERROR)` that ends a stream after both sides finished. This follows grpc-go 1.85.0,
+which cancels a handler on any peer reset and when its transport closes, and
+Go's `net/http`, which connect-go uses. Cancellation stays cooperative: a reset
+does not stop the handler task. A handler that reaches a commit point or
+`check!` after the signal finishes `canceled`, and so does a request read that
+the reset fails, which is not reported to `on_error`. A handler that retirement
+interrupts records its `Async::Cancel` as the error, usually without a status
+code. Listeners must stay short and nonblocking. They may now run in a host
+task, such as the connection reader, a request body timer, or a connection's
+or the host's cleanup task, so a listener that calls a blocking host API, such
+as `close`, breaks that rule.
+
+HTTP/1.1 hosts (Falcon HTTP/1.1, the Async host's HTTP/1.1, Rack and Rails)
+have no peer disconnect signal: EOF, disconnect and host shutdown do not cancel
+Context. A handler whose HTTP/1.1 peer has gone keeps running until it
+finishes, a send fails or its deadline expires.
 
 Rack env normalization loses the distinction between underscore and hyphen
 request metadata names. NetHTTP and rackup/WEBrick also coalesce some repeated
 fields. Native metadata acceptance is not narrowed to compensate.
 
-A health Watch stream whose peer sends another reset code or disappears from an
-idle HTTP/1.1 connection keeps its watcher until its next send attempt fails,
-connection retirement or `shutdown`. Changes that coalesce back to the status it
-last sent cause no send; `max_watchers` bounds that cost.
+On a native HTTP/2 host, any peer reset, connection loss or retirement cancels
+a health Watch stream's Context and releases its watcher at once. A Watch whose
+peer disappears from an idle HTTP/1.1 connection keeps its watcher until its
+next send attempt fails, connection retirement or `shutdown`. Changes that
+coalesce back to the status it last sent cause no send; `max_watchers` bounds
+that cost.
 See the [health guide](../gems/connectrpc-health/README.md#watch-streams-the-server-cannot-see-end).
 
 OTel never records the convention's `rpc.method_original` attribute for unknown
@@ -702,7 +726,9 @@ reported during #44.
   reaches its deadline or has its task stopped while its upload waits for
   flow-control credit, the client now resets the stream with
   `RST_STREAM(CANCEL)` instead of the pinned async-http's `INTERNAL_ERROR`.
-  Native servers treat only a peer `CANCEL` as explicit cancellation. A stream
+  Native servers then treated only a peer `CANCEL` as explicit cancellation;
+  [#103](https://github.com/jimeh/connectrpc-ruby/issues/103) later widened
+  that signal. A stream
   upload cancelled while it waits for credit takes the same path. Servers send
   no cancellation reset: handler cancellation is an ordinary `canceled`
   response, and a client reset or lost connection closes the stream without

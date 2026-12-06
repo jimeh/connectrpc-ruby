@@ -28,6 +28,7 @@ RSpec.describe "gRPC blocked frame cleanup" do
         e
       end
       entered.dequeue
+      served = host_session(host).instance_variable_get(:@resources).first
       resource = transport.instance_variable_get(:@resources).first
       gate = FrameGate.new(resource.socket, frame_type: 0)
       resource.connection.stream.instance_variable_set(:@io, gate)
@@ -48,7 +49,9 @@ RSpec.describe "gRPC blocked frame cleanup" do
       expect(resource.raw).to be_closed
       expect(resource).to be_finished
       expect(names).to eq(%w[warm sibling])
-      expect(contexts.first.cancellation_reason).to be_nil
+      # The failed client connection is lost to the server too.
+      wait_until(task, "server connection retired") { served.send(:retirement_completed?) }
+      expect(contexts.first.cancellation_reason).to eq(:canceled)
       expect(transport.instance_variable_get(:@calls)).to be_empty
     ensure
       gate&.release&.enqueue(true)

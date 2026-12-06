@@ -1,44 +1,13 @@
 # frozen_string_literal: true
 
 require "protocol/http/body/writable"
+require_relative "support/server_cancellation_examples"
 
 RSpec.describe "Native HTTP/2 cancellation boundaries" do
-  [Protocol::HTTP2::Error::CANCEL, Protocol::HTTP2::Error::NO_ERROR,
-   Protocol::HTTP2::Error::REFUSED_STREAM].each do |code|
-    it "signals Context only for peer CANCEL, with reset code #{code}" do
-      reactor do |task|
-        entered = Async::Queue.new
-        release = Async::Queue.new
-        context = nil
-        target = server(echo: lambda { |message, current|
-          if message.name == "hold"
-            context = current
-            entered.enqueue(true)
-            release.dequeue
-          end
-          message
-        })
-        host = ConnectRPC::Async::Host.new(server: target).start
-        origin = "http://127.0.0.1:#{host.port}"
-        transport = ConnectRPC::Async::Transport.new(origin: origin)
-        typed = client(transport, origin)
-        call = task.async(finished: false) { typed.echo(AsyncHelpers::MESSAGE.new(name: "hold"), timeout: nil) }
-        entered.dequeue
-        operation = transport.instance_variable_get(:@calls).keys.first
-        operation.fetch(:response).stream.send_reset_stream(code)
-        resource = host_session(host).instance_variable_get(:@resources).first
-        wait_until(task, "server reset stream closure") { resource.connection.streams.empty? }
-        expect(context.cancellation_reason).to eq(code == Protocol::HTTP2::Error::CANCEL ? :canceled : nil)
-        expect { call.wait }.to raise_error(ConnectRPC::Error)
-        release.enqueue(true)
-        expect(typed.echo(AsyncHelpers::MESSAGE.new(name: "after")).message.name).to eq("after")
-      ensure
-        release&.enqueue(true)
-        transport&.close(grace: 0)
-        host&.close(grace: 0)
-      end
-    end
-  end
+  def cancellation_host(**) = ConnectRPC::Async::Host.new(**).start
+  def cancellation_session(host) = host_session(host)
+
+  include_examples "HTTP/2 server cancellation"
 
   it "publishes peer CANCEL before teardown resumes an exceptional blocked request read" do
     reactor do |task|

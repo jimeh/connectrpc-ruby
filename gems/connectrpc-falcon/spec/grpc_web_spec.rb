@@ -9,45 +9,48 @@ RSpec.describe "Falcon native gRPC-Web" do
                                             [text ? [bytes].pack("m0") : bytes], authority: URI(origin).authority])
   end
 
-  it "keeps a real H2 sibling healthy after Web first-data progress and actual CANCEL" do
-    reactor do |task|
-      entered = Async::Queue.new
-      release = Async::Queue.new
-      stream = ConnectRPC::ServerStreamMethod.new(service: "web.Siblings", name: "Watch",
-                                                  request_type: AsyncHelpers::MESSAGE, response_type: AsyncHelpers::MESSAGE)
-      unary = ConnectRPC::Method.new(service: stream.service, name: "Call",
-                                     request_type: AsyncHelpers::MESSAGE, response_type: AsyncHelpers::MESSAGE)
-      target = ConnectRPC::Server.new(
-        services: [ConnectRPC::Service.new(name: stream.service, rpcs: [stream, unary])],
-        binding: ConnectRPC::Bindings::GoogleProtobuf.new, protocol: :grpc_web,
-        handlers: { unary.path => ->(message, _) { message }, stream.path => lambda { |message, output, context|
-          output.send_message(message)
-          entered.enqueue(context)
-          release.dequeue
-          context.check!
-        } }
-      )
-      falcon(server: target) do |_host, origin|
-        raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
-        connection = Async::HTTP::Protocol::HTTP2.client(raw)
-        bytes = web_frame(AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: "progress")))
-        response = web_request(connection, origin, bytes, route: stream.path)
-        first = +"".b
-        first << response.body.read while first.bytesize < bytes.bytesize
-        expect(first).to eq(bytes)
-        context = entered.dequeue
-        expect(context).not_to be_cancelled
-        response.stream.send_reset_stream(Protocol::HTTP2::Error::CANCEL)
-        wait_until(task, "actual Web peer CANCEL reaches original Context") { context.cancelled? }
-        healthy = web_request(connection, origin, bytes, route: unary.path)
-        expect(healthy.status).to eq(200)
-        expect(healthy.read).to start_with(bytes)
-        expect(context.cancellation_reason).to eq(:canceled)
-        release.enqueue(true)
-      ensure
-        release.enqueue(true)
-        connection&.close
-        AsyncHelpers::INTERNAL.raw_close(raw)
+  %w[CANCEL INTERNAL_ERROR].each do |label|
+    code = Protocol::HTTP2::Error.const_get(label)
+    it "keeps a real H2 sibling healthy after Web first-data progress and an actual #{label} reset" do
+      reactor do |task|
+        entered = Async::Queue.new
+        release = Async::Queue.new
+        stream = ConnectRPC::ServerStreamMethod.new(service: "web.Siblings", name: "Watch",
+                                                    request_type: AsyncHelpers::MESSAGE, response_type: AsyncHelpers::MESSAGE)
+        unary = ConnectRPC::Method.new(service: stream.service, name: "Call",
+                                       request_type: AsyncHelpers::MESSAGE, response_type: AsyncHelpers::MESSAGE)
+        target = ConnectRPC::Server.new(
+          services: [ConnectRPC::Service.new(name: stream.service, rpcs: [stream, unary])],
+          binding: ConnectRPC::Bindings::GoogleProtobuf.new, protocol: :grpc_web,
+          handlers: { unary.path => ->(message, _) { message }, stream.path => lambda { |message, output, context|
+            output.send_message(message)
+            entered.enqueue(context)
+            release.dequeue
+            context.check!
+          } }
+        )
+        falcon(server: target) do |_host, origin|
+          raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
+          connection = Async::HTTP::Protocol::HTTP2.client(raw)
+          bytes = web_frame(AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: "progress")))
+          response = web_request(connection, origin, bytes, route: stream.path)
+          first = +"".b
+          first << response.body.read while first.bytesize < bytes.bytesize
+          expect(first).to eq(bytes)
+          context = entered.dequeue
+          expect(context).not_to be_cancelled
+          response.stream.send_reset_stream(code)
+          wait_until(task, "actual Web peer #{label} reaches original Context") { context.cancelled? }
+          healthy = web_request(connection, origin, bytes, route: unary.path)
+          expect(healthy.status).to eq(200)
+          expect(healthy.read).to start_with(bytes)
+          expect(context.cancellation_reason).to eq(:canceled)
+          release.enqueue(true)
+        ensure
+          release.enqueue(true)
+          connection&.close
+          AsyncHelpers::INTERNAL.raw_close(raw)
+        end
       end
     end
   end

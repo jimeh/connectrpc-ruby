@@ -69,8 +69,8 @@ RSpec.describe "gRPC original processor completion" do
 end
 
 RSpec.describe "gRPC peer cancellation source" do
-  { 0 => nil, 1 => nil, 8 => :canceled }.each do |reset, reason|
-    it "signals Context only for actual CANCEL, receiving reset #{reset}" do
+  [0, 1, 8].each do |reset|
+    it "signals Context for any peer reset, receiving reset #{reset}" do
       reactor do |task|
         entered = Async::Queue.new
         release = Async::Queue.new
@@ -95,7 +95,7 @@ RSpec.describe "gRPC peer cancellation source" do
         stream = resource.connection.streams.values.first
         response.stream.send_reset_stream(reset)
         wait_until(task, "actual peer reset retired native server stream") { stream.closed? }
-        expect(context.cancellation_reason).to eq(reason)
+        expect(context.cancellation_reason).to eq(:canceled)
       ensure
         release&.enqueue(true)
         response&.close

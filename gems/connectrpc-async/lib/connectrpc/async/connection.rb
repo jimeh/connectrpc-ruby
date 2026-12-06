@@ -676,8 +676,10 @@ module ConnectRPC
 
         def receive_data(frame)
           if %i[open half_closed_local].include?(state) && frame.length > local_window.available
-            @input&.retire(::Protocol::HTTP2::StreamError.for(::Protocol::HTTP2::Error::FLOW_CONTROL_ERROR))
-            send_reset_stream(::Protocol::HTTP2::Error::FLOW_CONTROL_ERROR)
+            cancelling(true) do
+              @input&.retire(::Protocol::HTTP2::StreamError.for(::Protocol::HTTP2::Error::FLOW_CONTROL_ERROR))
+              send_reset_stream(::Protocol::HTTP2::Error::FLOW_CONTROL_ERROR)
+            end
             return
           end
 
@@ -795,9 +797,23 @@ module ConnectRPC
           end
         end
 
+        # Only a server request stream has processing to signal.
+        def cancel_processing = nil
+
         private
 
         def output_class = Output
+
+        # Signals processing when `signal` is truthy, then runs the step. A
+        # listener's escape never skips the step, and is raised after it.
+        def cancelling(signal)
+          cancel_processing if signal
+        rescue Exception => e # rubocop:disable Lint/RescueException -- the step still runs before the escape
+          yield
+          raise e
+        else
+          yield
+        end
 
         # Stream credit returns once the application has consumed or
         # discarded a quarter of the window, as grpc-go does (`inFlow.onRead`),
@@ -841,6 +857,12 @@ module ConnectRPC
           @cancellation_source = nil
         end
 
+        # Signals the processing Context while processing still owns it. Any
+        # abnormal end of the stream does so before its input or output is
+        # retired, as grpc-go's and net/http's servers cancel the request
+        # context; a signal after the call committed changes nothing.
+        def cancel_processing = @cancellation_source&.cancel
+
         # Bounds each handler wait for request body progress.
         def bound_input(clock, seconds) = @input&.bound_progress(clock, seconds)
 
@@ -869,10 +891,24 @@ module ConnectRPC
           super { |task| @response_task = task }
         end
 
+        # A peer reset of any code ends the call for the peer.
         def receive_reset_stream(frame)
-          @cancellation_source&.cancel if frame.unpack == ::Protocol::HTTP2::Error::CANCEL
-          @response_reset = true
-          super
+          cancelling(true) do
+            @response_reset = true
+            super
+          end
+        end
+
+        # NO_ERROR is upstream's orderly reset once both directions finished
+        # locally, which never cancels the call.
+        def send_reset_stream(error_code = 0)
+          cancelling(error_code != ::Protocol::HTTP2::Error::NO_ERROR) { super }
+        end
+
+        # A local reset by code, such as a stalled body's, or a connection
+        # that closed with the stream open.
+        def closed(error)
+          cancelling(error) { super }
         end
 
         def send_headers(headers, flags = 0)
@@ -1546,6 +1582,17 @@ module ConnectRPC
           changed
         end
 
+        # Signals the processing Context of every open request stream, as
+        # grpc-go's transport Close cancels every active stream. Each stream
+        # is signalled separately, so one listener's escape skips no sibling;
+        # the escapes are returned for the caller's Teardown.finish. Never
+        # yields itself. A graceful drain never calls it; only its expiry into
+        # an abort does.
+        def cancel_processing
+          streams = @connection ? @connection.streams.values : []
+          streams.filter_map { |stream| Internal::Teardown.capture { stream.cancel_processing } }
+        end
+
         # An interruptible caller raises an interruption at once and leaves
         # retirement to the cleanup task.
         def abort(error = IOError.new("HTTP/2 connection closed"), interruptible: false)
@@ -1805,12 +1852,15 @@ module ConnectRPC
           # Failing raw TCP precedes any protocol, buffered stream or TLS
           # disposal.
           fail_raw
+          # Every handler observes cancellation before raw failure, a task
+          # cancel or a join can resume it.
+          escapes = cancel_processing
           # An interruption of this cleanup task is retained at every step
           # below and skips no later one, so retirement still completes and
           # publishes before it is raised.
           # Best-effort scheduling hint only. A return proves no unwind or
           # completion; the retained-task joins below establish retirement.
-          escapes = [Internal::Teardown.capture { ::Async::Task.current.yield }]
+          escapes << Internal::Teardown.capture { ::Async::Task.current.yield }
           # A failed or interrupted protocol close is reported or retained and
           # skips neither the member joins nor the disposal steps below.
           escapes << Internal::Teardown.capture { @connection&.close! }
