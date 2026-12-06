@@ -122,7 +122,7 @@ RSpec.describe "Health over the Async HTTP/2 host" do
     end
   end
 
-  it "keeps a watcher after a non-CANCEL reset until the next status change" do
+  it "releases a watcher on a non-CANCEL peer reset without a status change" do
     health.set("demo", :serving)
     with_host do |task, host, transport, origin|
       reset = Async::Queue.new
@@ -141,10 +141,9 @@ RSpec.describe "Health over the Async HTTP/2 host" do
       call.wait
       resource = host_session(host).instance_variable_get(:@resources).first
       wait_until(task, "server stream closed by the reset") { resource.connection.streams.empty? }
-      # The reset is not a cancellation signal, so the watcher stays admitted.
-      expect(health.watcher_count).to eq(1)
-      health.set("demo", :not_serving)
-      wait_until(task, "residual watcher release at the next status change") { health.watcher_count.zero? }
+      # Any peer reset cancels the Watch's Context, which releases its slot.
+      wait_until(task, "watcher released by the reset") { health.watcher_count.zero? }
+      expect(health.status("demo")).to eq(:serving)
     end
   end
 end

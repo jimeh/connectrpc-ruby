@@ -176,8 +176,9 @@ processor and outer application cleanup succeed, then release those bytes.
 Body consumers perform no handler, codec, status or base64 work. Cleanup failure
 discards the candidate terminal and aborts delivery. Admission includes original
 processing and wire/callback completion. H1 has explicit resources, not fake H2
-streams. Only an actual H2 CANCEL reset signals Context cancellation. H1 EOF,
-disconnect and host shutdown do not. The Connect tail policy does not apply.
+streams. On HTTP/2, any peer reset, an abnormal local reset, connection loss
+and a hard stop signal Context cancellation. H1 EOF, disconnect and host
+shutdown do not. The Connect tail policy does not apply.
 Since 0.3.1, Falcon native H1 reads rejected input as it reads unread Connect
 H1 input: up to 256 KiB before the rejection head, with `request_body_timeout`
 bounding each read wait and the original valid grpc-timeout the whole read,

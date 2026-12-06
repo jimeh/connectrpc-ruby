@@ -703,7 +703,12 @@ module ConnectRPC
         # while a step yields, so each pass walks its own array.
         resources = @resources.dup
         resources.each { |resource| resource.send(:fail_raw) if resource.respond_to?(:fail_raw, true) }
-        escapes = [Internal::Teardown.capture { stop_accepting }]
+        # Every HTTP/2 handler observes cancellation before raw failure can
+        # resume any of them.
+        escapes = resources.flat_map do |resource|
+          resource.respond_to?(:cancel_processing) ? resource.cancel_processing : []
+        end
+        escapes << Internal::Teardown.capture { stop_accepting }
         # Setup maps no HTTP/1 replacement once this abort has started, so
         # these are every resource the session holds.
         escapes.concat((resources | @resources).map { |resource| Internal::Teardown.capture { resource.abort } })

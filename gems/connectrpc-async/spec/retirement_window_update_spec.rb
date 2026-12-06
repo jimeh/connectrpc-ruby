@@ -87,8 +87,10 @@ RSpec.describe "Input reclaim inside the retirement window" do
   end
 
   # Session retirement fails every raw socket before it aborts each
-  # resource, and listener cleanup can yield in between.
-  it "returns a buffered request message to a handler read after session raw failure and before resource abort" do
+  # resource, and listener cleanup can yield in between. Session retirement
+  # cancels the handler's Context first, so its receive fails as canceled and
+  # the input's close reclaims the buffered message inside the window.
+  it "reclaims a buffered request message for a handler woken after session raw failure and before resource abort" do
     reactor do |task|
       wake = Async::Condition.new
       entered = Async::Queue.new
@@ -137,7 +139,7 @@ RSpec.describe "Input reclaim inside the retirement window" do
         nil
       end
       expect(states).to eq([[false, false, true]])
-      expect(outcome.dequeue).to eq(40_000)
+      expect(outcome.dequeue).to have_attributes(class: ConnectRPC::Error, code: "canceled")
     ensure
       transport&.close(grace: 0)
       host&.close(grace: 0)

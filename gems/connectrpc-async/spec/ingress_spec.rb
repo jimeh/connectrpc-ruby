@@ -212,7 +212,7 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
             when Protocol::HTTP2::Error::REFUSED_STREAM then expect(result).to be_a(Protocol::HTTP::RefusedError)
             else expect(result).to be_a(Protocol::HTTP2::StreamError)
             end
-            expect(token.reason).to eq(code == Protocol::HTTP2::Error::CANCEL ? :canceled : nil) if token
+            expect(token.reason).to eq(:canceled) if token
             expect(ingress_backlog(body)).to eq([0, 0])
             expect(body.instance_variable_get(:@stream)).to be_nil
             expect(incoming).to be_closed
@@ -232,7 +232,8 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           ingress_barrier(task, sender, wire)
           expect(body.each.to_a.join).to eq("queued payload")
           expect(body.read).to be_nil
-          expect(token.reason).to be_nil if token
+          # Any peer reset ends the call for the peer, NO_ERROR included.
+          expect(token.reason).to eq(:canceled) if token
           expect(body.instance_variable_get(:@stream)).to be_nil
           expect(ingress_backlog(body)).to eq([0, 0])
           expect(wire[:credit][outgoing.id]).to eq(0)
@@ -255,7 +256,7 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
       end
     end
 
-    it "wakes a blocked #{direction} reader on owned connection loss without explicit cancellation" do
+    it "wakes a blocked #{direction} reader on owned connection loss and signals its processing" do
       reactor do |task|
         ingress_pair(task, direction) do |client_connection, server_connection, sender, receiver, wire|
           outgoing, incoming, body = ingress_stream(client_connection, server_connection, direction)
@@ -273,7 +274,7 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           end
           receiver.close(IOError.new("owned connection lost"))
           expect(reader.wait).to be_a(IOError)
-          expect(token.reason).to be_nil if token
+          expect(token.reason).to eq(:canceled) if token
           expect(body.instance_variable_get(:@stream)).to be_nil
           expect(ingress_backlog(body)).to eq([0, 0])
         end

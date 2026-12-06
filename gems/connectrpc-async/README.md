@@ -552,11 +552,13 @@ caller task resets the call's stream with `RST_STREAM(CANCEL)`, including
 while its upload waits for flow-control credit. Healthy calls multiplexed on
 the same connection keep running. A stuck frame still gets the one
 [cleanup allowance](#cleanup-allowance), and the fallback that fails the whole
-connection, raw socket first. On a native HTTP/2 host, Context observes only
-an actual RST_STREAM(CANCEL) from the peer, and observes it before input
-teardown. Other resets, a normal half-close, connection loss and host shutdown
-do not create an explicit cancellation. When processing completes, the source
-is detached, whether or not the response has been delivered.
+connection, raw socket first. On a native HTTP/2 host, Context
+observes a peer RST_STREAM of any code, an abnormal local reset, connection
+loss and a hard stop (an expired or zero `close(grace:)`, owner abort), before
+input teardown or the handler's unwind. A normal half-close, normal completion
+and a graceful drain do not cancel. When processing completes, the source is
+detached, whether or not the response has been delivered. See the
+[support contract](../../docs/support.md#delivery-cancellation-and-metadata).
 
 ## Interceptors
 

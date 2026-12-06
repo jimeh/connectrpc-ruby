@@ -32,7 +32,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
   end
 
   # Unary calls are logged and those named hold* wait for their release.
-  # Watch streams every name the example feeds until it feeds nil. Collect
+  # Watch records its Context and streams every name the example feeds until
+  # it feeds nil. Collect
   # logs its start and joins every name it receives. Every completion is
   # logged. Connect and gRPC are served.
   def keepalive_server(log)
@@ -43,7 +44,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     ensure
       log[:finished] << [message.name, $ERROR_INFO]
     end
-    watch = lambda do |message, output, _context|
+    watch = lambda do |message, output, context|
+      log[:contexts][message.name] = context
       while (name = log[:feeds][message.name].dequeue)
         output.send_message(AsyncHelpers::MESSAGE.new(name: name))
       end
@@ -74,7 +76,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
 
   def keepalive_log
     queues = -> { Hash.new { |hash, key| hash[key] = Async::Queue.new } }
-    { invoked: [], finished: [], completions: [], holds: queues.call, feeds: queues.call }
+    { invoked: [], finished: [], completions: [], contexts: {}, holds: queues.call, feeds: queues.call }
   end
 
   def with_keepalive_host(task, keepalive:, idle_timeout: nil, tls: false, client_options: {}, **)
@@ -919,6 +921,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           end
           await_due(task, fixture.clock, 1)
           expect(retired?(fixture.resource)).to be(false)
+          # The decision, not the later retirement, cancels the held call.
+          expect(fixture.log[:contexts]["sibling"].cancellation_reason).to eq(:canceled)
           fixture.clock.advance(1)
           wait_until(task, "connection retired") { retired?(fixture.resource) }
           expect(fixture.clock.now).to be < 60
@@ -1934,6 +1938,45 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           expect(fixture.log[:invoked]).to eq([])
           expect(unary(fixture, "after")).to eq([200, encoded("after")])
           expect(client.wire.goaways).to eq([])
+        end
+      end
+    end
+
+    it "cancels a stalled body's Context before its read fails, keeping the timeout as the error" do
+      events = []
+      allow(ConnectRPC::Context).to receive(:new).and_wrap_original do |original, **options|
+        original.call(**options).tap { |context| context.on_cancel { events << :cancelled } }
+      end
+      allow(AsyncHelpers::INTERNAL::Input).to receive(:new).and_wrap_original do |original, *arguments, **options|
+        original.call(*arguments, **options).tap do |input|
+          allow(input).to receive(:read).and_wrap_original do |read, *read_arguments, **read_options|
+            read.call(*read_arguments, **read_options)
+          rescue StandardError
+            events << :read_failed
+            raise
+          end
+        end
+      end
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+          client = fixture.client
+          stalled = client.connection.next_stream_id
+          raw_headers(client, stalled, request_headers(echo_path))
+          await_due(task, fixture.clock, 60)
+          fixture.clock.advance(59)
+          ping_through(task, client, "stall059")
+          expect(events).to eq([])
+          fixture.clock.advance(1)
+          wait_until(task, "CANCEL") { client.wire.resets[stalled] == KeepaliveClient::CANCEL }
+          wait_until(task, "stalled call observed") { fixture.log[:completions].size == 1 }
+          expect(events).to eq(%i[cancelled read_failed])
+          outcome = fixture.log[:completions].first.outcome
+          # The timeout stays the original error; the cancelled Context
+          # decides the code.
+          expect([outcome.code, outcome.error.class.name])
+            .to eq(["canceled", "ConnectRPC::Async::Internal::RequestBodyTimeout"])
+          expect(fixture.log[:invoked]).to eq([])
+          expect(unary(fixture, "after")).to eq([200, encoded("after")])
         end
       end
     end

@@ -569,6 +569,9 @@ module ConnectRPC
         # session drain takes over and stops ordinary upkeep.
         def violate
           @violated = true
+          # The decision ends every running call, as grpc-go closes the
+          # transport after this GOAWAY.
+          escapes = @resource.cancel_processing
           @cutoff ||= @resource.connection.remote_stream_id
           written = @writer.write(goaway(@cutoff, ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM, "too_many_pings"))
           maintain(supervisor: true) do |task|
@@ -595,6 +598,8 @@ module ConnectRPC
             Internal.cancel(timer)
             @cutoff_written.resolve(false)
           end
+          # A listener's escape skips none of the decision above.
+          Internal::Teardown.finish(escapes)
         end
 
         def write_reset(stream_id, code)

@@ -640,12 +640,13 @@ or when a check observes an expired deadline. A blocked handler wakes on
 cancellation without polling; deadline expiry runs the listener only after a
 check, so a handler waiting past its deadline needs a wait bounded by
 `deadline.remaining` and a check after waking. Low-level `Server#call(cancellation:)` and the Testing
-transport accept explicit cancellation. Native HTTP/2 publishes peer
-`RST_STREAM(CANCEL)` before input teardown; normal END_STREAM/half-close, other
-reset codes, connection loss and host shutdown do not manufacture explicit
-cancellation. The [support contract](support.md#delivery-cancellation-and-metadata)
-classifies this signal policy as provisional. Rack/Rails and Falcon HTTP/1 add
-no peer detection or token env injection. Synchronous adapters cannot interrupt
+transport accept explicit cancellation. The native HTTP/2 hosts
+cancel Context on any peer `RST_STREAM`, an abnormal local stream reset,
+connection loss and a hard stop, before input teardown or the handler's
+unwind; normal END_STREAM/half-close, normal completion and a graceful drain do
+not. The [support contract](support.md#delivery-cancellation-and-metadata)
+promises this signal. Rack/Rails and Falcon HTTP/1 add no peer detection or
+token env injection. Synchronous adapters cannot interrupt
 blocked application code.
 See [design](design.md) for ownership and transport limits.
 
