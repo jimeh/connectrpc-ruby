@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2](https://github.com/jimeh/connectrpc-ruby/compare/v0.3.1...v0.3.2) (2026-12-03)
+
+
+### Bug Fixes
+
+* **hyper:** update pin-project-lite to 0.2.19, replacing a yanked release ([#238](https://github.com/jimeh/connectrpc-ruby/issues/238)) ([b3bcecc](https://github.com/jimeh/connectrpc-ruby/commit/b3bcecc83d2478af4325d629e698e516eaae34f4))
+
 ## [0.3.1](https://github.com/jimeh/connectrpc-ruby/compare/v0.3.0...v0.3.1) (2026-11-28)
 
 
