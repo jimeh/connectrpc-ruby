@@ -2965,12 +2965,12 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       end
     end
 
-    # A drain that times out in its final discard leaves its task to end with
-    # the retirement that the timeout starts. Retirement must wake that read
-    # before it closes raw, or a later close joining the drain waits out its
-    # whole grace (#120). The TLS drain's grace is real and short because its
-    # expiry is the event under test, and the close's elapsed time is what
-    # this example measures.
+    # A drain that times out in its final discard read leaves that read to the
+    # retirement the timeout starts. Retirement must wake the read before it
+    # closes raw: on Ruby 3.4 a close never wakes it, so a later close joining
+    # the drain waited out its whole grace (#120). The TLS drain's grace is
+    # real and short because its expiry is the event under test, and the
+    # close's elapsed time is what this example measures.
     it "returns a later close well within its grace after a drain timed out in its final discard" do
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil, min_time: nil), tls: true) do |fixture|
@@ -2978,15 +2978,26 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           # so no EOF ends the discard before the drain's grace.
           keeper = fixture.client.raw.dup
           resource = fixture.resource
+          # TLS reads never call raw's readpartial, so only the final discard
+          # does. A read that ends records whether retirement had started.
+          discard = { reading: false, ended: nil }
+          allow(resource.raw).to receive(:readpartial).and_wrap_original do |read, *args|
+            discard[:reading] = true
+            read.call(*args)
+          rescue IOError, SystemCallError
+            discard[:ended] = resource.finished? ? :retired : :peer_left
+            raise
+          end
           fixture.host.reload_tls(**host_tls)
           draining = task.async { fixture.host.drain_tls(grace: 0.5) }
-          # The half-close directly precedes the final discard.
-          wait_until(task, "server half-close") { fixture.client.eof? }
+          # The drain yields only inside the read, so it is parked there.
+          wait_until(task, "final discard read") { discard[:reading] }
           drained = draining.wait
           wait_until(task, "timed-out drain retired the connection") { retired?(resource) }
           started = AsyncHelpers::INTERNAL.now
           closed = fixture.host.close(grace: 5)
           expect(AsyncHelpers::INTERNAL.now - started).to be < 1
+          expect(discard[:ended]).to eq(:retired)
           # The streams had finished before either deadline (docs/design.md, rule 5).
           expect([drained, closed]).to eq([true, true])
         ensure
