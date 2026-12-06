@@ -72,6 +72,12 @@ The [changelog](../CHANGELOG.md) lists every change.
   Keep them short and nonblocking, as the listener contract already requires;
   one that calls a blocking host API, such as `close`, from there breaks it. See
   [delivery, cancellation and metadata](support.md#delivery-cancellation-and-metadata).
+- `ConnectRPC::Transports::NetHTTP` now fails a response whose head has a
+  header value with a bare CR as `unavailable` with
+  `HTTP transport failed: malformed response`, and records the failure on the
+  call's lifecycle, as it does for other malformed responses. It used to raise
+  Net::HTTP's plain `ArgumentError`. Code that rescued `ArgumentError` for this
+  case should handle `ConnectRPC::Error` instead.
 
 ## 0.3.1
 

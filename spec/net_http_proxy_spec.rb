@@ -297,6 +297,31 @@ RSpec.describe "NetHTTP proxies" do
         expect(listener.wait_readable(0)).to be_nil
       end
     end
+
+    # Net::HTTP rejects a bare CR in a header value with an ArgumentError.
+    it "keeps a forward proxy's bare-CR header value out of errors and lifecycle failures" do
+      recorded = failures.new([])
+      proxy_url = nil
+      forward = lambda do |client|
+        read_request(client)
+        client.write("HTTP/1.1 200 OK\r\nX-Proxy: #{proxy_url}\r#{proxy_url}\r\nContent-Length: 0\r\n\r\n")
+      end
+      with_peer(forward) do |url, listener|
+        proxy_url = url.sub("http://", "http://user:hunter2@")
+        request = transport_request("http://#{TLSPeer::TARGET}/svc")
+        request.lifecycle = recorded
+        expect { ConnectRPC::Transports::NetHTTP.new(proxy: proxy_url).call(request) }
+          .to raise_error(ConnectRPC::Error) { |error|
+            expect([error.code, error.message]).to eq(["unavailable", "HTTP transport failed: malformed response"])
+            expect(error.cause).to be_a(ConnectRPC::Transports::NetHTTP::ProxyFailure)
+            expect(error.cause.cause).to be_nil
+            expect(recorded.errors).to eq([error.cause])
+            texts = [error.cause.message, error.cause.inspect, *recorded.errors.flat_map { [it.message, it.inspect] }]
+            expect(texts.join).not_to include("hunter2", "user", URI(url).authority)
+          }
+        expect(listener.wait_readable(0)).to be_nil
+      end
+    end
   end
 
   describe "unusable environment proxies" do
