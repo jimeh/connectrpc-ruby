@@ -44,7 +44,10 @@ A binding provides `encode(message, type:, codec:)` and
 `decode(bytes, type:, codec:)`. Custom bindings raise `CodecError` for invalid
 messages. The optional Google binding delegates binary and
 [protobuf JSON](https://protobuf.dev/programming-guides/json/) to native
-protobuf APIs. It ignores unknown JSON fields. Scalar wrapper roots use a
+protobuf APIs. It raises `CodecError`, with the original as its `cause`, only
+for the protobuf and `JSON` failures that bad input produces; any other
+exception, such as a `RuntimeError` delivered by `Thread#raise`, propagates
+unchanged. It ignores unknown JSON fields. Scalar wrapper roots use a
 standard Any envelope internally to work around protobuf 4.36's direct-root
 decoder limitation; the backend still validates the protobuf values.
 

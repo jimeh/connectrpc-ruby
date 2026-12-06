@@ -5,6 +5,20 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.4.0
+
+### Behavior changes
+
+- The Google protobuf binding converts only the failures google-protobuf and
+  `JSON` raise for bad input into `CodecError`: `Google::Protobuf::Error`,
+  `ArgumentError`, `JSON::JSONError` and the `RuntimeError` a binary encode
+  raises past protobuf's nesting limit. Any other `RuntimeError` raised while
+  encoding or decoding a message or gRPC status, such as one a timeout library
+  delivers with `Thread#raise`, now reaches the caller unchanged instead of
+  failing the call with `invalid_argument` or `internal`, and so does a
+  `TypeError` raised while encoding or decoding a message. A `CodecError`
+  keeps the protobuf or JSON error as its `cause`.
+
 ## 0.3.1
 
 ### Behavior changes
