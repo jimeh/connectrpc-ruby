@@ -481,5 +481,101 @@ RSpec.describe ConnectRPC::Transports::NetHTTP do
       listener&.close
       worker&.kill
     end
+
+    # Net::HTTP rejects a bare CR in a response header value with a plain
+    # ArgumentError while it parses the head.
+    it "names a bare CR in a response header value as a malformed response and records it" do
+      recorded = Struct.new(:errors) { def record_failure(error) = errors << error }.new([])
+      peer = lambda do |socket|
+        read_request(socket)
+        socket.write("HTTP/1.1 200 OK\r\nX-Bad: hunter2\rcanary\r\nContent-Length: 2\r\n\r\nok")
+      end
+      with_peer(peer) do |url|
+        request = transport_request(url, timeout: 5)
+        request.lifecycle = recorded
+        expect { described_class.new(proxy: nil).call(request) }.to raise_error(ConnectRPC::Error) { |error|
+          expect_failure(error, "malformed response", Net::HTTPBadResponse)
+          expect(error.cause.cause).to be_a(ArgumentError)
+          expect(recorded.errors).to eq([error.cause])
+          causes = [error.cause, error.cause.cause]
+          expect(causes.flat_map { [it.message, it.inspect] }.join).not_to include("hunter2", "canary")
+        }
+      end
+    end
+  end
+
+  # Only an ArgumentError raised while the response head is parsed is a
+  # malformed response; the connection's other ArgumentErrors stay as raised.
+  describe "argument errors outside the response head" do
+    def with_connection(url)
+      uri = URI(url)
+      http = described_class::Connection.new(uri.host, uri.port, nil, nil, nil, nil)
+      http.socket_lifecycle = sockets = described_class::SocketLifecycle.new(nil)
+      http.open_timeout = http.read_timeout = http.write_timeout = 5
+      http.max_retries = 0
+      http.start
+      yield http
+    ensure
+      sockets&.retire
+      http.finish if http&.started?
+    end
+
+    it "propagates one raised while the request is written" do
+      with_peer(lambda(&:read)) do |url|
+        with_connection(url) do |http|
+          request = Net::HTTP::Post.new("/svc")
+          # Net::HTTP refuses a body stream without a length when it writes it.
+          request.body_stream = StringIO.new("body")
+          expect { http.request(request) }.to raise_error(ArgumentError, /Content-Length not given/)
+        end
+      end
+    end
+
+    it "propagates one raised by the response block" do
+      peer = lambda do |socket|
+        read_request(socket)
+        socket.write("HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+        socket.read
+      end
+      with_peer(peer) do |url|
+        with_connection(url) do |http|
+          expect { http.request(Net::HTTP::Post.new("/svc"), "body") { raise ArgumentError, "from the block" } }
+            .to raise_error(ArgumentError, "from the block")
+        end
+      end
+    end
+
+    it "propagates a request header value with a bare CR from the call" do
+      request = transport_request("http://127.0.0.1:9")
+      request.headers = request.headers.merge("x-bad" => ["a\rb"])
+      expect(Socket).not_to receive(:new)
+      expect { described_class.new(proxy: nil).call(request) }
+        .to raise_error(ArgumentError, "header field value cannot include CR/LF")
+    end
+
+    it "propagates one raised into the call while it waits for the response head" do
+      application_timeout = Class.new(ArgumentError)
+      received = Queue.new
+      release = Queue.new
+      peer = lambda do |socket|
+        read_request(socket)
+        received << true
+        release.pop(timeout: 5)
+      end
+      with_peer(peer) do |url|
+        call = Thread.new { described_class.new(proxy: nil).call(transport_request(url, timeout: 5)) }
+        call.report_on_exception = false
+        raise "Peer never received the request" unless received.pop(timeout: 5)
+
+        # Once the request has arrived, a sleeping caller is waiting for the head.
+        limit = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 5
+        Thread.pass until call.status == "sleep" || Process.clock_gettime(Process::CLOCK_MONOTONIC) > limit
+        expect(call.status).to eq("sleep")
+        call.raise(application_timeout, "application timeout")
+        expect { call.value }.to raise_error(application_timeout, "application timeout")
+      ensure
+        release << true
+      end
+    end
   end
 end

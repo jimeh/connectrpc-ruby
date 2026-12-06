@@ -133,6 +133,27 @@ module ConnectRPC
       end
       private_constant :ClientTLS
 
+      # Tells Connection when Net::HTTP is parsing what it read: after a line
+      # read has returned and before the next read or write starts. A one-
+      # request connection reads nothing before the response head. An error
+      # raised into a blocked read or write is not a parse failure.
+      class ResponseIO < Net::BufferedIO
+        def parsing? = @parsing || false
+
+        # readline and Net::HTTPResponse's header reads both go through here.
+        def readuntil(...)
+          @parsing = false
+          line = super
+          @parsing = true
+          line
+        end
+
+        def write(...)
+          @parsing = false
+          super
+        end
+      end
+
       # Owns TCP, proxy CONNECT and TLS setup so every socket belongs to the
       # call from creation. Net::HTTP keeps request writing and response parsing.
       class Connection < Net::HTTP # rubocop:disable Metrics/ClassLength
@@ -164,8 +185,8 @@ module ConnectRPC
                       .dial(Addrinfo.getaddrinfo(*dial_target, nil, :STREAM, nil, 0, timeout: native_wait))
           establish_tunnel(raw) if tunnel
           socket = use_ssl? ? start_tls(raw) : raw
-          @socket = Net::BufferedIO.new(socket, read_timeout: @read_timeout, write_timeout: @write_timeout,
-                                                continue_timeout: @continue_timeout, debug_output: @debug_output)
+          @socket = ResponseIO.new(socket, read_timeout: @read_timeout, write_timeout: @write_timeout,
+                                           continue_timeout: @continue_timeout, debug_output: @debug_output)
           @last_communicated = nil
           on_connect
           connected = true
@@ -279,6 +300,22 @@ module ConnectRPC
           check_cancellation!
           super
           request["connect-timeout-ms"] = deadline.timeout_ms if deadline
+        end
+
+        # Net::HTTPResponse.read_new raises a plain ArgumentError for a header
+        # value with a bare CR. Raised while the socket is parsing and before
+        # the response reaches the block, that is a malformed head. The fixed
+        # message keeps response bytes out; the cause is Net::HTTP's error.
+        def transport_request(request)
+          delivered = false
+          super do |response|
+            delivered = true
+            yield response if block_given?
+          end
+        rescue ArgumentError
+          raise if delivered || !@socket&.parsing?
+
+          raise Net::HTTPBadResponse, "malformed response head"
         end
 
         # Net::HTTP uses the open timeout again for TLS. Recompute it from the
