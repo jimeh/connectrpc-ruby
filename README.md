@@ -42,7 +42,7 @@ declarations also speak native [gRPC](https://github.com/jimeh/connectrpc-ruby/b
 > [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md). It defines the
 > qualified environment, what each protocol and host is qualified for, and the
 > compatibility policy: patch releases preserve the documented API, extension
-> SPI and wire defaults, except for policies it marks provisional.
+> SPI and wire defaults, except for what it marks provisional.
 
 ## Quick start
 

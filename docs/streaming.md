@@ -1,7 +1,7 @@
 # Native RPC streaming
 
 The [supported 0.x contract](support.md) defines the compatibility boundary
-that 0.4.0 and later releases follow.
+that 0.4.0 and later 0.x releases follow.
 
 ## Quick start
 

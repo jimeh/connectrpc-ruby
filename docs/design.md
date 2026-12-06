@@ -1,7 +1,7 @@
 # Design and implemented profile
 
 The [supported 0.x contract](support.md) defines the compatibility boundary
-that 0.4.0 and later releases follow.
+that 0.4.0 and later 0.x releases follow.
 
 The gem implements typed Connect RPCs and native HTTP/2 gRPC in all four RPC shapes.
 Falcon also serves Connect HTTP/1.1 server/client streaming. The explicit Async

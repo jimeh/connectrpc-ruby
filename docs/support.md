@@ -15,7 +15,7 @@ For a specific integration, start with the [environment](#qualified-environment)
 and [protocol and host matrix](#protocol-and-host-matrix). The
 [API boundaries](#application-apis-extension-spis-and-internals) and
 [compatibility policy](#compatibility-and-package-versions) define what 0.4.0
-and later releases preserve. The [evidence map](#what-the-evidence-establishes)
+and later 0.x releases preserve. The [evidence map](#what-the-evidence-establishes)
 explains what has been exercised and where qualification is limited.
 
 This guide describes the source on `main`. For a release, read it at that
@@ -618,10 +618,10 @@ task, such as the connection reader, a request body timer, or a connection's
 or the host's cleanup task, so a listener that calls a blocking host API, such
 as `close`, breaks that rule.
 
-HTTP/1.1 hosts (Falcon HTTP/1.1, the Async host's HTTP/1.1, Rack and Rails)
-have no peer disconnect signal: EOF, disconnect and host shutdown do not cancel
-Context. A handler whose HTTP/1.1 peer has gone keeps running until it
-finishes, a send fails or its deadline expires.
+HTTP/1.1 hosts (Falcon HTTP/1.1, Rack and Rails) have no peer disconnect
+signal: EOF, disconnect and host shutdown do not cancel Context. A handler
+whose HTTP/1.1 peer has gone keeps running until it finishes, a send fails or
+its deadline expires.
 
 Rack env normalization loses the distinction between underscore and hyphen
 request metadata names. NetHTTP and rackup/WEBrick also coalesce some repeated
@@ -646,8 +646,8 @@ blocking remain application responsibilities.
 Release 0.4.0 adopts this profile. The audit, lifecycle and policy-review gates
 below closed first. Qualification then ran the CI, installed-caller and
 protocol gates this guide declares, as listed below, and the 0.4.0 release notes
-and [upgrade notes](upgrading.md#040) record the adoption. A 1.x release comes
-later, after the contract has proven stable for some time.
+and [upgrade notes](upgrading.md#040) record the adoption. Any 1.x release
+would come later, after the contract has proven stable for some time.
 
 ### Qualification
 
@@ -663,9 +663,11 @@ Commit `825358c` on `main` was qualified on 2026-12-06:
 - A [lifecycle campaign run](https://github.com/jimeh/connectrpc-ruby/actions/runs/47679593197)
   passed all four lanes: Async and Falcon on both MRI versions.
 
-The 0.4.0 release PR's own head is qualified again with the same gates before
-it merges, and those run links are recorded on the release PR. Merging that PR
-remains the separate release decision.
+Before the 0.4.0 release PR merges, its own head is qualified again with the
+same gates: a manually dispatched CI run, because pull request CI runs only the
+jobs its diff selects, and a lifecycle campaign run. Those run links are
+recorded on the release PR. Merging that PR remains the separate release
+decision.
 
 ### Closed gates
 
