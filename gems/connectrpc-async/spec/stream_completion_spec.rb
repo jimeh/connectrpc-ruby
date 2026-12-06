@@ -64,7 +64,8 @@ RSpec.describe "Native streaming terminal completion" do
     end
   end
 
-  # Reports the tail read's allowance once the client enters its HTTP tail.
+  # Enqueues [:read, allowance] for the tail read once the client enters its
+  # HTTP tail.
   def observe_tail(queue)
     tail = false
     allow_any_instance_of(ConnectRPC.const_get(:Streaming)::Session)
@@ -74,7 +75,7 @@ RSpec.describe "Native streaming terminal completion" do
       end
     allow_any_instance_of(AsyncHelpers::INTERNAL::StreamExchange)
       .to receive(:read).and_wrap_original do |original, length, **options|
-        queue.enqueue(options[:timeout]) if tail && length == 1
+        queue.enqueue([:read, options[:timeout]]) if tail && length == 1
         original.call(length, **options)
       end
   end
@@ -139,8 +140,14 @@ RSpec.describe "Native streaming terminal completion" do
           core.bidi_stream(rpc, timeout: scenario[:timeout], cancellation: source.token, &:receive)
         rescue ConnectRPC::Error => e
           e
+        ensure
+          # A call that ends before its tail read cannot leave the example
+          # waiting for the tail signal.
+          tail.enqueue([:finished])
         end
-        allowance = tail.dequeue
+        signal = tail.dequeue
+        expect(signal).to match([:read, anything])
+        allowance = signal.last
         case scenario[:peer]
         when :late
           clock.replace([scenario[:at]])

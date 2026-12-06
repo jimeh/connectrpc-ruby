@@ -825,7 +825,8 @@ RSpec.describe "Streaming send-failure arbitration" do
     { timeout: -> { { timeout: 60 } }, deadline: -> { { timeout: nil, deadline: ConnectRPC::Deadline.new(60) } } }
       .each do |name, options|
       it "leaves the HTTP tail and transport cleanup to the RPC #{name} alone" do
-        core, rpc = tail_client(bytes("{}", 2), finished_at: 5.0)
+        # Past any fixed allowance, including the native wait ceiling.
+        core, rpc = tail_client(bytes("{}", 2), finished_at: ConnectRPC::Deadline::MAX_NATIVE_WAIT + 1)
         expect(core.bidi_stream(rpc, **options.call, &:receive)).to be_nil
         expect(waits).to eq([[:read, nil], [:finish, nil]])
       end
