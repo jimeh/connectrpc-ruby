@@ -41,7 +41,7 @@ the qualified environment, matched package versions and compatibility policy.
 ## Installation
 
 ```ruby
-gem "connectrpc-async", "~> 0.3.0"
+gem "connectrpc-async", "~> 0.4.0"
 ```
 
 Code that `protoc-gen-connectrpc-ruby` generates, including the demo code the

@@ -26,10 +26,10 @@ the qualified environment, matched package versions and compatibility policy.
 ## Installation
 
 ```ruby
-gem "connectrpc-otel", "~> 0.3.0"
+gem "connectrpc-otel", "~> 0.4.0"
 ```
 
-The only runtime dependencies are `connectrpc ~> 0.3.0` and
+The only runtime dependencies are `connectrpc ~> 0.4.0` and
 `opentelemetry-api >= 1.11.1, < 2`. Core and the HTTP/framework packages do not
 depend on OpenTelemetry. Install and configure the OpenTelemetry SDK and
 exporters yourself.

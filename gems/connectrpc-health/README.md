@@ -27,10 +27,10 @@ the qualified environment, matched package versions and compatibility policy.
 ## Installation
 
 ```ruby
-gem "connectrpc-health", "~> 0.3.0"
+gem "connectrpc-health", "~> 0.4.0"
 ```
 
-The runtime dependencies are `connectrpc ~> 0.3.0` and
+The runtime dependencies are `connectrpc ~> 0.4.0` and
 `google-protobuf >= 4.36.2, < 5`. Core and the hosting packages do not depend
 on this package.
 

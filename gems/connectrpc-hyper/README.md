@@ -29,10 +29,10 @@ including the two provisional Windows platforms.
 ## Installation
 
 ```ruby
-gem "connectrpc-hyper", "~> 0.3.0"
+gem "connectrpc-hyper", "~> 0.4.0"
 ```
 
-The runtime dependency is `connectrpc ~> 0.3.0`. The transport never loads
+The runtime dependency is `connectrpc ~> 0.4.0`. The transport never loads
 connectrpc-async, Rack or Google protobuf.
 
 ### Prebuilt platform gems
