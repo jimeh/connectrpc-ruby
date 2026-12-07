@@ -1,5 +1,26 @@
 # Changelog
 
+## [0.4.0](https://github.com/jimeh/connectrpc-ruby/compare/v0.3.2...v0.4.0) (2026-12-07)
+
+
+### ⚠ BREAKING CHANGES
+
+* connectrpc-on-rails requires actionpack >= 8.1.4.1, and the connectrpc gem no longer ships docs/*.md. See docs/upgrading.md for 0.4.0.
+
+### Features
+
+* adopt the supported 0.x contract ([#263](https://github.com/jimeh/connectrpc-ruby/issues/263)) ([173dc89](https://github.com/jimeh/connectrpc-ruby/commit/173dc89b04b561afa2756d303a4f153c9465219c))
+* **async:** cancel server Context on any HTTP/2 reset and connection loss ([#254](https://github.com/jimeh/connectrpc-ruby/issues/254)) ([7eacc63](https://github.com/jimeh/connectrpc-ruby/commit/7eacc63547a16a26f484799aee241f28f4910fd6))
+* require Rails 8.1 and stop shipping docs in the core gem ([#260](https://github.com/jimeh/connectrpc-ruby/issues/260)) ([7682461](https://github.com/jimeh/connectrpc-ruby/commit/768246172d8a77889691be9acc4dc8af749cb0ca))
+
+
+### Bug Fixes
+
+* answer rejected gRPC-Web heads with a CORS error and bound connection state labels ([#249](https://github.com/jimeh/connectrpc-ruby/issues/249)) ([18f03b1](https://github.com/jimeh/connectrpc-ruby/commit/18f03b19aca536410d9d6b3491b8687086e73733))
+* let non-codec RuntimeErrors escape the protobuf binding ([#241](https://github.com/jimeh/connectrpc-ruby/issues/241)) ([7c85ea7](https://github.com/jimeh/connectrpc-ruby/commit/7c85ea7d122bd69c4e0fc6843138e8cc307e7499))
+* map a bare-CR response header in NetHTTP to a malformed response ([#242](https://github.com/jimeh/connectrpc-ruby/issues/242)) ([f11ae75](https://github.com/jimeh/connectrpc-ruby/commit/f11ae75674f32b6ef1f4fa7afac30ff16aa3c8e6))
+* **streaming:** bound the Connect client's terminal tail by the RPC deadline ([#248](https://github.com/jimeh/connectrpc-ruby/issues/248)) ([83c2c5b](https://github.com/jimeh/connectrpc-ruby/commit/83c2c5b9a43de02fefd8e98fe4dd26fd31d8d178))
+
 ## [0.3.2](https://github.com/jimeh/connectrpc-ruby/compare/v0.3.1...v0.3.2) (2026-12-03)
 
 
