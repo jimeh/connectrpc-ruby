@@ -27,10 +27,10 @@ the qualified environment, matched package versions and compatibility policy.
 ## Installation
 
 ```ruby
-gem "connectrpc-sentry", "~> 0.3.0"
+gem "connectrpc-sentry", "~> 0.4.0"
 ```
 
-The only runtime dependencies are `connectrpc ~> 0.3.0` and
+The only runtime dependencies are `connectrpc ~> 0.4.0` and
 `sentry-ruby >= 6.7.0, < 8`. Core and the HTTP/framework packages do not depend
 on Sentry. `sentry-rails` is optional; Rails RPCs work through the active-span
 rule below.
