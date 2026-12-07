@@ -8,7 +8,9 @@ Gem::Specification.new do |spec|
   spec.summary = "Run ConnectRPC unary handlers as native Rails controller actions"
   spec.description = "Routes Connect unary RPCs to Rails controllers, so typed handlers run through the real " \
                      "process_action chain with callbacks, rescue_from and Rails instrumentation. Part of the " \
-                     "unofficial connectrpc-ruby project. Experimental and not production ready."
+                     "unofficial connectrpc-ruby project. " \
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"

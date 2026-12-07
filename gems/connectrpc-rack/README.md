@@ -13,17 +13,19 @@
 
 </div>
 
-`connectrpc-rack` serves a [connectrpc](https://github.com/jimeh/connectrpc-ruby/blob/main/README.md) `Server` from any Rack 3
-application or server. Use it when you want Connect unary RPCs in an existing
+`connectrpc-rack` serves a [connectrpc](https://github.com/jimeh/connectrpc-ruby/blob/main/README.md) `Server` as Rack 3
+middleware. Use it when you want Connect unary RPCs in an existing
 Rack stack, or when you want the simplest way to put a service on the network.
 For Rails controller callbacks and `rescue_from`, use
 [connectrpc-on-rails](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md) instead. For streaming
 or HTTP/2, use [connectrpc-async](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md) or
 [connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md).
 
-The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
-for the target support profile, matched package versions, compatibility policy
-and adoption gates.
+Since 0.4.0 the package follows the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
+the qualified environment, matched package versions and compatibility policy.
+Its socket evidence uses rackup/WEBrick; other Rack servers are outside the
+supported environment.
 
 ## Installation
 

@@ -6,8 +6,8 @@ The first release, **0.1.0**, shipped nine gems with alpha maturity;
 at one version, as twenty archives: one `.gem` per gem, plus eight prebuilt
 platform gems for `connectrpc-hyper` (see [connectrpc-hyper archives](#connectrpc-hyper-archives)).
 Versions are numeric, such as `0.1.0`, not RubyGems prereleases such as `0.1.0.alpha`.
-It remains experimental and does not adopt the stronger
-[supported profile](support.md) or declare production readiness.
+Release 0.4.0 adopts the [supported 0.x contract](support.md); earlier
+releases were experimental and did not adopt it.
 
 The pipeline has three stages:
 
@@ -61,8 +61,8 @@ The train uses matching package versions. Internal gem dependencies keep the
 existing pessimistic minor-series range, `~> M.m.0`; a patch does not narrow
 that floor. External dependency constraints and tool pins are unchanged by
 release preparation. Development locks are not committed, so a release carries
-no lock changes. Matching versions do not add a runtime enforcement mechanism
-or adopt the support profile.
+no lock changes. The [support policy](support.md#match-the-connectrpc-package-versions)
+requires matching versions, but adds no runtime enforcement mechanism.
 
 ## Prepare a release PR
 

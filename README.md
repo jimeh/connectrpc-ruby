@@ -37,13 +37,12 @@ declarations also speak native [gRPC](https://github.com/jimeh/connectrpc-ruby/b
 - **Streaming and gRPC where the host supports them.** Async and Falcon HTTP/2
   hosts serve all four RPC shapes over Connect and gRPC.
 
-> [!WARNING]
-> This project is experimental. Every gem is published on RubyGems, but no
-> release is declared supported or production ready yet. The
-> [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) defines the target profile.
-> Adoption depends on the open
-> [#26 findings](https://github.com/jimeh/connectrpc-ruby/issues/26) and release
-> qualification.
+> [!NOTE]
+> Since 0.4.0, every gem follows the
+> [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md). It defines the
+> qualified environment, what each protocol and host is qualified for, and the
+> compatibility policy: patch releases preserve the documented API, extension
+> SPI and wire defaults, except for what it marks provisional.
 
 ## Quick start
 
@@ -178,7 +177,7 @@ integrations you use:
 | Gem | Use it when | Require |
 | --- | --- | --- |
 | [`connectrpc`](https://rubygems.org/gems/connectrpc) | Always. Core client, Net::HTTP transport, host-neutral server, Google protobuf binding and the `protoc-gen-connectrpc-ruby` generator | `connectrpc`, `connectrpc/bindings/google_protobuf` |
-| [`connectrpc-rack`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md) | You serve unary RPCs from any Rack 3 application or server | `connectrpc/rack` |
+| [`connectrpc-rack`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md) | You serve unary RPCs as Rack 3 middleware | `connectrpc/rack` |
 | [`connectrpc-on-rails`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-on-rails/README.md) | You want handlers to run as Rails controller actions, with callbacks, `rescue_from` and Rails instrumentation | `connectrpc/on_rails` |
 | [`connectrpc-async`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md) | You need a standalone HTTP/2 host, streaming, gRPC, a pooled HTTP/2 or HTTP/1.1 client, or a shared HTTP/2 client for threaded apps such as Puma and Sidekiq | `connectrpc/async` |
 | [`connectrpc-falcon`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md) | You host on Falcon workers and want native HTTP/1.1 and HTTP/2 RPC next to an ordinary Rack or Rails app, with managed TLS | `connectrpc/falcon` |
@@ -258,8 +257,8 @@ These limits apply across the matrix:
 
 The [support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#protocol-and-host-matrix) lists the
 evidence behind each row, the qualified Ruby and dependency versions, and the
-remaining adoption gates. CRuby 3.4 or newer is required; project verification
-targets Ruby 3.4.12 and 4.0.9 on Linux x64.
+qualification record of 0.4.0, the release that adopted it. CRuby 3.4 or newer
+is required; project verification targets Ruby 3.4.12 and 4.0.9 on Linux x64.
 
 ## Documentation
 
@@ -275,7 +274,7 @@ version, browse the repository at its tag, such as
 | [Native gRPC](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md) | gRPC clients and servers on the Async and Falcon HTTP/2 hosts |
 | [gRPC-Web](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) | Server-side gRPC-Web, CORS and browser clients |
 | [Signatures (RBS)](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) | Shipped RBS signatures, generated `.rbs` files and Steep setup |
-| [Support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) | Target 0.x protocol, host, platform and API compatibility |
+| [Support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md) | Supported 0.x protocol, host, platform and API compatibility |
 | [Upgrading](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/upgrading.md) | Migration notes for releases with breaking changes |
 | [Design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md) | Internal boundaries, wire behavior and extension seams |
 | [Runnable examples](https://github.com/jimeh/connectrpc-ruby/blob/main/examples/README.md) | Two-terminal servers and clients for every host and transport |

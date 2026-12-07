@@ -34,9 +34,9 @@ Pick the component that matches what you need:
 To serve HTTP/1.1 and HTTP/2 from Falcon workers next to a Rack or Rails app, use
 [connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md).
 
-This package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
-for the target support profile, matched package versions, compatibility policy
-and adoption gates.
+Since 0.4.0 this package follows the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
+the qualified environment, matched package versions and compatibility policy.
 
 ## Installation
 

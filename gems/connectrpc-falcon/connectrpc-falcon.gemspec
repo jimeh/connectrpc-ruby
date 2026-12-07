@@ -8,7 +8,9 @@ Gem::Specification.new do |spec|
   spec.description = "Serves connectrpc services from Falcon process workers over HTTP/1.1 and HTTP/2, next to an " \
                      "explicit Rack or Rails fallback app, with worker-local managed TLS and graceful drain. " \
                      "Supports Connect unary and streaming, native gRPC and server gRPC-Web. Part of the " \
-                     "unofficial connectrpc-ruby project. Experimental and not production ready."
+                     "unofficial connectrpc-ruby project. " \
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.authors = ["jimeh"]
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"

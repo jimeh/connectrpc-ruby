@@ -9,7 +9,9 @@ Gem::Specification.new do |spec|
   spec.description = "Records one native Sentry transaction or span per Connect, native gRPC or gRPC-Web RPC side " \
                      "and reports unexpected server handler exceptions through the connectrpc instrumentation " \
                      "lifecycle. The application owns the Sentry SDK configuration. Part of the unofficial " \
-                     "connectrpc-ruby project. Experimental and not production ready."
+                     "connectrpc-ruby project. " \
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"

@@ -1,7 +1,7 @@
 # gRPC-Web servers
 
-The [supported 0.x contract](support.md) defines the target compatibility
-boundary and the remaining adoption gates.
+The [supported 0.x contract](support.md) defines the compatibility boundary
+that 0.4.0 and later 0.x releases follow.
 
 Enable gRPC-Web explicitly on the existing server. Generated declarations,
 message bindings, unary invokers and server-stream handlers remain protocol neutral.

@@ -7,6 +7,17 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 ## 0.4.0
 
+### The supported 0.x contract
+
+0.4.0 adopts the [supported 0.x contract](support.md). Within the 0.4.x series,
+patch releases preserve the documented application API, extension SPI and wire
+defaults, except for the interoperability policies the contract marks
+provisional. Breaking changes to that API, SPI or those defaults wait for a
+minor release and its migration notes here. The connectrpc-hyper Windows
+platform gems are also provisional and may change or be withdrawn within 0.4.x.
+The contract covers matching versions of the ConnectRPC gems in its qualified
+environment and makes no 1.x promise.
+
 ### Breaking change: connectrpc-on-rails requires Rails 8.1
 
 `connectrpc-on-rails` now requires `actionpack >= 8.1.4.1, < 8.2`. Rails 8.0

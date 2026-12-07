@@ -23,9 +23,9 @@ Use it to test handlers and clients together through the actual wire encoding,
 without starting a server. It is not a substitute for testing against a real
 host: see [what it does not cover](#what-it-does-not-cover).
 
-The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
-for the target support profile, matched package versions, compatibility policy
-and adoption gates.
+Since 0.4.0 the package follows the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
+the qualified environment, matched package versions and compatibility policy.
 
 ## Installation
 

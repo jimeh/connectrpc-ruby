@@ -61,7 +61,7 @@ depends = ["setup"]
 run = "mise exec -- bundle _4.0.23_ exec rspec"
 
 [tasks.build]
-description = "Build the experimental gem into pkg/"
+description = "Build the core gem into pkg/"
 depends = ["setup"]
 run = "mise exec -- bundle _4.0.23_ exec rake build"
 

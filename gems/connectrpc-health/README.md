@@ -20,9 +20,9 @@ update. Kubernetes gRPC probes, `grpc_health_probe`, load balancers and grpc-go
 health clients can query the service, and the generated Ruby client calls it
 over Connect or gRPC.
 
-The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
-for the target support profile, matched package versions, compatibility policy
-and adoption gates.
+Since 0.4.0 the package follows the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
+the qualified environment, matched package versions and compatibility policy.
 
 ## Installation
 

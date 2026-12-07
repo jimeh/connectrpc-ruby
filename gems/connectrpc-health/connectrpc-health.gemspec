@@ -7,7 +7,8 @@ Gem::Specification.new do |spec|
   spec.authors = ["jimeh"]
   spec.summary = "Optional standard gRPC health service (grpc.health.v1) for ConnectRPC servers"
   spec.description = "Check, List and Watch for grpc.health.v1 with a thread- and fiber-safe status registry. " \
-                     "Experimental."
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   # Original work is MIT; the vendored grpc-proto schema and its generated code are Apache-2.0.
   spec.licenses = ["MIT", "Apache-2.0"]

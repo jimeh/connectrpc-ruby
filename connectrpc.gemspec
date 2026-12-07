@@ -9,7 +9,8 @@ Gem::Specification.new do |spec|
   spec.description = "Ruby implementation of the Connect protocol: typed clients, a Net::HTTP transport, host-" \
                      "neutral servers and a protoc plugin that generates service modules from protobuf. The same " \
                      "declarations serve native gRPC and server gRPC-Web through optional host gems. Core has no " \
-                     "runtime dependencies. Unofficial, experimental and not production ready."
+                     "runtime dependencies. It follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"

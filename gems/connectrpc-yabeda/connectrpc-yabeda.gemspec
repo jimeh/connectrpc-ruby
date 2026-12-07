@@ -7,7 +7,8 @@ Gem::Specification.new do |spec|
   spec.authors = ["jimeh"]
   spec.summary = "Optional Yabeda metrics for ConnectRPC servers and clients"
   spec.description = "ConnectRPC RPC and connection metrics declared through Yabeda for any Yabeda adapter. " \
-                     "Experimental."
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"

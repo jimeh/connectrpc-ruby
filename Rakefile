@@ -5,7 +5,7 @@ require_relative "scripts/package_build"
 require "rubocop/rake_task"
 require "rspec/core/rake_task"
 
-desc "Build the experimental gem from the current exact manifest"
+desc "Build the core gem from the current exact manifest"
 task :build do
   PackageBuild.build(directory: __dir__, output: File.join(__dir__, "pkg"))
 end

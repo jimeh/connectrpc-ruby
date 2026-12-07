@@ -8,8 +8,9 @@ Gem::Specification.new do |spec|
   spec.summary = "OpenTelemetry tracing for ConnectRPC clients and servers"
   spec.description = "Emits one OpenTelemetry CLIENT or SERVER span per Connect, native gRPC or gRPC-Web RPC " \
                      "through the connectrpc instrumentation lifecycle. The application owns the SDK, sampling and " \
-                     "exporters. Part of the unofficial connectrpc-ruby project. Experimental and not production " \
-                     "ready."
+                     "exporters. Part of the unofficial connectrpc-ruby project. " \
+                     "Follows the supported 0.x contract: " \
+                     "https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md"
   spec.homepage = "https://github.com/jimeh/connectrpc-ruby"
   spec.license = "MIT"
   spec.required_ruby_version = ">= 3.4"

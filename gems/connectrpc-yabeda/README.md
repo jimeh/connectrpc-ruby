@@ -19,9 +19,9 @@ through [Yabeda](https://github.com/yabeda-rb/yabeda), so any Yabeda adapter
 (Prometheus, Datadog, StatsD and others) receives them. Use it when your
 application already records metrics through Yabeda.
 
-The package is experimental. See the [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md)
-for the target support profile, matched package versions, compatibility policy
-and adoption gates.
+Since 0.4.0 the package follows the
+[supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
+the qualified environment, matched package versions and compatibility policy.
 
 ## Installation
 

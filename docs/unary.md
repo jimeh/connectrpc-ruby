@@ -9,7 +9,7 @@ the [quick start](../README.md#quick-start).
 Related guides cover the other RPC shapes and protocols:
 [streaming](streaming.md), [native gRPC](grpc.md) and [gRPC-Web](grpc-web.md).
 [Design](design.md) documents the internal boundaries, and the
-[supported 0.x contract](support.md) defines the target compatibility profile.
+[supported 0.x contract](support.md) defines the compatibility profile.
 
 ## Install the core gem and its integrations
 

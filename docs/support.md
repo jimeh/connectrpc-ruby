@@ -1,22 +1,21 @@
 # Supported 0.x profile and compatibility
 
 Use this guide to choose a protocol, host and runtime combination, and to
-understand which APIs and wire behavior the first supported 0.x profile will
-preserve. It records the target contract agreed in
+understand which APIs and wire behavior the supported 0.x profile preserves.
+It records the contract agreed in
 [#27](https://github.com/jimeh/connectrpc-ruby/issues/27).
 
-**The profile has not been adopted by a release.** Current artifacts remain
-experimental and are not declared supported or production ready. The audit,
-lifecycle and policy-review gates are closed; adoption now waits for a qualified
-release that names this contract, as the [adoption gates](#adoption-gates) describe.
-This document does not authorize publication, release preparation, deployment
-or a 1.x promise.
+**Release 0.4.0 adopts this profile.** From 0.4.0, every ConnectRPC gem
+follows this contract, within the environment, capabilities and limits this
+guide records. The [adoption record](#adoption) lists the qualification
+evidence. This document does not authorize publication, release preparation,
+deployment or a 1.x promise.
 
 For a specific integration, start with the [environment](#qualified-environment)
 and [protocol and host matrix](#protocol-and-host-matrix). The
 [API boundaries](#application-apis-extension-spis-and-internals) and
-[compatibility policy](#compatibility-and-package-versions) define what an
-adopting release will preserve. The [evidence map](#what-the-evidence-establishes)
+[compatibility policy](#compatibility-and-package-versions) define what 0.4.0
+and later 0.x releases preserve. The [evidence map](#what-the-evidence-establishes)
 explains what has been exercised and where qualification is limited.
 
 This guide describes the source on `main`. For a release, read it at that
@@ -27,8 +26,8 @@ evidence.
 
 ## Compatibility and package versions
 
-Once a release adopts this profile, patch releases preserve the documented
-application API, extension SPI and wire defaults within its 0.x minor series.
+From 0.4.0, which adopts this profile, patch releases preserve the documented
+application API, extension SPI and wire defaults within their 0.x minor series.
 This includes documented options, generated caller contracts, error behavior,
 limits, timing and resource policies, and observable tracing conventions.
 Interoperability policies marked **provisional** under
@@ -63,11 +62,11 @@ from the public SPI alone.
 
 ## Qualified environment
 
-The initial target uses **Ubuntu 24.04 on x86_64**, **MRI 3.4.12 or 4.0.9**, and
-**Bundler 4.0.23**. Both MRI versions apply to the rows below unless a row says
-otherwise. Development locks are not committed: every CI run and fresh checkout
-resolves the newest versions the gemspecs and Gemfiles allow, within a
-three-day Bundler cooldown, and CI repeats that daily. A separate Ruby 3.4.12
+The qualified environment is **Ubuntu 24.04 on x86_64**, **MRI 3.4.12 or
+4.0.9**, and **Bundler 4.0.23**. Both MRI versions apply to the rows below
+unless a row says otherwise. Development locks are not committed: every CI run
+and fresh checkout resolves the newest versions the gemspecs and Gemfiles
+allow, within a three-day Bundler cooldown, and CI repeats that daily. A separate Ruby 3.4.12
 lane pins each runtime dependency to its declared floor (see
 [development](development.md#fresh-resolution-and-the-lowest-allowed-lane)).
 The [CI workflow](../.github/workflows/ci.yml) defines the executed combinations;
@@ -98,7 +97,7 @@ testing the newest and lowest allowed releases does not qualify every matching
 version between them. Likewise, platform entries in `mise.lock` and the committed
 tool locks do not prove runtime compatibility. macOS, Windows, ARM, JRuby,
 TruffleRuby, Puma, every Rack server, and every combination of allowed framework
-and dependency versions are outside this initial supported environment. This
+and dependency versions are outside this supported environment. This
 does not assert they fail.
 connectrpc-hyper's prebuilt gems are the one exception, described next.
 
@@ -140,8 +139,9 @@ the platform roots instead of adding to them. See the
 ## Protocol and host matrix
 
 U means unary, SS server streaming, CS client streaming, and bidi bidirectional
-streaming. H1 means HTTP/1.1 and H2 means HTTP/2 in these tables. All entries
-are target profile capabilities, subject to the adoption gates.
+streaming. H1 means HTTP/1.1 and H2 means HTTP/2 in these tables. Each entry
+is a profile capability within the HTTP, security and evidence scope its row
+states.
 
 ### Connect
 
@@ -618,10 +618,10 @@ task, such as the connection reader, a request body timer, or a connection's
 or the host's cleanup task, so a listener that calls a blocking host API, such
 as `close`, breaks that rule.
 
-HTTP/1.1 hosts (Falcon HTTP/1.1, the Async host's HTTP/1.1, Rack and Rails)
-have no peer disconnect signal: EOF, disconnect and host shutdown do not cancel
-Context. A handler whose HTTP/1.1 peer has gone keeps running until it
-finishes, a send fails or its deadline expires.
+HTTP/1.1 hosts (Falcon HTTP/1.1, Rack and Rails) have no peer disconnect
+signal: EOF, disconnect and host shutdown do not cancel Context. A handler
+whose HTTP/1.1 peer has gone keeps running until it finishes, a send fails or
+its deadline expires.
 
 Rack env normalization loses the distinction between underscore and hyphen
 request metadata names. NetHTTP and rackup/WEBrick also coalesce some repeated
@@ -641,10 +641,33 @@ the attribute from the `url_path` that client calls carry. This is a documented
 limitation, not full semantic-convention compliance. SDK/exporter ownership and
 blocking remain application responsibilities.
 
-## Adoption gates
+## Adoption
 
-The review gates are closed. A release adopts the profile once its revision is
-qualified and its documentation and release notes record the adoption.
+Release 0.4.0 adopts this profile. The audit, lifecycle and policy-review gates
+below closed first. Qualification then ran the CI, installed-caller and
+protocol gates this guide declares, as listed below, and the 0.4.0 release notes
+and [upgrade notes](upgrading.md#040) record the adoption. Any 1.x release
+would come later, after the contract has proven stable for some time.
+
+### Qualification
+
+Commit `825358c` on `main` was qualified on 2026-12-06:
+
+- A manually dispatched [CI run](https://github.com/jimeh/connectrpc-ruby/actions/runs/47679589903)
+  selected and passed every job in the [CI workflow](../.github/workflows/ci.yml).
+  These include the official conformance profiles, the independent Go peer
+  interop for core, Async, Falcon, health and connectrpc-hyper, the browser
+  gRPC-Web fixture, every package's specs and installed-package checks, the RBS
+  consumers, the Rails 8.1 lane, the lowest-allowed dependency lanes, and every
+  connectrpc-hyper platform build and smoke job.
+- A [lifecycle campaign run](https://github.com/jimeh/connectrpc-ruby/actions/runs/47679593197)
+  passed all four lanes: Async and Falcon on both MRI versions.
+
+Before the 0.4.0 release PR merges, its own head is qualified again with the
+same gates: a manually dispatched CI run, because pull request CI runs only the
+jobs its diff selects, and a lifecycle campaign run. Those run links are
+recorded on the release PR. Merging that PR remains the separate release
+decision.
 
 ### Closed gates
 
@@ -667,7 +690,7 @@ qualified and its documentation and release notes record the adoption.
   [deliberate policies](#deliberate-policies-and-limitations). Its follow-ups,
   [#102](https://github.com/jimeh/connectrpc-ruby/issues/102) and
   [#103](https://github.com/jimeh/connectrpc-ruby/issues/103), change only
-  provisional policies and do not gate adoption.
+  provisional policies and did not gate adoption.
 
 ### Audit dispositions
 
@@ -749,17 +772,5 @@ reported during #44.
   [#46](https://github.com/jimeh/connectrpc-ruby/pull/46), merged as `805bb80`,
   resolved L18's documentation drift.
 
-### Before a release adopts the profile
-
-1. Choose the release: a future 0.x release, chosen once the library is judged
-   stable. A 1.x release comes later, after the contract has proven stable for
-   some time.
-2. Qualify that release's revision with its declared CI, installed-caller and
-   protocol gates.
-3. Record adoption in that release. A documentation change replaces the notice
-   at the top of this guide with the adopting version, and the release notes
-   state that the version adopts this contract.
-
 Release automation ([#36](https://github.com/jimeh/connectrpc-ruby/issues/36))
-is described in [releasing](releasing.md). Merging a release PR is the separate
-release decision.
+is described in [releasing](releasing.md).

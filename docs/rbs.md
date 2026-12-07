@@ -1,7 +1,7 @@
 # Public API signatures
 
-The [supported 0.x contract](support.md) defines the target compatibility
-boundary and the remaining adoption gates.
+The [supported 0.x contract](support.md) defines the compatibility boundary
+that 0.4.0 and later 0.x releases follow.
 
 Every package ships its own gem-discovered signatures and dependency manifest.
 Core also generates mixed unary/streaming service signatures. RBS and Steep are
