@@ -73,10 +73,14 @@ class ConnectProxy
     @closed << true unless @stopping
   end
 
-  # Closes every connection the proxy holds, as a proxy that drops its
-  # tunnels does, and keeps accepting new ones.
+  # Ends every connection the proxy holds, as a proxy that drops its tunnels
+  # does, and keeps accepting new ones. Shutdown rather than close: IO#close
+  # waits until every relay thread blocked on the socket has run again, which
+  # a starved process can delay past an example's reactor timeout. After a
+  # shutdown the relay threads read EOF and unwind on their own; stop closes
+  # the sockets.
   def drop
-    @lock.synchronize { @sockets.each { |socket| socket.close unless socket.closed? } }
+    @lock.synchronize { @sockets.each { |socket| shut(socket) } }
   end
 
   def stop
@@ -130,6 +134,12 @@ class ConnectProxy
 
   def half_close(socket)
     socket.shutdown(Socket::SHUT_WR)
+  rescue IOError, SystemCallError
+    nil
+  end
+
+  def shut(socket)
+    socket.shutdown(Socket::SHUT_RDWR)
   rescue IOError, SystemCallError
     nil
   end
