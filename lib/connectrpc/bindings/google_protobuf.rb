@@ -47,20 +47,11 @@ module ConnectRPC
       end
       private_class_method :status_types
 
-      def encode(message, type:, codec:) # rubocop:disable Metrics/MethodLength
+      def encode(message, type:, codec:)
         Protocol.codec!(codec)
         raise CodecError, "Wrong protobuf message type" unless message.is_a?(type)
 
-        return type.encode_json(message) unless codec == :proto
-
-        begin
-          type.encode(message)
-        rescue RuntimeError => e
-          # Any other RuntimeError, such as one from Thread#raise, is not a codec failure.
-          raise unless e.instance_of?(RuntimeError) && ENCODE_FAILURES.include?(e.message)
-
-          raise CodecError, e.message
-        end
+        codec == :proto ? binary_encode(type, message) : type.encode_json(message)
       rescue Google::Protobuf::Error, ArgumentError => e
         raise CodecError, e.message
       end
@@ -82,7 +73,8 @@ module ConnectRPC
         details = error.details.map do |detail|
           any.new(type_url: "type.googleapis.com/#{detail.type}", value: detail.value)
         end
-        status.encode(status.new(code: GRPCProtocol::CODES.index(error.code), message: error.message, details: details))
+        binary_encode(status, status.new(code: GRPCProtocol::CODES.index(error.code), message: error.message,
+                                         details: details))
       rescue Google::Protobuf::Error, ArgumentError => e
         raise CodecError, e.message
       end
@@ -110,6 +102,15 @@ module ConnectRPC
       private
 
       def status_types = GoogleProtobuf.send(:status_types)
+
+      def binary_encode(type, message)
+        type.encode(message)
+      rescue RuntimeError => e
+        # Any other RuntimeError, such as one from Thread#raise, is not a codec failure.
+        raise unless e.instance_of?(RuntimeError) && ENCODE_FAILURES.include?(e.message)
+
+        raise CodecError, e.message
+      end
 
       def decode_wrapper(bytes, type)
         # Native protobuf 4.36 cannot parse a scalar wrapper at the JSON root.

@@ -14,11 +14,13 @@ The [changelog](../CHANGELOG.md) lists every change.
   [gRPC guide](grpc.md) describes. Any other exception raised while the
   terminal is encoded, such as one a timeout library delivers with
   `Thread#raise` or a bug in a custom `status_codec:`, now propagates unchanged
-  and aborts the call like any other exception that escapes processing: an
-  HTTP/2 host resets the stream, and the Rack and Rails adapters raise it to
-  their caller. Before, it became an `internal` terminal. A custom status codec
-  that raises another exception for a status it cannot encode should raise
-  `CodecError` instead.
+  and aborts the call like any other exception that escapes processing, for
+  example as an HTTP/2 stream reset. Before, it became an `internal` terminal.
+  A custom status codec that raises another exception for a status it cannot
+  encode should raise `CodecError` instead. The Google protobuf binding's
+  `encode_status` now converts the `RuntimeError` protobuf raises when a binary
+  encode fails, such as past its 2 GiB size limit, to `CodecError`, as its
+  `encode` already did.
 
 ## 0.4.0
 

@@ -86,6 +86,16 @@ RSpec.describe ConnectRPC::Bindings::GoogleProtobuf do
       end
     end
 
+    it "maps protobuf's binary encode failures to CodecError for a gRPC status too" do
+      status = described_class.send(:status_types).first
+      error = ConnectRPC::Error.new(:internal, "boom")
+      ["Exceeded maximum depth (possibly cycle)", "Encoding failed due to OutOfMemory",
+       "Encoding failed due to 11"].each do |message|
+        allow(status).to receive(:encode).and_raise(RuntimeError, message)
+        expect_codec_error(RuntimeError) { binding.encode_status(error) }
+      end
+    end
+
     it "lets a RuntimeError raised inside protobuf, such as Thread#raise, propagate unchanged" do
       interrupt = RuntimeError.new("interrupt")
       status = described_class.send(:status_types).first
