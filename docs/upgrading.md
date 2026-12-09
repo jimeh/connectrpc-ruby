@@ -68,17 +68,19 @@ The [changelog](../CHANGELOG.md) lists every change.
   resets while the handler runs finishes `canceled`, its listeners may run on
   the middleware's poller thread, and each process gains one thread. See
   [Puma disconnect detection](../gems/connectrpc-rack/README.md#puma-disconnect-detection).
-- Over HTTP/2, a Rack fallback response that its stream never carries, because
-  the client reset the stream or the connection closed before the response's
-  HEADERS were written, or after them and before the body started, now closes
-  with the error that closed the stream. This applies to Falcon's fallback and
-  to a protocol-rack app behind the Async `Host`'s `fallback:`, whose
-  `rack.response_finished` callbacks now receive that error instead of nil.
-  `ConnectRPC::Rack` then finishes the call with delivery `aborted` instead of
-  `response_finished`: OTel marks the span `delivery_aborted`, Sentry sets
-  `unknown_error`, and `delivery_aborted_total` counts it. A native
-  `Protocol::HTTP` fallback's body receives the same error in `close`. See
-  [delivery, cancellation and metadata](support.md#delivery-cancellation-and-metadata).
+- Over HTTP/2, a Rack fallback response with a body that its stream never
+  carries, because the client reset the stream or the connection closed before
+  the response's HEADERS were written, or after them and before the body
+  started, now closes with the error that closed the stream. This applies to
+  Falcon's fallback and to a protocol-rack app behind the Async `Host`'s
+  `fallback:`, whose `rack.response_finished` callbacks now receive that error
+  instead of nil. `ConnectRPC::Rack` then finishes the call with delivery
+  `aborted` instead of `response_finished`. For a call whose processing
+  succeeded, OTel now marks the span `delivery_aborted`, Sentry sets
+  `unknown_error`, and `delivery_aborted_total` counts it; a call that already
+  failed keeps its status. A native `Protocol::HTTP` fallback's body receives
+  the same error in `close`. See [delivery, cancellation and
+  metadata](support.md#delivery-cancellation-and-metadata).
 - `on_cancel` listeners may now run in Falcon's HTTP/1.1 disconnect watcher or
   connection task. Keep them short and nonblocking, as the listener contract
   already requires. See

@@ -1303,10 +1303,15 @@ module ConnectRPC
                   next written = refuse(incoming.stream)
                 end
                 incoming.stream.exchange.http_status = response&.status if incoming.stream.exchange
-                unless incoming.stream.closed?
-                  synchronize do
-                    ::Async::Task.current.defer_cancel { incoming.send_response(response) }
-                  end
+                # The stream can also close, as by a peer reset, while this
+                # waits for the guard; the response then stays unsent.
+                sent = !incoming.stream.closed? && synchronize do
+                  next false if incoming.stream.closed?
+
+                  ::Async::Task.current.defer_cancel { incoming.send_response(response) }
+                  true
+                end
+                if sent
                   response = nil
                   # send_body schedules output; wait outside the connection guard.
                   incoming.stream.response_task&.wait

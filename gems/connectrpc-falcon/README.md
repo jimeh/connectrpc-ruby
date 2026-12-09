@@ -457,10 +457,11 @@ the response's HEADERS are written, or after them and before the body starts.
 The callbacks then receive the error that closed the stream, or a
 `Protocol::HTTP2::StreamClosed` when the stream closed without one, and
 `ConnectRPC::Rack` finishes the call with delivery `aborted`. A reset while the
-body is being written already passed the output task's cancellation. One window
-still reports a clean completion: async-http closes the body once it has read
-the last chunk, before it writes the frame that ends the stream, so a reset in
-between reaches the callbacks too late.
+body is being written already passed the output task's cancellation. Two cases
+still report a clean completion. async-http closes the response to a HEAD
+request before it writes the HEADERS. And async-http closes the body once it has
+read the last chunk, before it writes the frame that ends the stream, so a reset
+in between reaches the callbacks too late.
 
 Another limitation applies over HTTP/2. If the peer resets a stream while its
 response HEADERS are being written, the stream closes the body while it holds
