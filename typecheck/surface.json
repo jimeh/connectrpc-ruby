@@ -1454,6 +1454,32 @@
     "ConnectRPC::Rack::Body#each": {"kind":"method","visibility":"public","parameters":"&","classification":"internal"},
     "ConnectRPC::Rack::Body#initialize": {"kind":"method","visibility":"public","parameters":"body, lifecycle","classification":"internal"}
   },
+  "gems/connectrpc-rack/lib/connectrpc/rack/puma_disconnect.rb": {
+    "ConnectRPC::Rack::PumaDisconnect#call": {"kind":"method","visibility":"public","parameters":"env","classification":"supported"},
+    "ConnectRPC::Rack::PumaDisconnect#initialize": {"kind":"method","visibility":"public","parameters":"app, interval: 0.1","classification":"supported"},
+    "ConnectRPC::Rack::PumaDisconnect#poll": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#cancel": {"kind":"method","visibility":"private","parameters":"token","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#enrol": {"kind":"method","visibility":"public","parameters":"token","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#forked": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#initialize": {"kind":"method","visibility":"public","parameters":"interval","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#poll": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#run": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#start": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#unenrol": {"kind":"method","visibility":"public","parameters":"token","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#unenrol_locked": {"kind":"method","visibility":"private","parameters":"token","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller#wait_for_sweep": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Poller.for": {"kind":"method","visibility":"public","parameters":"interval","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#cancel": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#cancelled?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#check!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#enrolment": {"kind":"attribute","visibility":"public","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#enrolment=": {"kind":"attribute","visibility":"public","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#initialize": {"kind":"method","visibility":"public","parameters":"poller, predicate","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#on_cancel": {"kind":"method","visibility":"public","parameters":"&","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#predicate": {"kind":"attribute","visibility":"public","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#reason": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Rack::PumaDisconnect::Token#retire": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
+  },
   "gems/connectrpc-rack/lib/connectrpc/rack/version.rb": {
 
   },

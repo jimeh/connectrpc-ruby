@@ -8,6 +8,9 @@ gem "connectrpc", path: "../.."
 # Runtime dependencies float within gemspec constraints; only tools stay exact.
 group :development, :test do
   gem "google-protobuf", "4.36.2", require: false
+  # PumaDisconnect's host under test. It floats like a runtime dependency and
+  # appears in no gemspec; 8.1.0 added env["puma.connection_closed?"].
+  gem "puma", ">= 8.1.0", "< 9", require: false
   gem "rackup", "2.3.1", require: false
   gem "rake", "13.4.2"
   gem "rspec", "3.13.2"

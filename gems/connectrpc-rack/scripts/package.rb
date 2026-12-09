@@ -45,6 +45,7 @@ unless core.contents.sort == core_expected && core.spec.runtime_dependencies.emp
   abort "Core manifest/dependencies changed"
 end
 abort "Rack manifest changed" unless middleware.contents.sort == %w[LICENSE README.md lib/connectrpc/rack.rb
+                                                                    lib/connectrpc/rack/puma_disconnect.rb
                                                                     lib/connectrpc/rack/version.rb
                                                                     sig/connectrpc-rack.rbs sig/manifest.yaml]
 expected = { "connectrpc" => local_requirement, "rack" => ">= 3.2.7, < 4" }
@@ -109,6 +110,16 @@ Bundler.with_unbundled_env do
       commands << [RbConfig.ruby, "-S", "gem", "install", "--norc", File.basename(spec), "--local", "--no-document"]
     end
     commands << [RbConfig.ruby, "integration.rb"]
+    commands << [RbConfig.ruby, "-e", <<~RUBY]
+      require "connectrpc/rack"
+      abort "Rack middleware loaded Puma" if defined?(Puma)
+      env = { "PATH_INFO" => "/", "REQUEST_METHOD" => "GET" }
+      app = ->(inner) { [204, {}, [inner.key?("connectrpc.cancellation").to_s]] }
+      status, _headers, body = ConnectRPC::Rack::PumaDisconnect.new(app).call(env)
+      abort "Installed PumaDisconnect did not pass through" unless status == 204 && body == ["false"]
+      abort "Installed PumaDisconnect loaded Puma" if defined?(Puma)
+      puts "Installed PumaDisconnect passes through without Puma"
+    RUBY
     commands.each { |command| system(environment, *command, chdir: working, exception: true) }
   end
 end

@@ -30,6 +30,10 @@ module RailsIntegration
     config.action_dispatch.show_exceptions = :none
     config.action_dispatch.cookies_same_site_protection = :lax
     config.session_store :cookie_store, key: "rpc_test"
+    # Rails on Puma opts in at the front of the stack. Requests without Puma's
+    # env["puma.connection_closed?"], as in every Rack::MockRequest spec, pass
+    # through untouched. The short interval keeps the end-to-end spec quick.
+    config.middleware.insert_before 0, ConnectRPC::Rack::PumaDisconnect, interval: 0.01
   end
 
   APP = Application.initialize!

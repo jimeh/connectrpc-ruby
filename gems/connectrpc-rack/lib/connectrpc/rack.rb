@@ -10,6 +10,8 @@ rescue LoadError => e
   raise LoadError, "ConnectRPC Rack integration requires rack >= 3.2.7, < 4: #{e.message}"
 end
 
+require_relative "rack/puma_disconnect"
+
 module ConnectRPC
   class Rack
     def initialize(app = nil, server:)

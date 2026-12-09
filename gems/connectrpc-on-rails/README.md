@@ -237,6 +237,27 @@ A host without one gives a handler whose client has gone no signal before its
 deadline. A Rails middleware that reads the request body before the controller
 surfaces its own read error, not a cancellation.
 
+## Rails on Puma
+
+Since 0.5.0, a Rails application served by Puma 8.1 or a later 8.x release can
+opt in to disconnect detection with the
+[Puma disconnect detection](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md#puma-disconnect-detection)
+middleware from connectrpc-rack, inserted at the front of the stack in
+`config/application.rb`:
+
+```ruby
+config.middleware.insert_before 0, ConnectRPC::Rack::PumaDisconnect
+```
+
+A controller RPC's Context is then cancelled with reason `:canceled` when its
+TCP client closes, half-closes or resets while the handler runs, and
+`on_cancel` listeners may run on the middleware's poller thread. The token
+reaches the controller through `transfer_response`; no Rails-specific code is
+involved. The middleware's limits apply. A request behind a UNIX socket gets no
+signal, because Puma checks only TCP sockets. Nor does any request where Ruby
+does not define `Socket::TCP_INFO`, or a TLS `close_notify` without a FIN. The
+middleware is qualified on Linux only.
+
 ## Rails on Falcon
 
 This adapter's controllers are ordinary Rails controllers. When Falcon serves

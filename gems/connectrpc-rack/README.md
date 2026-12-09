@@ -24,8 +24,9 @@ or HTTP/2, use [connectrpc-async](https://github.com/jimeh/connectrpc-ruby/blob/
 Since 0.4.0 the package follows the
 [supported 0.x contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md), which defines
 the qualified environment, matched package versions and compatibility policy.
-Its socket evidence uses rackup/WEBrick; other Rack servers are outside the
-supported environment.
+Its socket evidence uses rackup/WEBrick, and Puma only for the opt-in
+[Puma disconnect detection](#puma-disconnect-detection) middleware; other Rack
+servers are outside the supported environment.
 
 ## Installation
 
@@ -93,10 +94,11 @@ reporter, pass `on_error:` to the core Server; both run. See
 Synchronous Rack cannot interrupt blocked reads or arbitrary handlers or
 reliably detect disconnects. The middleware detects no peer disconnect itself:
 Context is cancelled only through a token the host injects (see
-[host cancellation token](#host-cancellation-token)). Without one, a handler
-whose client has gone runs until it finishes or its deadline expires; the host
-writes the response only after the app returns, so deadlines are the bound.
-Streaming is rejected before input. See
+[host cancellation token](#host-cancellation-token)), which on Puma the opt-in
+[Puma disconnect detection](#puma-disconnect-detection) middleware supplies.
+Without one, a handler whose client has gone runs until it finishes or its
+deadline expires; the host writes the response only after the app returns, so
+deadlines are the bound. Streaming is rejected before input. See
 [design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md) for the ownership boundaries.
 
 ### Host cancellation token
@@ -109,10 +111,73 @@ interface (`cancelled?`, `reason`, `check!` and `on_cancel`), such as a
 on it for each call that builds a Context, which may run on the host's thread
 or task, and the handler's Context observes the signal until the call commits.
 [connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md)'s
-Rack fallback injects it on HTTP/1.1 and HTTP/2. Rails controllers inherit the
-key through `transfer_response`. This is an extension SPI, not an application
-API: the value need not be a `ConnectRPC::CancellationToken`, so pass your own
+Rack fallback injects it on HTTP/1.1 and HTTP/2, and on Puma the opt-in
+[`ConnectRPC::Rack::PumaDisconnect`](#puma-disconnect-detection) middleware
+does. Rails controllers inherit the key through `transfer_response`. This is
+an extension SPI, not an application API: the value need not be a `ConnectRPC::CancellationToken`, so pass your own
 `CancellationSource`'s token to a client call rather than this value.
+
+### Puma disconnect detection
+
+Since 0.5.0, `ConnectRPC::Rack::PumaDisconnect` lets a handler served by Puma
+8.1 or a later 8.x release observe its client leaving. When the TCP client
+closes, half-closes or resets while the handler runs, the handler's Context is
+cancelled with reason `:canceled`. It is opt-in. In `config.ru`, place it
+before `ConnectRPC::Rack`:
+
+```ruby
+use ConnectRPC::Rack::PumaDisconnect
+run ConnectRPC::Rack.new(server: server)
+```
+
+In Rails, insert it at the front of the middleware stack, for example in
+`config/application.rb`:
+
+```ruby
+config.middleware.insert_before 0, ConnectRPC::Rack::PumaDisconnect
+```
+
+The middleware injects a [host cancellation token](#host-cancellation-token)
+into each request that carries Puma's `env["puma.connection_closed?"]` predicate
+and no `env["connectrpc.cancellation"]`. Other requests, including every
+request under another server, pass through unchanged. Core registers a listener
+on the token when a call builds its Context, and that first listener enrols the
+request with a poller thread. The poller calls Puma's predicate for each
+enrolled request every `interval:` seconds and cancels the token once it
+reports the connection closed. `interval:` defaults to 0.1 and accepts an
+Integer or Float from 0.001 to 3600; other values raise `ArgumentError`. The
+middleware removes the request before it returns to Puma, also when the app
+raises or Puma forces a thread to stop, so the predicate never runs on a
+socket Puma has closed, which would turn Puma's closed-socket checks off for
+the whole server.
+
+The cost is one thread per process for each distinct `interval:`, which is one
+thread for a single mount, plus one predicate call per enrolled request each
+period. The thread starts on the first enrolment, again in each forked worker,
+waits without a timer while nothing is enrolled, and lives for the process. A
+request that never registers a listener, such as an ordinary non-RPC request,
+starts no thread.
+
+`on_cancel` listeners may run on the poller thread, so keep them short and
+nonblocking, as the listener contract already requires; a slow listener delays
+later polls. A listener can also run just after the app returned, but only for a
+request whose close the poller had already observed. Core has stopped observing
+the token by then, so the call's outcome does not change.
+
+The predicate reads the socket's TCP state, which sets these limits:
+
+- Only TCP connections are watched. A request that reaches Puma through a UNIX
+  socket, a common nginx setup, gets no signal.
+- Puma's predicate always reports the connection open where Ruby does not
+  define `Socket::TCP_INFO`, so such a platform gets no signal. The middleware
+  is qualified on Linux only.
+- A TLS client that sends `close_notify` without closing TCP is not detected.
+- A FIN after pipelined data still cancels the current call, unlike Go's
+  `net/http`.
+- Puma itself skips the response to a client that closed or half-closed, so
+  such a client reads no response.
+
+Puma is not a dependency of this gem, and the middleware never loads it.
 
 ### Framework adapters
 

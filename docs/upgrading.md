@@ -61,6 +61,13 @@ The [changelog](../CHANGELOG.md) lists every change.
   HTTP/1.1 watcher or connection task, or the HTTP/2 stream's reader, as for
   native calls. An ordinary Rack request that never listens on the token
   creates no watcher.
+- On Puma 8.1 or a later 8.x release, the new opt-in
+  `ConnectRPC::Rack::PumaDisconnect` middleware supplies that token. Nothing
+  changes until an application adds it before `ConnectRPC::Rack`, or at index
+  0 of a Rails stack. Then a call whose TCP client closes, half-closes or
+  resets while the handler runs finishes `canceled`, its listeners may run on
+  the middleware's poller thread, and each process gains one thread. See
+  [Puma disconnect detection](../gems/connectrpc-rack/README.md#puma-disconnect-detection).
 - `on_cancel` listeners may now run in Falcon's HTTP/1.1 disconnect watcher or
   connection task. Keep them short and nonblocking, as the listener contract
   already requires. See
