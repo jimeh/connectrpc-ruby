@@ -6,7 +6,8 @@ recommendation below on 2026-12-09, and the io-stream read-ahead choice (D2)
 after the Codex and Claude plan reviews. Base: `f332857` (0.4.0). Branch:
 `docs/http1-disconnect-plan`. This PR adds no library code; each phase below
 ships as its own PR. File and line references are to `f332857` unless they name
-another revision.
+another revision. Phase 3, the opt-in Puma middleware, has shipped; D5 item 3
+records its implementation decisions.
 
 ## Objective
 
@@ -500,6 +501,18 @@ request-level half-close; EOF is the transport's.
      (`controller.rb:66`), and the middleware wraps the whole stack. Rails on
      Falcon gets the Falcon hook instead. No Rails-specific Puma code is
      needed.
+   - Phase 3 decisions. A registration from any thread enrols the request.
+     Phase 2's same-thread rule exists because Falcon starts an Async task
+     on the request's reactor; the Puma poller is a plain thread. A
+     registration after the middleware's `ensure` ran never enrols, so
+     nothing can poll a socket Puma may have closed. The poller cancels the
+     tokens a sweep found closed after it releases the poll mutex, so
+     listeners never run under it and cannot stall another request's
+     unenrolment. A listener can therefore run after `call` returned, but
+     only for a request whose close a sweep had already observed; core has
+     unregistered its listener at commit, so the call's outcome cannot
+     change. There is one poller per process for each distinct `interval:`,
+     which is one thread for the usual single mount.
 
 Rack and Rails hosts without a hook get no signal. Writes there happen after
 the application returns, so not even a write failure reaches a running handler.

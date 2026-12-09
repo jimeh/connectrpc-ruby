@@ -19,3 +19,9 @@ ConnectRPC::Rack.new(->(_env) { [200, {}, APICallableBody.new] }, server: server
 # @type var ordinary_io: ConnectRPC::Rack::_Stream
 ordinary_io = $stdout
 ordinary_io.closed?
+
+puma = ConnectRPC::Rack::PumaDisconnect.new(app, interval: 0.05)
+puma_status, = puma.call("PATH_INFO" => "/ordinary", "REQUEST_METHOD" => "GET")
+puma_status.succ
+ConnectRPC::Rack::PumaDisconnect.new(->(env) { [204, {}, [env.fetch("PATH_INFO").to_s]] })
+ConnectRPC::Rack::PumaDisconnect.new(APIApp.new, interval: 1)

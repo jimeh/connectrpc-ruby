@@ -34,5 +34,17 @@ module ConnectRPC
     # CORS policy decorated it. A block that raises or throws aborts the call of
     # a lifecycle-owning ConnectRPC::Rack body; other bodies stay with the caller.
     def transfer_response: [T] (env) { (response, bool) -> T } -> T
+
+    # Since 0.5.0. Opt-in disconnect detection for Puma 8.1 and later: placed
+    # before ConnectRPC::Rack, or at index 0 of a Rails stack, it injects
+    # env["connectrpc.cancellation"] when Puma supplies
+    # env["puma.connection_closed?"] and no token is present. A request
+    # enrolled by its token's first listener is polled every interval seconds
+    # on one thread per process for each distinct interval.
+    class PumaDisconnect
+      # interval: seconds from 0.001 to 3600; other values raise ArgumentError.
+      def initialize: (_App | ^(env) -> response app, ?interval: Integer | Float) -> void
+      def call: (env) -> response
+    end
   end
 end

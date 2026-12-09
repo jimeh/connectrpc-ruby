@@ -75,6 +75,7 @@ The [CI workflow](../.github/workflows/ci.yml) defines the executed combinations
 | Integration | Tested range | Scope of the evidence |
 | --- | --- | --- |
 | Core, Rack, Testing | google-protobuf 4.36.2 (exact development pin); Rack newest allowed and floor 3.2.7 where used | Portable Rack socket checks use rackup/WEBrick |
+| Puma disconnect middleware | Puma newest allowed 8.x, at least 8.1.0 (development dependency only) | `ConnectRPC::Rack::PumaDisconnect` only, under in-process Puma over TCP, TLS and UNIX sockets and with Rails 8.1. Puma is not otherwise a qualified Rack host |
 | Native Async | async, async-http, protocol-http2 and the rest of the stack at newest allowed and at the gemspec floors (async 2.46.0, async-http 0.105.0, protocol-http2 0.29.2). async-http, protocol-http2 and io-stream are patch-pinned; async uses only its public API and takes the floor-and-cap range `>= 2.46.0, < 3` (see [dependency constraints](development.md#gem-dependency-constraints)) | Requires an application-owned Async reactor and thread |
 | Falcon | Falcon and its native stack at newest allowed and at the floors (Falcon 0.57.0) | Native RPC and explicit Rack/Rails fallback have separate execution contracts |
 | Rails supported profile | Newest Rails/Action Pack 8.1.x | Native unary controller execution on both MRI versions |
@@ -96,8 +97,9 @@ The Ruby `>= 3.4` gemspec floor and broader dependency ranges allow installation
 testing the newest and lowest allowed releases does not qualify every matching
 version between them. Likewise, platform entries in `mise.lock` and the committed
 tool locks do not prove runtime compatibility. macOS, Windows, ARM, JRuby,
-TruffleRuby, Puma, every Rack server, and every combination of allowed framework
-and dependency versions are outside this supported environment. This
+TruffleRuby, Puma beyond the Puma disconnect middleware's evidence above, every
+Rack server, and every combination of allowed framework and dependency versions
+are outside this supported environment. This
 does not assert they fail.
 connectrpc-hyper's prebuilt gems are the one exception, described next.
 
@@ -161,7 +163,7 @@ a socket.
 | --- | --- | --- | --- |
 | Host-neutral `Server#call` | U | Host-supplied HTTP state and bounded input | Core specs, `rbs:check` API callers and installed consumers |
 | Default NetHTTP client | U | H1 TCP, one connection per call and no pooling; verified TLS, and since 0.3.0 custom trust (`ca_file:`), mTLS and `http://` proxies from the environment or `proxy:`, with `CONNECT` tunnels for HTTPS. TLS and proxies are qualified in focused specs, outside the plaintext official profile | `test:conformance`, `test:interop`, `test:interop:get`, core TLS/proxy/cancellation specs and `async:package` |
-| Rack middleware | U | Portable unary translation; official socket profile is H1 TCP via rackup/WEBrick. No portable TLS/mTLS qualification | `test:conformance`, `test:interop`, `rack:test`, `rack:package` |
+| Rack middleware | U | Portable unary translation; official socket profile is H1 TCP via rackup/WEBrick. No portable TLS/mTLS qualification. Since 0.5.0, the opt-in Puma disconnect middleware's cancellation over Puma H1 TCP, TLS and UNIX sockets on Linux | `test:conformance`, `test:interop`, `rack:test`, `rack:package` |
 | Native Rails controller | U | Portable unary execution through explicit routes. No separate Rails TLS/mTLS qualification | `test:rails`, `check:package:rails`, `generation:check:rails`; no exact Rails conformance inventory |
 | Testing transport | U | In process; no HTTP socket or security negotiation | `testing:test`, `testing:package`; not independent interoperability evidence |
 | Async Host | U/SS/CS/bidi | H2 prior-knowledge h2c, verified TLS `h2`, mTLS | `async:interop`, `async:interop:streaming`, `async:conformance`, native specs and installed callers |
@@ -380,7 +382,7 @@ The [#27](https://github.com/jimeh/connectrpc-ruby/issues/27) policy review on
 | [Native Connect client completion](#native-client-completion) | Deadline drain promised; bound without a deadline provisional | None |
 | [Native gRPC rich status](#native-grpc-rich-status) | Provisional | None |
 | [Falcon Connect H1 retirement](#falcon-connect-h1-retirement) | Streaming behavior promised; unary and Web read, budgets provisional | None |
-| [Server cancellation signal](#delivery-cancellation-and-metadata) | Promised on native HTTP/2 hosts and Falcon HTTP/1.1, and for Rack and Rails through a host-injected token, which Falcon's fallback supplies; other Rack hosts have no disconnect signal | None |
+| [Server cancellation signal](#delivery-cancellation-and-metadata) | Promised on native HTTP/2 hosts and Falcon HTTP/1.1, and for Rack and Rails through a host-injected token, which Falcon's fallback and the opt-in Puma middleware supply; other Rack hosts have no disconnect signal | None |
 
 The other entries in this section describe scope and accepted limitations, and
 follow the ordinary compatibility rules.
@@ -645,16 +647,26 @@ the host's cleanup task, so a listener that calls a blocking host API, such as
 `close`, breaks that rule.
 
 `ConnectRPC::Rack`, and so Rails, cancels Context through the token a host
-injects as `env["connectrpc.cancellation"]`. Falcon's Rack fallback is the
-bundled hook. On HTTP/1.1 a failed interim (100 or 103) write while the app
-runs, a hard stop and a connection already known gone cancel the token, as on
-the native path. Its watcher starts once a listener registers on the token from
-the request's own thread and the request body is complete, which core does for
-every call that builds a Context, and then follows the native watcher's rules.
+injects as `env["connectrpc.cancellation"]`. Falcon's Rack fallback and, since
+0.5.0, the opt-in `ConnectRPC::Rack::PumaDisconnect` middleware for Puma 8.1 and
+later are the bundled hooks. In Falcon's fallback, on HTTP/1.1 a failed interim
+(100 or 103) write while the app runs, a hard stop and a connection already
+known gone cancel the token, as on the native path. Its watcher starts once a
+listener registers on the token from the request's own thread and the request
+body is complete, which core does for every call that builds a Context, and
+then follows the native watcher's rules.
 A failed `rack.input` read keeps its outcome. On HTTP/2 it injects the request
 stream's own token, so the HTTP/2 rules above apply, including a
 reset during a `rack.input` read. Core stops observing the token when the call
-commits, and the HTTP/1.1 watcher stops when the fallback app returns. A Rack
+commits, and the HTTP/1.1 watcher stops when the fallback app returns. Under
+Puma, the middleware polls Puma's `puma.connection_closed?` predicate every
+`interval:` seconds (default 0.1) on one thread per process for each request
+whose token has a listener, and cancels the token when the TCP connection has
+closed, half-closed or reset; listeners may then run on that thread. It stops
+polling the request before it returns to Puma. The predicate sees TCP state
+only, so a UNIX socket, a platform without `Socket::TCP_INFO` and a TLS
+`close_notify` without a FIN get no signal, and a FIN after pipelined data
+cancels. Puma skips the response to a client that closed or half-closed. A Rack
 or Rails host without a hook has no peer disconnect signal: EOF, disconnect and
 host shutdown do not cancel Context, and a handler whose peer has gone keeps
 running until it finishes or its deadline expires. Such a host writes the
