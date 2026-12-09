@@ -28,9 +28,10 @@ module ConnectRPC
       return [early.status, early.headers, [early.body]] if early
 
       lifecycle = @server.start_call(path: path, headers: headers, http_method: env.fetch("REQUEST_METHOD"))
+      # A host that can see its client leave supplies the request's token.
       response = @server.call(path: path, http_method: env.fetch("REQUEST_METHOD"), headers: headers,
                               input: env["rack.input"], query: env.fetch("QUERY_STRING", ""), lifecycle: lifecycle,
-                              on_error: error_log(env, path))
+                              cancellation: env["connectrpc.cancellation"], on_error: error_log(env, path))
       # An explicit length keeps framing identical when Body hides the Array from to_ary-based middleware.
       response_headers = response.headers.merge("content-length" => response.body.bytesize.to_s)
       body = [response.body]

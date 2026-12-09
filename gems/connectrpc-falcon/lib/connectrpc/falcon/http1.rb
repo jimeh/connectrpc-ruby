@@ -263,7 +263,8 @@ module ConnectRPC
         end
       end
 
-      # Only Rack fallback apps send interim responses, from their own task.
+      # Only Rack fallback apps send interim responses, from their own task,
+      # so a failure signals the fallback's token before the app sees it.
       def write_interim_response(version, status, headers, reason = nil)
         raise Unsupported, "Protocol switching is unsupported" if Integer(status, exception: false) == 101
 
@@ -679,15 +680,45 @@ module ConnectRPC
     end
     private_constant :HTTP1RejectedInput
 
+    # A Rack fallback app's view of its request's token, which RackGuard
+    # injects as env["connectrpc.cancellation"]. The first listener
+    # registered on the thread that created it starts disconnect detection,
+    # once the request body is also complete, so a request that never
+    # listens pays nothing. A listener from another thread still runs on a
+    # signal but starts no Async task on this reactor.
+    class HTTP1FallbackCancellation
+      def initialize(resource, token)
+        @resource = resource
+        @token = token
+        @thread = Thread.current
+      end
+
+      def cancelled? = @token.cancelled?
+      def reason = @token.reason
+      def check! = @token.check!
+
+      def on_cancel(&)
+        registration = @token.on_cancel(&)
+        if !@listened && Thread.current.equal?(@thread)
+          @listened = true
+          @resource.fallback_listened(self)
+        end
+        registration
+      end
+    end
+    private_constant :HTTP1FallbackCancellation
+
     # Serial HTTP/1 ownership. It deliberately has no HTTP/2 stream/GOAWAY API.
     #
     # Each dispatched request gets its own cancellation source. A native RPC
     # takes its token, which starts disconnect detection once its request
-    # body is complete, and detaches it when processing completes, so a
-    # later signal changes nothing. EOF or a transport error seen by the
-    # watcher or a failed body read, a failed response write and a hard stop
-    # signal it, as Go's net/http cancels a request context. Once the peer is
-    # known gone, every later request on the connection starts cancelled.
+    # body is complete; a Rack fallback request gets a wrapper whose first
+    # listener starts it, once the body is complete too. Either detaches when
+    # processing completes, so a later signal changes nothing. EOF or a
+    # transport error seen by the watcher, a failed native body read, a failed
+    # response write and a hard stop signal it, as Go's net/http cancels a
+    # request context. Once the peer is known gone, every later request on
+    # the connection starts cancelled.
     class HTTP1Resource
       # Write and read failures that mean the peer is gone.
       TRANSPORT_ERRORS = [::Protocol::HTTP::RemoteError, SystemCallError, ::OpenSSL::SSL::SSLError].freeze
@@ -747,6 +778,8 @@ module ConnectRPC
       def request_ended
         @source = nil
         @armed = false
+        @fallback = nil
+        @listening = false
         stop_watching
       end
 
@@ -762,16 +795,44 @@ module ConnectRPC
         source.token
       end
 
+      # The current request's token for a Rack fallback app. Nothing watches
+      # until a listener registers on it (fallback_listened).
+      def fallback_cancellation
+        return unless (source = @source)
+
+        @processing_task = ::Async::Task.current?
+        @fallback = HTTP1FallbackCancellation.new(self, source.token)
+      end
+
+      # Core registers its listener before it reads the body, so detection
+      # starts at the later of the first listener and body EOF; starting
+      # earlier would read the request's own body as a pipelined request.
+      def fallback_listened(token)
+        return if !token.equal?(@fallback) || @source.nil? || @listening
+
+        @listening = true
+        watch if HTTP1StreamInput.complete?(@framed)
+      end
+
+      # A stale token from an earlier request never detaches a later one.
+      def detach_fallback(token)
+        return if token.nil? || !token.equal?(@fallback)
+
+        detach_cancellation
+      end
+
       # Processing completed: a later signal changes nothing, and the watcher
       # stops before the connection task can read again.
       def detach_cancellation
         @source = nil
         @armed = false
+        @fallback = nil
+        @listening = false
         @processing_task = nil
         stop_watching
       end
 
-      def processing? = @armed && !@source.nil?
+      def processing? = (@armed || !@fallback.nil?) && !@source.nil?
 
       # Signals the current processing and returns the escapes for
       # Teardown.finish, as the HTTP/2 resource does. Never yields itself.
@@ -782,9 +843,10 @@ module ConnectRPC
       end
 
       # Input hygiene reads only after processing stopped reading, so a read
-      # it completes starts no watcher.
+      # it completes starts no watcher. A fallback starts one only once it
+      # has a listener.
       def body_read(body)
-        return if @hygiene || @watcher || !processing? || !body.equal?(@framed)
+        return if @hygiene || @watcher || !(@armed || @listening) || @source.nil? || !body.equal?(@framed)
 
         watch if HTTP1StreamInput.complete?(body)
       end
@@ -797,9 +859,10 @@ module ConnectRPC
       # keeps its outcome. After this resource failed raw TCP itself, hard
       # stop owns the signal, and input hygiene never signals. A cause that
       # is the exception the reader was already handling when the read began
-      # (`ambient`) is not this read's.
+      # (`ambient`) is not this read's. A Rack fallback's failed rack.input
+      # read keeps its outcome too.
       def read_failed(error, ambient = nil)
-        return if raw_failed? || !processing? || @hygiene
+        return if raw_failed? || !@armed || @source.nil? || @hygiene
 
         cause = error.cause unless error.cause.equal?(ambient)
         return unless HTTP1Resource.transport_error?(error) ||

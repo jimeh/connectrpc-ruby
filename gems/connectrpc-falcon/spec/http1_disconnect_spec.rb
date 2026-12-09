@@ -230,7 +230,7 @@ RSpec.describe "Falcon HTTP/1.1 disconnect cancellation" do
     end
   end
 
-  it "starts no watcher for a Rack fallback request" do
+  it "starts no watcher for a Rack fallback request that registers no listener" do
     reactor do |task|
       probe = cancellation_probe
       watchers = observe_watchers
@@ -245,7 +245,9 @@ RSpec.describe "Falcon HTTP/1.1 disconnect cancellation" do
         peer.write("GET /fallback HTTP/1.1\r\nHost: localhost\r\n\r\n")
         entered.dequeue
         resource = resources(host).first
-        expect(resource.processing?).to be(false)
+        # The fallback holds a token, but nothing listens on it.
+        expect(resource.processing?).to be(true)
+        expect(watchers).to eq([])
         release.enqueue(true)
         status, fields = peer.head
         expect([status, fixed_body(peer, fields)]).to eq([200, "ok"])

@@ -48,7 +48,15 @@ module ConnectRPC
       # body while the request task waits for that close. Without an Async
       # task, such as a direct Server#call from a plain fiber, the app runs
       # here and its completion runs on whichever fiber closes the body.
+      #
+      # The app finds its request's cancellation token in
+      # env["connectrpc.cancellation"], which ConnectRPC::Rack passes to core.
+      # Returning here completes the fallback's processing: the transport
+      # writes the response only afterwards, so an HTTP/1.1 token detaches
+      # first.
       def call(env)
+        resource, token = request_cancellation(env["protocol.http.request"])
+        env["connectrpc.cancellation"] = token if token
         handler = ::Async::Task.current?
         return respond(env) unless handler
 
@@ -67,6 +75,8 @@ module ConnectRPC
 
         @produced[handler] = value[2]
         value
+      ensure
+        resource&.detach_fallback(token)
       end
 
       # Called by the server, on the handler task when there is one, once the
@@ -82,6 +92,20 @@ module ConnectRPC
       end
 
       private
+
+      # An HTTP/2 stream's own processing token, which its reset signals, or
+      # the HTTP/1.1 resource's fallback token, with that resource.
+      def request_cancellation(request)
+        if request.respond_to?(:stream)
+          stream = request.stream
+          return [nil, stream.processing_cancellation] if stream.respond_to?(:processing_cancellation)
+        elsif request.respond_to?(:connection)
+          connection = request.connection
+          resource = connection.resource if connection.respond_to?(:resource)
+          return [resource, resource.fallback_cancellation] if resource.respond_to?(:fallback_cancellation)
+        end
+        [nil, nil]
+      end
 
       # Starts the request task, then waits for its outcome. The outcome is
       # resolved once, by whichever side reaches it first. Starting the task

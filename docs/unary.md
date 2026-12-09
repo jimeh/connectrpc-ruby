@@ -649,7 +649,9 @@ promises this signal. Falcon HTTP/1.1 also cancels Context on peer EOF or
 reset after the request body is complete, a request body read or response
 write that fails on the transport and a hard stop; a byte the host reads from
 a pipelined next request ends watching without a signal, as on Go's
-`net/http`. Rack/Rails add no peer detection or token env injection.
+`net/http`. Rack and Rails pass a token a host injects as
+`env["connectrpc.cancellation"]`; Falcon's Rack fallback supplies one on
+HTTP/1.1 and HTTP/2, and other Rack hosts add no peer detection.
 Synchronous adapters cannot interrupt blocked application code.
 See [design](design.md) for ownership and transport limits.
 

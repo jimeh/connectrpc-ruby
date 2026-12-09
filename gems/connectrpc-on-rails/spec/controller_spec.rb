@@ -241,17 +241,35 @@ RSpec.describe ConnectRPC::OnRails::Controller do
       body.close
     end
   end
-  it "preserves real Rails Context execution without interpreting a token in the request env" do
+
+  # A host such as Falcon's Rack fallback injects env["connectrpc.cancellation"];
+  # the controller's request.env.merge carries it to transfer_response.
+  it "passes a host token in the request env to the handler's Context" do
+    source = ConnectRPC::CancellationSource.new
+    contexts = []
+    trace = Object.new
+    trace.define_singleton_method(:push) do |entry|
+      next unless entry.first == :handler
+
+      contexts << entry[2]
+      source.cancel
+    end
+    response = rpc("/example.v1.EchoService/Echo", "connectrpc.test.trace" => trace,
+                                                   "connectrpc.cancellation" => source.token)
+    expect(contexts.size).to eq(1)
+    expect(contexts.first.cancellation_reason).to eq(:canceled)
+    expect(response.status).to eq(499)
+    expect(JSON.parse(response.body)["code"]).to eq("canceled")
+  end
+
+  it "finishes canceled without entering the action when the host token is already cancelled" do
     source = ConnectRPC::CancellationSource.new
     source.cancel
     trace = []
     response = rpc("/example.v1.EchoService/Echo", "connectrpc.test.trace" => trace,
                                                    "connectrpc.cancellation" => source.token)
-    expect(response.status).to eq(200)
-    handler = trace.find { |entry| entry.first == :handler }
-    expect(handler).not_to be_nil
-    context = handler[2]
-    expect(context.cancellation_reason).to be_nil
-    expect { context.check! }.not_to raise_error
+    expect(response.status).to eq(499)
+    expect(JSON.parse(response.body)["code"]).to eq("canceled")
+    expect(trace).to eq([])
   end
 end

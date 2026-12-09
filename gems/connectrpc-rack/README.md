@@ -91,9 +91,27 @@ reporter, pass `on_error:` to the core Server; both run. See
 ### Limitations
 
 Synchronous Rack cannot interrupt blocked reads or arbitrary handlers or
-reliably detect disconnects. Rack adds no peer cancellation detection or
-cancellation token env injection. Streaming is rejected before input. See
+reliably detect disconnects. The middleware detects no peer disconnect itself:
+Context is cancelled only through a token the host injects (see
+[host cancellation token](#host-cancellation-token)). Without one, a handler
+whose client has gone runs until it finishes or its deadline expires; the host
+writes the response only after the app returns, so deadlines are the bound.
+Streaming is rejected before input. See
 [design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md) for the ownership boundaries.
+
+### Host cancellation token
+
+Since 0.5.0, the middleware passes `env["connectrpc.cancellation"]`, when
+present, to the core Server as the call's cancellation token. A host that can
+see its client leave injects it; the value must satisfy core's `_Cancellation`
+interface (`cancelled?`, `reason`, `check!` and `on_cancel`), such as a
+`ConnectRPC::CancellationSource#token`. Core registers an `on_cancel` listener
+on it for each call, which may run on the host's thread or task, and the
+handler's Context observes the signal until the call commits.
+[connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md)'s
+Rack fallback injects it on HTTP/1.1 and HTTP/2. Rails controllers inherit the
+key through `transfer_response`. This is an extension SPI, not an application
+API.
 
 ### Framework adapters
 

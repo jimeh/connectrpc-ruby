@@ -23,13 +23,14 @@ The [changelog](../CHANGELOG.md) lists every change.
   on Go's `net/http`. A next request that Falcon's parser had already buffered
   when watching started does not stop it, so an EOF the watcher then reads
   cancels the current call, and if Falcon goes on to dispatch the buffered
-  request, that request starts cancelled. The Rack and Rails hosts, including
-  Falcon's Rack fallback, are unchanged. HTTP/1.1 has no request-level
-  half-close, so unlike HTTP/2 a client that half-closes after its request now
-  cancels the call, although it still receives any response the handler
-  writes. The exception is a request body read to the connection's end, as
-  with a transfer coding other than chunked: there the half-close ends the
-  body, the call continues normally and nothing watches it.
+  request, that request starts cancelled. Falcon's Rack fallback follows these
+  rules only once its app listens; see the `ConnectRPC::Rack` entry below.
+  HTTP/1.1 has no request-level half-close, so unlike HTTP/2 a client that
+  half-closes after its request now cancels the call, although it still
+  receives any response the handler writes. The exception is a request body
+  read to the connection's end, as with a transfer coding other than chunked:
+  there the half-close ends the body, the call continues normally and nothing
+  watches it.
 - Processing outcomes shift with it. A handler that keeps running after such a
   disconnect and then reaches a commit point or `check!` now finishes
   `canceled`, where it finished `OK` but undelivered before. A client that
@@ -42,6 +43,24 @@ The [changelog](../CHANGELOG.md) lists every change.
   change: Falcon HTTP/1.1 `canceled` counts rise and `internal` and
   `OK`-undelivered counts fall, and a Watch whose HTTP/1.1 client leaves now
   releases its watcher at once.
+- `ConnectRPC::Rack`, and so every Rails controller through
+  `transfer_response`, now passes `env["connectrpc.cancellation"]`, when a host
+  injects it, to core as the call's cancellation token. Other Rack hosts can
+  inject the key too; see
+  [host cancellation token](../gems/connectrpc-rack/README.md#host-cancellation-token).
+  Falcon's Rack fallback injects it, so existing `ConnectRPC::Rack` and Rails
+  calls it serves now finish `canceled` when their client leaves before the
+  call commits, without any application change. On HTTP/1.1 that is a
+  disconnect after the request body was read, a failed interim or other write
+  while the app runs, a hard stop, or a connection already known gone; a failed
+  `rack.input` read keeps its outcome. On HTTP/2 the key holds the stream's own
+  token, so a peer reset before processing commits, including during a
+  `rack.input` read, finishes `canceled` under core's usual deadline
+  arbitration; a reset after commit affects only delivery. A Rails middleware
+  that reads the body first surfaces its own error. Listeners may run in the
+  HTTP/1.1 watcher or connection task, or the HTTP/2 stream's reader, as for
+  native calls. An ordinary Rack request that never listens on the token
+  creates no watcher.
 - `on_cancel` listeners may now run in Falcon's HTTP/1.1 disconnect watcher or
   connection task. Keep them short and nonblocking, as the listener contract
   already requires. See

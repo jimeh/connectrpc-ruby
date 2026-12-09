@@ -361,8 +361,12 @@ half-close or TLS `close_notify`) or a transport error signals, and a pipelined
 byte it reads stays buffered for the parser and ends watching without a signal.
 A request body read or response write that fails on the transport also signals,
 hard stops signal before raw failure resumes the handler, and a request on a
-connection already known gone starts cancelled. Portable Rack/Rails add no
-token injection or peer detection.
+connection already known gone starts cancelled. `ConnectRPC::Rack`, and Rails
+through it, passes a host-injected `env["connectrpc.cancellation"]` token to
+core and detects nothing itself. Falcon's Rack fallback injects the HTTP/2
+stream's own token, or on HTTP/1.1 a request token whose watcher starts at the
+later of its first listener and body EOF; core registers before it reads the
+body, so starting earlier would read the RPC's own body as a pipelined request.
 
 ## Evidence and future direction
 
