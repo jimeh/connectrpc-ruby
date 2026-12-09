@@ -391,13 +391,17 @@ Detection keeps Phase 1's timing:
   sees this one. Queuing the task's turn instead would register the wait
   after the next poll whenever the caller was itself resumed from the ready
   queue, as the connection task is after the previous watcher's stop. A call
-  that completes within that loop iteration would then go uncancelled.
+  that completes within that loop iteration would then go uncancelled. The
+  first watch creates the task before running it, so the loop owns it even
+  when a timeout or cancel raises into the caller after the task's first
+  wait and before the start returns.
 - A waiting watcher stops through a preallocated exception with an empty
   backtrace, raised into its wait with `Fiber.scheduler.raise`, where Async's
   cancel also lands. A watcher never reads after its processing completed, so
   the connection task's next read loses no byte.
 - Retirement cancels the parked task as one of its roots, which ends a
-  waiting watcher in `stopped_local`, as before. A parked task that is busy
+  waiting watcher in `stopped_local`, as before, and ends a parked task
+  without waiting for the session to close. A parked task that is busy
   (a listener that blocked) or has ended (retirement, a failure, or Ruby 4
   delivering a socket close to a fiber that once waited on it) is replaced at
   the next watch. Once raw TCP has failed, a watch starts no task and stops
@@ -405,10 +409,12 @@ Detection keeps Phase 1's timing:
 
 Listeners still run in the watcher task. Its parent is now the session
 lifetime, as a handler's is, rather than the request's processing task. A
-new task inherited the fiber storage of the fiber that started it, so the
-parked task copies that storage, captured at start, before it runs each
-watcher, and clears it before it parks again. It sets keys one by one
-because `Fiber#storage=` is experimental.
+new task inherited the fiber storage of the fiber that started it and had no
+fiber-locals. The parked task copies the storage captured at start before it
+runs each watcher, and clears that storage and every fiber-local before it
+parks again. It sets storage keys one by one because `Fiber#storage=` is
+experimental. State a listener keeps on the `Fiber` object itself, outside
+storage and fiber-locals, now persists across the connection's requests.
 
 Cost per watched request: one switch into the parked task and one
 non-blocking read at start, one read per wake, and, when the first read
@@ -444,10 +450,10 @@ Alternatives:
   parked task for its cost (#275).
 - Queuing the parked task's turn when the first read must wait, instead of
   switching to it. A handler that never yields then completes before the
-  turn, so its watcher never waits, which saved about 54 µs per request
-  rather than 36. Rejected because it moves detection later by up to one loop
-  iteration (see the first bullet above), which can drop a cancellation that
-  Phase 1 delivered.
+  turn, so its watcher never waits. Measured against a task per request, it
+  saved about 54 µs per request, where the switch saves about 36. Rejected
+  because it moves detection later by up to one loop iteration (see the first
+  bullet above), which can drop a cancellation that Phase 1 delivered.
 - A delayed start, watching only calls that outlive a delay. It would miss an
   EOF that arrives before the delay ends, which changes when, and whether, a
   call is cancelled. Not needed once the parked task removed most of the

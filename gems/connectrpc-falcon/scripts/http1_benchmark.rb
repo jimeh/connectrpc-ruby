@@ -105,14 +105,15 @@ class BenchmarkConnection
   def close = @socket.close
 end
 
-# Every thread of this process, before the client threads inherit it.
-system("taskset", "-a", "-p", "-c", options[:client_cpu], Process.pid.to_s, out: File::NULL, exception: true) if
-  options[:client_cpu]
 server_command = [RbConfig.ruby, __FILE__, "--serve", *("--fallback" if options[:fallback])]
 server_command = ["taskset", "-c", options[:server_cpu], *server_command] if options[:server_cpu]
 reader, writer = IO.pipe
 input, stop = IO.pipe
 pid = Process.spawn(*server_command, out: writer, in: input)
+# Every thread of this process, after the spawn so the server keeps its own
+# affinity, and before the client threads inherit it.
+system("taskset", "-a", "-p", "-c", options[:client_cpu], Process.pid.to_s, out: File::NULL, exception: true) if
+  options[:client_cpu]
 writer.close
 input.close
 begin

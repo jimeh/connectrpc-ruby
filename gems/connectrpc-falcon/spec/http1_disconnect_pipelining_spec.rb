@@ -175,10 +175,16 @@ RSpec.describe "Falcon HTTP/1.1 disconnect detection with pipelining and complet
           expect(status).to eq(499)
           expect(body).to include("canceled")
           expect(watchers.map(&:state)).to eq(%i[stopped_complete stopped_complete signalled])
-          expect(resources(host).first.instance_variable_get(:@watch_loops).size).to eq(1)
+          resource = resources(host).first
+          expect(resource.instance_variable_get(:@watch_loops).size).to eq(1)
           expect(call_trace(probe, "hold-done")).to eq(uncancelled("hold-done"))
           expect(call_trace(probe, "hold-gone")).to eq(cancelled_first("hold-gone"))
           expect(probe[:outcomes].map(&:code)).to eq(%w[OK OK canceled])
+          # The departed connection retires while the server runs on, and
+          # retirement ends its watcher task, which the session would not.
+          wait_until(task, "connection retired") { resource.instance_variable_get(:@retirement_completed) }
+          expect(resource.instance_variable_get(:@watch_loops).map { |watch_loop| watch_loop.task.finished? })
+            .to eq([true])
         end
       end
     end

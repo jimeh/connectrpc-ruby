@@ -221,7 +221,10 @@ module ConnectRPC
       def start(watcher)
         @watcher = watcher
         if @task.nil?
-          @task = @parent.async { serve }
+          # Owned before it runs: a timeout or cancel can raise into the
+          # caller after the task's first wait and before this returns.
+          @task = ::Async::Task.new(@parent) { serve }
+          @task.run
         else
           ::Fiber.scheduler.resume(@task.fiber)
         end
@@ -250,6 +253,15 @@ module ConnectRPC
         storage&.each { |key, value| ::Fiber[key] = value }
       end
 
+      # A new task started with no fiber-locals and the next request's storage,
+      # so a parked one keeps neither a listener's locals nor a request's values.
+      def forget
+        inherit(nil)
+        # Thread#keys is an Array of the current fiber's locals.
+        locals = ::Thread.current.keys
+        locals.each { |key| ::Thread.current[key] = nil }
+      end
+
       def serve
         loop do
           watcher = @watcher
@@ -257,18 +269,19 @@ module ConnectRPC
           if watcher
             inherit(watcher.storage)
             watcher.run
-            # Holds no request's values while parked.
-            inherit(nil)
+            forget
           end
           @parked = true
-          ::Fiber.scheduler.transfer
+          begin
+            ::Fiber.scheduler.transfer
+          rescue IOError
+            # Ruby 4 delivers a close of the watched socket even to a fiber
+            # that has left its wait for this park. The connection is closing;
+            # a later watch starts another loop.
+            break
+          end
           @parked = false
         end
-      rescue IOError
-        # Ruby 4 delivers a close of the watched socket even to a fiber that
-        # has left its wait for this park. The connection is closing; a later
-        # watch starts another loop.
-        nil
       ensure
         @parked = false
         # A watcher started as retirement ended this loop, before it ran.

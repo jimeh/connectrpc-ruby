@@ -42,6 +42,33 @@ RSpec.describe "Falcon HTTP/1.1 watcher waits" do
     end
   end
 
+  # Starting a new loop runs it to its first wait and only then resumes the
+  # caller, so a timeout or cancel can raise into the caller in between. The
+  # loop must already own its task, or completion and retirement cannot reach
+  # a watcher that is waiting.
+  it "keeps a new loop's task when the caller is interrupted before the loop's first wait returns to it" do
+    reactor do |task|
+      left, right = Socket.pair(:UNIX, :STREAM, 0)
+      resource = Object.new
+      resource.define_singleton_method(:raw_failed?) { false }
+      resource.define_singleton_method(:peer_gone) { nil }
+      watch_loop = ConnectRPC::Falcon.const_get(:HTTP1WatchLoop).new(task)
+      watcher = ConnectRPC::Falcon.const_get(:HTTP1Watcher).new(resource, IO::Stream(left))
+      # Resumed from the ready queue, the caller waits out the rest of this
+      # loop iteration, where the timer fires.
+      task.yield
+      expect { task.with_timeout(0) { watcher.start(watch_loop) } }.to raise_error(Async::TimeoutError)
+      expect(watcher.state).to eq(:waiting)
+      expect { watcher.complete }.not_to raise_error
+      expect(watcher.state).to eq(:stopped_complete)
+      wait_until(task, "loop parked") { watch_loop.idle? }
+      watch_loop.task.stop
+      expect(watch_loop.task).to be_finished
+    ensure
+      [left, right].each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) if socket }
+    end
+  end
+
   # A watch can run in a fiber the ready queue resumed, as the connection
   # task is after a stopped watcher's raise. Work queued then runs only after
   # the next poll, so the parked loop must register its wait before start
@@ -75,37 +102,36 @@ RSpec.describe "Falcon HTTP/1.1 watcher waits" do
   end
 
   # A task per watcher inherited the fiber storage of the request that
-  # started it, and its listeners ran with that storage. The loop's task is
-  # reused across requests, so it must take each watcher's storage instead.
-  it "signals with the fiber storage of the request that started the watcher, not an earlier one" do
+  # started it and had no fiber-locals, and its listeners ran there. The
+  # loop's task is reused across requests, so it must take each watcher's
+  # storage and drop what an earlier listener left behind.
+  it "signals with the starting request's fiber storage and none of an earlier listener's fiber-locals" do
     reactor do |task|
-      left, right = Socket.pair(:UNIX, :STREAM, 0)
+      sockets = Array.new(2) { Socket.pair(:UNIX, :STREAM, 0) }
       seen = []
       resource = Object.new
       resource.define_singleton_method(:raw_failed?) { false }
-      resource.define_singleton_method(:peer_gone) { seen << [Fiber[:request], Fiber[:first_only]] }
+      resource.define_singleton_method(:peer_gone) do
+        seen << [Fiber[:request], Fiber[:first_only], Thread.current[:listener]]
+        Thread.current[:listener] = Fiber[:request]
+      end
       watcher_class = ConnectRPC::Falcon.const_get(:HTTP1Watcher)
       watch_loop = ConnectRPC::Falcon.const_get(:HTTP1WatchLoop).new(task)
-      first = watcher_class.new(resource, IO::Stream(left))
-      task.async do
-        Fiber[:request] = :first
-        Fiber[:first_only] = true
-        first.start(watch_loop)
-      end.wait
-      expect(first.state).to eq(:waiting)
-      first.complete
-      wait_until(task, "loop parked") { watch_loop.idle? }
-      second = watcher_class.new(resource, IO::Stream(left))
-      task.async do
-        Fiber[:request] = :second
-        second.start(watch_loop)
-      end.wait
-      right.close
-      wait_until(task, "second watcher signalled; state #{second.state}") { second.state != :waiting }
-      expect(second.state).to eq(:signalled)
-      expect(seen).to eq([[:second, nil]])
+      watchers = sockets.map { |(left, _)| watcher_class.new(resource, IO::Stream(left)) }
+      [[:first, true], [:second, nil]].each_with_index do |(request, first_only), index|
+        wait_until(task, "loop parked") { watch_loop.idle? }
+        task.async do
+          Fiber[:request] = request
+          Fiber[:first_only] = first_only
+          watchers[index].start(watch_loop)
+        end.wait
+        sockets[index].last.close
+        wait_until(task, "watcher #{index} signalled") { watchers[index].state != :waiting }
+      end
+      expect(watchers.map(&:state)).to eq(%i[signalled signalled])
+      expect(seen).to eq([[:first, true, nil], [:second, nil, nil]])
     ensure
-      [left, right].each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) if socket }
+      sockets&.flatten&.each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) }
     end
   end
 

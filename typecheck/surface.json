@@ -1152,6 +1152,7 @@
     "ConnectRPC::Falcon::HTTP1StreamInput#settle_reuse": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1StreamInput.complete?": {"kind":"method","visibility":"public","parameters":"framed","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1StreamInput.connect_expires": {"kind":"method","visibility":"public","parameters":"fields","classification":"internal"},
+    "ConnectRPC::Falcon::HTTP1WatchLoop#forget": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1WatchLoop#idle?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1WatchLoop#initialize": {"kind":"method","visibility":"public","parameters":"parent","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1WatchLoop#inherit": {"kind":"method","visibility":"private","parameters":"storage","classification":"internal"},
