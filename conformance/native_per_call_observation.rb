@@ -136,22 +136,23 @@ module Conformance
 
     # Every inner transport the call built, as it stood at that moment. A call
     # rejected or cancelled before construction built none; its owners must
-    # still have been released.
+    # still have been released. Owners are sampled first: an owner still
+    # running could build an inner after the inners are read, but one that has
+    # exited already recorded every inner it built.
     def boundary_facts
+      owners_released = PerCallInnerObservation.owners.all? { |owner| PerCallInnerObservation.released?(owner) }
       inners = PerCallInnerObservation.inners.map(&:boundary_facts)
+      { **inner_facts(inners), released: owners_released && inners.all? { |inner| inner.fetch(:released) } }
+    end
+
+    def inner_facts(inners)
       { **all_of(inners, %i[tasks_finished streams_closed resources_finished lifetime_children_finished]),
         **%i[calls acquiring].to_h { |fact| [fact, inners.sum { |inner| inner.fetch(fact) }] },
-        released: released?(inners),
         state: closed?(inners) ? :closed : :open, raw_closed: inners.none? { |inner| inner[:raw_closed] == false },
         inners: inners.size, paths: inners.map { |inner| inner.fetch(:path) }.uniq, socket_interruption: nil }
     end
 
     def all_of(inners, facts) = facts.to_h { |fact| [fact, inners.all? { |inner| inner.fetch(fact) }] }
-
-    def released?(inners)
-      inners.all? { |inner| inner.fetch(:released) } &&
-        PerCallInnerObservation.owners.all? { |owner| PerCallInnerObservation.released?(owner) }
-    end
 
     def closed?(inners) = inners.all? { |inner| inner.fetch(:state) == :closed }
   end
