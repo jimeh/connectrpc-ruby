@@ -112,10 +112,7 @@ module ConnectRPC
     # stopped_local or stopped_complete. The connection's HTTP1WatchLoop
     # runs it.
     class HTTP1Watcher
-      WAITS = %i[wait_readable wait_writable].freeze
-      private_constant :WAITS
-
-      attr_reader :state, :expired, :cause
+      attr_reader :state, :expired, :cause, :storage
 
       def initialize(resource, stream)
         @resource = resource
@@ -124,23 +121,18 @@ module ConnectRPC
         @expired = 0
       end
 
-      # The first read runs here, where detection starts. Anything but a
-      # wait is classified, and signalled, on the loop's task before this
-      # returns; a wait is left to the loop's next turn.
+      # The loop's task runs the watcher until its first wait before this
+      # returns, as a task started here did.
       def start(watch_loop)
         @loop = watch_loop
-        begin
-          @first = read
-        rescue StandardError => e
-          # The loop's task fails with it, as a watcher's own task would.
-          @first = e
-        end
-        watch_loop.start(self, now: !WAITS.include?(@first))
+        # A task started here would have inherited this fiber's storage.
+        @storage = ::Fiber.current.storage
+        watch_loop.start(self)
       end
 
       # Processing completed. The watcher waits only for an event, which
       # consumes nothing, so stopping it there leaves every byte to the
-      # parser. A watcher the loop has not reached yet just stops.
+      # parser.
       def complete
         return unless @state == :waiting
 
@@ -154,26 +146,21 @@ module ConnectRPC
 
       # The loop's task calls this; nothing else does.
       def run
-        result = @first
-        @first = nil
-        raise result if result.is_a?(Exception) && !HTTP1Resource.transport_error?(result)
-
         while @state == :waiting
-          result ||= read
+          result = read
           # The resource's own teardown owns the signal once it failed raw
           # TCP, so a local failure never signals here.
           return @state = :stopped_local if result == :local || @resource.send(:raw_failed?)
 
           case result
           when :data then return @state = :stopped_pipelined
-          when *WAITS
+          when :wait_readable, :wait_writable
             waited = wait(result)
             return @state = :stopped_local if waited == :local
 
             @expired += 1 unless waited
           else return signal(result)
           end
-          result = nil
         end
       ensure
         # Retirement cancels a waiting watcher.
@@ -209,29 +196,15 @@ module ConnectRPC
 
     # One task per connection runs that connection's watchers in turn and
     # parks between them, so a watched request costs no task of its own.
-    # A watcher whose first read must wait is queued for the loop's next
-    # turn, which a handler that never yields completes before, so it never
-    # waits; any other first read resumes the task at once, as starting a
-    # task would. A waiting watcher stops through a preallocated exception
-    # raised into its wait, where a cancel would also land, without the
-    # cancel's backtraces. Retirement cancels the task
-    # (HTTP1Resource#retirement_roots).
+    # Starting a watcher resumes the parked task at once, as starting a task
+    # did, so its first wait is registered before the caller continues. A
+    # waiting watcher stops through a preallocated exception raised into its
+    # wait, where a cancel would also land, without the cancel's backtraces.
+    # Retirement cancels the task (HTTP1Resource#retirement_roots).
     class HTTP1WatchLoop
       # Stops a waiting watcher whose processing completed.
       class Stop < StandardError; end
-
-      # The loop's queued turn. Its task may have resumed some other way
-      # since, which leaves nothing for this turn to do.
-      class Turn
-        def initialize(watch_loop)
-          @loop = watch_loop
-        end
-
-        def alive? = true
-
-        def transfer = @loop.send(:turn)
-      end
-      private_constant :Stop, :Turn
+      private_constant :Stop
 
       attr_reader :task
 
@@ -239,22 +212,18 @@ module ConnectRPC
         @parent = parent
         # An empty backtrace is never replaced, so a raise captures none.
         @stop = Stop.new("Watcher stopped").tap { |error| error.set_backtrace([]) }
-        @turn = Turn.new(self)
       end
 
       # Only a parked loop can take a watcher. One busy in a listener that
       # blocked, or ended by retirement or a failure, cannot.
       def idle? = @task.nil? || (@parked && !@task.finished?)
 
-      def start(watcher, now:)
+      def start(watcher)
         @watcher = watcher
         if @task.nil?
           @task = @parent.async { serve }
-        elsif now
+        else
           ::Fiber.scheduler.resume(@task.fiber)
-        elsif !@queued
-          @queued = true
-          ::Fiber.scheduler.push(@turn)
         end
       end
 
@@ -274,24 +243,23 @@ module ConnectRPC
 
       private
 
-      def turn
-        return unless @queued && @parked && !@task.finished?
-
-        @queued = false
-        # A watcher whose processing completed first needs no turn.
-        if @watcher&.state == :waiting
-          @task.fiber.transfer
-        else
-          @watcher = nil
-        end
+      # Fiber#storage= is experimental, so keys are set one by one. A fiber
+      # that never had storage reports nil.
+      def inherit(storage)
+        ::Fiber.current.storage&.each_key { |key| ::Fiber[key] = nil unless storage&.key?(key) }
+        storage&.each { |key, value| ::Fiber[key] = value }
       end
 
       def serve
         loop do
-          @queued = false
           watcher = @watcher
           @watcher = nil
-          watcher&.run
+          if watcher
+            inherit(watcher.storage)
+            watcher.run
+            # Holds no request's values while parked.
+            inherit(nil)
+          end
           @parked = true
           ::Fiber.scheduler.transfer
           @parked = false
@@ -303,7 +271,7 @@ module ConnectRPC
         nil
       ensure
         @parked = false
-        # A queued watcher this loop never reached, as on retirement.
+        # A watcher started as retirement ended this loop, before it ran.
         @watcher&.stop_local
       end
     end

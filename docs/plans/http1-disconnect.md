@@ -383,19 +383,15 @@ throughput drop #275 reports. The task's creation and the cancel's two
 backtraces, taken on the handler's deep stack, account for nearly all of it;
 the socket wait itself is close to free. Now one long-lived watcher task per
 connection runs that connection's watchers in turn and parks between them.
-Every detection point stays where it was:
+Detection keeps Phase 1's timing:
 
-- The first read still runs where detection starts, in the task that
-  completes the body or takes the token. A result other than a wait (bytes,
-  EOF, an error or a local failure) resumes the parked task at once, which
-  classifies and signals before the caller continues, as a new task did.
-- A first read that must wait queues the parked task's next turn instead of
-  switching to it. Every io-event selector (epoll, io_uring and kqueue)
-  flushes queued work before it polls, so the wait is registered before the
-  poll that would have woken a watcher already waiting. A handler can observe
-  cancellation only after it yields, so no signal moves earlier or later. A
-  handler that completes without yielding stops its watcher before that turn,
-  and the turn then does nothing.
+- Starting a watcher resumes the parked task at once, where a new task
+  started. It reads, classifies, signals or registers its first wait before
+  the caller continues, so every poll that would have seen a Phase 1 watcher
+  sees this one. Queuing the task's turn instead would register the wait
+  after the next poll whenever the caller was itself resumed from the ready
+  queue, as the connection task is after the previous watcher's stop. A call
+  that completes within that loop iteration would then go uncancelled.
 - A waiting watcher stops through a preallocated exception with an empty
   backtrace, raised into its wait with `Fiber.scheduler.raise`, where Async's
   cancel also lands. A watcher never reads after its processing completed, so
@@ -408,19 +404,24 @@ Every detection point stays where it was:
   its watcher in `stopped_local`, the state its first read would have given.
 
 Listeners still run in the watcher task. Its parent is now the session
-lifetime, as a handler's is, rather than the request's processing task.
+lifetime, as a handler's is, rather than the request's processing task. A
+new task inherited the fiber storage of the fiber that started it, so the
+parked task copies that storage, captured at start, before it runs each
+watcher, and clears it before it parks again. It sets keys one by one
+because `Fiber#storage=` is experimental.
 
-Cost per watched request: one non-blocking read at start and one per wake.
-Only a handler that yields adds a switch into the parked task, an event
-registration with the selector while it waits, and a raise to stop it.
-A connection holds one parked task from its first watched request until it
-retires. No polling, and no timer unless the socket has a timeout, then one
-per timeout period of a long handler. Nothing runs while a keep-alive
-connection is idle between requests (the connection task's own
-`next_request` read sees EOF there). `mise run falcon:bench:http1` measures
-Falcon HTTP/1.1 unary keep-alive throughput, non-gating. On the same machine,
-Ruby 3.4.12, it measured about 4,170 requests per second on one connection
-before Phase 1, 3,290 with a task per request and 3,715 with the parked task.
+Cost per watched request: one switch into the parked task and one
+non-blocking read at start, one read per wake, and, when the first read
+waits, an event registration and a raise to stop it. A connection holds one
+parked task from its first watched request until it retires. No polling, and
+no timer unless the socket has a timeout, then one per timeout period of a
+long handler. Nothing runs while a keep-alive connection is idle between
+requests (the connection task's own `next_request` read sees EOF there).
+`mise run falcon:bench:http1` measures Falcon HTTP/1.1 unary keep-alive
+throughput, non-gating. On one machine, Ruby 3.4.12, as the median of three
+alternating rounds of five runs, it measured 3,133 requests per second on one
+connection with a task per request and 3,419 with the parked task (3,703 and
+3,952 on four connections).
 
 Alternatives:
 
@@ -441,6 +442,12 @@ Alternatives:
   for Puma (D5), where it is the only hook.
 - A task per watched request, Phase 1's shape. Simplest, but replaced by the
   parked task for its cost (#275).
+- Queuing the parked task's turn when the first read must wait, instead of
+  switching to it. A handler that never yields then completes before the
+  turn, so its watcher never waits, which saved about 54 µs per request
+  rather than 36. Rejected because it moves detection later by up to one loop
+  iteration (see the first bullet above), which can drop a cancellation that
+  Phase 1 delivered.
 - A delayed start, watching only calls that outlive a delay. It would miss an
   EOF that arrives before the delay ends, which changes when, and whether, a
   call is cancelled. Not needed once the parked task removed most of the

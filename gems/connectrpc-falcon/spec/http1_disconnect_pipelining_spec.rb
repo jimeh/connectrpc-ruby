@@ -150,12 +150,10 @@ RSpec.describe "Falcon HTTP/1.1 disconnect detection with pipelining and complet
       end
     end
 
-    # One parked loop per connection runs every watcher. A held call's
-    # watcher is stopped inside its wait; a later call that never yields
-    # completes before its watcher waits. Neither may leave the loop unable
-    # to watch the connection's next call.
-    it "still cancels a later keep-alive call after earlier watchers stopped inside and before their wait, " \
-       "#{transport}" do
+    # One parked loop per connection runs every watcher. Calls that held and
+    # that never yielded each stop their watcher inside its wait. Neither may
+    # leave the loop unable to watch the connection's next call.
+    it "still cancels a later keep-alive call after earlier watchers stopped, #{transport}" do
       reactor do |task|
         probe = cancellation_probe
         watchers = observe_watchers

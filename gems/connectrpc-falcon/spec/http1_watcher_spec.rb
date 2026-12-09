@@ -42,6 +42,73 @@ RSpec.describe "Falcon HTTP/1.1 watcher waits" do
     end
   end
 
+  # A watch can run in a fiber the ready queue resumed, as the connection
+  # task is after a stopped watcher's raise. Work queued then runs only after
+  # the next poll, so the parked loop must register its wait before start
+  # returns, as a new task did, or that poll misses a departure.
+  it "registers a parked loop's wait before the watching fiber's next yield returns" do
+    reactor do |task|
+      left, right = Socket.pair(:UNIX, :STREAM, 0)
+      gone = []
+      resource = Object.new
+      resource.define_singleton_method(:raw_failed?) { false }
+      resource.define_singleton_method(:peer_gone) { gone << :peer_gone }
+      watcher_class = ConnectRPC::Falcon.const_get(:HTTP1Watcher)
+      watch_loop = ConnectRPC::Falcon.const_get(:HTTP1WatchLoop).new(task)
+      first = watcher_class.new(resource, IO::Stream(left))
+      first.start(watch_loop)
+      first.complete
+      wait_until(task, "loop parked") { watch_loop.idle? }
+      second = watcher_class.new(resource, IO::Stream(left))
+      observed = task.async do |child|
+        child.yield
+        second.start(watch_loop)
+        right.close
+        child.yield
+        second.state
+      end.wait
+      expect(observed).to eq(:signalled)
+      expect(gone).to eq([:peer_gone])
+    ensure
+      [left, right].each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) if socket }
+    end
+  end
+
+  # A task per watcher inherited the fiber storage of the request that
+  # started it, and its listeners ran with that storage. The loop's task is
+  # reused across requests, so it must take each watcher's storage instead.
+  it "signals with the fiber storage of the request that started the watcher, not an earlier one" do
+    reactor do |task|
+      left, right = Socket.pair(:UNIX, :STREAM, 0)
+      seen = []
+      resource = Object.new
+      resource.define_singleton_method(:raw_failed?) { false }
+      resource.define_singleton_method(:peer_gone) { seen << [Fiber[:request], Fiber[:first_only]] }
+      watcher_class = ConnectRPC::Falcon.const_get(:HTTP1Watcher)
+      watch_loop = ConnectRPC::Falcon.const_get(:HTTP1WatchLoop).new(task)
+      first = watcher_class.new(resource, IO::Stream(left))
+      task.async do
+        Fiber[:request] = :first
+        Fiber[:first_only] = true
+        first.start(watch_loop)
+      end.wait
+      expect(first.state).to eq(:waiting)
+      first.complete
+      wait_until(task, "loop parked") { watch_loop.idle? }
+      second = watcher_class.new(resource, IO::Stream(left))
+      task.async do
+        Fiber[:request] = :second
+        second.start(watch_loop)
+      end.wait
+      right.close
+      wait_until(task, "second watcher signalled; state #{second.state}") { second.state != :waiting }
+      expect(second.state).to eq(:signalled)
+      expect(seen).to eq([[:second, nil]])
+    ensure
+      [left, right].each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) if socket }
+    end
+  end
+
   # Input retirement's abort_read closes the raw socket after a failed
   # response write, which can land while the watcher still waits on it.
   it "stops as stopped_local, without failing or signalling, when its socket is closed under the wait" do

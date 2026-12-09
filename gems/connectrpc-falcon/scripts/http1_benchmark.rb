@@ -137,8 +137,9 @@ begin
     end
     connections.each(&:close)
     sorted = rates.sort
+    median = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2
     puts format("%<count>d connection%<plural>s: median %<median>d req/s (runs: %<runs>s)",
-                count: count, plural: count == 1 ? "" : "s", median: sorted[sorted.size / 2],
+                count: count, plural: count == 1 ? "" : "s", median: median,
                 runs: rates.map { |rate| format("%d", rate) }.join(", "))
   end
 ensure
