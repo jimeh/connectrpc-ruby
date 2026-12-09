@@ -1,5 +1,28 @@
 # Changelog
 
+## [0.5.0](https://github.com/jimeh/connectrpc-ruby/compare/v0.4.1...v0.5.0) (2026-12-09)
+
+
+### ⚠ BREAKING CHANGES
+
+* **falcon:** on Falcon's native HTTP/1.1 path (Connect unary and streaming, gRPC-Web), a client EOF or half-close after its request, a connection reset, a failed TLS session, a failed response write or a transport failure during a request body read now cancels the server Context with reason :canceled. Calls that finished OK but undelivered now finish canceled, and a body read the client aborts finishes canceled instead of internal without reaching on_error. on_cancel listeners may run in the HTTP/1.1 watcher or connection task. connectrpc-async now requires io-stream ~> 0.14.0.
+
+### Features
+
+* **falcon:** cancel HTTP/1.1 server Contexts when the client disconnects ([#273](https://github.com/jimeh/connectrpc-ruby/issues/273)) ([fe83385](https://github.com/jimeh/connectrpc-ruby/commit/fe833857acd2806e2e48b2a561b59e208a634ff5))
+* **rack:** add an opt-in Puma disconnect middleware ([#280](https://github.com/jimeh/connectrpc-ruby/issues/280)) ([99a6e2a](https://github.com/jimeh/connectrpc-ruby/commit/99a6e2a3ac8e5e49b38ae27a2390c8d8ecd61420))
+* **rack:** cancel Rack and Rails calls through a host-injected env token ([#277](https://github.com/jimeh/connectrpc-ruby/issues/277)) ([8c3ef6b](https://github.com/jimeh/connectrpc-ruby/commit/8c3ef6bfa47940c5ea88b280810af6f3ec1e87d1))
+
+
+### Bug Fixes
+
+* **async:** close an unsent HTTP/2 fallback response with the stream's error ([#281](https://github.com/jimeh/connectrpc-ruby/issues/281)) ([987c4b9](https://github.com/jimeh/connectrpc-ruby/commit/987c4b952b05f9682c3bc5669eb7629d972b455b))
+
+
+### Performance Improvements
+
+* **falcon:** run HTTP/1.1 disconnect watchers on one parked task per connection ([#279](https://github.com/jimeh/connectrpc-ruby/issues/279)) ([b3135f3](https://github.com/jimeh/connectrpc-ruby/commit/b3135f3e15754b508feff9d69ffef466c52b2845))
+
 ## [0.4.1](https://github.com/jimeh/connectrpc-ruby/compare/v0.4.0...v0.4.1) (2026-12-09)
 
 
