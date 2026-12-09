@@ -26,10 +26,12 @@ RSpec.describe Conformance::NativePerCallLedger do
       "source_canceled" => true,
       "counts" => { "library" => { "entries" => 1, "exits" => 1 }, "transport" => { "entries" => 1, "exits" => 1 } } }
   end
+  let(:transport_code) { "canceled" }
   let(:events) do
     %w[received responded completed native_call_started native_call_finished].map do |kind|
       { "event" => kind, "name" => name, "cancellation" => true }
-    end + [{ "event" => "client_eof" }] + scope("library", 1, code: "canceled") + scope("transport", 2) + [closed]
+    end + [{ "event" => "client_eof" }] + scope("library", 1, code: "canceled") +
+      scope("transport", 2, code: transport_code) + [closed]
   end
 
   def scope(phase, id, code: nil)
@@ -48,6 +50,18 @@ RSpec.describe Conformance::NativePerCallLedger do
   it "rejects a call that entered the transport and finished without an inner while uncancelled" do
     closed["source_canceled"] = false
     expect { parse }.to raise_error(RuntimeError, /Per-call transport returned without an inner/)
+  end
+
+  # Core rechecks cancellation after the transport returns, so a cancellation
+  # that lands then still yields a canceled library result.
+  { "returned" => nil, "failed as unavailable" => "unavailable" }.each do |outcome, code|
+    context "when the transport #{outcome} without an inner before the cancellation" do
+      let(:transport_code) { code }
+
+      it "rejects the call" do
+        expect { parse }.to raise_error(RuntimeError, /Per-call transport returned without an inner/)
+      end
+    end
   end
 
   it "still requires every inner a call built to run on the selected path" do
