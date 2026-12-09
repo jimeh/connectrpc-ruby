@@ -21,6 +21,15 @@ The [changelog](../CHANGELOG.md) lists every change.
   `encode_status` now converts the `RuntimeError` protobuf raises when a binary
   encode fails, such as past its 2 GiB size limit, to `CodecError`, as its
   `encode` already did.
+- A Connect, gRPC or gRPC-Web server stream served through the host SPI
+  (`Server#call_stream`, `Server#call_grpc` or `Server#call_grpc_web`) no
+  longer hands a message to the host's output after or during its terminal
+  when code that kept the writer sends: a `processing_finished` subscriber after
+  a successful call, or the host's output while it accepts the terminal. The
+  send now raises `StreamStateError` ("Stream scope is closed"). The bundled
+  Async and Falcon hosts already ran those subscribers after the stream closed,
+  and Rack serves only unary gRPC-Web, which has no writer. See
+  [the streaming guide](streaming.md#handlers-and-publication).
 
 ## 0.4.0
 

@@ -159,6 +159,41 @@ RSpec.describe ConnectRPC::Rack do
     expect(received).to eq([128, terminal.bytesize].pack("CN") + terminal)
   end
 
+  # Rack serves gRPC-Web unary only, so a kept Context's response fields are
+  # all a processing_finished subscriber can still reach after the terminal.
+  it "keeps a gRPC-Web unary response unchanged by a processing_finished subscriber under Rack::Lint" do
+    retained = nil
+    rejected = []
+    observer = Object.new
+    observer.define_singleton_method(:start) { |_| observer }
+    observer.define_singleton_method(:processing_finished) do |_|
+      [retained.response_metadata, retained.response_trailers].each do |fields|
+        fields["x-late"] = ["late"]
+      rescue StandardError => e
+        rejected << e
+      end
+    end
+    allow(handler).to receive(:call) do |request, context|
+      retained = context
+      request
+    end
+    target = ConnectRPC::Server.new(services: [EchoExample::SERVICE], binding: binding,
+                                    handlers: { method.path => handler }, protocol: :grpc_web,
+                                    instrumentation: ConnectRPC::Instrumentation.new(subscribers: [observer]))
+    payload = binding.encode(message, type: EchoExample::Message, codec: :proto)
+    env = Rack::MockRequest.env_for(method.path, method: "POST", input: [0, payload.bytesize].pack("CN") + payload,
+                                                 "CONTENT_TYPE" => "application/grpc-web")
+    status, headers, body = Rack::Lint.new(described_class.new(server: target)).call(env)
+    received = +""
+    body.each { |chunk| received << chunk }
+    body.close if body.respond_to?(:close)
+    expect(status).to eq(200)
+    expect(headers).not_to have_key("x-late")
+    terminal = "grpc-status: 0\r\n"
+    expect(received).to eq([0, payload.bytesize].pack("CN") + payload + [128, terminal.bytesize].pack("CN") + terminal)
+    expect(rejected.map(&:class)).to eq([FrozenError, FrozenError])
+  end
+
   it "uses a bare 405 with Allow for unsupported verbs" do
     status, headers, body = request(REQUEST_METHOD: "PUT", CONTENT_LENGTH: "0")
     expect([status, headers["allow"], body]).to eq([405, ["GET, POST"], ""])

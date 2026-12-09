@@ -223,6 +223,14 @@ A gRPC-Web head that core rejects before the host publisher runs gets a
 replacement head and an error terminal instead; see
 [gRPC-Web CORS](grpc-web.md#cors-and-rails).
 
+A server stream closes before core hands its terminal to the output. A send or
+receive through an endpoint kept past that point, for example by a
+`processing_finished` subscriber, raises `StreamStateError` ("Stream scope is
+closed") and writes nothing, as it does after the call returns. After a
+gRPC-Web head that core rejected, a send made before the call returns, such as
+one from a `processing_finished` subscriber, raises the call's error instead,
+unless the call aborts before its terminal is written.
+
 On the native HTTP/2 hosts, any peer RST_STREAM, an abnormal local reset,
 connection loss and a hard stop cancel server Context, as the
 [support contract](support.md#delivery-cancellation-and-metadata) describes.

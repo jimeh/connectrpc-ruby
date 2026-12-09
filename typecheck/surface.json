@@ -2303,6 +2303,7 @@
   },
   "lib/connectrpc/streaming/server_terminal.rb": {
     "ConnectRPC::Server#append_metadata": {"kind":"method","visibility":"private","parameters":"target, source","classification":"internal"},
+    "ConnectRPC::Server#close_stream_session": {"kind":"method","visibility":"private","parameters":"state","classification":"internal"},
     "ConnectRPC::Server#emit_stream_terminal": {"kind":"method","visibility":"private","parameters":"bytes, output","classification":"internal"},
     "ConnectRPC::Server#emitted_fields": {"kind":"method","visibility":"private","parameters":"trailers, error, effective","classification":"internal"},
     "ConnectRPC::Server#emitted_trailers": {"kind":"method","visibility":"private","parameters":"trailers, error, effective","classification":"internal"},
@@ -2323,6 +2324,7 @@
     "ConnectRPC::Streaming::Session#abandoned?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Streaming::Session#check_open!": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Streaming::Session#close": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Streaming::Session#closed?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Streaming::Session#consumed?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Streaming::Session#initialize": {"kind":"method","visibility":"public","parameters":"binding:, method:, codec:, state:, input:, output:, request_limit:, response_limit:, request_wire_limit:, response_wire_limit:, request_encoding:, response_encoding:, terminal_wire_limit:, terminal_limit:, server: false, context: nil, lifecycle: nil, accept_encoding: [:identity], strategy: ConnectStrategy.new, publish: nil, deadline: nil","classification":"internal"},
     "ConnectRPC::Streaming::Session#initialize_channels": {"kind":"method","visibility":"private","parameters":"input, output, server, context, lifecycle","classification":"internal"},
