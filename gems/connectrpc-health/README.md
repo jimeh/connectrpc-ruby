@@ -187,13 +187,13 @@ grace expiry, forced close or connection loss.
 On a native HTTP/2 host, a peer `RST_STREAM` of any code, connection loss and
 host retirement cancel the Watch's Context, which releases its watcher
 immediately. On Falcon HTTP/1.1, the client's EOF or reset, connection loss and
-host retirement do the same. After an HTTP/1.1 client pipelines a next request
-on the Watch's connection, Falcon stops watching it, and a client that then
-disappears while idle signals nothing to the handler. Such a watcher is
-released when its next send attempt fails, at connection retirement or at
-`shutdown`. Only a change that differs from the last status sent triggers a
-send; changes that coalesce back to it before the stream runs send nothing.
-`max_watchers` bounds that cost; there is no separate Watch
+host retirement do the same. Once Falcon reads a byte of a pipelined next
+request on the Watch's connection, it watches the Watch no further, as on Go's
+`net/http`, and a client that then disappears while idle signals nothing to the
+handler. Such a watcher is released when its next send attempt fails, at
+connection retirement or at `shutdown`. Only a change that differs from the last
+status sent triggers a send; changes that coalesce back to it before the stream
+runs send nothing. `max_watchers` bounds that cost; there is no separate Watch
 lifetime limit.
 
 ## grpc gem load order

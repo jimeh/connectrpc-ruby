@@ -626,18 +626,18 @@ Context observes the signal before teardown resumes or stops the handler, so
 unwinds. On HTTP/2, a client half-close (END_STREAM), normal completion and a
 graceful drain that finishes within its grace never cancel, and neither does the
 `RST_STREAM(NO_ERROR)` that ends a stream after both sides finished. HTTP/1.1
-has no request-level half-close, so there the transport's EOF cancels. This follows grpc-go 1.85.0,
-which cancels a handler on any peer reset and when its transport closes, and
-Go's `net/http`, which connect-go uses. Cancellation stays cooperative: a reset
-does not stop the handler task. A handler that reaches a commit point or
-`check!` after the signal finishes `canceled`, and so does a request read that
-the reset fails, which is not reported to `on_error`. A handler that retirement
-interrupts records its `Async::Cancel` as the error, usually without a status
-code. Listeners must stay short and nonblocking. They may now run in a host
-task, such as the connection reader, a request body timer, Falcon's HTTP/1.1
-disconnect watcher or connection task, or a connection's or the host's cleanup
-task, so a listener that calls a blocking host API, such as `close`, breaks
-that rule.
+has no request-level half-close, so there the transport's EOF cancels. This
+follows grpc-go 1.85.0, which cancels a handler on any peer reset and when its
+transport closes, and Go's `net/http`, which connect-go uses. Cancellation stays
+cooperative: a reset does not stop the handler task. A handler that reaches a
+commit point or `check!` after the signal finishes `canceled`, and so does a
+request read that the reset fails, which is not reported to `on_error`. A
+handler that retirement interrupts records its `Async::Cancel` as the error,
+usually without a status code. Listeners must stay short and nonblocking. They
+may now run in a host task, such as the connection reader, a request body timer,
+Falcon's HTTP/1.1 disconnect watcher or connection task, or a connection's or
+the host's cleanup task, so a listener that calls a blocking host API, such as
+`close`, breaks that rule.
 
 Rack and Rails hosts have no peer disconnect signal: EOF, disconnect and host
 shutdown do not cancel Context. A handler whose peer has gone keeps running
@@ -649,10 +649,10 @@ fields. Native metadata acceptance is not narrowed to compensate.
 
 On a native HTTP/2 host and on Falcon HTTP/1.1, any peer reset, connection loss
 or retirement cancels a health Watch stream's Context and releases its watcher
-at once; on Falcon HTTP/1.1 that includes the peer's EOF. After the client
-pipelines a next request on the Watch's connection, Falcon stops watching it,
-and the Watch keeps its watcher until its next send attempt fails, connection
-retirement or `shutdown`. Changes that
+at once; on Falcon HTTP/1.1 that includes the peer's EOF. Once Falcon reads a
+byte of a pipelined next request on the Watch's connection, it watches the Watch
+no further, as on Go's `net/http`, and the Watch keeps its watcher until its
+next send attempt fails, connection retirement or `shutdown`. Changes that
 coalesce back to the status it last sent cause no send; `max_watchers` bounds
 that cost.
 See the [health guide](../gems/connectrpc-health/README.md#watch-streams-the-server-cannot-see-end).

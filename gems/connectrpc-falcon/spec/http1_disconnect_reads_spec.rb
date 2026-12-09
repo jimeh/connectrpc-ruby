@@ -62,14 +62,47 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
   it "keeps the outcome of malformed chunked framing on an open connection" do
     reactor do |task|
       probe = cancellation_probe
-      with_cancellation_host(probe) do |_host, peer|
+      with_cancellation_host(probe) do |host, peer|
         reading_collect(task, probe, peer)
+        resource = resources(host).first
         peer.write("zz\r\n")
         wait_until(task, "processing finished; events #{probe[:events]}") { probe[:outcomes].size == 1 }
         expect(call_trace(probe, "collect")).to eq(uncancelled("collect"))
         expect(probe[:outcomes].first.code).to eq("internal")
         expect(probe[:errors].map(&:class)).to eq([Protocol::HTTP1::BadRequest])
-        expect(peer.raw).not_to be_closed
+        expect(resource.instance_variable_get(:@peer_gone)).to be_nil
+      end
+    end
+  end
+
+  # A request whose transfer coding is not chunked is read to EOF
+  # (protocol-http1's Remainder). Its reads report like framed input, but its
+  # framing never completes, so no watcher starts.
+  { reset: "canceled", half_close: "OK" }.each do |how, code|
+    it "finishes #{code} when the client #{how.to_s.tr('_', '-')}s during a read-to-EOF body" do
+      reactor do |task|
+        probe = cancellation_probe
+        watchers = observe_watchers
+        with_cancellation_host(probe) do |_host, peer|
+          peer.write("POST #{HTTP1CancellationHelpers::COLLECT.path} HTTP/1.1\r\nHost: localhost\r\n" \
+                     "Content-Type: application/connect+proto\r\nTransfer-Encoding: gzip\r\n\r\n#{envelope('a')}")
+          expect(probe[:entered].dequeue).to eq("collect")
+          probe[:release]["collect"].enqueue(true)
+          wait_event(task, probe, [:received, "a"])
+          depart(peer, how)
+          if how == :half_close
+            expect(probe[:entered].dequeue).to eq("collect-eof")
+            probe[:release]["collect-eof"].enqueue(true)
+            expect(peer.head.first).to eq(200)
+            expect(peer.body).to include("a")
+          end
+          wait_until(task, "processing finished; events #{probe[:events]}") { probe[:outcomes].size == 1 }
+          expect(probe[:outcomes].first.code).to eq(code)
+          trace = how == :reset ? cancelled_first("collect") : uncancelled("collect")
+          expect(call_trace(probe, "collect")).to eq(trace)
+          expect(probe[:errors]).to eq([])
+          expect(watchers).to eq([])
+        end
       end
     end
   end
@@ -122,6 +155,44 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
           right.close
           resource.read_failed(EOFError.new)
           expect(token).to be_cancelled
+        end
+      end
+    end
+
+    # Ruby sets an exception raised inside a rescue clause's cause to the
+    # exception being handled, which may have nothing to do with this read.
+    it "keeps the outcome of malformed framing read inside a rescue of an unrelated transport error" do
+      reactor do
+        with_pair do |left, right|
+          resource = resource_type.new(IO::Stream(left), progress: Async::Condition.new, generation: 0)
+          resource.raw = left
+          body = resource.connection.read_chunked_body(Protocol::HTTP::Headers.new)
+          resource.request_started(Struct.new(:body).new(body))
+          token = resource.processing_cancellation
+          right.write("zz\r\n")
+          begin
+            raise Errno::EPIPE, "an unrelated write"
+          rescue Errno::EPIPE
+            expect { body.read }.to raise_error(Protocol::HTTP1::BadRequest) do |error|
+              expect(error.cause).to be_a(Errno::EPIPE)
+            end
+          end
+          expect(token).not_to be_cancelled
+          expect(resource.instance_variable_get(:@peer_gone)).to be_nil
+        end
+      end
+    end
+
+    it "never signals while input hygiene reads, for any transport error or EOF" do
+      reactor do
+        [*transport_errors, EOFError.new].each do |error|
+          with_pair do |left, right|
+            resource, token = reading_resource(left)
+            right.close
+            resource.hygiene = true
+            resource.read_failed(error)
+            expect(token).not_to be_cancelled, error.inspect
+          end
         end
       end
     end
@@ -189,6 +260,10 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
       end
     end
 
+    # Retirement's task cancel resumes the handler, whose detach would stop a
+    # still waiting watcher as stopped_complete. Retirement is held after raw
+    # failure until the watcher has woken on the shutdown's EOF, so the
+    # watcher itself classifies that EOF after raw failure.
     it "stops a live watcher as stopped_local, never signalled, when a hard stop cancels its call" do
       reactor do |task|
         probe = cancellation_probe
@@ -197,7 +272,23 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
           peer.write(call_bytes(:unary, "hold-live"))
           expect(probe[:entered].dequeue).to eq("hold-live")
           wait_state(task, watchers, :waiting)
+          resource = resources(host).first
+          woken = []
+          allow(resource).to receive(:fail_raw).and_wrap_original do |fail_raw|
+            fail_raw.call
+            next unless woken.empty?
+
+            begin
+              current = Async::Task.current
+              current.with_timeout(2) { current.yield while watchers.first.state == :waiting }
+            rescue Async::TimeoutError
+              nil
+            ensure
+              woken << watchers.first.state
+            end
+          end
           expect(host.close(grace: 0)).to be(false)
+          expect(woken).to eq([:stopped_local])
           expect(call_trace(probe, "hold-live")).to eq(cancelled_first("hold-live"))
           expect(watchers.first.state).to eq(:stopped_local)
         end

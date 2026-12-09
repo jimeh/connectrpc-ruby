@@ -141,6 +141,54 @@ RSpec.describe "Real Falcon process-worker lifecycle" do
     end
   end
 
+  # A managed stop whose grace expires hard-stops the worker's connections.
+  # The handler is parked outside socket I/O, and its upload is still open,
+  # so no disconnect watcher runs and only the hard stop can cancel it.
+  it "cancels a parked native H1 call's Context before its handler resumes when a real worker stops hard" do
+    reactor do
+      reader, writer = IO.pipe
+      writer = FalconProcessFixtures::FalconEventWriter.new(writer)
+      writer.sync = true
+      declaration = ConnectRPC::ClientStreamMethod.new(service: "worker.Connect", name: "Collect",
+                                                       request_type: AsyncHelpers::MESSAGE,
+                                                       response_type: AsyncHelpers::MESSAGE)
+      handler = lambda do |_reader, context|
+        context.on_cancel { writer.puts(JSON.generate(kind: :listener, pid: Process.pid)) }
+        writer.puts(JSON.generate(kind: :parked, pid: Process.pid))
+        Async::Queue.new.dequeue
+      ensure
+        writer.puts(JSON.generate(kind: :handler_resumed, pid: Process.pid, cancelled: context.cancelled?,
+                                  reason: context.cancellation_reason))
+      end
+      make_core = lambda do
+        ConnectRPC::Server.new(
+          services: [ConnectRPC::Service.new(name: declaration.service, rpcs: [declaration])],
+          binding: ConnectRPC::Bindings::GoogleProtobuf.new, handlers: { declaration.path => handler }
+        )
+      end
+      config = configuration(writer, make_core: make_core, count: 1, close_grace: 0.2)
+      cluster = FalconProcessFixtures::FalconProcessCluster.new(config, reader, writer)
+      pid = cluster.event(:running).fetch("pid")
+      peer = ConnectH1Wire.new("http://127.0.0.1:#{cluster.service.port}")
+      bytes = AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: "a"))
+      frame = [0, bytes.bytesize].pack("CN") + bytes
+      peer.write("POST #{declaration.path} HTTP/1.1\r\nHost: localhost\r\n" \
+                 "Content-Type: application/connect+proto\r\nContent-Length: 1000\r\n\r\n#{frame}")
+      expect(cluster.event(:parked).fetch("pid")).to eq(pid)
+      cluster.stop
+      expect(cluster.event(:closing).fetch("grace")).to eq(0.2)
+      resumed = cluster.event(:handler_resumed)
+      expect(resumed.values_at("cancelled", "reason")).to eq([true, "canceled"])
+      kinds = cluster.events.map { |event| event["kind"] }
+      expect(kinds.index("listener")).to be < kinds.index("handler_resumed")
+      expect(cluster.event(:closed).values_at("result", "requests", "connections")).to eq([false, 0, 0])
+      expect(cluster.events.map { |event| event["kind"] }).not_to include("unhandled")
+    ensure
+      peer&.close
+      cluster&.close
+    end
+  end
+
   def configuration(writer, make_core:, provider: nil, rack: nil, prepare: nil, count: 2, close_grace: nil, **options)
     Async::Service::Configuration.build do
       service "connectrpc-process-spec" do

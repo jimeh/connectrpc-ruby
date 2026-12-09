@@ -112,9 +112,26 @@ RSpec.describe "Falcon HTTP/1.1 disconnect detection with pipelining and complet
           wait_state(task, watchers, :waiting)
           resource = resources(host).first
           token = resource.instance_variable_get(:@source).token
+          # The connection task holds the response before its head write, so
+          # next_request cannot be what stops the watcher.
+          held = Async::Queue.new
+          gate = Async::Queue.new
+          first = true
+          allow(resource.connection).to receive(:write_response).and_wrap_original do |write, *args|
+            if first
+              first = false
+              held.enqueue(true)
+              gate.dequeue
+            end
+            write.call(*args)
+          end
           probe[:release]["hold-done"].enqueue(true)
+          held.dequeue
+          expect(watchers.first.state).to eq(:stopped_complete)
+          expect(resource.processing?).to be(false)
+          expect(token).not_to be_cancelled
+          gate.enqueue(true)
           expect(read_unary(peer).first).to eq(200)
-          wait_state(task, watchers, :stopped_complete)
           expect(peer.raw).not_to be_closed
           peer.write(call_bytes(:unary, "after"))
           status, body = read_unary(peer)

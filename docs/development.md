@@ -329,19 +329,21 @@ into one of three tiers, and internal gems follow the train:
    connectrpc-falcon has no patch pins of its own. Its `HTTP1Connection`
    subclasses async-http's `HTTP1::Server`, and Falcon's `UpstreamContract`
    checks its `Endpoint` hooks at require; connectrpc-async's async-http pin
-   holds that coupling. `HTTP1Connection` also overrides seven public
+   holds that coupling. `HTTP1Connection` also overrides eight public
    protocol-http1 `Connection` methods: `read_request_body`, which frames the
    body of a request that offers `Upgrade` with normal Content-Length or
-   chunked framing; `read_fixed_body` and `read_chunked_body`, which return
-   `Fixed` and `Chunked` subclasses whose `read` reports a completed or failed
-   request body read for disconnect detection; `close_read`, which ends only
-   the read state after forced retirement; `write_body`, which observes the
-   response body's final flush and a failed write; `write_response`, which can
-   read the unread request input before writing the head, refuses a 101 status
-   and observes a failed write; and `write_interim_response`, which also
-   refuses a 101 status and observes a failed write. The overrides also call
-   the public `read_body`, `receive_end_stream!`, `state` and `persistent=`,
-   and touch no protocol-http1 instance variables. All of these are public, so
+   chunked framing; `read_fixed_body`, `read_chunked_body` and
+   `read_remainder_body`, which return `Fixed`, `Chunked` and `Remainder`
+   subclasses whose `read` reports a completed or failed request body read for
+   disconnect detection, the last also ending persistence as upstream's does;
+   `close_read`, which ends only the read state after forced retirement;
+   `write_body`, which observes the response body's final flush and a failed
+   write; `write_response`, which can read the unread request input before
+   writing the head, refuses a 101 status and observes a failed write; and
+   `write_interim_response`, which also refuses a 101 status and observes a
+   failed write. The overrides also call the public `read_body`,
+   `receive_end_stream!`, `state` and `persistent=`, and touch no
+   protocol-http1 instance variables. All of these are public, so
    protocol-http1 keeps its floor and cap. The overrides rely on
    protocol-http1's reader and writer calling them, which the Falcon suite,
    including `upgrade_spec.rb`, `rejected_input_spec.rb`,

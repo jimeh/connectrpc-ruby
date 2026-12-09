@@ -2,6 +2,7 @@
 
 require_relative "completion_join"
 
+require "English"
 require "async/http/protocol/http1/server"
 
 module ConnectRPC
@@ -69,9 +70,13 @@ module ConnectRPC
       end
 
       def read
+        # An exception raised inside a rescue clause takes the one being
+        # handled as its cause. One already being handled when this read
+        # began says nothing about this read's transport.
+        ambient = $ERROR_INFO
         chunk = super
       rescue StandardError => e
-        @resource&.read_failed(e)
+        @resource&.read_failed(e, ambient)
         raise
       else
         @resource&.body_read(self)
@@ -89,6 +94,13 @@ module ConnectRPC
       include HTTP1RequestBody
     end
     private_constant :HTTP1ChunkedBody
+
+    # Input read to the peer's EOF, such as a request whose transfer coding
+    # is not chunked. Its framing never completes, so it starts no watcher.
+    class HTTP1RemainderBody < ::Protocol::HTTP1::Body::Remainder
+      include HTTP1RequestBody
+    end
+    private_constant :HTTP1RemainderBody
 
     # Watches one RPC's connection from the moment its request body is
     # complete until its processing completes, as Go's net/http background
@@ -135,7 +147,11 @@ module ConnectRPC
 
           case result
           when :data then return @state = :stopped_pipelined
-          when :wait_readable, :wait_writable then @expired += 1 unless ReadAhead.wait(@stream, result)
+          when :wait_readable, :wait_writable
+            waited = wait(result)
+            return @state = :stopped_local if waited == :local
+
+            @expired += 1 unless waited
           else return signal(result)
           end
         end
@@ -148,6 +164,15 @@ module ConnectRPC
         ReadAhead.read(@stream)
       rescue SystemCallError, ::OpenSSL::SSL::SSLError => e
         e
+      rescue IOError
+        :local
+      end
+
+      # A local close of the watched socket, such as input retirement's
+      # abort_read after a failed write, raises IOError into this wait on
+      # Ruby 4.
+      def wait(event)
+        ReadAhead.wait(@stream, event)
       rescue IOError
         :local
       end
@@ -217,6 +242,12 @@ module ConnectRPC
       def read_fixed_body(length) = HTTP1FixedBody.new(self, length)
       def read_chunked_body(headers) = HTTP1ChunkedBody.new(self, headers)
 
+      # As upstream's reader does, a body read to EOF ends persistence.
+      def read_remainder_body
+        self.persistent = false
+        HTTP1RemainderBody.new(self)
+      end
+
       # Neither status writer may emit 101, whichever route reaches it.
       # RackGuard turns the raise into 501; earlier listener checks keep the
       # server's own 101 responses from getting here.
@@ -236,10 +267,12 @@ module ConnectRPC
       def write_interim_response(version, status, headers, reason = nil)
         raise Unsupported, "Protocol switching is unsupported" if Integer(status, exception: false) == 101
 
-        super
-      rescue StandardError => e
-        @resource.write_failed(e)
-        raise
+        begin
+          super
+        rescue StandardError => e
+          @resource.write_failed(e)
+          raise
+        end
       end
 
       def each(task: ::Async::Task.current)
@@ -762,11 +795,15 @@ module ConnectRPC
       # decides, not the parser's error class: an early FIN inside a chunk
       # line raises ProtocolError. Malformed framing on a live connection
       # keeps its outcome. After this resource failed raw TCP itself, hard
-      # stop owns the signal, and input hygiene never signals.
-      def read_failed(error)
+      # stop owns the signal, and input hygiene never signals. A cause that
+      # is the exception the reader was already handling when the read began
+      # (`ambient`) is not this read's.
+      def read_failed(error, ambient = nil)
         return if raw_failed? || !processing? || @hygiene
+
+        cause = error.cause unless error.cause.equal?(ambient)
         return unless HTTP1Resource.transport_error?(error) ||
-                      (error.cause && HTTP1Resource.transport_error?(error.cause)) || !read_open?
+                      (cause && HTTP1Resource.transport_error?(cause)) || !read_open?
 
         peer_gone
       end

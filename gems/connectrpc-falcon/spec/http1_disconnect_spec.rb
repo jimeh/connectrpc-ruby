@@ -108,31 +108,66 @@ RSpec.describe "Falcon HTTP/1.1 disconnect cancellation" do
     end
   end
 
+  # tcpi_snd_wnd, the window the peer last advertised (Linux 5.4 and later).
+  def send_window(raw)
+    info = raw.getsockopt(Socket::IPPROTO_TCP, Socket::TCP_INFO).data
+    info.byteslice(228, 4)&.unpack1("L")
+  end
+
   # The watcher's SSL_read and the connection task's SSL_write share one
   # SSLSocket across fibers, as the HTTP/2 hosts' reader and writer do. Ruby's
   # OpenSSL has no KeyUpdate call to make a real read return :wait_writable;
-  # http1_watcher_spec.rb drives that direction through a stub socket.
-  it "watches a TLS connection while its streaming response blocks on a client that stops reading" do
+  # http1_watcher_spec.rb drives that direction through a stub socket. The
+  # client's close_notify leaves the blocked write blocked, so only the
+  # watcher can signal.
+  it "signals from the watcher while a TLS response write is blocked on a client that stops reading" do
+    skip "TCP_INFO send window is Linux-only" unless RUBY_PLATFORM.include?("linux") && defined?(Socket::TCP_INFO)
+
     reactor do |task|
       probe = cancellation_probe
       watchers = observe_watchers
       with_cancellation_host(probe, secure: true) do |host, peer|
-        peer.write(call_bytes(:watch, "hold-flood"))
-        expect(probe[:entered].dequeue).to eq("hold-flood")
+        name = "hold-flood-#{'x' * 16_000}"
+        peer.raw.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF, 4096)
+        peer.write(call_bytes(:watch, name))
+        expect(probe[:entered].dequeue).to eq(name)
         wait_state(task, watchers, :waiting)
-        probe[:release]["hold-flood"].enqueue(:flood)
         resource = resources(host).first
-        # The response fills both socket buffers, so the connection task's
-        # write waits for writability while the watcher waits to read.
-        wait_observed(task, "the response write blocked", ->(sends) { sends > 64 }, within: 5) do
-          probe[:events].count([:sending, "hold-flood"])
+        skip "TCP_INFO has no send window" unless send_window(resource.raw)
+        resource.raw.setsockopt(Socket::SOL_SOCKET, Socket::SO_SNDBUF, 4096)
+        writing = false
+        allow(resource.socket).to receive(:write).and_wrap_original do |write, *args|
+          writing = true
+          begin
+            write.call(*args)
+          ensure
+            writing = false
+          end
+        end
+        probe[:release][name].enqueue(:flood)
+        # The flag is visible here only while the SSLSocket write has
+        # yielded, and with the client's window closed that write cannot
+        # finish until the client reads.
+        wait_observed(task, "the TLS write suspended on a closed window", ->(state) { state == [true, 0] },
+                      within: 5) do
+          [writing, send_window(resource.raw)]
         end
         expect(watchers.first.state).to eq(:waiting)
-        expect(resource.raw).not_to be_closed
+        depart(peer, :close_notify)
+        # The message name is too long for wait_event to print.
+        wait_observed(task, "the listener, with the watcher state", lambda(&:first)) do
+          [probe[:events].include?([:listener, name]), watchers.first.state]
+        end
+        expect(watchers.first.state).to eq(:signalled)
+        # close_notify reads as EOF.
+        expect(watchers.first.cause).to be_nil
+        expect(writing).to be(true)
+        expect(probe[:contexts][name].cancellation_reason).to eq(:canceled)
+        # The client leaves with unread data, so the blocked write fails and
+        # the handler unwinds.
         peer.raw.close
-        wait_event(task, probe, [:listener, "hold-flood"])
-        wait_until(task, "Watch unwound") { probe[:events].include?([:unwound, "hold-flood", true]) }
-        expect(call_trace(probe, "hold-flood")).to eq(cancelled_first("hold-flood"))
+        wait_until(task, "Watch unwound") { probe[:events].include?([:unwound, name, true]) }
+        expect(call_trace(probe, name)).to eq(cancelled_first(name))
         wait_until(task, "processing and delivery") { probe[:outcomes].size == 1 && probe[:deliveries].size == 1 }
         expect(probe[:outcomes].first.code).to eq("canceled")
         expect(probe[:deliveries]).to eq([:aborted])

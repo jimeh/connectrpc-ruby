@@ -358,8 +358,8 @@ Native Falcon HTTP/1.1 gives each request its own source. Once the request body
 is complete and while processing runs, a watcher reads ahead of the parser on
 the connection's socket, as Go's `net/http` background read does: EOF (a FIN,
 half-close or TLS `close_notify`) or a transport error signals, and a pipelined
-byte stays buffered for the parser and ends watching without a signal. A
-request body read or response write that fails on the transport also signals,
+byte it reads stays buffered for the parser and ends watching without a signal.
+A request body read or response write that fails on the transport also signals,
 hard stops signal before raw failure resumes the handler, and a request on a
 connection already known gone starts cancelled. Portable Rack/Rails add no
 token injection or peer detection.

@@ -1028,6 +1028,7 @@
     "ConnectRPC::Falcon::HTTP1Connection#next_request": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Connection#read_chunked_body": {"kind":"method","visibility":"public","parameters":"headers","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Connection#read_fixed_body": {"kind":"method","visibility":"public","parameters":"length","classification":"internal"},
+    "ConnectRPC::Falcon::HTTP1Connection#read_remainder_body": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Connection#read_request_body": {"kind":"method","visibility":"public","parameters":"method, headers","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Connection#request_expires": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Connection#request_fields": {"kind":"attribute","visibility":"public","classification":"internal"},
@@ -1087,7 +1088,7 @@
     "ConnectRPC::Falcon::HTTP1Resource#raw": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#raw=": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#raw_failed?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
-    "ConnectRPC::Falcon::HTTP1Resource#read_failed": {"kind":"method","visibility":"public","parameters":"error","classification":"internal"},
+    "ConnectRPC::Falcon::HTTP1Resource#read_failed": {"kind":"method","visibility":"public","parameters":"error, ambient = nil","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#read_open?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#ready": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#ready=": {"kind":"attribute","visibility":"public","classification":"internal"},
@@ -1149,7 +1150,8 @@
     "ConnectRPC::Falcon::HTTP1Watcher#run": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Watcher#signal": {"kind":"method","visibility":"private","parameters":"cause","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Watcher#start": {"kind":"method","visibility":"public","parameters":"parent","classification":"internal"},
-    "ConnectRPC::Falcon::HTTP1Watcher#state": {"kind":"attribute","visibility":"public","classification":"internal"}
+    "ConnectRPC::Falcon::HTTP1Watcher#state": {"kind":"attribute","visibility":"public","classification":"internal"},
+    "ConnectRPC::Falcon::HTTP1Watcher#wait": {"kind":"method","visibility":"private","parameters":"event","classification":"internal"}
   },
   "gems/connectrpc-falcon/lib/connectrpc/falcon/rack_guard.rb": {
     "ConnectRPC::Falcon::CloseOnce#close": {"kind":"method","visibility":"public","parameters":"error = nil","classification":"internal"},

@@ -22,12 +22,7 @@ module ConnectRPC
           result = stream.io.read_nonblock(size, exception: false)
           return result unless result.is_a?(String)
 
-          buffer = stream.instance_variable_get(:@read_buffer)
-          if buffer.frozen?
-            stream.instance_variable_set(:@read_buffer, buffer + result)
-          else
-            buffer << result
-          end
+          stream.instance_variable_get(:@read_buffer) << result
           :data
         end
 

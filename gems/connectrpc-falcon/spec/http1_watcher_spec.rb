@@ -40,4 +40,31 @@ RSpec.describe "Falcon HTTP/1.1 watcher waits" do
       expect(gone).to eq([:peer_gone])
     end
   end
+
+  # Input retirement's abort_read closes the raw socket after a failed
+  # response write, which can land while the watcher still waits on it.
+  it "stops as stopped_local, without failing or signalling, when its socket is closed under the wait" do
+    unless Gem::Version.new(RUBY_VERSION) >= Gem::Version.new("4.0")
+      skip "IO#close interrupts a fiber's wait on that IO only from Ruby 4.0"
+    end
+
+    reactor do |task|
+      left, right = Socket.pair(:UNIX, :STREAM, 0)
+      gone = []
+      resource = Object.new
+      resource.define_singleton_method(:raw_failed?) { false }
+      resource.define_singleton_method(:peer_gone) { gone << :peer_gone }
+      watcher = ConnectRPC::Falcon.const_get(:HTTP1Watcher).new(resource, IO::Stream(left))
+      # The child runs until its first wait, so start returns with it parked.
+      watching = watcher.start(task)
+      expect(watching).not_to be_finished
+      left.close
+      wait_until(task, "watcher finished; state #{watcher.state}") { watching.finished? }
+      expect(watching).not_to be_failed
+      expect(watcher.state).to eq(:stopped_local)
+      expect(gone).to eq([])
+    ensure
+      [left, right].each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) if socket }
+    end
+  end
 end
