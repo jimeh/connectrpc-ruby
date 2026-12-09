@@ -124,9 +124,9 @@ RSpec.describe CIScope do
 
     it "selects the core jobs for a Rack change through the root Gemfile, with its dependents" do
       expect(select(change("gems/connectrpc-rack/lib/connectrpc/rack.rb")))
-        .to have_attributes(jobs: %w[static specs package interop conformance rails floors rack rbs otel prometheus
-                                     health sentry browser_grpc_web examples],
-                            floors: %w[rack rails otel prometheus health sentry])
+        .to have_attributes(jobs: %w[static specs package interop conformance rails floors rack rbs falcon_specs
+                                     falcon_interop otel prometheus health sentry browser_grpc_web examples],
+                            floors: %w[falcon rack rails otel prometheus health sentry])
     end
 
     it "selects the browser and examples jobs through bundles that include the changed package" do

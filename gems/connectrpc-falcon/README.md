@@ -912,9 +912,21 @@ watching without a signal. A request body read to the connection's end is never
 watched, because the peer's EOF ends it. A request on a connection already known
 gone starts cancelled. A graceful drain within grace and normal completion do not
 cancel.
-`on_cancel` listeners may run in the watcher or the connection task. Portable
-Rack/Rails, including Falcon's Rack fallback, do not add peer detection or
-application token env injection. Application handlers remain cooperative.
+`on_cancel` listeners may run in the watcher or the connection task.
+Application handlers remain cooperative.
+
+The Rack fallback injects each request's token as
+`env["connectrpc.cancellation"]`, which `ConnectRPC::Rack` and Rails pass to
+core, on HTTP/1.1 and HTTP/2. Over HTTP/2 it is the stream's own token, which a
+peer reset signals. Over HTTP/1.1 the watcher starts at the later of the first
+listener on the token and the request body's EOF, so an ordinary Rack request
+that never listens creates no watcher; then the rules above apply until the
+fallback returns, and a failed interim (100 or 103) write signals before the
+app sees its error. A failed `rack.input` read keeps its outcome. Only a
+listener registered on the request's own thread starts the watcher: one
+registered from another thread still runs on a signal, such as a hard stop or
+a failed interim write, but starts no watcher, so the watcher's disconnect
+detection needs a same-thread listener, such as `ConnectRPC::Rack`'s.
 
 ## Interceptors
 

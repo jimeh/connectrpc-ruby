@@ -343,15 +343,51 @@ RSpec.describe ConnectRPC::Rack do
     expect(status).to eq(504)
     expect(JSON.parse(body)["code"]).to eq("deadline_exceeded")
   end
-  it "keeps portable Context cooperative without treating an application env value as a token seam" do
-    source = ConnectRPC::CancellationSource.new
-    source.cancel
-    allow(handler).to receive(:call).and_wrap_original do |original, message, context|
-      expect(context.cancellation_reason).to be_nil
-      expect(context).not_to be_cancelled
-      expect { context.check! }.not_to raise_error
-      original.call(message, context)
+
+  # env["connectrpc.cancellation"] is the host SPI for a server that can see
+  # its client leave, such as Falcon's Rack fallback.
+  describe "with a host cancellation token in env" do
+    let(:outcomes) { [] }
+    let(:server) do
+      observer = Object.new
+      observer.define_singleton_method(:start) { |_call| observer }
+      recorded = outcomes
+      observer.define_singleton_method(:processing_finished) { |outcome| recorded << outcome.code }
+      ConnectRPC::Server.new(services: [EchoExample::SERVICE], binding: binding, handlers: { method.path => handler },
+                             instrumentation: ConnectRPC::Instrumentation.new(subscribers: [observer]))
     end
-    expect(request("connectrpc.cancellation" => source.token).first).to eq(200)
+
+    it "finishes canceled without invoking the handler when the token is already cancelled" do
+      source = ConnectRPC::CancellationSource.new
+      source.cancel
+      expect(handler).not_to receive(:call)
+      status, _headers, body = request("connectrpc.cancellation" => source.token)
+      expect(status).to eq(499)
+      expect(JSON.parse(body)["code"]).to eq("canceled")
+      expect(outcomes).to eq(["canceled"])
+    end
+
+    it "cancels the handler's Context when the host cancels the token mid-call" do
+      source = ConnectRPC::CancellationSource.new
+      observed = []
+      allow(handler).to receive(:call) do |request, context|
+        context.on_cancel { observed << :listener }
+        observed << context.cancelled?
+        source.cancel
+        observed << context.cancellation_reason
+        request
+      end
+      status, _headers, body = request("connectrpc.cancellation" => source.token)
+      expect(observed).to eq([false, :listener, :canceled])
+      expect(status).to eq(499)
+      expect(JSON.parse(body)["code"]).to eq("canceled")
+      expect(outcomes).to eq(["canceled"])
+    end
+
+    it "passes no token without the key and leaves the call unaffected" do
+      expect(server).to receive(:call).with(hash_including(cancellation: nil)).and_call_original
+      expect(request.first).to eq(200)
+      expect(outcomes).to eq(["OK"])
+    end
   end
 end

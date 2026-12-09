@@ -5,6 +5,9 @@ source "https://rubygems.org", cooldown: 3
 gemspec
 gem "connectrpc", path: "../.."
 gem "connectrpc-async", path: "../connectrpc-async"
+# Fallback cancellation specs run ConnectRPC::Rack and Rails controller actions end to end.
+gem "connectrpc-on-rails", path: "../connectrpc-on-rails", require: false
+gem "connectrpc-rack", path: "../connectrpc-rack", require: false
 
 # Runtime dependencies float within gemspec constraints; only tools stay exact.
 group :development, :test do

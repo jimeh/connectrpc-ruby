@@ -229,6 +229,14 @@ they cannot interrupt arbitrary application code or blocked synchronous reads.
 Warden/Devise throws and failure-app responses remain host-owned non-Connect
 responses unless the application explicitly adapts them.
 
+A controller's Context observes client disconnects only through a token the
+host injects as `env["connectrpc.cancellation"]`, which the controller passes
+on through `transfer_response` (see
+[host cancellation token](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-rack/README.md#host-cancellation-token)).
+A host without one gives a handler whose client has gone no signal before its
+deadline. A Rails middleware that reads the request body before the controller
+surfaces its own read error, not a cancellation.
+
 ## Rails on Falcon
 
 This adapter's controllers are ordinary Rails controllers. When Falcon serves
@@ -239,6 +247,13 @@ fallback requests on their own request fiber, so Rails' executor finishes there
 under `:fiber` isolation.
 [Rack fallback completion](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#rack-fallback-completion)
 describes how, and the cases where completion runs on another fiber.
+
+Since 0.5.0 the fallback injects the request's cancellation token, so a
+controller RPC's Context is cancelled with reason `:canceled` when its client
+leaves before the call commits: on HTTP/1.1 when the client closes or resets
+after the request body was read, and on HTTP/2 when it resets the stream.
+`on_cancel` listeners may then run in Falcon's HTTP/1.1 disconnect watcher or
+connection task, or the HTTP/2 connection's reader.
 
 Native handlers registered in connectrpc-falcon's `connectrpc_server` never
 reach the Rails application. Falcon claims their whole service path before the

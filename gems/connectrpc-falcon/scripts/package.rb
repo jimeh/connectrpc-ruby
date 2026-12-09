@@ -37,8 +37,10 @@ end
 unless File.binread(File.expand_path("../LICENSE", __dir__)) == File.binread(File.join(root, "LICENSE"))
   abort "Falcon license differs from root LICENSE"
 end
+# Local path gems, such as the development-only Rack and Rails adapters, have
+# no registry archive; the three packages under test install from their own.
 specifications = Bundler.load.specs.reject do |spec|
-  %w[connectrpc connectrpc-async connectrpc-falcon bundler].include?(spec.name)
+  spec.source.is_a?(Bundler::Source::Path) || spec.name == "bundler"
 end
 artifacts = specifications.map do |spec|
   abort "Missing offline archive #{spec.full_name}" unless File.file?(spec.cache_file)

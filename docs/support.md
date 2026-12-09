@@ -341,6 +341,9 @@ interfaces are shared with streaming and gRPC execution.
   `Deadline#monotonic_expiry` for transports, and the Rack framework adapter
   `transfer_response`
   ([connectrpc-rack](../gems/connectrpc-rack/README.md#framework-adapters)).
+  Since 0.5.0 it also covers the `connectrpc.cancellation` Rack env key, whose
+  value a host supplies and which must satisfy `_Cancellation`
+  ([connectrpc-rack](../gems/connectrpc-rack/README.md#host-cancellation-token)).
 
 Rails' private configuration hooks are also deliberate extension points. The
 inventory classifies the Web protocol/status/CORS hooks as `supported`, and the
@@ -377,7 +380,7 @@ The [#27](https://github.com/jimeh/connectrpc-ruby/issues/27) policy review on
 | [Native Connect client completion](#native-client-completion) | Deadline drain promised; bound without a deadline provisional | None |
 | [Native gRPC rich status](#native-grpc-rich-status) | Provisional | None |
 | [Falcon Connect H1 retirement](#falcon-connect-h1-retirement) | Streaming behavior promised; unary and Web read, budgets provisional | None |
-| [Server cancellation signal](#delivery-cancellation-and-metadata) | Promised on native HTTP/2 hosts and Falcon HTTP/1.1; Rack and Rails have no disconnect signal | None |
+| [Server cancellation signal](#delivery-cancellation-and-metadata) | Promised on native HTTP/2 hosts and Falcon HTTP/1.1, and for Rack and Rails through a host-injected token, which Falcon's fallback supplies; other Rack hosts have no disconnect signal | None |
 
 The other entries in this section describe scope and accepted limitations, and
 follow the ordinary compatibility rules.
@@ -641,9 +644,22 @@ Falcon's HTTP/1.1 disconnect watcher or connection task, or a connection's or
 the host's cleanup task, so a listener that calls a blocking host API, such as
 `close`, breaks that rule.
 
-Rack and Rails hosts have no peer disconnect signal: EOF, disconnect and host
-shutdown do not cancel Context. A handler whose peer has gone keeps running
-until it finishes, a send fails or its deadline expires.
+`ConnectRPC::Rack`, and so Rails, cancels Context through the token a host
+injects as `env["connectrpc.cancellation"]`. Falcon's Rack fallback is the
+bundled hook. On HTTP/1.1 a failed interim (100 or 103) write while the app
+runs, a hard stop and a connection already known gone cancel the token, as on
+the native path. Its watcher starts once a listener registers on the token from
+the request's own thread and the request body is complete, which core does for
+every call that builds a Context, and then follows the native watcher's rules.
+A failed `rack.input` read keeps its outcome. On HTTP/2 it injects the request
+stream's own token, so the HTTP/2 rules above apply, including a
+reset during a `rack.input` read. Core stops observing the token when the call
+commits, and the HTTP/1.1 watcher stops when the fallback app returns. A Rack
+or Rails host without a hook has no peer disconnect signal: EOF, disconnect and
+host shutdown do not cancel Context, and a handler whose peer has gone keeps
+running until it finishes or its deadline expires. Such a host writes the
+response only after the application returns, so not even a failed write
+reaches a running handler; deadlines are the bound there.
 
 Rack env normalization loses the distinction between underscore and hyphen
 request metadata names. NetHTTP and rackup/WEBrick also coalesce some repeated

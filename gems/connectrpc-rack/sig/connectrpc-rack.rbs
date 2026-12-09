@@ -26,6 +26,9 @@ module ConnectRPC
       def call: (env) -> response
     end
     def initialize: (?(_App | ^(env) -> response)?, server: Server) -> void
+    # Since 0.5.0, env["connectrpc.cancellation"], when a host supplies it, must
+    # satisfy _Cancellation; it is passed to Server#call as the call's token.
+    # transfer_response reads it through call.
     def call: (env) -> response
     # Since 0.4.0. Framework adapter SPI: yields the response and whether core's
     # CORS policy decorated it. A block that raises or throws aborts the call of

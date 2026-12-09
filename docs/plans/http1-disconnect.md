@@ -467,7 +467,11 @@ request-level half-close; EOF is the transport's.
    when it builds the Context, before it reads the body
    (`server.rb:196-197`), so starting on registration alone would read the
    RPC's own body bytes as a pipelined request and stop. Ordinary non-RPC Rack
-   requests register no listener and pay nothing.
+   requests register no listener and pay nothing. Phase 2 correction: only a
+   registration on the request's own thread counts, because starting the
+   watcher's Async task from another thread fails with a `FiberError`. A
+   listener registered from another thread still runs on a signal; the
+   `ConnectRPC::Rack` and Rails listener registers on the request's fiber.
 3. Puma (Phase 3). An opt-in middleware, `ConnectRPC::Rack::PumaDisconnect`,
    placed before `ConnectRPC::Rack` or at the front of a Rails stack, injects
    a token when `env["puma.connection_closed?"]` exists and no token is
