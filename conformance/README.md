@@ -294,7 +294,9 @@ call returned and without closing or joining anything afterwards: closed state,
 no calls, acquisitions, live tasks, open streams or unfinished resources, closed
 raw sockets, and exited owner threads or a finished scope task with no
 unfinished descendant. Each case that reached the transport must have built at
-least one inner transport, all on the selected path. Threaded
+least one inner transport, all on the selected path. A case whose cancellation
+source was cancelled may have built none, when the cancellation ended the call
+first; it must still end with a canceled library result. Threaded
 runs keep the ThreadedTransport scope-thread rules; inline runs require every
 scope to run in the reactor. Both Ruby CI lanes run this gate after the
 ThreadedTransport profiles.
