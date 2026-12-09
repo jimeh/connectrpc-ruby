@@ -288,7 +288,9 @@ RSpec.describe "Connect H1 adversarial wire lifecycle" do
     end
   end
 
-  it "does not synthesize Context cancellation from actual H1 peer upload EOF" do
+  # The early EOF fails the handler's body read, which cancels its Context
+  # before the error reaches core, as Go's connReader does.
+  it "cancels Context when the H1 peer's FIN ends its upload early" do
     reactor do
       _, cs, = methods
       entered = Async::Queue.new
@@ -310,7 +312,7 @@ RSpec.describe "Connect H1 adversarial wire lifecycle" do
         entered.dequeue
         peer.raw.shutdown(Socket::SHUT_WR)
         release.enqueue(true)
-        expect(observed.dequeue).to be_nil
+        expect(observed.dequeue).to eq(:canceled)
       ensure
         release.enqueue(true)
       end

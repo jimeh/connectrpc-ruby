@@ -51,7 +51,8 @@ module BrowserFixture # rubocop:disable Metrics/ModuleLength
     origins = pages.map { |page| "http://127.0.0.1:#{page.config.fetch(:Port)}" }
     require_relative "rails_fixture"
     rails, rails_thread, rails_origin = BrowserRails.start(origins.first)
-    state = { requests: [], handlers: [], calls: [], completed: [], releases: [], sent: [], cancellation: [] }
+    state = { requests: [], handlers: [], calls: [], completed: [], releases: [], sent: [], cancellation: [],
+              cancelled: [] }
     gates = {}
     subscriber = Object.new
     subscriber.define_singleton_method(:start) do |call|
@@ -78,6 +79,7 @@ module BrowserFixture # rubocop:disable Metrics/ModuleLength
       server_stream: lambda { |message, writer, context|
         begin
           state[:handlers] << message.value
+          context.on_cancel { state[:cancelled] << message.value }
           writer.send_message(MESSAGE.new(value: "first", payload: message.payload))
           state[:sent] << message.value
           gate = gates[message.value] ||= Async::Queue.new

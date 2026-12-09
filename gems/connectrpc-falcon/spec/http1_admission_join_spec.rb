@@ -54,7 +54,8 @@ RSpec.describe "Connect H1 terminal admission join" do
           else
             host.abort
           end
-          expect(finished.dequeue).to be(false)
+          # A hard stop cancels the held call's Context before it unwinds.
+          expect(finished.dequeue).to be(true)
           wait_until(task, "original connection and processor tasks stopped") { owned_tasks_finished?(session) }
           expect(join_maps(session)).to eq([{}, {}])
           next if operation == :abort

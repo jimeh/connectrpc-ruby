@@ -42,7 +42,8 @@ RSpec.describe "Connect H1 review corrections" do
           session = host.instance_variable_get(:@session)
           expect(session.instance_variable_get(:@admitted).values).to eq([false])
           peer.close
-          expect(finished.dequeue).to be(false)
+          # The failed connection cancels the blocked writer's Context.
+          expect(finished.dequeue).to be(true)
           wait_until(task, "failed connection and original processor finished") do
             session.instance_variable_get(:@resources).all?(&:finished?)
           end

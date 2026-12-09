@@ -234,9 +234,12 @@ unless the call aborts before its terminal is written.
 On the native HTTP/2 hosts, any peer RST_STREAM, an abnormal local reset,
 connection loss and a hard stop cancel server Context, as the
 [support contract](support.md#delivery-cancellation-and-metadata) describes.
-Half-close, normal completion and a graceful drain do not, and HTTP/1.1 hosts
-signal no disconnect. A long-lived handler that blocks on application state can
-register `context.on_cancel { ... }` to wake itself on that signal; the
+Half-close, normal completion and a graceful drain do not. Falcon HTTP/1.1 also
+cancels on peer EOF (including a half-close) or reset once the request body is
+complete, a failed body read or response write and a hard stop; a byte the host
+reads from a pipelined next request ends watching without a signal, as on Go's
+`net/http`. A long-lived handler that blocks on application state can register
+`context.on_cancel { ... }` to wake itself on that signal; the
 [health service](../gems/connectrpc-health/README.md) Watch uses it this way.
 
 ## Interceptors

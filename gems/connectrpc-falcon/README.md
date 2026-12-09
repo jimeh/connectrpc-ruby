@@ -790,6 +790,10 @@ answered first and then read a unary remainder with no byte cap, bounded only
 by `idle_timeout`, or, after a partial chunked read, never read it, so the next
 request on that connection waited until `idle_timeout` closed it.
 
+These reads run after processing has stopped reading its input, so a peer
+that leaves during them never cancels the call's Context. A request body read
+that fails on the transport while processing reads it does.
+
 Timers are cooperative and may overshoot under scheduler delay. Holding
 admission during the read and the remaining grace increases resource retention.
 This is best effort reset avoidance, with no arbitrary network-delivery
@@ -897,8 +901,20 @@ A normal half-close, normal completion and a graceful drain do not cancel.
 Processing completion detaches the source independently of delivery. See the
 [support contract](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata).
 
-Falcon HTTP/1 and portable Rack/Rails do not add peer detection or application
-token env injection. Application handlers remain cooperative.
+Native HTTP/1.1 Context is cancelled with reason `:canceled` when the peer's
+EOF (a FIN, a half-close or a TLS `close_notify`) or a connection reset arrives
+after the request body is complete, when a request body read or response write
+fails on the transport, and on a hard stop. Once the request body is complete
+and while processing runs, a watcher reads ahead of the parser on the
+connection's socket, as Go's `net/http` background read does. A byte it reads
+belongs to a pipelined next request: it stays buffered for the parser and ends
+watching without a signal. A request body read to the connection's end is never
+watched, because the peer's EOF ends it. A request on a connection already known
+gone starts cancelled. A graceful drain within grace and normal completion do not
+cancel.
+`on_cancel` listeners may run in the watcher or the connection task. Portable
+Rack/Rails, including Falcon's Rack fallback, do not add peer detection or
+application token env injection. Application handlers remain cooperative.
 
 ## Interceptors
 

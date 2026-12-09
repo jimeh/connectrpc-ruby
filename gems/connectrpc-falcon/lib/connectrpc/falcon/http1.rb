@@ -2,6 +2,7 @@
 
 require_relative "completion_join"
 
+require "English"
 require "async/http/protocol/http1/server"
 
 module ConnectRPC
@@ -10,18 +11,26 @@ module ConnectRPC
     # written and flushed ("Defer `body.close` in `write_chunked_body`,
     # `write_fixed_length_body`, and `write_body_and_close`"). A clean close
     # after EOF or HEAD therefore marks the final flush, before close callbacks.
-    # EOF tracking never inspects application payload bytes.
+    # EOF tracking never inspects application payload bytes. While processing
+    # still runs, a writer's transport failure signals it before this body,
+    # and every body below it, closes.
     class HTTP1ResponseBody < ::Protocol::HTTP::Body::Wrapper
-      def initialize(body, head:, retirement:)
+      # The error this body's own read raised, which the writer passes back
+      # to close: a producer or input retirement failure, never a write's.
+      attr_reader :producer_error
+
+      def initialize(body, head:, retirement:, resource: nil)
         super(body)
         @head = head
         @retirement = retirement
+        @resource = resource
       end
 
       # The writer rescues only StandardError, so cancellation during the final
       # flush closes with a nil error. Grace may start, but write_body raises
       # and the owner is closed undelivered, which ignores grace.
       def close(error = nil)
+        @resource&.write_failed(error) if error && !error.equal?(@producer_error)
         retirement = @retirement
         @retirement = nil
         retirement.final_flushed if retirement && error.nil? && (@eof || @head)
@@ -38,6 +47,9 @@ module ConnectRPC
         chunk = @retirement.read_first(chunk) if @retirement
         @eof = true if chunk.nil?
         chunk
+      rescue Exception => e # rubocop:disable Lint/RescueException -- close must recognize every error read raised
+        @producer_error = e
+        raise
       end
 
       def empty?
@@ -47,6 +59,131 @@ module ConnectRPC
       end
     end
     private_constant :HTTP1ResponseBody
+
+    # Framed request input. Whichever task reads it reports each read to the
+    # connection's resource: framing completion starts disconnect detection,
+    # and a failed read can signal processing (HTTP1Resource#read_failed).
+    module HTTP1RequestBody
+      def initialize(connection, ...)
+        super
+        @resource = connection.resource
+      end
+
+      def read
+        # An exception raised inside a rescue clause takes the one being
+        # handled as its cause. One already being handled when this read
+        # began says nothing about this read's transport.
+        ambient = $ERROR_INFO
+        chunk = super
+      rescue StandardError => e
+        @resource&.read_failed(e, ambient)
+        raise
+      else
+        @resource&.body_read(self)
+        chunk
+      end
+    end
+    private_constant :HTTP1RequestBody
+
+    class HTTP1FixedBody < ::Protocol::HTTP1::Body::Fixed
+      include HTTP1RequestBody
+    end
+    private_constant :HTTP1FixedBody
+
+    class HTTP1ChunkedBody < ::Protocol::HTTP1::Body::Chunked
+      include HTTP1RequestBody
+    end
+    private_constant :HTTP1ChunkedBody
+
+    # Input read to the peer's EOF, such as a request whose transfer coding
+    # is not chunked. Its framing never completes, so it starts no watcher.
+    class HTTP1RemainderBody < ::Protocol::HTTP1::Body::Remainder
+      include HTTP1RequestBody
+    end
+    private_constant :HTTP1RemainderBody
+
+    # Watches one RPC's connection from the moment its request body is
+    # complete until its processing completes, as Go's net/http background
+    # read does. EOF (a FIN, a half-close or a TLS close_notify) or a
+    # transport error signals processing. A byte it reads belongs to a
+    # pipelined next request: it stays buffered for the parser and ends
+    # detection without a signal. A socket timeout never ends detection.
+    # Specs observe `state`: waiting, stopped_pipelined, signalled,
+    # stopped_local or stopped_complete.
+    class HTTP1Watcher
+      attr_reader :state, :expired, :cause
+
+      def initialize(resource, stream)
+        @resource = resource
+        @stream = stream
+        @state = :waiting
+        @expired = 0
+      end
+
+      # A child of the processing task, so retirement cancels and joins it.
+      def start(parent)
+        @task = parent.async { run }
+      end
+
+      # Processing completed. The watcher waits only for an event, which
+      # consumes nothing, so stopping it there leaves every byte to the
+      # parser.
+      def complete
+        return unless @state == :waiting
+
+        @state = :stopped_complete
+        task = @task
+        task.cancel unless task.nil? || task.finished? || task.current?
+      end
+
+      private
+
+      def run
+        while @state == :waiting
+          result = read
+          # The resource's own teardown owns the signal once it failed raw
+          # TCP, so a local failure never signals here.
+          return @state = :stopped_local if result == :local || @resource.send(:raw_failed?)
+
+          case result
+          when :data then return @state = :stopped_pipelined
+          when :wait_readable, :wait_writable
+            waited = wait(result)
+            return @state = :stopped_local if waited == :local
+
+            @expired += 1 unless waited
+          else return signal(result)
+          end
+        end
+      ensure
+        # Retirement cancels a waiting watcher.
+        @state = :stopped_local if @state == :waiting
+      end
+
+      def read
+        ReadAhead.read(@stream)
+      rescue SystemCallError, ::OpenSSL::SSL::SSLError => e
+        e
+      rescue IOError
+        :local
+      end
+
+      # A local close of the watched socket, such as input retirement's
+      # abort_read after a failed write, raises IOError into this wait on
+      # Ruby 4.
+      def wait(event)
+        ReadAhead.wait(@stream, event)
+      rescue IOError
+        :local
+      end
+
+      def signal(cause)
+        @cause = cause
+        @state = :signalled
+        @resource.peer_gone
+      end
+    end
+    private_constant :HTTP1Watcher
 
     class HTTP1Connection < ::Async::HTTP::Protocol::HTTP1::Server
       attr_accessor :resource
@@ -64,6 +201,8 @@ module ConnectRPC
       def next_request
         return if @resource.draining || @resource.finished?
 
+        # The previous request's watcher stops before the parser reads again.
+        @resource.request_ended
         request = super
         @request_fields = request&.headers&.header
         # The Connect deadline for an unread remainder starts with the request.
@@ -80,7 +219,10 @@ module ConnectRPC
         # Retirement can happen while the upstream parser is blocked.
         return if @resource.draining || @resource.finished?
 
-        @resource.active = true if request
+        if request
+          @resource.active = true
+          @resource.request_started(request)
+        end
         @resource.changed
         request
       end
@@ -97,6 +239,15 @@ module ConnectRPC
         read_body(headers)
       end
 
+      def read_fixed_body(length) = HTTP1FixedBody.new(self, length)
+      def read_chunked_body(headers) = HTTP1ChunkedBody.new(self, headers)
+
+      # As upstream's reader does, a body read to EOF ends persistence.
+      def read_remainder_body
+        self.persistent = false
+        HTTP1RemainderBody.new(self)
+      end
+
       # Neither status writer may emit 101, whichever route reaches it.
       # RackGuard turns the raise into 501; earlier listener checks keep the
       # server's own 101 responses from getting here.
@@ -104,13 +255,24 @@ module ConnectRPC
         raise Unsupported, "Protocol switching is unsupported" if Integer(status, exception: false) == 101
 
         @resource.input_retirement&.read_first
-        super
+        begin
+          super
+        rescue StandardError => e
+          @resource.write_failed(e)
+          raise
+        end
       end
 
+      # Only Rack fallback apps send interim responses, from their own task.
       def write_interim_response(version, status, headers, reason = nil)
         raise Unsupported, "Protocol switching is unsupported" if Integer(status, exception: false) == 101
 
-        super
+        begin
+          super
+        rescue StandardError => e
+          @resource.write_failed(e)
+          raise
+        end
       end
 
       def each(task: ::Async::Task.current)
@@ -147,8 +309,11 @@ module ConnectRPC
       # adds a fifth `request` argument (socketry/protocol-http1#65).
       # rubocop:disable-next Style/OptionalBooleanParameter
       def write_body(version, body, head = false, trailer = nil, *rest)
-        if (retirement = @resource.input_retirement) && body
-          body = HTTP1ResponseBody.new(body, head: head, retirement: retirement)
+        retirement = @resource.input_retirement
+        # A body written while processing runs is watched for write failures.
+        watched = @resource if @resource.processing?
+        if body && (retirement || watched)
+          body = wrapped = HTTP1ResponseBody.new(body, head: head, retirement: retirement, resource: watched)
         end
         super
         # write_empty_body flushes a nil body but has no body to close.
@@ -157,6 +322,9 @@ module ConnectRPC
       rescue Exception => e # rubocop:disable Lint/RescueException -- cancellation also ends the exchange
         error = e
         @resource.failed! if e.is_a?(StandardError)
+        # The connection header and an empty body are written outside the
+        # body writers, whose close has signalled already.
+        @resource.write_failed(e) unless wrapped&.producer_error.equal?(e)
         raise
       ensure
         # Upstream returns after final fixed/chunked bytes AND body callbacks.
@@ -349,6 +517,8 @@ module ConnectRPC
       # once they reach the limit. A chunked read returns at most 64 KiB, so
       # the last one can pass the limit by less than that.
       def read_remainder
+        # Hygiene never signals processing, even while processing still runs.
+        @resource&.hygiene = true
         until framed_complete? || @discarded >= READ_LIMIT
           wait = @request_body_timeout
           if @expires
@@ -366,6 +536,8 @@ module ConnectRPC
         # A stalled, expired or malformed remainder still receives the
         # response, and the connection retires after it, as on net/http.
         nil
+      ensure
+        @resource&.hygiene = false
       end
 
       # Like net/http, a reusable connection stays open only when the read
@@ -508,9 +680,23 @@ module ConnectRPC
     private_constant :HTTP1RejectedInput
 
     # Serial HTTP/1 ownership. It deliberately has no HTTP/2 stream/GOAWAY API.
+    #
+    # Each dispatched request gets its own cancellation source. A native RPC
+    # takes its token, which starts disconnect detection once its request
+    # body is complete, and detaches it when processing completes, so a
+    # later signal changes nothing. EOF or a transport error seen by the
+    # watcher or a failed body read, a failed response write and a hard stop
+    # signal it, as Go's net/http cancels a request context. Once the peer is
+    # known gone, every later request on the connection starts cancelled.
     class HTTP1Resource
+      # Write and read failures that mean the peer is gone.
+      TRANSPORT_ERRORS = [::Protocol::HTTP::RemoteError, SystemCallError, ::OpenSSL::SSL::SSLError].freeze
+
       attr_accessor :raw, :socket, :task, :snapshot, :ready, :draining, :active, :exchange, :input_retirement
       attr_reader :connection, :generation, :progress, :activity_at
+      attr_writer :hygiene
+
+      def self.transport_error?(error) = TRANSPORT_ERRORS.any? { |type| error.is_a?(type) }
 
       def initialize(stream, progress:, generation:, request_body_timeout: nil, unary_route: nil)
         @request_body_timeout = request_body_timeout
@@ -548,6 +734,91 @@ module ConnectRPC
 
       def failed!
         @failed = true
+      end
+
+      def request_started(request)
+        @framed = request.body
+        @source = CancellationSource.new
+        # Go's connection context: a peer known gone cancels every later
+        # request before core builds its Context.
+        @source.cancel if @peer_gone
+      end
+
+      def request_ended
+        @source = nil
+        @armed = false
+        stop_watching
+      end
+
+      # The token for the current request's RPC. Detection starts at once
+      # when its body is already complete, otherwise with the read that
+      # completes it.
+      def processing_cancellation
+        return unless (source = @source)
+
+        @armed = true
+        @processing_task = ::Async::Task.current
+        watch if HTTP1StreamInput.complete?(@framed)
+        source.token
+      end
+
+      # Processing completed: a later signal changes nothing, and the watcher
+      # stops before the connection task can read again.
+      def detach_cancellation
+        @source = nil
+        @armed = false
+        @processing_task = nil
+        stop_watching
+      end
+
+      def processing? = @armed && !@source.nil?
+
+      # Signals the current processing and returns the escapes for
+      # Teardown.finish, as the HTTP/2 resource does. Never yields itself.
+      def cancel_processing
+        source = @source
+        escape = Teardown.capture { source&.cancel }
+        escape ? [escape] : []
+      end
+
+      # Input hygiene reads only after processing stopped reading, so a read
+      # it completes starts no watcher.
+      def body_read(body)
+        return if @hygiene || @watcher || !processing? || !body.equal?(@framed)
+
+        watch if HTTP1StreamInput.complete?(body)
+      end
+
+      # A request body read that fails because the peer reset or closed
+      # early signals processing before the error reaches core, as Go's
+      # connReader does, so the call finishes canceled. The transport
+      # decides, not the parser's error class: an early FIN inside a chunk
+      # line raises ProtocolError. Malformed framing on a live connection
+      # keeps its outcome. After this resource failed raw TCP itself, hard
+      # stop owns the signal, and input hygiene never signals. A cause that
+      # is the exception the reader was already handling when the read began
+      # (`ambient`) is not this read's.
+      def read_failed(error, ambient = nil)
+        return if raw_failed? || !processing? || @hygiene
+
+        cause = error.cause unless error.cause.equal?(ambient)
+        return unless HTTP1Resource.transport_error?(error) ||
+                      (cause && HTTP1Resource.transport_error?(cause)) || !read_open?
+
+        peer_gone
+      end
+
+      # A response write that fails on the transport while processing runs,
+      # as Go's checkConnErrorWriter cancels.
+      def write_failed(error)
+        return if raw_failed? || !processing? || !HTTP1Resource.transport_error?(error)
+
+        @source.cancel
+      end
+
+      def peer_gone
+        @peer_gone = true
+        @source&.cancel
       end
 
       def web_input(body, headers:)
@@ -683,6 +954,27 @@ module ConnectRPC
 
       def raw_failed? = !!@raw_failed
 
+      def watch
+        return unless (task = @processing_task)
+
+        @watcher = HTTP1Watcher.new(self, @connection.stream)
+        @watcher.start(task)
+      end
+
+      def stop_watching
+        watcher = @watcher
+        @watcher = nil
+        watcher&.complete
+      end
+
+      # io-stream's readable? is false once the stream read EOF, and peeks
+      # without consuming on an open socket.
+      def read_open?
+        !!@connection.stream&.readable?
+      rescue IOError, SystemCallError
+        false
+      end
+
       def wait(task, expires)
         remaining = expires - now
         raise ::Async::TimeoutError if remaining <= 0
@@ -746,12 +1038,16 @@ module ConnectRPC
         # Failing raw TCP precedes any protocol, buffered stream or TLS
         # disposal.
         fail_raw
+        # Raw failure resumes no task before this cleanup yields, so the
+        # handler observes cancellation before raw failure, a task cancel or
+        # a join can resume it.
+        escapes = cancel_processing
         # An interruption of this cleanup task is retained at every step below
         # and skips no later one, so retirement still completes and publishes
         # before it is raised.
         # Best-effort scheduling hint only. A return proves no unwind or
         # completion; the retained-task joins below establish retirement.
-        escapes = [Teardown.capture { ::Async::Task.current.yield }]
+        escapes << Teardown.capture { ::Async::Task.current.yield }
         loop do
           capture_retirement
           roots = retirement_roots

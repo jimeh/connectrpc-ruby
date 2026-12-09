@@ -23,7 +23,7 @@ RSpec.describe "Falcon rejected-input absolute time ownership" do
     end.new(framed, 0)
     resource = Object.new
     resource.define_singleton_method(:raw_failed?) { false }
-    resource.singleton_class.attr_accessor(:input_retirement)
+    resource.singleton_class.attr_accessor(:input_retirement, :hygiene)
     raw = double("raw TCP", closed?: false)
     [connection, body, resource, raw, reads]
   end

@@ -265,6 +265,47 @@ RSpec.describe "connectrpc-async upstream contract" do
     end
   end
 
+  describe "relied on by HTTP/1.1 read-ahead" do
+    def read_buffer(stream) = stream.instance_variable_get(:@read_buffer)
+
+    def expect_mutable(buffer)
+      expect(buffer).to be_a(String)
+      expect(buffer).not_to be_frozen
+    end
+
+    it "keeps a mutable String in @read_buffer at rest, and serves appended bytes before reading the socket" do
+      left, right = Socket.pair(:UNIX, :STREAM, 0)
+      stream = IO::Stream(left)
+      expect_mutable(read_buffer(stream))
+      right.write("head\r\nabc")
+      expect(stream.gets("\r\n")).to eq("head\r\n")
+      expect_mutable(read_buffer(stream))
+      expect(stream.read_partial(2)).to eq("ab")
+      expect_mutable(read_buffer(stream))
+      expect(stream.read_partial).to eq("c")
+      expect_mutable(read_buffer(stream))
+      allow(left).to receive(:read_nonblock).and_call_original
+      read_buffer(stream) << "next\r\nxyz"
+      expect(stream.gets("\r\n")).to eq("next\r\n")
+      expect(stream.read_partial).to eq("xyz")
+      expect(left).not_to have_received(:read_nonblock)
+    ensure
+      [left, right].each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) }
+    end
+
+    it "reports a frozen or non-String @read_buffer as an io-stream failure" do
+      [[String.new.freeze, "a frozen String"], [Object.new, "Object"]].each do |buffer, found|
+        allow(IO::Stream::Buffered).to receive(:new).and_wrap_original do |constructor, *args|
+          constructor.call(*args).tap { |stream| stream.instance_variable_set(:@read_buffer, buffer) }
+        end
+        expect(contract.read_buffer_failures).to eq(
+          ["io-stream #{IO::Stream::VERSION}: IO::Stream::Buffered @read_buffer expected a mutable String, " \
+           "found #{found}"]
+        )
+      end
+    end
+  end
+
   describe "relied on by the owned HTTP/1 client stream" do
     # HTTP1Stream implements only the stream calls protocol-http1 makes.
     stream_calls = %i[gets read readpartial write flush close close_read close_write]
@@ -329,6 +370,22 @@ RSpec.describe "connectrpc-async upstream contract" do
         "#{output_class}, found public start(_) from #{output_class}",
         "Verified with async #{contract::TESTED.fetch('async')}",
         "See https://github.com/jimeh/connectrpc-ruby/issues/68."
+      )
+    end
+    it "fails require by name when io-stream no longer keeps a mutable read buffer" do
+      output = require_async(<<~RUBY)
+        require "io/stream"
+        IO::Stream::Buffered.prepend(Module.new do
+          def initialize(...)
+            super
+            @read_buffer = String.new.freeze
+          end
+        end)
+      RUBY
+      expect_async_error(
+        output,
+        "io-stream #{IO::Stream::VERSION}: IO::Stream::Buffered @read_buffer expected a mutable String, " \
+        "found a frozen String"
       )
     end
   end
