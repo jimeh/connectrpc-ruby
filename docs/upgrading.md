@@ -75,10 +75,12 @@ The [changelog](../CHANGELOG.md) lists every change.
   Falcon's fallback and to a protocol-rack app behind the Async `Host`'s
   `fallback:`, whose `rack.response_finished` callbacks now receive that error
   instead of nil. `ConnectRPC::Rack` then finishes the call with delivery
-  `aborted` instead of `response_finished`. For a call whose processing
-  succeeded, OTel now marks the span `delivery_aborted`, Sentry sets
-  `unknown_error`, and `delivery_aborted_total` counts it; a call that already
-  failed keeps its status. A native `Protocol::HTTP` fallback's body receives
+  `aborted` instead of `response_finished`. OTel records `connectrpc.delivery`
+  as `aborted` and, when processing succeeded, marks the span
+  `delivery_aborted`. Sentry does the same with `unknown_error`, but only for a
+  transaction it owns; nested under a Rack or Rails host span, it finishes
+  before delivery is known. `delivery_aborted_total` counts the call whatever
+  its code. A native `Protocol::HTTP` fallback's body receives
   the same error in `close`. See [delivery, cancellation and
   metadata](support.md#delivery-cancellation-and-metadata).
 - `on_cancel` listeners may now run in Falcon's HTTP/1.1 disconnect watcher or

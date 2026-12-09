@@ -161,10 +161,10 @@ before the body starts. The body's `close` then receives the error that closed
 the stream, or a `Protocol::HTTP2::StreamClosed` when the stream closed without
 one, as with `RST_STREAM(NO_ERROR)`. A Rack app behind protocol-rack's adapter
 passes that error to its `rack.response_finished` callbacks, so
-`ConnectRPC::Rack` finishes the call with delivery `aborted`. Responses to HEAD
-requests, and responses that protocol-rack converts with no body (a nil body or
-status 204, 205 or 304), complete before the HEADERS are written and still
-report a clean completion; see [delivery, cancellation and
+`ConnectRPC::Rack` finishes the call with delivery `aborted`. A response to a
+HEAD request, or a Rack response that protocol-rack converts with no body (a
+nil body or status 204, 205 or 304), is closed before the HEADERS are written
+and still reports a clean completion; see [delivery, cancellation and
 metadata](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata).
 
 The fallback inherits the Host's HTTP/2-only listener, so it serves only
