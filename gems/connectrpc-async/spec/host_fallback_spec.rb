@@ -160,6 +160,49 @@ RSpec.describe "Host native fallback" do
     end
   end
 
+  # A fallback response the stream never carried closes its body with why.
+  # protocol-rack's Completable body passes that error to the Rack app's
+  # rack.response_finished callbacks, so ConnectRPC::Rack finishes aborted.
+  [
+    [Protocol::HTTP2::Error::CANCEL, Protocol::HTTP2::Error::CANCEL],
+    # A NO_ERROR reset closes the stream without an error of its own.
+    [Protocol::HTTP2::Error::NO_ERROR, Protocol::HTTP2::Error::STREAM_CLOSED]
+  ].each do |code, reported|
+    it "closes an unsent fallback body with an error when the client resets with code #{code} first" do
+      reactor do |task|
+        entered = Async::Queue.new
+        closes = []
+        fallback = lambda do |request|
+          closed = Async::Promise.new
+          hook = Module.new { define_method(:closed) { |error| super(error).tap { closed.resolve(true) } } }
+          request.stream.singleton_class.prepend(hook)
+          entered.enqueue(true)
+          closed.wait
+          body = Protocol::HTTP::Body::Buffered.wrap(["unsent"])
+          body.define_singleton_method(:close) do |error = nil|
+            closes << error
+            super(error)
+          end
+          Protocol::HTTP::Response[200, {}, body]
+        end
+        host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
+        raw, connection = h2c(host)
+        call = task.async(finished: false) { get(connection, host, "/page") }
+        entered.dequeue
+        connection.streams.each_value.first.send_reset_stream(code)
+        wait_until(task, "fallback body close") { !closes.empty? }
+        expect(closes.size).to eq(1)
+        expect(closes.first).to be_a(Protocol::HTTP2::StreamError)
+        expect(closes.first.code).to eq(reported)
+      ensure
+        call&.stop
+        connection&.close
+        AsyncHelpers::INTERNAL.raw_close(raw) if raw
+        host&.close(grace: 0)
+      end
+    end
+  end
+
   it "rejects a non-callable fallback at construction" do
     expect { ConnectRPC::Async::Host.new(server: server, fallback: 42) }
       .to raise_error(ArgumentError, "fallback must be callable")

@@ -673,6 +673,24 @@ running until it finishes or its deadline expires. Such a host writes the
 response only after the application returns, so not even a failed write
 reaches a running handler; deadlines are the bound there.
 
+A Rack fallback over HTTP/2, on Falcon or through protocol-rack behind the Async
+`Host`'s `fallback:`, gets an error in its `rack.response_finished` callbacks
+when its stream never carries a response that has a body. That covers a peer
+reset or connection loss before the response's HEADERS are written, or after
+them and before the body starts. `ConnectRPC::Rack` then finishes the call with
+delivery `aborted`, as a native route's delivery would. A reset while the body
+is being written already reported an error. Some responses still report a
+clean completion, because the callbacks run before the stream's outcome is
+known. On both hosts, protocol-rack's response conversion closes the body of a
+response to a HEAD request, or of one with status 204, 205 or 304, before the
+HEADERS are written. Behind the Async `Host`, it also runs the callbacks during
+conversion for a nil body. And async-http closes a body once it has read the
+last chunk, before it writes the frame that ends the stream, so a reset in
+between reports `response_finished`. Connect responses never use those
+statuses and Connect calls never use HEAD, so for `ConnectRPC::Rack` the
+conversion cases affect only a HEAD request to an RPC path, which gets an error
+response.
+
 Rack env normalization loses the distinction between underscore and hyphen
 request metadata names. NetHTTP and rackup/WEBrick also coalesce some repeated
 fields. Native metadata acceptance is not narrowed to compensate.

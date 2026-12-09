@@ -154,6 +154,19 @@ request gets a bare 501. A plain CONNECT has no `:path`, so the Host resets its
 stream, with or without a fallback. A fallback response with status 101 or a
 `protocol` is closed and replaced by 501.
 
+A fallback response body that its stream never carries is closed with the
+reason. This happens when the client resets the stream, or the connection
+closes, before the Host writes the response's HEADERS, or after the HEADERS and
+before the body starts. The body's `close` then receives the error that closed
+the stream, or a `Protocol::HTTP2::StreamClosed` when the stream closed without
+one, as with `RST_STREAM(NO_ERROR)`. A Rack app behind protocol-rack's adapter
+passes that error to its `rack.response_finished` callbacks, so
+`ConnectRPC::Rack` finishes the call with delivery `aborted`. A response to a
+HEAD request, or a Rack response that protocol-rack converts with no body (a
+nil body or status 204, 205 or 304), is closed before the HEADERS are written
+and still reports a clean completion; see [delivery, cancellation and
+metadata](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata).
+
 The fallback inherits the Host's HTTP/2-only listener, so it serves only
 HTTP/2 clients: h2c with prior knowledge, or TLS with ALPN `h2`. For example,
 one Host can serve RPCs and Prometheus metrics:

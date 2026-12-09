@@ -451,7 +451,20 @@ response.
 `peer_certificate` also returns the client leaf in the request task, including
 inside its `rack.response_finished` callbacks.
 
-One limitation remains over HTTP/2. If the peer resets a stream while its
+Over HTTP/2, a response that its stream never carries closes with the reason.
+This happens when the peer resets the stream, or the connection closes, before
+the response's HEADERS are written, or after them and before the body starts.
+The callbacks then receive the error that closed the stream, or a
+`Protocol::HTTP2::StreamClosed` when the stream closed without one, and
+`ConnectRPC::Rack` finishes the call with delivery `aborted`. A reset while the
+body is being written already passed the output task's cancellation. Two cases
+still report a clean completion. Falcon's protocol-rack adapter closes the body
+of a response to a HEAD request, or of one with status 204, 205 or 304, while
+it converts the response, before the HEADERS are written. And async-http closes
+the body once it has read the last chunk, before it writes the frame that ends
+the stream, so a reset in between reaches the callbacks too late.
+
+Another limitation applies over HTTP/2. If the peer resets a stream while its
 response HEADERS are being written, the stream closes the body while it holds
 the connection's frame-writing guard. A completion callback that then writes a
 frame to that same connection waits for that guard, which stalls the
