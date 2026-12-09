@@ -60,7 +60,8 @@ Current behaviour:
 - Core builds a call's Context, and with it the `CallCancellation` that
   registers a listener on the host's token (`lib/connectrpc/cancellation.rb:172`),
   before it reads the request body (`lib/connectrpc/server.rb:196-197`).
-- Response writes run in the connection task. async-http's server loop writes
+- Response head and body writes run in the connection task (a Rack app's
+  interim response is the exception, D2). async-http's server loop writes
   the head through `write_response` before `write_body`
   ([server.rb#L128-L149](https://github.com/socketry/async-http/blob/v0.105.0/lib/async/http/protocol/http1/server.rb#L128-L149)),
   and Falcon overrides both (`http1.rb:103-108`, `:149-177`). protocol-http1
@@ -264,7 +265,7 @@ the stream's socket:
    gets it set on every accepted socket: io-endpoint calls `set_timeout` on
    what Falcon's `socket_accept` returns
    ([io-endpoint wrapper.rb#L203-L214](https://github.com/socketry/io-endpoint/blob/v0.19.0/lib/io/endpoint/wrapper.rb#L203-L214),
-   `gems/connectrpc-falcon/lib/connectrpc/falcon/endpoint.rb:44-48`), and
+   `gems/connectrpc-falcon/lib/connectrpc/falcon/endpoint.rb:44-49`), and
    `Accepted#timeout=` sets it on the raw socket (`server_session.rb:220-222`).
    Async's `io_wait` without an explicit timeout falls back to it and raises
    `IO::TimeoutError`
@@ -334,8 +335,11 @@ error reaches body cleanup or the producer, as `checkConnErrorWriter` does:
   which the body hook covers. Phase 1's native routes never send an interim
   response (`http1.rb:222-223`), but Rack apps on the fallback can send 100
   and 103 through `RackGuard` (`rack_guard.rb:21-30`). That write runs in the
-  app's own request task, and protocol-http1 flushes it at once, so the
-  interim hook matters from Phase 2;
+  app's own request task (`rack_guard.rb:42-65`, through async-http's
+  [request.rb#L85-L90](https://github.com/socketry/async-http/blob/v0.105.0/lib/async/http/protocol/http1/request.rb#L85-L90)),
+  and protocol-http1 flushes it at once
+  ([connection.rb#L320-L332](https://github.com/socketry/protocol-http1/blob/v0.41.1/lib/protocol/http1/connection.rb#L320-L332)),
+  so the interim hook matters from Phase 2;
 - every watched response body is wrapped in `HTTP1ResponseBody` (today only
   bodies with an input retirement are), whose `close(error)` signals before
   the inner body closes, so it runs inside protocol-http1's body writer
@@ -353,8 +357,8 @@ error reaches body cleanup or the producer, as `checkConnErrorWriter` does:
 
 Only transport errors from the write side signal: `Protocol::HTTP::RemoteError`,
 any `SystemCallError`, `IO::Stream::ConnectionResetError` and
-`OpenSSL::SSL::SSLError`, and none once the failure is local (D1). `close(error)` also receives errors raised by the
-producer through `body.read`, which can be an `EPIPE` from somewhere else, so
+`OpenSSL::SSL::SSLError`, and none once the failure is local (D1).
+`close(error)` also receives errors raised by the producer through `body.read`, which can be an `EPIPE` from somewhere else, so
 the class alone is not enough: the wrapper's `read` records any error it
 raises, and `close` does not signal for that error. An application or output
 failure re-raised from `body.read` (`http1.rb:396-405`), a
@@ -553,14 +557,15 @@ existing `ConnectRPC::Rack` and Rails calls served by Falcon's fallback start
 cancelling on disconnect without any application change. The entry names its
 scope. On the HTTP/1.1 fallback that is a disconnect after the request body
 was read (D5), or on a connection already known gone (D1), and a failed
-`rack.input` read
-keeps its current outcome, because D7 covers only the native path; extending
-it is left until a Rack user needs it. On the HTTP/2 fallback the injected
+`rack.input` read keeps its current outcome, because D7 covers only the
+native path; extending it is left until a Rack user needs it. On the HTTP/2 fallback the injected
 token is the stream's own, which a peer reset signals
 (`gems/connectrpc-async/lib/connectrpc/async/connection.rb:894-900`), so a
-reset at any time, including during a `rack.input` read that ConnectRPC makes
-after it builds the Context (`server.rb:196-197`), finishes `canceled` as
-native HTTP/2 calls have since #254. A Rails middleware that reads the body
+reset before processing commits, including during a `rack.input` read that
+ConnectRPC makes after it builds the Context (`server.rb:196-197`), finishes
+`canceled` under core's usual deadline arbitration, as native HTTP/2 calls
+have since #254. A reset after commit affects only delivery, because core
+unregisters its listener when it commits. A Rails middleware that reads the body
 first surfaces its own error. Phase 3: the Puma middleware's
 README section with its limits, signatures and inventory.
 
