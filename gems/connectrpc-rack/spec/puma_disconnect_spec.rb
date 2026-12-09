@@ -79,6 +79,15 @@ module PumaDisconnectHarness
     value
   end
 
+  # Joins a thread that may be blocked on a gate, under a bounded deadline, so
+  # a deadlock fails the example instead of hanging the suite. A thread that
+  # raised re-raises here.
+  def joined(thread, label, within: 5)
+    raise "Timed out waiting for #{label}; status: #{thread.status.inspect}" unless thread.join(within)
+
+    thread
+  end
+
   def tick(middleware = self.middleware) = middleware.send(:poll)
 
   # Ticks until a Context or token observes cancellation.
@@ -151,6 +160,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
   let(:envs) { Thread::Queue.new }
   let(:hosts) { [] }
   let(:clients) { [] }
+  let(:gates) { [] }
   let(:handler) do
     lambda do |request, context|
       context.on_cancel { events << :listener }
@@ -181,9 +191,14 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
 
   after do
     release.close
+    gates.each(&:close)
     clients.each { |client| client.close unless client.closed? }
     hosts.each(&:stop)
   end
+
+  # A queue that blocks a thread until the example opens it; the after hook
+  # closes it, so a failed example leaves no thread waiting.
+  def gate_queue = Thread::Queue.new.tap { |queue| gates << queue }
 
   def serve(listener = :tcp, **)
     PumaDisconnectHarness::Host.new(middleware, listener, **).tap { |host| hosts << host }
@@ -289,9 +304,9 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
         client = connect(serve)
         _env, context = hold(client)
         client.close
-        eventually("the poller thread's cancellation") { [context.cancelled?, context.cancellation_reason] }
-        expect(context.cancellation_reason).to eq(:canceled)
         expect(take(events, "the listener")).to eq(:listener)
+        expect(context).to be_cancelled
+        expect(context.cancellation_reason).to eq(:canceled)
         release << true
         expect(take(outcomes, "the processing outcome")).to eq("canceled")
       end
@@ -474,9 +489,9 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
 
     it "completes unenrolment when an interrupt lands while it waits for a running sweep" do
       predicate_entered = Thread::Queue.new
-      predicate_release = Thread::Queue.new
+      predicate_release = gate_queue
       returning = Thread::Queue.new
-      app_release = Thread::Queue.new
+      app_release = gate_queue
       gated = false
       # Blocks the first sweep only, so a later tick reports a leftover entry.
       predicate = lambda {
@@ -505,16 +520,108 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
 
       request.raise(Puma::ThreadPool::ForceShutdown, "force shutdown")
       predicate_release << true
-      expect(sweep.value).to eq(1)
-      expect { request.value }.to raise_error(Puma::ThreadPool::ForceShutdown, "force shutdown")
+      expect(joined(sweep, "the sweep").value).to eq(1)
+      expect { joined(request, "the request") }.to raise_error(Puma::ThreadPool::ForceShutdown, "force shutdown")
       expect(tick(middleware)).to eq(0)
+    end
+
+    it "unenrols a token an interrupt hits after publication and before the app runs" do
+      middleware = described_class.new(->(_env) { [204, {}, []] }, interval: PumaDisconnectHarness::MANUAL)
+      # As soon as the token is published, another thread registers a listener
+      # on it, which enrols it, and a third raises into the request thread as
+      # Puma's force shutdown does.
+      publishing = Class.new(Hash) do
+        define_method(:[]=) do |name, value|
+          super(name, value)
+          return value unless name == "connectrpc.cancellation"
+
+          request = Thread.current
+          Thread.new { value.on_cancel { nil } }.join(5)
+          Thread.new { request.raise(Puma::ThreadPool::ForceShutdown, "force shutdown") }.join(5)
+          value
+        end
+      end
+      env = publishing.new.merge!(puma_env)
+      request = call_in_thread(middleware, env)
+      expect { joined(request, "the request") }.to raise_error(Puma::ThreadPool::ForceShutdown, "force shutdown")
+      expect(env.fetch(key).on_cancel { nil }).to be_a(ConnectRPC::CancellationRegistration)
+      expect(tick(middleware)).to eq(0)
+    end
+
+    it "parks the poller thread without a timer once the last request unenrols" do
+      waits = Thread::Queue.new
+      recording = Class.new(ConditionVariable) do
+        define_method(:wait) do |mutex, timeout = nil|
+          waits << (timeout ? :timed : :untimed)
+          super(mutex, timeout)
+        end
+      end
+      app_release = gate_queue
+      app = lambda { |env|
+        env.fetch(key).on_cancel { nil }
+        app_release.pop
+        [204, {}, []]
+      }
+      middleware = described_class.new(app, interval: 1799.875)
+      middleware.instance_variable_get(:@poller).instance_variable_set(:@wake, recording.new)
+      request = call_in_thread(middleware, puma_env)
+      expect(take(waits, "the poller's timed wait")).to eq(:timed)
+
+      app_release << true
+      joined(request, "the request")
+      after_unenrol = []
+      loop do
+        after_unenrol << waits.pop(timeout: 5)
+        break if after_unenrol.last.nil? || after_unenrol.last == :untimed
+      end
+      expect(after_unenrol).to end_with(:untimed)
+    end
+
+    it "cancels every token a sweep closed when a listener raises a non-StandardError" do
+      fatal = Class.new(Exception) # rubocop:disable Lint/InheritException
+      closed = false
+      tokens = Thread::Queue.new
+      app_release = gate_queue
+      app = lambda { |env|
+        tokens << env.fetch(key)
+        app_release.pop
+        [204, {}, []]
+      }
+      middleware = described_class.new(app, interval: 0.004)
+      poller = middleware.instance_variable_get(:@poller)
+      requests = [call_in_thread(middleware, puma_env(-> { closed }))]
+      first = take(tokens, "the first token")
+      first.on_cancel do
+        events << :first
+        raise fatal, "listener failed"
+      end
+      requests << call_in_thread(middleware, puma_env(-> { closed }))
+      second = take(tokens, "the second token")
+      second.on_cancel { events << :second }
+      thread = poller.instance_variable_get(:@thread)
+      # A sweep holds this mutex while it calls predicates, so both report
+      # closed in the same sweep.
+      poller.instance_variable_get(:@mutex).synchronize { closed = true }
+
+      eventually("both closed tokens to cancel") do
+        [first.cancelled? && second.cancelled?, { first: first.cancelled?, second: second.cancelled? }]
+      end
+      expect(Array.new(2) { take(events, "a listener") }).to eq(%i[first second])
+      expect(thread).to be_alive
+
+      requests << call_in_thread(middleware, puma_env(-> { true }))
+      take(tokens, "the later token").on_cancel { events << :later }
+      expect(take(events, "the later listener")).to eq(:later)
+      expect(poller.instance_variable_get(:@thread)).to equal(thread)
+      3.times { app_release << true }
+      requests.each { |request| joined(request, "a request") }
     end
 
     it "never enrols a token again once the poller or the call is done with it" do
       in_gap = Thread::Queue.new
-      gate = Thread::Queue.new
+      gate = gate_queue
       tokens = Thread::Queue.new
-      app_release = Thread::Queue.new
+      app_release = gate_queue
       registrations = []
       app = lambda { |env|
         token = env.fetch(key)
@@ -537,17 +644,17 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
 
       sweep = Thread.new { tick(middleware) }
       take(in_gap, "the sweep's cancel")
-      Thread.new { token.on_cancel { events << :gap } }.join
+      joined(Thread.new { token.on_cancel { events << :gap } }, "the registration in the gap")
       expect(tick(middleware)).to eq(0)
       gate << true
-      expect(sweep.value).to eq(1)
+      expect(joined(sweep, "the sweep").value).to eq(1)
       expect(token).to be_cancelled
       expect(tick(middleware)).to eq(0)
       observed = Array.new(3) { take(events, "the listeners") }
       expect(observed).to contain_exactly(:first, :nested, :gap)
       expect(events).to be_empty
       app_release << true
-      request.join
+      joined(request, "the request")
 
       token.on_cancel { events << :retained }
       expect(tick(middleware)).to eq(0)
@@ -556,7 +663,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
 
     it "drops a predicate that raises without a signal and keeps polling later enrolments" do
       tokens = Thread::Queue.new
-      app_release = Thread::Queue.new
+      app_release = gate_queue
       app = lambda { |env|
         token = env.fetch(key)
         token.on_cancel { nil }
@@ -575,12 +682,12 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
       take(tokens, "the later token")
       expect(tick(middleware)).to eq(1)
       2.times { app_release << true }
-      [failing, later].each(&:join)
+      [failing, later].each { |request| joined(request, "a request") }
     end
 
     it "keeps the poller thread alive after a predicate raises" do
       tokens = Thread::Queue.new
-      app_release = Thread::Queue.new
+      app_release = gate_queue
       app = lambda { |env|
         token = env.fetch(key)
         token.on_cancel { nil }
@@ -595,12 +702,12 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
       token = take(tokens, "the closing token")
       eventually("the poller thread's cancellation") { [token.cancelled?, token.cancelled?] }
       2.times { app_release << true }
-      [failing, closing].each(&:join)
+      [failing, closing].each { |request| joined(request, "a request") }
     end
 
     it "shares one thread per interval across middleware instances" do
       tokens = Thread::Queue.new
-      app_release = Thread::Queue.new
+      app_release = gate_queue
       app = lambda { |env|
         env.fetch(key).on_cancel { nil }
         tokens << env.fetch(key)
@@ -621,7 +728,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
       expect(poller_threads).to eq(before + 2)
       expect(tick(other)).to eq(1)
       3.times { app_release << true }
-      requests.each(&:join)
+      requests.each { |request| joined(request, "a request") }
     end
 
     it "validates interval" do
@@ -669,7 +776,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
         report_closed = false
         gated = false
         entered = Thread::Queue.new
-        gate = Thread::Queue.new
+        gate = gate_queue
         gate << true unless gate_parent_sweep
         parent_predicate = lambda {
           writer.write("#{Process.pid}\n")
@@ -681,7 +788,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
           report_closed
         }
         tokens = Thread::Queue.new
-        app_release = Thread::Queue.new
+        app_release = gate_queue
         app = lambda { |env|
           tokens << env.fetch(key)
           env.fetch(key).on_cancel { nil }
@@ -702,7 +809,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
         report_closed = true
         eventually("the parent's poller to cancel") { [parent_token.cancelled?, parent_token.cancelled?] }
         app_release << true
-        held.join
+        joined(held, "the parent's request")
         writer.close
         expect(reader.read.split("\n").uniq).to eq([parent.to_s])
       ensure

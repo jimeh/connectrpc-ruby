@@ -2,9 +2,9 @@
 
 module ConnectRPC
   class Rack
-    # Opt-in disconnect detection for Puma 8.1 and later. Place it before
-    # ConnectRPC::Rack, or at index 0 of a Rails middleware stack. For each
-    # request that carries env["puma.connection_closed?"] and no
+    # Opt-in disconnect detection for Puma 8.1 or a later 8.x release. Place it
+    # before ConnectRPC::Rack, or at index 0 of a Rails middleware stack. For
+    # each request that carries env["puma.connection_closed?"] and no
     # env["connectrpc.cancellation"], it injects a token whose first listener
     # enrols the request in a per-process poller thread. The poller calls the
     # Puma predicate every interval seconds and cancels the token once it
@@ -30,17 +30,20 @@ module ConnectRPC
       # Unenrolment completes before this returns to Puma, even when Puma's
       # force shutdown raises into the request thread: no predicate runs
       # after that, so none runs on a socket Puma has closed, which would turn
-      # Puma's closed-socket checks off for the whole server.
+      # Puma's closed-socket checks off for the whole server. Interrupts are
+      # deferred from before the token is published until unenrolment ends,
+      # except while the app runs, so a published token is always unenrolled.
       def call(env)
         predicate = env["puma.connection_closed?"]
         return @app.call(env) unless predicate.respond_to?(:call) && env["connectrpc.cancellation"].nil?
 
-        token = Token.new(@poller, predicate)
-        env["connectrpc.cancellation"] = token
         Thread.handle_interrupt(Object => :never) do
-          Thread.handle_interrupt(Object => :immediate) { @app.call(env) }
-        ensure
-          @poller.unenrol(token)
+          token = env["connectrpc.cancellation"] = Token.new(@poller, predicate)
+          begin
+            Thread.handle_interrupt(Object => :immediate) { @app.call(env) }
+          ensure
+            @poller.unenrol(token)
+          end
         end
       end
 
@@ -90,10 +93,10 @@ module ConnectRPC
       private_constant :Token
 
       # One poller per process for each distinct interval. Its thread starts on
-      # the first enrolment, parks on a condition variable while nothing is
-      # enrolled, lives for the process, and is started again in a forked
-      # child. Listeners run after the sweep releases the mutex, so a slow
-      # listener delays later polls but never blocks unenrolment.
+      # the first enrolment, parks on a condition variable without a timer
+      # while nothing is enrolled, lives for the process, and is started again
+      # in a forked child. Listeners run after the sweep releases the mutex, so
+      # a slow listener delays later polls but never blocks unenrolment.
       class Poller
         @registry = {}
         @registry_mutex = Mutex.new
@@ -155,15 +158,25 @@ module ConnectRPC
             end
             retired.each { |token| unenrol_locked(token) }
           end
-          closed.each(&:cancel)
+          closed.each { |token| cancel(token) }
           called
         end
 
         private
 
+        # Wakes the thread when the set empties, so it parks without a timer.
         def unenrol_locked(token)
-          @enrolled.delete(token)
+          @wake.signal if @enrolled.delete(token) && @enrolled.empty?
           token.retire
+        end
+
+        # Core isolates only a listener's StandardError. This thread is shared
+        # by every enrolled request, so any listener exception stays with its
+        # own token: the other closed tokens still cancel and polling goes on.
+        def cancel(token)
+          token.cancel
+        rescue Exception # rubocop:disable Lint/RescueException
+          nil
         end
 
         # A forked child inherits enrolments it must never poll, a dead thread
@@ -186,17 +199,23 @@ module ConnectRPC
         end
 
         # Waits a full interval after the set becomes nonempty, whatever wakes
-        # the condition variable, then sweeps.
+        # the condition variable, then sweeps. A set that empties during the
+        # wait sends the thread back to its untimed park.
         def run
           loop do
-            @mutex.synchronize do
-              @wake.wait(@mutex) while @enrolled.empty?
-              due = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @interval
-              while (remaining = due - Process.clock_gettime(Process::CLOCK_MONOTONIC)).positive?
-                @wake.wait(@mutex, remaining)
-              end
-            end
+            @mutex.synchronize { wait_for_sweep }
             poll
+          end
+        end
+
+        def wait_for_sweep
+          loop do
+            @wake.wait(@mutex) while @enrolled.empty?
+            due = Process.clock_gettime(Process::CLOCK_MONOTONIC) + @interval
+            until @enrolled.empty? || (remaining = due - Process.clock_gettime(Process::CLOCK_MONOTONIC)) <= 0
+              @wake.wait(@mutex, remaining)
+            end
+            return unless @enrolled.empty?
           end
         end
       end

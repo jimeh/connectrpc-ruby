@@ -120,8 +120,8 @@ an extension SPI, not an application API: the value need not be a `ConnectRPC::C
 ### Puma disconnect detection
 
 Since 0.5.0, `ConnectRPC::Rack::PumaDisconnect` lets a handler served by Puma
-8.1 or later observe its client leaving. When the TCP client closes,
-half-closes or resets while the handler runs, the handler's Context is
+8.1 or a later 8.x release observe its client leaving. When the TCP client
+closes, half-closes or resets while the handler runs, the handler's Context is
 cancelled with reason `:canceled`. It is opt-in. In `config.ru`, place it
 before `ConnectRPC::Rack`:
 
@@ -168,8 +168,9 @@ The predicate reads the socket's TCP state, which sets these limits:
 
 - Only TCP connections are watched. A request that reaches Puma through a UNIX
   socket, a common nginx setup, gets no signal.
-- It needs `Socket::TCP_INFO`. It is qualified on Linux; elsewhere the predicate
-  reports every connection open.
+- Puma's predicate always reports the connection open where Ruby does not
+  define `Socket::TCP_INFO`, so such a platform gets no signal. The middleware
+  is qualified on Linux only.
 - A TLS client that sends `close_notify` without closing TCP is not detected.
 - A FIN after pipelined data still cancels the current call, unlike Go's
   `net/http`.

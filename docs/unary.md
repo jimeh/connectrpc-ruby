@@ -652,7 +652,8 @@ a pipelined next request ends watching without a signal, as on Go's
 `net/http`. Rack and Rails pass a token a host injects as
 `env["connectrpc.cancellation"]`; Falcon's Rack fallback supplies one on
 HTTP/1.1 and HTTP/2, the opt-in `ConnectRPC::Rack::PumaDisconnect` middleware
-does on Puma 8.1 and later, and other Rack hosts add no peer detection.
+does on Puma 8.1 or a later 8.x release, and other Rack hosts add no peer
+detection.
 Synchronous adapters cannot interrupt blocked application code.
 See [design](design.md) for ownership and transport limits.
 

@@ -22,19 +22,6 @@ RSpec.describe "Rails on Puma with ConnectRPC::Rack::PumaDisconnect" do
     value
   end
 
-  def eventually(label, within: 5)
-    deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + within
-    loop do
-      met, observed = yield
-      return observed if met
-      if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-        raise "Timed out waiting for #{label}; last observed: #{observed.inspect}"
-      end
-
-      sleep 0.001
-    end
-  end
-
   it "cancels a held controller RPC after its client closes and finishes it canceled" do
     sync = { entered: Thread::Queue.new, release: Thread::Queue.new }
     envs = Thread::Queue.new
@@ -67,9 +54,9 @@ RSpec.describe "Rails on Puma with ConnectRPC::Rack::PumaDisconnect" do
     expect(context).not_to be_cancelled
 
     client.close
-    eventually("the poller thread's cancellation") { [context.cancelled?, context.cancellation_reason] }
-    expect(context.cancellation_reason).to eq(:canceled)
     expect(take(listened, "the listener")).to eq(:listener)
+    expect(context).to be_cancelled
+    expect(context.cancellation_reason).to eq(:canceled)
     sync[:release] << true
     expect(take(outcomes, "the processing outcome")).to eq("canceled")
   ensure
