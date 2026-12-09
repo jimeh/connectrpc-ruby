@@ -221,9 +221,15 @@ pub struct RecvHalf {
 }
 
 impl RecvHalf {
-    /// The response ended (END_STREAM), as this half consumed it.
-    fn end_response(&self) {
+    /// The response ended (END_STREAM), as this half consumed it. On HTTP/2
+    /// the body is done here and never polled again: ending the upload may
+    /// reset the stream with NO_ERROR, and h2 reports that local reset to a
+    /// later poll, which hyper since 1.13.1 (hyperium/hyper#4296) passes on
+    /// as a body error instead of the end. HTTP/1.1 has no upload to reset,
+    /// so its body is still polled to its own end.
+    fn end_response(&mut self) {
         if let Some(upload) = &self.upload {
+            self.done = true;
             upload.end_response();
         }
     }
@@ -783,8 +789,11 @@ const PROBE_POLLS: usize = 8;
 /// consume the body. A body error stays on `recv` for the operations after
 /// it: hyper's HTTP/1.1 body hands it out once. The end, trailers and a DATA
 /// frame that carried END_STREAM (its bytes stay buffered) end the
-/// response. hyper reads a peer's RST_STREAM(NO_ERROR) as the end too, after
-/// which its pipe already dropped the upload.
+/// response. h2 reports the end of DATA only once nothing, not even
+/// trailers, is left queued, so an HTTP/2 body that ended here has no frame
+/// left to read (`RecvHalf::end_response`). hyper up to 1.13.0 also reads a
+/// peer's RST_STREAM(NO_ERROR) as the end, after which its pipe already
+/// dropped the upload.
 fn apply(
     recv: &mut RecvHalf,
     frame: Option<Result<Frame<Bytes>, hyper::Error>>,

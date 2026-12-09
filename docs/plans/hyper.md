@@ -433,6 +433,33 @@ stage and reset its stream.
     and a write without a deadline would wait until one of those bounds
     ends it. A new exit that depends on the input needs its own check
     before the write, as `check_write_len` is for `PayloadTooBig`.
+  - On a hyper or h2 update, also reread how a response body reports its end
+    and errors: the HTTP/2 arm of `Incoming::poll_frame` in hyper's
+    `body/incoming.rs`, and h2's `RecvStream::is_end_stream` and
+    `State::ensure_recv_open`. Once an HTTP/2 body reports its end (a DATA
+    frame that leaves `is_end_stream` true, or trailers), the call stops
+    polling it (`RecvHalf::end_response`), since ending an upload that is
+    still open then resets the stream with NO_ERROR. h2's `is_end_stream` is
+    true only after END_STREAM arrived and nothing, trailers included, is
+    left queued. h2 keeps an end that arrived before a peer's reset (since
+    0.4.16) or a connection error (0.4.21), but its `send_reset` marks the
+    stream reset even after the end, so a later poll fails with the client's
+    own reset. Up to 1.13.0 hyper read any NO_ERROR reset as the body's end;
+    1.13.1 (hyperium/hyper#4296) passes it on as a body error. The canary
+    caught that on 2026-12-07: three Connect specs in `write_spec.rb` failed
+    because a read after the end-stream message raised `stream reset`, until
+    the call stopped polling at the end. The gRPC specs passed, likely
+    because their next poll after the trailers ran before h2 recorded the
+    local reset: the same `probe` or `read` loop polls again at once, and an
+    upload waiting for send window is not reset until the window opens.
+    hyper 1.13.1 also turns a peer's RST_STREAM(NO_ERROR) before END_STREAM,
+    which 1.13.0 read as a clean end, into a body error: `stream reset`, or
+    `internal` on gRPC. A write that finds the body dropped reads that error
+    through its `probe` and raises it too, which makes the README's
+    limitation for a response head followed by RST_STREAM(NO_ERROR) ("also
+    raises `stream closed`") stale. No spec covers that case, so the pull
+    request that moves the lock to 1.13.1 adds one and updates that README
+    limitation.
 - D17 `Keepalive` moves to core as `ConnectRPC::Keepalive` (Since 0.3.0,
   loaded by `require "connectrpc"`), with the same constructor, validation,
   equality and freezing as today's `ConnectRPC::Async::Keepalive`.
