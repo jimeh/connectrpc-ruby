@@ -110,6 +110,100 @@ RSpec.describe "Falcon Rack fallback cancellation over HTTP/1.1" do
     end
   end
 
+  it "detaches when the fallback app returns, before its response body is written" do
+    reactor do
+      probe = fallback_probe
+      watchers = observe_watchers
+      body = Protocol::HTTP::Body::Writable.new
+      app = lambda do |env|
+        env["connectrpc.cancellation"].on_cancel { probe[:events] << [:listener] }
+        [200, {}, body]
+      end
+      with_cancellation_host(probe, rack_app: app) do |host, peer|
+        peer.write("GET /stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        expect(peer.head.first).to eq(200)
+        body.write("a")
+        expect(peer.chunk).to eq("a")
+        # The connection task is still writing this response.
+        resource = resources(host).first
+        expect(resource.processing?).to be(false)
+        expect(watchers.map(&:state)).to eq([:stopped_complete])
+        body.close_write
+        expect(peer.chunk).to be_nil
+        expect(probe[:events]).to eq([])
+      ensure
+        body.close
+      end
+    end
+  end
+
+  it "never arms a later keep-alive request from an earlier request's token" do
+    reactor do
+      probe = fallback_probe
+      watchers = observe_watchers
+      tokens = []
+      entered = Async::Queue.new
+      release = Async::Queue.new
+      app = lambda do |env|
+        tokens << env["connectrpc.cancellation"]
+        if env["PATH_INFO"] == "/second"
+          tokens.first.on_cancel { probe[:events] << [:stale_listener] }
+          entered.enqueue(true)
+          release.dequeue
+        end
+        [200, { "content-length" => "2" }, ["ok"]]
+      end
+      with_cancellation_host(probe, rack_app: app) do |host, peer|
+        peer.write("GET /first HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        status, fields = peer.head
+        expect([status, fixed_body(peer, fields)]).to eq([200, "ok"])
+        peer.write("GET /second HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        entered.dequeue
+        expect(resources(host).first.processing?).to be(true)
+        expect(watchers).to eq([])
+        release.enqueue(true)
+        status, fields = peer.head
+        expect([status, fixed_body(peer, fields)]).to eq([200, "ok"])
+        expect(tokens.map(&:cancelled?)).to eq([false, false])
+      ensure
+        release&.enqueue(true)
+      end
+    end
+  end
+
+  it "runs a listener from another thread on a hard stop, which starts no watcher" do
+    reactor do |task|
+      probe = fallback_probe
+      watchers = observe_watchers
+      entered = Async::Queue.new
+      release = Async::Queue.new
+      app = lambda do |env|
+        token = env["connectrpc.cancellation"]
+        Thread.new { token.on_cancel { probe[:events] << [:listener] } }.join
+        entered.enqueue(true)
+        begin
+          release.dequeue
+        ensure
+          probe[:events] << [:unwound, token.cancelled?]
+        end
+        [200, { "content-length" => "2" }, ["ok"]]
+      end
+      with_cancellation_host(probe, rack_app: app) do |host, peer|
+        peer.write("GET /thread HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        entered.dequeue
+        resource = resources(host).first
+        expect(resource.processing?).to be(true)
+        expect(watchers).to eq([])
+        expect(host.close(grace: 0)).to be(false)
+        wait_until(task, "retirement") { resource.send(:retirement_completed?) }
+        expect(probe[:events]).to eq([[:listener], [:unwound, true]])
+        expect(watchers).to eq([])
+      ensure
+        release&.enqueue(true)
+      end
+    end
+  end
+
   # tcpi_state, the first TCP_INFO byte. Linux enters TCP_CLOSE (7) on RST.
   def tcp_state(raw) = raw.getsockopt(Socket::IPPROTO_TCP, Socket::TCP_INFO).data.unpack1("C")
 

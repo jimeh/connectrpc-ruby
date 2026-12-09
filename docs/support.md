@@ -646,9 +646,12 @@ the host's cleanup task, so a listener that calls a blocking host API, such as
 
 `ConnectRPC::Rack`, and so Rails, cancels Context through the token a host
 injects as `env["connectrpc.cancellation"]`. Falcon's Rack fallback is the
-bundled hook. On HTTP/1.1 it follows the native path's rules once a listener
-registers on the token and the request body is complete, which core does for
-every call; a failed `rack.input` read keeps its outcome. On HTTP/2 it injects
+bundled hook. On HTTP/1.1 a failed interim (100 or 103) write while the app
+runs, a hard stop and a connection already known gone cancel the token, as on
+the native path. Its watcher starts once a listener registers on the token from
+the request's own thread and the request body is complete, which core does for
+every call, and then follows the native watcher's rules. A failed `rack.input`
+read keeps its outcome. On HTTP/2 it injects
 the request stream's own token, so the HTTP/2 rules above apply, including a
 reset during a `rack.input` read. Core stops observing the token when the call
 commits, and the HTTP/1.1 watcher stops when the fallback app returns. A Rack

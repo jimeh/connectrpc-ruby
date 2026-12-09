@@ -922,7 +922,11 @@ peer reset signals. Over HTTP/1.1 the watcher starts at the later of the first
 listener on the token and the request body's EOF, so an ordinary Rack request
 that never listens creates no watcher; then the rules above apply until the
 fallback returns, and a failed interim (100 or 103) write signals before the
-app sees its error. A failed `rack.input` read keeps its outcome.
+app sees its error. A failed `rack.input` read keeps its outcome. Only a
+listener registered on the request's own thread starts the watcher: one
+registered from another thread still runs on a signal, such as a hard stop,
+but a disconnect goes unseen unless a same-thread listener, such as
+`ConnectRPC::Rack`'s, also registers.
 
 ## Interceptors
 

@@ -699,11 +699,20 @@ module ConnectRPC
 
       def on_cancel(&)
         registration = @token.on_cancel(&)
-        if !@listened && Thread.current.equal?(@thread)
+        resource = @resource
+        if resource && !@listened && Thread.current.equal?(@thread)
           @listened = true
-          @resource.fallback_listened(self)
+          resource.fallback_listened(self)
         end
         registration
+      end
+
+      private
+
+      # The resource detached this request, so a token the app retains keeps
+      # neither the resource nor its connection reachable.
+      def release
+        @resource = nil
       end
     end
     private_constant :HTTP1FallbackCancellation
@@ -778,8 +787,7 @@ module ConnectRPC
       def request_ended
         @source = nil
         @armed = false
-        @fallback = nil
-        @listening = false
+        release_fallback
         stop_watching
       end
 
@@ -826,8 +834,7 @@ module ConnectRPC
       def detach_cancellation
         @source = nil
         @armed = false
-        @fallback = nil
-        @listening = false
+        release_fallback
         @processing_task = nil
         stop_watching
       end
@@ -1022,6 +1029,13 @@ module ConnectRPC
 
         @watcher = HTTP1Watcher.new(self, @connection.stream)
         @watcher.start(task)
+      end
+
+      def release_fallback
+        fallback = @fallback
+        @fallback = nil
+        @listening = false
+        fallback&.send(:release)
       end
 
       def stop_watching
