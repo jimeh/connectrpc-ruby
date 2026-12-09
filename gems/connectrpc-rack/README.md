@@ -106,13 +106,13 @@ present, to the core Server as the call's cancellation token. A host that can
 see its client leave injects it; the value must satisfy core's `_Cancellation`
 interface (`cancelled?`, `reason`, `check!` and `on_cancel`), such as a
 `ConnectRPC::CancellationSource#token`. Core registers an `on_cancel` listener
-on it for each call, which may run on the host's thread or task, and the
-handler's Context observes the signal until the call commits.
+on it for each call that builds a Context, which may run on the host's thread
+or task, and the handler's Context observes the signal until the call commits.
 [connectrpc-falcon](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md)'s
 Rack fallback injects it on HTTP/1.1 and HTTP/2. Rails controllers inherit the
 key through `transfer_response`. This is an extension SPI, not an application
-API: the value need not be a `ConnectRPC::CancellationToken`, so pass a client
-call your own `CancellationSource` token rather than this value.
+API: the value need not be a `ConnectRPC::CancellationToken`, so pass your own
+`CancellationSource`'s token to a client call rather than this value.
 
 ### Framework adapters
 

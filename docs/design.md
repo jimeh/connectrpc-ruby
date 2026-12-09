@@ -365,8 +365,9 @@ connection already known gone starts cancelled. `ConnectRPC::Rack`, and Rails
 through it, passes a host-injected `env["connectrpc.cancellation"]` token to
 core and detects nothing itself. Falcon's Rack fallback injects the HTTP/2
 stream's own token, or on HTTP/1.1 a request token whose watcher starts at the
-later of its first listener and body EOF; core registers before it reads the
-body, so starting earlier would read the RPC's own body as a pipelined request.
+later of its first listener on the request's thread and body EOF; core registers
+before it reads the body, so starting earlier would read the RPC's own body as a
+pipelined request.
 
 ## Evidence and future direction
 

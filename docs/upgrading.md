@@ -53,9 +53,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   call commits, without any application change. On HTTP/1.1 that is a
   disconnect after the request body was read, a failed interim (100 or 103)
   write while the app runs, a hard stop, or a connection already known gone; a
-  failed `rack.input` read keeps its outcome. On HTTP/2 the key holds the stream's own
-  token, so a peer reset before processing commits, including during a
-  `rack.input` read, finishes `canceled` under core's usual deadline
+  failed `rack.input` read keeps its outcome. On HTTP/2 the key holds the
+  stream's own token, so a peer reset before processing commits, including
+  during a `rack.input` read, finishes `canceled` under core's usual deadline
   arbitration; a reset after commit affects only delivery. A Rails middleware
   that reads the body first surfaces its own error. Listeners may run in the
   HTTP/1.1 watcher or connection task, or the HTTP/2 stream's reader, as for

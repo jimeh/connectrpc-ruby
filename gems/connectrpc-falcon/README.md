@@ -924,9 +924,9 @@ that never listens creates no watcher; then the rules above apply until the
 fallback returns, and a failed interim (100 or 103) write signals before the
 app sees its error. A failed `rack.input` read keeps its outcome. Only a
 listener registered on the request's own thread starts the watcher: one
-registered from another thread still runs on a signal, such as a hard stop,
-but a disconnect goes unseen unless a same-thread listener, such as
-`ConnectRPC::Rack`'s, also registers.
+registered from another thread still runs on a signal, such as a hard stop or
+a failed interim write, but starts no watcher, so the watcher's disconnect
+detection needs a same-thread listener, such as `ConnectRPC::Rack`'s.
 
 ## Interceptors
 
