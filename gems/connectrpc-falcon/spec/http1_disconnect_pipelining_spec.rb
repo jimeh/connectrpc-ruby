@@ -129,6 +129,9 @@ RSpec.describe "Falcon HTTP/1.1 disconnect detection with pipelining and complet
           held.dequeue
           expect(watchers.first.state).to eq(:stopped_complete)
           expect(resource.processing?).to be(false)
+          # Detach released the source, so a hard-stop signal now changes
+          # nothing for the completed call.
+          expect(resource.cancel_processing).to eq([])
           expect(token).not_to be_cancelled
           gate.enqueue(true)
           expect(read_unary(peer).first).to eq(200)

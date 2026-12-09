@@ -908,8 +908,10 @@ fails on the transport, and on a hard stop. Once the request body is complete
 and while processing runs, a watcher reads ahead of the parser on the
 connection's socket, as Go's `net/http` background read does. A byte it reads
 belongs to a pipelined next request: it stays buffered for the parser and ends
-watching without a signal. A request on a connection already known gone starts
-cancelled. A graceful drain within grace and normal completion do not cancel.
+watching without a signal. A request body read to the connection's end is never
+watched, because the peer's EOF ends it. A request on a connection already known
+gone starts cancelled. A graceful drain within grace and normal completion do not
+cancel.
 `on_cancel` listeners may run in the watcher or the connection task. Portable
 Rack/Rails, including Falcon's Rack fallback, do not add peer detection or
 application token env injection. Application handlers remain cooperative.

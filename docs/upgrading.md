@@ -21,12 +21,15 @@ The [changelog](../CHANGELOG.md) lists every change.
   graceful drain within its grace and a byte Falcon reads from a pipelined next
   request still never cancel; after that byte the call is watched no further, as
   on Go's `net/http`. A next request that Falcon's parser had already buffered
-  when watching started does not stop it, so a later EOF cancels the current
-  call and that buffered request then starts cancelled. The Rack and Rails
-  hosts, including Falcon's Rack fallback, are unchanged. HTTP/1.1 has no
-  request-level half-close, so unlike HTTP/2 a client that half-closes after its
-  request now cancels the call, although it still receives any response the
-  handler writes.
+  when watching started does not stop it, so an EOF the watcher then reads
+  cancels the current call, and if Falcon goes on to dispatch the buffered
+  request, that request starts cancelled. The Rack and Rails hosts, including
+  Falcon's Rack fallback, are unchanged. HTTP/1.1 has no request-level
+  half-close, so unlike HTTP/2 a client that half-closes after its request now
+  cancels the call, although it still receives any response the handler
+  writes. The exception is a request body read to the connection's end, as
+  with a transfer coding other than chunked: there the half-close ends the
+  body, the call continues normally and nothing watches it.
 - Processing outcomes shift with it. A handler that keeps running after such a
   disconnect and then reaches a commit point or `check!` now finishes
   `canceled`, where it finished `OK` but undelivered before. A client that

@@ -619,7 +619,9 @@ graceful drain that finishes within its grace, normal completion and a byte
 the host reads from a pipelined next request do not cancel; after that byte the
 call is watched no further, as on Go's `net/http`. The host watches only once
 the request body is complete, so a client-stream handler still reading its
-input is not watched until it reaches EOF.
+input is not watched until it reaches EOF. A request body read to the
+connection's end, as with a transfer coding other than chunked, is never
+watched: the peer's EOF ends that body, and the call continues normally.
 
 Context observes the signal before teardown resumes or stops the handler, so
 `on_cancel` listeners have run and `cancelled?` is true when the handler
