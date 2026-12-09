@@ -39,27 +39,6 @@ RSpec.describe "Falcon Rack and Rails fallback cancellation" do
     probed(probe, app)
   end
 
-  # Starts a prior-knowledge h2c POST of `body` in its own task and returns
-  # the client connection and that task.
-  def h2_post(task, origin, body)
-    uri = URI(origin)
-    raw = IO::Endpoint.tcp(uri.hostname, uri.port).connect
-    client = Async::HTTP::Protocol::HTTP2.client(raw)
-    request = Protocol::HTTP::Request["POST", FallbackCancellationHelpers::HOLD.path,
-                                      { "content-type" => "application/proto" }, body,
-                                      scheme: uri.scheme, authority: uri.authority]
-    call = task.async(finished: false) { client.call(request) }
-    [raw, client, call]
-  end
-
-  def reset_stream(client) = client.streams.each_value.first.send_reset_stream(Protocol::HTTP2::Error::CANCEL)
-
-  def close_h2(raw, client, call)
-    call&.stop
-    client&.close
-    AsyncHelpers::INTERNAL.raw_close(raw) if raw
-  end
-
   { "ConnectRPC::Rack call" => :fallback_app, "Rails action" => :rails_app }.each do |subject, builder|
     it "cancels a #{subject} whose HTTP/2 client resets its stream mid-call" do
       reactor do |task|

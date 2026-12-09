@@ -887,8 +887,19 @@ module ConnectRPC
 
         def response_written? = @response_written && !@response_reset && (!@grpc || @grpc_terminal_written)
 
-        def send_body(...)
+        # A body that reaches a closed stream, as when a peer reset arrives
+        # while its HEADERS flush, was never sent, so it closes with why.
+        def send_body(body, trailer = nil)
+          return body.close(unsent_error) if closed?
+
           super { |task| @response_task = task }
+        end
+
+        # Why a response this stream did not carry was not sent: the error
+        # that closed the stream, or a closed-stream error for a stream that
+        # closed without one, as by RST_STREAM(NO_ERROR).
+        def unsent_error
+          @close_error || ::Protocol::HTTP2::StreamClosed.new("HTTP/2 stream closed before the response was sent")
         end
 
         # A peer reset of any code ends the call for the peer.
@@ -908,6 +919,7 @@ module ConnectRPC
         # A local reset by code, such as a stalled body's, or a connection
         # that closed with the stream open.
         def closed(error)
+          @close_error = error
           cancelling(error) { super }
         end
 
@@ -1361,7 +1373,7 @@ module ConnectRPC
 
         # A refusal has no HTTP response; its reset alone completes delivery.
         def finish_request(response, incoming, written, error, refused: false)
-          cleaned = close_request(response, incoming) { |failure| error ||= failure }
+          cleaned = close_request(response, incoming, error) { |failure| error ||= failure }
         rescue Exception => e # rubocop:disable Lint/RescueException -- cleanup escapes also end the exchange
           error ||= e
           raise
@@ -1407,8 +1419,11 @@ module ConnectRPC
           stream
         end
 
-        def close_request(response, request)
-          response&.close
+        # A response still held here never reached its stream, so its body
+        # closes with why: a Rack fallback's rack.response_finished callbacks
+        # then report the failed delivery rather than a clean one.
+        def close_request(response, request, error = nil)
+          response&.close(error || request.stream.unsent_error)
           request.body&.close
           true
         rescue ::Protocol::HTTP2::ProtocolError, IOError, SystemCallError => e
