@@ -1,5 +1,14 @@
 # Changelog
 
+## [0.4.1](https://github.com/jimeh/connectrpc-ruby/compare/v0.4.0...v0.4.1) (2026-12-09)
+
+
+### Bug Fixes
+
+* close server streams once their terminal reaches the output ([#267](https://github.com/jimeh/connectrpc-ruby/issues/267)) ([9a73755](https://github.com/jimeh/connectrpc-ruby/commit/9a737557268dc3ad919971ec242f520c4c627746))
+* **hyper:** stop polling an HTTP/2 response body once it ended ([#266](https://github.com/jimeh/connectrpc-ruby/issues/266)) ([4ead2a5](https://github.com/jimeh/connectrpc-ruby/commit/4ead2a5f27c39f2b5cc6b3663134f77555767883))
+* map only CodecError to an internal gRPC terminal ([#265](https://github.com/jimeh/connectrpc-ruby/issues/265)) ([f2630ef](https://github.com/jimeh/connectrpc-ruby/commit/f2630efcab4fff59aec01f355412a0278020cb62))
+
 ## [0.4.0](https://github.com/jimeh/connectrpc-ruby/compare/v0.3.2...v0.4.0) (2026-12-07)
 
 
