@@ -109,9 +109,10 @@ module ConnectRPC
     # pipelined next request: it stays buffered for the parser and ends
     # detection without a signal. A socket timeout never ends detection.
     # Specs observe `state`: waiting, stopped_pipelined, signalled,
-    # stopped_local or stopped_complete.
+    # stopped_local or stopped_complete. The connection's HTTP1WatchLoop
+    # runs it.
     class HTTP1Watcher
-      attr_reader :state, :expired, :cause
+      attr_reader :state, :expired, :cause, :storage
 
       def initialize(resource, stream)
         @resource = resource
@@ -120,9 +121,13 @@ module ConnectRPC
         @expired = 0
       end
 
-      # A child of the processing task, so retirement cancels and joins it.
-      def start(parent)
-        @task = parent.async { run }
+      # The loop's task runs the watcher until its first wait before this
+      # returns, as a task started here did.
+      def start(watch_loop)
+        @loop = watch_loop
+        # A task started here would have inherited this fiber's storage.
+        @storage = ::Fiber.current.storage
+        watch_loop.start(self)
       end
 
       # Processing completed. The watcher waits only for an event, which
@@ -132,12 +137,14 @@ module ConnectRPC
         return unless @state == :waiting
 
         @state = :stopped_complete
-        task = @task
-        task.cancel unless task.nil? || task.finished? || task.current?
+        @loop&.interrupt(self)
       end
 
-      private
+      def stop_local
+        @state = :stopped_local if @state == :waiting
+      end
 
+      # The loop's task calls this; nothing else does.
       def run
         while @state == :waiting
           result = read
@@ -160,6 +167,8 @@ module ConnectRPC
         @state = :stopped_local if @state == :waiting
       end
 
+      private
+
       def read
         ReadAhead.read(@stream)
       rescue SystemCallError, ::OpenSSL::SSL::SSLError => e
@@ -172,7 +181,7 @@ module ConnectRPC
       # abort_read after a failed write, raises IOError into this wait on
       # Ruby 4.
       def wait(event)
-        ReadAhead.wait(@stream, event)
+        @loop.wait(self) { ReadAhead.wait(@stream, event) }
       rescue IOError
         :local
       end
@@ -184,6 +193,102 @@ module ConnectRPC
       end
     end
     private_constant :HTTP1Watcher
+
+    # One task per connection runs that connection's watchers in turn and
+    # parks between them, so a watched request costs no task of its own.
+    # Starting a watcher resumes the parked task at once, as starting a task
+    # did, so its first wait is registered before the caller continues. A
+    # waiting watcher stops through a preallocated exception raised into its
+    # wait, where a cancel would also land, without the cancel's backtraces.
+    # Retirement cancels the task (HTTP1Resource#retirement_roots).
+    class HTTP1WatchLoop
+      # Stops a waiting watcher whose processing completed.
+      class Stop < StandardError; end
+      private_constant :Stop
+
+      attr_reader :task
+
+      def initialize(parent)
+        @parent = parent
+        # An empty backtrace is never replaced, so a raise captures none.
+        @stop = Stop.new("Watcher stopped").tap { |error| error.set_backtrace([]) }
+      end
+
+      # Only a parked loop can take a watcher. One busy in a listener that
+      # blocked, or ended by retirement or a failure, cannot.
+      def idle? = @task.nil? || (@parked && !@task.finished?)
+
+      def start(watcher)
+        @watcher = watcher
+        if @task.nil?
+          # Owned before it runs: a timeout or cancel can raise into the
+          # caller after the task's first wait and before this returns.
+          @task = ::Async::Task.new(@parent) { serve }
+          @task.run
+        else
+          ::Fiber.scheduler.resume(@task.fiber)
+        end
+      end
+
+      def interrupt(watcher)
+        ::Fiber.scheduler.raise(@task.fiber, @stop) if @waiting.equal?(watcher)
+      end
+
+      # The watcher's only suspension point, so the only place a stop lands.
+      def wait(watcher)
+        @waiting = watcher
+        yield
+      rescue Stop
+        :stopped
+      ensure
+        @waiting = nil
+      end
+
+      private
+
+      # Fiber#storage= is experimental, so keys are set one by one. A fiber
+      # that never had storage reports nil.
+      def inherit(storage)
+        ::Fiber.current.storage&.each_key { |key| ::Fiber[key] = nil unless storage&.key?(key) }
+        storage&.each { |key, value| ::Fiber[key] = value }
+      end
+
+      # A new task started with no fiber-locals and the next request's storage,
+      # so a parked one keeps neither a listener's locals nor a request's values.
+      def forget
+        inherit(nil)
+        # Thread#keys is an Array of the current fiber's locals.
+        locals = ::Thread.current.keys
+        locals.each { |key| ::Thread.current[key] = nil }
+      end
+
+      def serve
+        loop do
+          watcher = @watcher
+          @watcher = nil
+          if watcher
+            inherit(watcher.storage)
+            watcher.run
+            forget
+          end
+          @parked = true
+          begin
+            ::Fiber.scheduler.transfer
+          rescue IOError
+            # Ruby 4 delivers a close of the watched socket even to a fiber
+            # that has left its wait for this park. The connection is closing;
+            # a later watch starts another loop.
+            break
+          end
+          @parked = false
+        end
+      ensure
+        @parked = false
+        # A watcher started as retirement ended this loop, before it ran.
+        @watcher&.stop_local
+      end
+    end
+    private_constant :HTTP1WatchLoop
 
     class HTTP1Connection < ::Async::HTTP::Protocol::HTTP1::Server
       attr_accessor :resource
@@ -1024,11 +1129,23 @@ module ConnectRPC
 
       def raw_failed? = !!@raw_failed
 
+      # A connection that never watches never starts a loop. Its task runs
+      # beside the handlers, under the session lifetime, so a request's end
+      # never ends it.
       def watch
         return unless (task = @processing_task)
 
         @watcher = HTTP1Watcher.new(self, @connection.stream)
-        @watcher.start(task)
+        # Retirement fails raw TCP first, and a watcher then stops at its
+        # first read without a signal. A loop started now could outlive
+        # retirement's capture of its roots.
+        return @watcher.stop_local if raw_failed?
+
+        unless @watch_loop&.idle?
+          @watch_loop = HTTP1WatchLoop.new(@lifetime || task)
+          @watch_loops = [*@watch_loops&.reject { |watch_loop| watch_loop.task&.finished? }, @watch_loop]
+        end
+        @watcher.start(@watch_loop)
       end
 
       def release_fallback
@@ -1065,7 +1182,8 @@ module ConnectRPC
 
       def retirement_completed? = !!@retirement_completed
 
-      def retirement_roots = [*@tasks, @task].compact.uniq
+      # A loop replaced while busy stays a root until retirement ends it.
+      def retirement_roots = [*@tasks, @task, *@watch_loops&.map(&:task)].compact.uniq
 
       def capture_retirement
         retirement_roots.each { |task| capture_task(task) }
