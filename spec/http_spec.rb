@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "net/http"
 require_relative "../examples/echo_schema"
 require_relative "../examples/localhost"
 
