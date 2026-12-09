@@ -132,14 +132,10 @@ class ConnectProxy
     nil
   end
 
-  def half_close(socket)
-    socket.shutdown(Socket::SHUT_WR)
-  rescue IOError, SystemCallError
-    nil
-  end
+  def half_close(socket) = shut(socket, Socket::SHUT_WR)
 
-  def shut(socket)
-    socket.shutdown(Socket::SHUT_RDWR)
+  def shut(socket, how = Socket::SHUT_RDWR)
+    socket.shutdown(how)
   rescue IOError, SystemCallError
     nil
   end
