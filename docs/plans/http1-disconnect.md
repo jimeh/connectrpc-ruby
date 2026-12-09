@@ -169,7 +169,10 @@ Upstream behaviour (Go 1.27.3, the pinned interop toolchain, `interop/go.mod:3`)
   ([error.go#L302-L313](https://github.com/connectrpc/connect-go/blob/v1.21.1/error.go#L302-L313)).
 - Puma added `env["puma.connection_closed?"]` in 8.1.0
   ([v8.1.0 response.rb#L78](https://github.com/puma/puma/blob/v8.1.0/lib/puma/response.rb#L78);
-  absent in 8.0.0). In 8.2.0
+  absent in 8.0.0; the
+  [8.1.0 release notes](https://github.com/puma/puma/blob/v8.1.0/History.md)
+  list it as "Add `Puma::Client.connection_closed?` API",
+  [#4019](https://github.com/puma/puma/pull/4019)). In 8.2.0
   ([response.rb#L79](https://github.com/puma/puma/blob/v8.2.0/lib/puma/response.rb#L79),
   [server.rb#L168-L228](https://github.com/puma/puma/blob/v8.2.0/lib/puma/server.rb#L168-L228))
   it reads the socket's `TCP_INFO` state through `to_io`:
@@ -211,9 +214,9 @@ stop then needs no new session code: `retire_session` already calls it
 its first yield, so a handler observes cancellation before raw failure, a task
 cancel or a join can resume it, as `connection.rb:1850-1863` does. A graceful
 drain does not signal; its expiry into an abort does. The resource's own
-teardown is the only signal on that path: the watcher (D2) ignores the EOF or
-error that `fail_raw`'s shutdown produces, so a broken `cancel_processing`
-cannot hide behind the watcher.
+teardown is the only signal on that path: the watcher (D2) and the failed-read
+rule (D7) both ignore the EOF or error that `fail_raw`'s shutdown produces, so
+a broken `cancel_processing` cannot hide behind either.
 
 Alternatives: a source on `HTTP1Connection` instead of the resource (rejected:
 the resource already owns retirement and is what `retire_session` walks); a
@@ -241,12 +244,15 @@ the stream's socket:
    repeat. A TLS read that must write first therefore waits for writability,
    not for data that may never come.
 4. `nil` (EOF, a FIN or a TLS `close_notify`): signal and stop.
-5. `ECONNRESET`, `EPIPE`, `IO::Stream::ConnectionResetError` or
-   `OpenSSL::SSL::SSLError` (including OpenSSL's unexpected EOF, a FIN without
-   `close_notify`): signal and stop.
+5. Any `SystemCallError` (`ECONNRESET`, `EPIPE`, `ETIMEDOUT` from TCP
+   keepalive, `EHOSTUNREACH` and the rest), `IO::Stream::ConnectionResetError`
+   or `OpenSSL::SSL::SSLError` (including OpenSSL's unexpected EOF, a FIN
+   without `close_notify`): signal and stop. Go cancels on any read error.
 
 An `IOError`, or any outcome after the resource has failed raw TCP itself
-(`raw_failed?`), stops without signalling: the resource owns that signal (D1).
+(`raw_failed?`), stops in state `stopped_local` without signalling: the
+resource owns that signal (D1). When processing completes, the watcher stops
+in state `stopped_complete`.
 The watcher does not change the connection's persistence. After EOF the
 connection task's next read sees the same EOF, after serving any request the
 parser already buffered (D3).
@@ -260,12 +266,21 @@ for Go. Reading on the watcher while the connection task writes a streaming
 response is the same split the HTTP/2 connection already makes between its
 reader and writer tasks on one stream.
 
+Residual risk for the Phase 1 specs: on TLS, a watcher read that returned
+`:wait_writable` while the connection task writes interleaves `SSL_read` and
+`SSL_write` across fibers on one `SSLSocket`. The HTTP/2 hosts already do this,
+but no spec covers a pending read that must write first. The bounded real TLS
+case in the verification map has to exercise it, alongside a streaming
+response.
+
 The helper's only coupling to io-stream internals is the `@read_buffer`
 instance variable. `connectrpc-async` therefore moves io-stream to the
 patch-pinned tier, `~> 0.14.0`, with the reason in the gemspec comment, a row
-in `docs/development.md`'s patch-pin table, an `UpstreamContract` and
-`upstream_contract_spec.rb` example that fails if a fresh resolution renames
-the buffer, and the package check's expected requirement string. The daily
+in `docs/development.md`'s patch-pin table, an `UpstreamContract` check and
+`upstream_contract_spec.rb` examples, and the package check's expected
+requirement string. The examples check behaviour, not only shape: the buffer
+is a mutable `String` at rest, and bytes appended to it come back from the
+next `read_partial` and `gets` before any socket read. The daily
 pins-lifted canary widens the pin like the others and reports when a newer
 io-stream breaks it. A possible future step, not taken now, is to ask io-stream
 for a public read-ahead call that returns the wait direction; with one, the
@@ -281,11 +296,22 @@ error reaches body cleanup or the producer, as `checkConnErrorWriter` does:
   the inner body closes, so it runs inside protocol-http1's own `ensure`;
 - `write_body`'s rescue signals too, for the empty-body path.
 
-Only transport errors signal: `Protocol::HTTP::RemoteError`, `EPIPE`,
-`ECONNRESET`, `IO::Stream::ConnectionResetError` and `OpenSSL::SSL::SSLError`.
-An application or output failure re-raised from `body.read`
-(`http1.rb:396-405`), a `ContentLengthError` and the input retirement's own
-errors do not.
+Only transport errors from the write side signal: `Protocol::HTTP::RemoteError`,
+a non-local `SystemCallError`, `IO::Stream::ConnectionResetError` and
+`OpenSSL::SSL::SSLError`. `close(error)` also receives errors raised by the
+producer through `body.read`, which can be an `EPIPE` from somewhere else, so
+the class alone is not enough: the wrapper's `read` records any error it
+raises, and `close` does not signal for that error. An application or output
+failure re-raised from `body.read` (`http1.rb:396-405`), a
+`ContentLengthError` and the input retirement's own errors do not signal.
+
+A failed write also reaches the existing abort: async-http's loop returns on
+`RemoteError`
+([server.rb#L168](https://github.com/socketry/async-http/blob/v0.105.0/lib/async/http/protocol/http1/server.rb#L168)),
+the serve loop aborts the resource, and `retire` signals before it yields
+(D1). The write hook's own contribution is the order: the handler observes
+cancellation before body cleanup, admission and close callbacks and delivery
+observation run, which retirement alone cannot promise.
 
 Cost per watched request: one Async task, one non-blocking read at start and
 one per wake, and one event registration with the selector while it waits. No
@@ -332,8 +358,11 @@ The existing rule that retirement and hygiene never consume a following
 request (`docs/plans/connect-http1-server.md`) still holds.
 
 A client that pipelines after the watcher started and then closes is detected
-only when a later write fails, the same accepted gap as Go's. A half-close
-never makes a write fail, so in that case the calls finish normally.
+for the current request only when a later write fails, the same accepted gap
+as Go's; a half-close never makes that write fail, so the current call
+finishes normally. The gap covers only the current request: the pipelined
+request is parsed next, its own watcher reads the EOF and cancels it, as Go's
+background read does for that request. Both responses are still written.
 Alternatives: stop at any buffered byte (rejected: diverges from Go and loses
 the EOF); keep watching after a byte the watcher read (rejected: Go chose not
 to cancel there, and it would need a second read position).
@@ -427,8 +456,11 @@ Phase 1:
   its grace, normal completion and a byte the watcher reads from a pipelined
   next request do not. The Watch paragraph (`docs/support.md:630-635`)
   changes for Falcon HTTP/1.1.
+- The listener-task sentence in `docs/support.md:616-619` names the
+  watcher among the host tasks listeners may run in.
 - The Falcon HTTP/1.1 sentences in `docs/design.md:357`, `docs/unary.md:648-649`,
-  `docs/grpc-web.md:180-181` and `gems/connectrpc-falcon/README.md:900-901`,
+  `docs/grpc-web.md:180-181`, `docs/streaming.md:226-230` and
+  `gems/connectrpc-falcon/README.md:900-901`,
   the Falcon README's input retirement section, and the health README's
   [Watch section](../../gems/connectrpc-health/README.md#watch-streams-the-server-cannot-see-end).
   Their Rack and Rails halves stay as they are.
@@ -451,7 +483,10 @@ the injected token; the Rack and Rails halves of `docs/design.md:357`,
 `docs/unary.md:648-649` and `gems/connectrpc-falcon/README.md:900-901`; the
 Rack README limitations (`gems/connectrpc-rack/README.md:93-95`); the Rails
 README; the env key in `docs/support.md`'s host SPI inventory; signatures and
-the supported/SPI inventory per `docs/rbs.md`. Phase 3: the Puma middleware's
+the supported/SPI inventory per `docs/rbs.md`; and an upgrading entry, because
+existing `ConnectRPC::Rack` and Rails calls served by Falcon's fallback start
+cancelling on disconnect without any application change, with the same
+outcome shift as Phase 1. Phase 3: the Puma middleware's
 README section with its limits, signatures and inventory.
 
 ### D7. Failed request body reads
@@ -467,7 +502,9 @@ because an early FIN inside a chunk-size or trailer line surfaces as
 cause is one of D2's transport errors, or when the stream's read side has
 ended: io-stream's `readable?` is false once the stream read EOF, and on an
 open socket it peeks without consuming. Otherwise the failure is malformed
-framing on a live connection and keeps its current outcome. A client that
+framing on a live connection and keeps its current outcome. A failed read
+after the resource has failed raw TCP itself (`raw_failed?`) never signals:
+hard stop owns that signal (D1). A client that
 sends malformed framing and closes at once may be reported either way; it has
 left in both cases.
 
@@ -510,7 +547,7 @@ Each phase is one PR, based on the previous one merged.
 
 | Phase | Scope | Packages | Release |
 | --- | --- | --- | --- |
-| 1 | D1 to D4 and D7 for Falcon native HTTP/1.1 (Connect unary and streaming, gRPC-Web); io-stream patch pin; D6 phase 1 docs | `connectrpc-async` (application token plumbing, read-ahead helper, pin), `connectrpc-falcon` | 0.5.0 |
+| 1 | D1 to D4 and D7 for Falcon native HTTP/1.1 (Connect unary and streaming, gRPC-Web); io-stream patch pin; D6 phase 1 docs; `rbs:check` for the new private methods | `connectrpc-async` (application token plumbing, read-ahead helper, pin), `connectrpc-falcon` | 0.5.0 |
 | 2 | `connectrpc.cancellation` env key in `ConnectRPC::Rack`; Falcon `RackGuard` injection for HTTP/1.1 and HTTP/2 fallback with the D5 watcher start; D6 phase 2 docs | `connectrpc-rack`, `connectrpc-falcon`, `connectrpc-on-rails` docs | next minor |
 | 3 | Opt-in Puma middleware and poller | `connectrpc-rack` (Puma a development dependency only) | next minor |
 
@@ -520,8 +557,8 @@ Every spec uses real sockets and synchronises on observable progress: a
 handler that records its Context and enqueues on an `Async::Queue` (or a
 `Thread::Queue` for Puma) when it starts, `on_cancel` listeners that enqueue an
 event, and a private watcher state (`waiting`, `stopped_pipelined`,
-`signalled`, `stopped_local`) that specs poll under a bounded deadline where no
-event exists. Waits report the last observed state on timeout. No fixed
+`signalled`, `stopped_local`, `stopped_complete`) that specs poll under a
+bounded deadline where no event exists. Waits report the last observed state on timeout. No fixed
 sleeps. Each case asserts processing outcome and delivery separately. Phase 1
 extends the shape of #254's shared examples
 (`gems/connectrpc-async/spec/support/server_cancellation_examples.rb`) for
@@ -537,18 +574,20 @@ HTTP/1.1, over plain TCP and TLS, on both pinned Ruby lanes.
 | TLS write direction | A read that returns `:wait_writable` makes the watcher wait for writability; driven through the helper with a stub socket, plus a bounded real TLS case. |
 | Pipelined byte after watch starts (absence) | First handler held until the watcher state is `waiting`; the client then sends the second request; the state becomes `stopped_pipelined`; release; the first call finishes `OK` with Context never cancelled and the second is parsed and answered on the same connection. |
 | Parser-buffered pipelined request | Two requests in one write, then the client half-closes and keeps reading; the first call's Context cancels (Go parity), the second request is still parsed and starts cancelled, and the client reads both responses. |
-| Pipelined, then half-close (absence) | As the byte-after-watch case, then the client half-closes; both calls finish `OK`, no listener runs, both responses arrive, and the connection closes after the second. |
-| Write failure | Watcher in `stopped_pipelined`; the client resets; a server-stream handler sends until a send fails, under a bounded deadline; the wire failure is observed in the connection task and Context cancels before the handler's failing send raises. A head write failure is covered separately with a response head larger than the socket buffer. |
+| Pipelined, then half-close | As the byte-after-watch case, then the client half-closes; the first call finishes `OK` with its Context never cancelled; the second call's Context cancels once its watcher starts; the client reads both responses. |
+| Write failure | Watcher in `stopped_pipelined`; the client resets; a server-stream handler sends until a send fails, under a bounded deadline; the listener event precedes the response body's close and the exchange's delivery observation, which retirement alone would not order. |
+| Head write failure | The spec lowers the stream's `minimum_write_size` so the head write drains; the client resets before the head; the failure surfaces inside `write_response` and the listener runs there. |
+| Producer error is not a disconnect | The response body's producer raises `Errno::EPIPE` through `body.read` on a live connection; Context is not cancelled by the write hook. |
 | Body read failure | Client sends a partial body and resets, and separately sends a FIN inside a chunk-size line and inside trailers; each call finishes `canceled` and `on_error` does not run. Malformed chunked framing on an open connection keeps its current outcome. |
-| Hard stop | `close(grace: 0)`, grace expiry and worker shutdown, with the handler held where no watcher runs (a client stream mid-input, or after `stopped_pipelined`); Context cancels before the handler resumes, siblings and retirement complete when a listener raises. A live-watcher variant asserts the watcher ends `stopped_local`. |
+| Hard stop | `close(grace: 0)`, grace expiry and worker shutdown, with the handler parked on a test queue outside socket I/O and no watcher running (a client stream whose body is still open, or after `stopped_pipelined`); Context cancels before the handler resumes, siblings and retirement complete when a listener raises. A live-watcher variant asserts the watcher ends `stopped_local`, and a variant blocked in a body read asserts D7 does not signal. |
 | Graceful drain (absence) | Drain started and observed (the resource reports draining) with a held handler; then release; the handler finishes within grace with Context never cancelled. |
-| Normal completion (absence) | After the first call completes, the client closes; the spec waits for retirement and asserts the first call's listener never ran and its watcher finished. |
+| Normal completion (absence) | The first call completes while its watcher is `waiting`; with the connection still open, its state becomes `stopped_complete`; a second request on the same keep-alive connection is parsed whole and answered; then the client closes; after retirement the first watcher is still `stopped_complete` and its source token is not cancelled. |
 | No watch before body EOF | Client-stream handler reading slowly; client stays connected; no watcher exists while input is open, and it reaches `waiting` only after EOF. |
 | Non-RPC traffic | Phase 1: a Rack fallback request starts no watcher. Phase 2: one starts only after a listener registers and the body reached EOF. |
 | Rack and Rails on Falcon (Phase 2) | End-to-end through `ConnectRPC::Rack` and a Rails action on Falcon fallback over HTTP/1.1 and HTTP/2: the client closes mid-call and the call finishes `canceled`; a POST whose listener registers before its body is read still cancels after EOF; `ConnectRPC::Rack` honours an injected token; a host without a hook gets no signal. |
-| Perturbation | Disable the signal in `cancel_processing`, in the watcher and in the write hook, once each; the hard-stop (watcher-free), close and write-failure specs fail at their cancellation assertion. Restore and rerun. |
+| Perturbation | Disable the signal in `cancel_processing`, in the watcher and in the write hook, once each; the hard-stop (watcher-free), close, head-write and write-failure specs fail at their cancellation or order assertion. Restore and rerun. |
 | Puma (Phase 3) | Real Puma server in-process on Linux with an injectable poll tick: close, reset and a TLS FIN cancel; a UNIX socket and a `close_notify` without FIN get no signal; unenrolment happens before the response (absence asserted after a tick that follows completion, with Puma's checks still on); non-Linux runs skip with a reason. |
-| Packages and API | `falcon:verify` and `async:verify` (with the pin's package and upstream contract checks); Phase 2 and 3 add `rack:verify`, `verify:rails`, `rbs:check` and `rbs:package`. |
+| Packages and API | `falcon:verify` and `async:verify` (with the pin's package and upstream contract checks) and `rbs:check`, whose inventory covers the new private methods; Phase 2 and 3 add `rack:verify`, `verify:rails` and `rbs:package`. |
 | Interop | `falcon:interop`, `falcon:conformance:http1` and `falcon:conformance:web` (not part of `falcon:verify`) stay green; no official case relies on disconnect. |
 
 ## Settled questions
