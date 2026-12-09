@@ -141,8 +141,8 @@ module ConnectRPC
       fields = { "grpc-status" => ["8"] }
       check_fields!(fields, [wire_limit, FIELD_LIMIT].min)
       [snapshot(fields), replacement]
-    rescue StandardError => e
-      # Any custom status codec failure, not only CodecError, as GRPCWeb.terminal.
+    rescue CodecError => e
+      # Any other exception, such as one from Thread#raise, is not an encoding failure.
       on_error&.call(e)
       terminal(Error.new(:internal, "Cannot encode gRPC status"), Metadata.new, codec: codec,
                                                                                 wire_limit: wire_limit, limit: limit)

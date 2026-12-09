@@ -537,12 +537,22 @@ RSpec.describe "gRPC-Web server" do
     expect { call(server(grpc_status_wire_limit: 43)) }.to raise_error(ConnectRPC::Error) { |error|
       expect(error.code).to eq("resource_exhausted")
     }
-    failure = RuntimeError.new("private status codec failure")
+    failure = ConnectRPC::CodecError.new("private status codec failure")
     expect(status_codec).to receive(:encode_status).and_raise(failure)
     target = server do
       raise ConnectRPC::Error.new(:not_found, "safe",
                                   details: [ConnectRPC::ErrorDetail.new(type: "opaque.Type", value: "x")])
     end
     expect(terminal(call(target))).to include("grpc-status: 13\r\n")
+  end
+
+  it "lets any other exception raised while encoding the status, such as Thread#raise, propagate unchanged" do
+    interrupt = RuntimeError.new("interrupt")
+    allow(status_codec.class.send(:status_types).first).to receive(:encode).and_raise(interrupt)
+    target = server do
+      raise ConnectRPC::Error.new(:not_found, "safe",
+                                  details: [ConnectRPC::ErrorDetail.new(type: "opaque.Type", value: "x")])
+    end
+    expect { call(target) }.to raise_error(be(interrupt))
   end
 end

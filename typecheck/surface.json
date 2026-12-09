@@ -1513,6 +1513,7 @@
 
   },
   "lib/connectrpc/bindings/google_protobuf.rb": {
+    "ConnectRPC::Bindings::GoogleProtobuf#binary_encode": {"kind":"method","visibility":"private","parameters":"type, message","classification":"internal"},
     "ConnectRPC::Bindings::GoogleProtobuf#decode": {"kind":"method","visibility":"public","parameters":"bytes, type:, codec:","classification":"supported"},
     "ConnectRPC::Bindings::GoogleProtobuf#decode_status": {"kind":"method","visibility":"public","parameters":"bytes, code:","classification":"supported"},
     "ConnectRPC::Bindings::GoogleProtobuf#decode_wrapper": {"kind":"method","visibility":"private","parameters":"bytes, type","classification":"internal"},
