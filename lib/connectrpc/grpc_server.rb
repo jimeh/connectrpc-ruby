@@ -148,8 +148,8 @@ module ConnectRPC
       fields, effective, trailers = grpc_terminal_fields(state, context)
       observe_stream_result(state, effective, trailers) if state.error
       publish_grpc_head(state)
-      output.finish(headers: fields)
       close_stream_session(state)
+      output.finish(headers: fields)
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless state.error
     end

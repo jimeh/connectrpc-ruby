@@ -215,9 +215,9 @@ module ConnectRPC
         bytes, effective, trailers = web_terminal(state, context)
       end
       publish_web_fallback(state) if state.rejection
-      output.finish(terminal: bytes)
       # A send after a rejected head keeps raising the call's error.
       close_stream_session(state) unless state.rejection
+      output.finish(terminal: bytes)
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless failed
     end

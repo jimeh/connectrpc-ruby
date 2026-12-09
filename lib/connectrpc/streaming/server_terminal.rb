@@ -13,8 +13,8 @@ module ConnectRPC
       # independently of that later delivery error.
       observe_stream_result(state, effective, trailers) if handler_error
       publish_stream_head(context, handler_error)
-      emit_stream_terminal(bytes, output)
       close_stream_session(state)
+      emit_stream_terminal(bytes, output)
       context.commit! unless handler_error
       observe_stream_result(state, effective, trailers) unless handler_error
     end
@@ -28,9 +28,10 @@ module ConnectRPC
       raise(error || Error.new(:internal, "#{protocol} headers were not published"))
     end
 
-    # Closes the session once: when the terminal reaches the output, so a later
-    # send or receive, such as one from a processing_finished subscriber that
-    # kept the writer, raises as it does after the call returns, or at cleanup.
+    # Closes the session once: before the terminal goes to the output, or at
+    # cleanup. From then on a send or receive through a kept endpoint, such as
+    # one from a processing_finished subscriber or from the output itself,
+    # raises as it does after the call returns.
     def close_stream_session(state)
       session = state&.session
       session.close unless session.nil? || session.closed?

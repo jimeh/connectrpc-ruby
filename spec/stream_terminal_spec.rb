@@ -54,13 +54,13 @@ RSpec.describe "Server stream terminal head and error metadata" do
     output
   end
 
-  def dispatch(target, protocol, events, rpc: declaration, headers: {}, publish: nil)
+  def dispatch(target, protocol, events, rpc: declaration, headers: {}, publish: nil, output: recorder(events))
     media = { connect: "application/connect+proto", grpc: "application/grpc",
               grpc_web: "application/grpc-web" }.fetch(protocol)
     input = StringIO.new(frame("request"))
     input.define_singleton_method(:read) { |length, **| super(length) }
     arguments = { path: rpc.path, http_method: "POST", headers: { "content-type" => [media] }.merge(headers),
-                  input: input, output: recorder(events),
+                  input: input, output: output,
                   publish: publish || ->(head) { events << [:head, head.headers] } }
     case protocol
     when :grpc_web then target.call_grpc_web(**arguments, capabilities: %i[unary server_stream])
@@ -440,6 +440,23 @@ RSpec.describe "Server stream terminal head and error metadata" do
   # A successful call observes its outcome after the terminal reaches the
   # output, so a processing_finished subscriber can still hold the writer.
   describe "a send after a successful terminal" do
+    # Sends through the retained writer from inside the output while it accepts
+    # the terminal: Connect's end-stream prefix write, or gRPC and Web finish.
+    def reentrant_recorder(events, protocol, &late)
+      output = recorder(events)
+      write = output.method(:write)
+      output.define_singleton_method(:write) do |bytes, **options|
+        write.call(bytes, **options)
+        late.call if protocol == :connect && bytes.bytesize == 5 && bytes.getbyte(0) == 2
+      end
+      finish = output.method(:finish)
+      output.define_singleton_method(:finish) do |**fields|
+        finish.call(**fields)
+        late.call
+      end
+      output
+    end
+
     %i[connect grpc grpc_web].each do |protocol|
       it "writes no #{protocol} message from a processing_finished subscriber after the terminal" do
         retained = nil
@@ -464,6 +481,27 @@ RSpec.describe "Server stream terminal head and error metadata" do
         body = events.select { |event| event.first == :write }.map(&:last).join
         expect(body).to eq(protocol == :connect ? frame("reply") + frame(%({"metadata":{}}), 2) : frame("reply"))
         expect(events.last.first).to eq(protocol == :connect ? :write : :finish)
+        expect(rejected.map { |error| [error.class, error.message] })
+          .to eq([[ConnectRPC::StreamStateError, "Stream scope is closed"]])
+        expect(outcomes.map(&:code)).to eq(["OK"])
+      end
+
+      it "writes no #{protocol} message from an output that sends while it accepts the terminal" do
+        retained = nil
+        rejected = []
+        target = server(protocol) do |_, writer, _|
+          retained = writer
+          writer.send_message("reply")
+        end
+        events = []
+        output = reentrant_recorder(events, protocol) do
+          retained.send_message("late")
+        rescue StandardError => e
+          rejected << e
+        end
+        expect(dispatch(target, protocol, events, output: output)).to be_nil
+        body = events.select { |event| event.first == :write }.map(&:last).join
+        expect(body).to eq(protocol == :connect ? frame("reply") + frame(%({"metadata":{}}), 2) : frame("reply"))
         expect(rejected.map { |error| [error.class, error.message] })
           .to eq([[ConnectRPC::StreamStateError, "Stream scope is closed"]])
         expect(outcomes.map(&:code)).to eq(["OK"])
