@@ -16,14 +16,36 @@ module Conformance
       def begin(observation)
         @lock = Mutex.new
         @inners = []
+        @owners = []
         @observation = observation
       end
 
       def record(inner) = @lock.synchronize { @inners << inner }
       def inners = @lock.synchronize { @inners.dup }
 
+      # A threaded front or an inline scope task the call created, recorded
+      # whether or not it went on to build an inner transport.
+      def record_owner(owner) = @lock.synchronize { @owners << owner }
+      def owners = @lock.synchronize { @owners.dup }
+
+      # Every owner thread a threaded front started has exited, or an inline
+      # scope task finished with no unfinished descendant.
+      def released?(owner)
+        if owner.is_a?(PER_CALL.const_get(:Threaded))
+          Array(owner.instance_variable_get(:@engines)).none? { |engine| engine.thread.alive? }
+        else
+          owner.finished? && pending(owner).empty?
+        end
+      end
+
       def finish
         @observation = nil
+      end
+
+      private
+
+      def pending(task)
+        task.children.to_a.flat_map { |child| [*(child unless child.finished?), *pending(child)] }
       end
     end
 
@@ -43,21 +65,37 @@ module Conformance
     # thread the front started must already have exited and the scope task
     # finished.
     def boundary_facts
-      facts = closed_facts
       if @per_call_front
-        engines = @per_call_front.instance_variable_get(:@engines)
-        facts.merge(path: "threaded", released: engines.none? { |engine| engine.thread.alive? })
+        closed_facts.merge(path: "threaded", released: PerCallInnerObservation.released?(@per_call_front))
       else
-        facts.merge(path: "inline", released: @scope.finished? && pending(@scope).empty?)
+        closed_facts.merge(path: "inline", released: PerCallInnerObservation.released?(@scope))
+      end
+    end
+  end
+
+  # Records the owners of each call before any inner exists: a threaded front
+  # as it is built, and an inline scope task once its teardown has run. A call
+  # cancelled before it built an inner still owned them.
+  module PerCallOwnerObservation
+    module Threaded
+      def initialize(**)
+        PerCallInnerObservation.record_owner(self) if PerCallInnerObservation.observation
+        super
       end
     end
 
-    private
+    module Inline
+      private
 
-    def pending(task)
-      task.children.to_a.flat_map { |child| [*(child unless child.finished?), *pending(child)] }
+      def finish_inline(inner, scope, release, deadline)
+        super
+      ensure
+        PerCallInnerObservation.record_owner(scope) if PerCallInnerObservation.observation
+      end
     end
   end
+  ConnectRPC::Async::PerCallTransport.const_get(:Threaded).prepend(PerCallOwnerObservation::Threaded)
+  ConnectRPC::Async::PerCallTransport.prepend(PerCallOwnerObservation::Inline)
   inline = ConnectRPC::Async::PerCallTransport.const_get(:Inline)
   inline.prepend(ThreadedInnerObservation)
   [inline, ConnectRPC::Async::ThreadedTransport.const_get(:Inner)].each do |inner|
@@ -97,16 +135,25 @@ module Conformance
     end
 
     # Every inner transport the call built, as it stood at that moment. A call
-    # rejected before construction built none.
+    # rejected or cancelled before construction built none; its owners must
+    # still have been released. Owners are sampled first: an owner still
+    # running could build an inner after the inners are read, but one that has
+    # exited already recorded every inner it built.
     def boundary_facts
+      owners_released = PerCallInnerObservation.owners.all? { |owner| PerCallInnerObservation.released?(owner) }
       inners = PerCallInnerObservation.inners.map(&:boundary_facts)
-      { **all_of(inners, %i[tasks_finished streams_closed resources_finished lifetime_children_finished released]),
+      { **inner_facts(inners), released: owners_released && inners.all? { |inner| inner.fetch(:released) } }
+    end
+
+    def inner_facts(inners)
+      { **all_of(inners, %i[tasks_finished streams_closed resources_finished lifetime_children_finished]),
         **%i[calls acquiring].to_h { |fact| [fact, inners.sum { |inner| inner.fetch(fact) }] },
         state: closed?(inners) ? :closed : :open, raw_closed: inners.none? { |inner| inner[:raw_closed] == false },
         inners: inners.size, paths: inners.map { |inner| inner.fetch(:path) }.uniq, socket_interruption: nil }
     end
 
     def all_of(inners, facts) = facts.to_h { |fact| [fact, inners.all? { |inner| inner.fetch(fact) }] }
+
     def closed?(inners) = inners.all? { |inner| inner.fetch(:state) == :closed }
   end
 end

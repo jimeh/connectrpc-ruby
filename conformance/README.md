@@ -293,8 +293,13 @@ lifetimes to every inner transport the call built, captured as the transport
 call returned and without closing or joining anything afterwards: closed state,
 no calls, acquisitions, live tasks, open streams or unfinished resources, closed
 raw sockets, and exited owner threads or a finished scope task with no
-unfinished descendant. Each case that reached the transport must have built at
-least one inner transport, all on the selected path. Threaded
-runs keep the ThreadedTransport scope-thread rules; inline runs require every
-scope to run in the reactor. Both Ruby CI lanes run this gate after the
+unfinished descendant. Owner threads and scope tasks are tracked from the
+transport's own fronts and scopes, so they count even when no inner transport
+was built. Each case that reached the transport must have built at least one
+inner transport, all on the selected path. A case may have built none only when
+its cancellation ended the transport call first: the source was cancelled and
+the transport itself raised `canceled`. Core checks cancellation again after
+the transport returns, so a canceled library result alone does not show that.
+Threaded runs keep the ThreadedTransport scope-thread rules; inline runs require
+every scope to run in the reactor. Both Ruby CI lanes run this gate after the
 ThreadedTransport profiles.
