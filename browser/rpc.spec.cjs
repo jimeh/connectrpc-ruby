@@ -241,6 +241,14 @@ for (const protocol of ['h1', 'h2', 'async']) {
     }, {origin: fixture[protocol], id});
     await expect.poll(() => page.evaluate(() => cancelEvents)).toEqual([['data', 'first']]);
     await page.evaluate(() => cancelCall.cancel());
+    if (protocol === 'h1') {
+      // Chromium closes the aborted stream's HTTP/1.1 connection, and Falcon's
+      // disconnect watcher cancels the held handler's Context before release.
+      await expect.poll(async () => {
+        const state = await (await request.get(fixture.h1 + '/__state')).json();
+        return state.cancelled.includes(id);
+      }).toBe(true);
+    }
     await request.post(fixture.h1 + '/__release?id=' + id);
     await expect.poll(async () => {
       const state = await (await request.get(fixture.h1 + '/__state')).json();
@@ -248,7 +256,7 @@ for (const protocol of ['h1', 'h2', 'async']) {
     }).toBe(true);
     expect(await page.evaluate(() => cancelEvents)).toEqual([['data', 'first']]);
     const state = await (await request.get(fixture.h1 + '/__state')).json();
-    if (protocol === 'h1') expect(state.cancellation.find(item => item.id === id).reason).toBe(null);
+    if (protocol === 'h1') expect(state.cancellation.find(item => item.id === id).reason).toBe('canceled');
     // H2's observed reset, if any, is recorded by the real server Context. A JS
     // cancel action alone is never used to assert a peer CANCEL reset.
     console.log(protocol + ' observed server cancellation: ' + JSON.stringify(state.cancellation.find(item => item.id === id)));
