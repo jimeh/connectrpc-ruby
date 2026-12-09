@@ -358,11 +358,12 @@ error reaches body cleanup or the producer, as `checkConnErrorWriter` does:
 Only transport errors from the write side signal: `Protocol::HTTP::RemoteError`,
 any `SystemCallError`, `IO::Stream::ConnectionResetError` and
 `OpenSSL::SSL::SSLError`, and none once the failure is local (D1).
-`close(error)` also receives errors raised by the producer through `body.read`, which can be an `EPIPE` from somewhere else, so
-the class alone is not enough: the wrapper's `read` records any error it
-raises, and `close` does not signal for that error. An application or output
-failure re-raised from `body.read` (`http1.rb:396-405`), a
-`ContentLengthError` and the input retirement's own errors do not signal.
+`close(error)` also receives errors raised by the producer through `body.read`,
+which can be an `EPIPE` from somewhere else, so the class alone is not enough:
+the wrapper's `read` records any error it raises, and `close` does not signal
+for that error. An application or output failure re-raised from `body.read`
+(`http1.rb:396-405`), a `ContentLengthError` and the input retirement's own
+errors do not signal.
 
 A failed write also reaches the existing abort: async-http's loop returns on
 `RemoteError`
@@ -547,27 +548,27 @@ Phase 1:
   Falcon HTTP/1.1 `canceled` counts rise and `internal` and `OK`-undelivered
   counts fall, as #254's did.
 
-Phase 2: the policy row and cancellation section gain Rack and Rails through
-the injected token; the Rack and Rails halves of `docs/design.md:357`,
-`docs/unary.md:648-649` and `gems/connectrpc-falcon/README.md:900-901`; the
-Rack README limitations (`gems/connectrpc-rack/README.md:93-95`); the Rails
-README; the env key in `docs/support.md`'s host SPI inventory; signatures and
-the supported/SPI inventory per `docs/rbs.md`; and an upgrading entry, because
+Phase 2: the policy row and cancellation section gain Rack and Rails through the
+injected token; the Rack and Rails halves of `docs/design.md:357`,
+`docs/unary.md:648-649` and `gems/connectrpc-falcon/README.md:900-901`; the Rack
+README limitations (`gems/connectrpc-rack/README.md:93-95`); the Rails README;
+the env key in `docs/support.md`'s host SPI inventory; signatures and the
+supported/SPI inventory per `docs/rbs.md`; and an upgrading entry, because
 existing `ConnectRPC::Rack` and Rails calls served by Falcon's fallback start
 cancelling on disconnect without any application change. The entry names its
-scope. On the HTTP/1.1 fallback that is a disconnect after the request body
-was read (D5), or on a connection already known gone (D1), and a failed
-`rack.input` read keeps its current outcome, because D7 covers only the
-native path; extending it is left until a Rack user needs it. On the HTTP/2 fallback the injected
-token is the stream's own, which a peer reset signals
-(`gems/connectrpc-async/lib/connectrpc/async/connection.rb:894-900`), so a
-reset before processing commits, including during a `rack.input` read that
-ConnectRPC makes after it builds the Context (`server.rb:196-197`), finishes
-`canceled` under core's usual deadline arbitration, as native HTTP/2 calls
-have since #254. A reset after commit affects only delivery, because core
-unregisters its listener when it commits. A Rails middleware that reads the body
-first surfaces its own error. Phase 3: the Puma middleware's
-README section with its limits, signatures and inventory.
+scope. On the HTTP/1.1 fallback that is a disconnect after the request body was
+read (D5), or on a connection already known gone (D1), and a failed `rack.input`
+read keeps its current outcome, because D7 covers only the native path;
+extending it is left until a Rack user needs it. On the HTTP/2 fallback the
+injected token is the stream's own, which a peer reset signals
+(`gems/connectrpc-async/lib/connectrpc/async/connection.rb:894-900`), so a reset
+before processing commits, including during a `rack.input` read that ConnectRPC
+makes after it builds the Context (`server.rb:196-197`), finishes `canceled`
+under core's usual deadline arbitration, as native HTTP/2 calls have since #254.
+A reset after commit affects only delivery, because core unregisters its
+listener when it commits. A Rails middleware that reads the body first surfaces
+its own error. Phase 3: the Puma middleware's README section with its limits,
+signatures and inventory.
 
 ### D7. Failed request body reads
 
@@ -633,12 +634,12 @@ Each phase is one PR, based on the previous one merged.
 
 ## Verification map
 
-Every spec uses real sockets and synchronises on observable progress: a
-handler that records its Context and enqueues on an `Async::Queue` (or a
-`Thread::Queue` for Puma) when it starts, `on_cancel` listeners that enqueue an
-event, and a private watcher state (`waiting`, `stopped_pipelined`,
-`signalled`, `stopped_local`, `stopped_complete`) that specs poll under a
-bounded deadline where no event exists. Waits report the last observed state on timeout. No fixed
+Every spec uses real sockets and synchronises on observable progress: a handler
+that records its Context and enqueues on an `Async::Queue` (or a `Thread::Queue`
+for Puma) when it starts, `on_cancel` listeners that enqueue an event, and a
+private watcher state (`waiting`, `stopped_pipelined`, `signalled`,
+`stopped_local`, `stopped_complete`) that specs poll under a bounded deadline
+where no event exists. Waits report the last observed state on timeout. No fixed
 sleeps. Each case asserts processing outcome and delivery separately. Phase 1
 extends the shape of #254's shared examples
 (`gems/connectrpc-async/spec/support/server_cancellation_examples.rb`) for
