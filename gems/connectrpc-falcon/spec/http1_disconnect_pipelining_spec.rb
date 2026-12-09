@@ -150,6 +150,41 @@ RSpec.describe "Falcon HTTP/1.1 disconnect detection with pipelining and complet
       end
     end
 
+    # One parked loop per connection runs every watcher. A held call's
+    # watcher is stopped inside its wait; a later call that never yields
+    # completes before its watcher waits. Neither may leave the loop unable
+    # to watch the connection's next call.
+    it "still cancels a later keep-alive call after earlier watchers stopped inside and before their wait, " \
+       "#{transport}" do
+      reactor do |task|
+        probe = cancellation_probe
+        watchers = observe_watchers
+        with_cancellation_host(probe, secure: secure) do |host, peer|
+          peer.write(call_bytes(:unary, "hold-done"))
+          expect(probe[:entered].dequeue).to eq("hold-done")
+          wait_state(task, watchers, :waiting)
+          probe[:release]["hold-done"].enqueue(true)
+          expect(read_unary(peer).first).to eq(200)
+          peer.write(call_bytes(:unary, "plain"))
+          expect(read_unary(peer).first).to eq(200)
+          peer.write(call_bytes(:unary, "hold-gone"))
+          expect(probe[:entered].dequeue).to eq("hold-gone")
+          wait_state(task, watchers, :waiting, index: 2)
+          depart(peer, secure ? :close_notify : :half_close)
+          wait_event(task, probe, [:listener, "hold-gone"])
+          probe[:release]["hold-gone"].enqueue(true)
+          status, body = read_unary(peer)
+          expect(status).to eq(499)
+          expect(body).to include("canceled")
+          expect(watchers.map(&:state)).to eq(%i[stopped_complete stopped_complete signalled])
+          expect(resources(host).first.instance_variable_get(:@watch_loops).size).to eq(1)
+          expect(call_trace(probe, "hold-done")).to eq(uncancelled("hold-done"))
+          expect(call_trace(probe, "hold-gone")).to eq(cancelled_first("hold-gone"))
+          expect(probe[:outcomes].map(&:code)).to eq(%w[OK OK canceled])
+        end
+      end
+    end
+
     it "keeps Context uncancelled through a graceful drain whose call finishes within grace, #{transport}" do
       reactor do |task|
         probe = cancellation_probe

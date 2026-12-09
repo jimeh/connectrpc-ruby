@@ -243,8 +243,9 @@ is cheap and keeps hard stop uniform).
 
 ### D2. Detection while the handler runs
 
-A watcher task per in-flight request observes the connection after the
-request body is complete, as Go's background read does. protocol-http1 has no
+A watcher per in-flight request observes the connection after the request
+body is complete, as Go's background read does. One parked task per
+connection runs them (see "Watcher shape" below). protocol-http1 has no
 equivalent of Go's `registerOnHitEOF`, so whichever task reads the body checks
 framing completion (`Fixed#remaining` zero or `Chunked#length` set, the
 predicate of `HTTP1StreamInput.complete?`) after each read and starts the
@@ -374,14 +375,52 @@ the serve loop aborts the resource, and `retire` signals before it yields
 cancellation before body cleanup, admission and close callbacks and delivery
 observation run, which retirement alone cannot promise.
 
-Cost per watched request: one Async task, one non-blocking read at start and
-one per wake, and one event registration with the selector while it waits.
-No polling, and no timer unless the socket has a timeout, then one per
-timeout period of a long handler. Nothing runs while a keep-alive connection
-is idle between requests (the connection task's own `next_request` read sees EOF
-there). Phase 1 records a non-gating before/after measurement of Falcon
-HTTP/1.1 unary keep-alive throughput in its PR, run locally with the same
-script on both revisions.
+Watcher shape (amended for
+[#275](https://github.com/jimeh/connectrpc-ruby/issues/275)). Phase 1 started
+an Async task per watched request and cancelled it when processing completed.
+On a Connect unary echo that cost about 48 µs per request, most of the 20%
+throughput drop #275 reports. The task's creation and the cancel's two
+backtraces, taken on the handler's deep stack, account for nearly all of it;
+the socket wait itself is close to free. Now one long-lived watcher task per
+connection runs that connection's watchers in turn and parks between them.
+Every detection point stays where it was:
+
+- The first read still runs where detection starts, in the task that
+  completes the body or takes the token. A result other than a wait (bytes,
+  EOF, an error or a local failure) resumes the parked task at once, which
+  classifies and signals before the caller continues, as a new task did.
+- A first read that must wait queues the parked task's next turn instead of
+  switching to it. Every io-event selector (epoll, io_uring and kqueue)
+  flushes queued work before it polls, so the wait is registered before the
+  poll that would have woken a watcher already waiting. A handler can observe
+  cancellation only after it yields, so no signal moves earlier or later. A
+  handler that completes without yielding stops its watcher before that turn,
+  and the turn then does nothing.
+- A waiting watcher stops through a preallocated exception with an empty
+  backtrace, raised into its wait with `Fiber.scheduler.raise`, where Async's
+  cancel also lands. A watcher never reads after its processing completed, so
+  the connection task's next read loses no byte.
+- Retirement cancels the parked task as one of its roots, which ends a
+  waiting watcher in `stopped_local`, as before. A parked task that is busy
+  (a listener that blocked) or has ended (retirement, a failure, or Ruby 4
+  delivering a socket close to a fiber that once waited on it) is replaced at
+  the next watch. Once raw TCP has failed, a watch starts no task and stops
+  its watcher in `stopped_local`, the state its first read would have given.
+
+Listeners still run in the watcher task. Its parent is now the session
+lifetime, as a handler's is, rather than the request's processing task.
+
+Cost per watched request: one non-blocking read at start and one per wake.
+Only a handler that yields adds a switch into the parked task, an event
+registration with the selector while it waits, and a raise to stop it.
+A connection holds one parked task from its first watched request until it
+retires. No polling, and no timer unless the socket has a timeout, then one
+per timeout period of a long handler. Nothing runs while a keep-alive
+connection is idle between requests (the connection task's own
+`next_request` read sees EOF there). `mise run falcon:bench:http1` measures
+Falcon HTTP/1.1 unary keep-alive throughput, non-gating. On the same machine,
+Ruby 3.4.12, it measured about 4,170 requests per second on one connection
+before Phase 1, 3,290 with a task per request and 3,715 with the parked task.
 
 Alternatives:
 
@@ -400,6 +439,14 @@ Alternatives:
 - Periodic `TCP_INFO` polling, as Puma does. Linux-only, adds a timer per
   request and cannot see a TLS `close_notify`. Rejected for native hosts; used
   for Puma (D5), where it is the only hook.
+- A task per watched request, Phase 1's shape. Simplest, but replaced by the
+  parked task for its cost (#275).
+- A delayed start, watching only calls that outlive a delay. It would miss an
+  EOF that arrives before the delay ends, which changes when, and whether, a
+  call is cancelled. Not needed once the parked task removed most of the
+  cost.
+- Waking a waiting watcher without an exception. Async 2.46's `io_wait`
+  retries a wake that reports no readiness, so only a raise ends the wait.
 
 ### D3. Pipelining
 

@@ -442,6 +442,11 @@ description = "Run generated unary Falcon localhost example"
 depends = ["falcon:setup"]
 run = "mise exec -- ruby gems/connectrpc-falcon/scripts/run.rb example"
 
+[tasks."falcon:bench:http1"]
+description = "Measure Falcon HTTP/1.1 unary keep-alive echo throughput (non-gating)"
+depends = ["falcon:setup"]
+run = "mise exec -- ruby gems/connectrpc-falcon/scripts/run.rb http1_benchmark"
+
 [tasks."falcon:interop"]
 description = "Run independent connect-go Falcon interoperability"
 depends = ["falcon:setup", "setup:interop"]

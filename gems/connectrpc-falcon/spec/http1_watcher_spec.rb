@@ -32,7 +32,8 @@ RSpec.describe "Falcon HTTP/1.1 watcher waits" do
       resource.define_singleton_method(:raw_failed?) { false }
       resource.define_singleton_method(:peer_gone) { gone << :peer_gone }
       watcher = ConnectRPC::Falcon.const_get(:HTTP1Watcher).new(resource, stream)
-      watcher.start(task).wait
+      # The stub's waits never suspend, so the watcher ends before start returns.
+      watcher.start(ConnectRPC::Falcon.const_get(:HTTP1WatchLoop).new(task))
       expect(waits).to eq([[:wait_writable, 0.25], [:wait_writable, 0.25]])
       expect(watcher.expired).to eq(1)
       expect(watcher.state).to eq(:signalled)
@@ -55,12 +56,13 @@ RSpec.describe "Falcon HTTP/1.1 watcher waits" do
       resource.define_singleton_method(:raw_failed?) { false }
       resource.define_singleton_method(:peer_gone) { gone << :peer_gone }
       watcher = ConnectRPC::Falcon.const_get(:HTTP1Watcher).new(resource, IO::Stream(left))
-      # The child runs until its first wait, so start returns with it parked.
-      watching = watcher.start(task)
-      expect(watching).not_to be_finished
+      watch_loop = ConnectRPC::Falcon.const_get(:HTTP1WatchLoop).new(task)
+      # A new loop runs the watcher until its first wait, so start returns with it waiting.
+      watcher.start(watch_loop)
+      expect(watcher.state).to eq(:waiting)
       left.close
-      wait_until(task, "watcher finished; state #{watcher.state}") { watching.finished? }
-      expect(watching).not_to be_failed
+      wait_until(task, "watcher stopped; state #{watcher.state}") { watcher.state != :waiting }
+      expect(watch_loop.task).not_to be_failed
       expect(watcher.state).to eq(:stopped_local)
       expect(gone).to eq([])
     ensure
