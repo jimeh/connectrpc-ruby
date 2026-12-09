@@ -5,6 +5,46 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.0
+
+### Behavior changes
+
+- On Falcon's native HTTP/1.1 path (Connect unary and streaming, and
+  gRPC-Web), a server Context is now cancelled, with reason `:canceled`, while
+  its handler runs: by the client's EOF once the request body is complete,
+  including a half-close (`shutdown(SHUT_WR)`) and a TLS `close_notify`; by a
+  connection reset or failed TLS session; by a request body read or a
+  response write that fails on the transport; and by a hard stop
+  (`close(grace:)` after its grace expires or with `grace: 0`, owner abort).
+  A later request on a connection already known gone starts cancelled.
+  `on_cancel` listeners run, and `cancelled?` is true, before the handler
+  unwinds. Normal completion, a graceful drain within its grace and a
+  pipelined next request still never cancel; after the client pipelines a
+  request, Falcon stops watching the current call, as Go's `net/http` does.
+  The Rack and Rails hosts, including Falcon's Rack fallback, are unchanged.
+  HTTP/1.1 has no request-level half-close, so unlike HTTP/2 a client that
+  half-closes after its request now cancels the call, although it still
+  receives any response the handler writes.
+- Processing outcomes shift with it. A handler that keeps running after such
+  a disconnect and then reaches a commit point or `check!` now finishes
+  `canceled`, where it finished `OK` but undelivered before. A request body
+  read that fails because the client reset or closed early, such as a FIN
+  inside a chunk-size line, now finishes `canceled` where it finished
+  `internal`, and is no longer reported to `on_error`. Malformed framing on a
+  connection that stays open keeps its outcome. Tracing, metrics and health
+  Watch observe the same change: Falcon HTTP/1.1 `canceled` counts rise and
+  `internal` and `OK`-undelivered counts fall, and a Watch whose HTTP/1.1
+  client leaves now releases its watcher at once.
+- `on_cancel` listeners may now run in Falcon's HTTP/1.1 disconnect watcher or
+  connection task. Keep them short and nonblocking, as the listener contract
+  already requires. See
+  [delivery, cancellation and metadata](support.md#delivery-cancellation-and-metadata).
+- `connectrpc-async` now patch-pins io-stream to `~> 0.14.0`, because the
+  HTTP/1.1 disconnect watcher appends the bytes it reads ahead of the parser to
+  io-stream's private read buffer. An application that locks a newer io-stream
+  must stay on 0.14.x until a later ConnectRPC release raises the pin. See
+  [dependency constraints](development.md#gem-dependency-constraints).
+
 ## 0.4.1
 
 ### Behavior changes

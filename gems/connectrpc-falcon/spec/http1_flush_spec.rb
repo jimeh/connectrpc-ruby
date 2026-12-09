@@ -24,6 +24,8 @@ RSpec.describe "Connect H1 final flush ownership" do
     resource = Struct.new(:input_retirement, :exchange, :active).new(owner)
     resource.define_singleton_method(:changed) { nil }
     resource.define_singleton_method(:failed!) { nil }
+    resource.define_singleton_method(:processing?) { false }
+    resource.define_singleton_method(:write_failed) { |_error| nil }
     connection.resource = resource
     chunks = length&.zero? ? [] : ["0\r\n\r\n", "later"]
     body = Object.new

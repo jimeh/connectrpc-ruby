@@ -96,8 +96,19 @@ module ConnectRPC
         declaration.is_a?(ServerStreamMethod) || declaration.is_a?(BidiStreamMethod)
       end
 
+      # The HTTP/1.1 resource that owns this request's cancellation, which a
+      # native HTTP/1.1 host such as Falcon's provides. Asking it for the
+      # token starts its disconnect detection for the RPC.
+      def http1_cancellation(request)
+        return if request.respond_to?(:stream) || !request.respond_to?(:connection)
+
+        connection = request.connection
+        resource = connection.resource if connection.respond_to?(:resource)
+        resource if resource.respond_to?(:processing_cancellation)
+      end
+
       private :call_headers, :publication?, :http1_streaming_route?, :http1_unary_route?, :input_stream_route?,
-              :output_stream_route?
+              :output_stream_route?, :http1_cancellation
 
       def admission_response(request)
         path = request.path&.split("?", 2)&.first
@@ -121,6 +132,7 @@ module ConnectRPC
         grpc = protocol == :grpc
         stream = request.stream if request.respond_to?(:stream)
         resource ||= stream&.connection&.resource
+        h1 = resource if !stream && resource.respond_to?(:processing_cancellation)
         if web && !stream && resource.respond_to?(:web_input)
           h1_input = resource.web_input(request.body, headers: headers)
         end
@@ -167,7 +179,7 @@ module ConnectRPC
             entrypoint, path: path, http_method: request.method, headers: headers,
                         input: input,
                         output: output, **options,
-                        lifecycle: lifecycle, cancellation: stream&.processing_cancellation,
+                        lifecycle: lifecycle, cancellation: (stream || h1)&.processing_cancellation,
                         publish: lambda { |head|
                           fields = ::Protocol::HTTP::Headers[Internal.fields(head.headers)]
                           fields.trailer!
@@ -184,6 +196,7 @@ module ConnectRPC
           raise
         ensure
           stream&.detach_cancellation
+          h1&.detach_cancellation
           # HTTP/1 Finishable retains a reading request until explicit close,
           # even after EOF. The original processor owns this cleanup too.
           if web && !stream
@@ -204,13 +217,15 @@ module ConnectRPC
           return @fallback ? @fallback.call(request) : ::Protocol::HTTP::Response[404, {}, nil]
         end
 
+        h1 = http1_cancellation(request)
         response = @server.call(path: path, http_method: request.method, headers: call_headers(request),
                                 input: Internal::Input.new(request.body), query: query || "", lifecycle: lifecycle,
-                                cancellation: stream&.processing_cancellation)
+                                cancellation: (stream || h1)&.processing_cancellation)
         body = response.body.empty? ? nil : [response.body]
         ::Protocol::HTTP::Response[response.status, Internal.fields(response.headers), body]
       ensure
         stream&.detach_cancellation
+        h1&.detach_cancellation
         Internal.close_consumed_http1(request)
       end
     end

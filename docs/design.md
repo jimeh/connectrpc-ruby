@@ -353,8 +353,16 @@ so one listener's escape skips no sibling or retirement step. A graceful drain
 does not signal. Exceptional input paths record their original failure and check
 cancellation before normalization. Processing detaches this source at
 completion; delivery observation continues independently, and a signal after
-commit changes nothing. END_STREAM and half-close add no signal. Portable
-Rack/Rails and native Falcon HTTP/1 add no token injection or peer detection.
+commit changes nothing. On HTTP/2, END_STREAM and half-close add no signal.
+Native Falcon HTTP/1.1 gives each request its own source. Once the request body
+is complete and while processing runs, a watcher reads ahead of the parser on
+the connection's socket, as Go's `net/http` background read does: EOF (a FIN,
+half-close or TLS `close_notify`) or a transport error signals, and a pipelined
+byte stays buffered for the parser and ends watching without a signal. A
+request body read or response write that fails on the transport also signals,
+hard stops signal before raw failure resumes the handler, and a request on a
+connection already known gone starts cancelled. Portable Rack/Rails add no
+token injection or peer detection.
 
 ## Evidence and future direction
 

@@ -27,6 +27,7 @@ module ConnectRPC
 end
 
 require_relative "async/internal"
+require_relative "async/read_ahead"
 require_relative "async/proxy_tunnel"
 require_relative "async/connection_policy"
 require_relative "async/server_keepalive"

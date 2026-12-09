@@ -75,7 +75,7 @@ The [CI workflow](../.github/workflows/ci.yml) defines the executed combinations
 | Integration | Tested range | Scope of the evidence |
 | --- | --- | --- |
 | Core, Rack, Testing | google-protobuf 4.36.2 (exact development pin); Rack newest allowed and floor 3.2.7 where used | Portable Rack socket checks use rackup/WEBrick |
-| Native Async | async, async-http, protocol-http2 and the rest of the stack at newest allowed and at the gemspec floors (async 2.46.0, async-http 0.105.0, protocol-http2 0.29.2). async-http and protocol-http2 are patch-pinned; async uses only its public API and takes the floor-and-cap range `>= 2.46.0, < 3` (see [dependency constraints](development.md#gem-dependency-constraints)) | Requires an application-owned Async reactor and thread |
+| Native Async | async, async-http, protocol-http2 and the rest of the stack at newest allowed and at the gemspec floors (async 2.46.0, async-http 0.105.0, protocol-http2 0.29.2). async-http, protocol-http2 and io-stream are patch-pinned; async uses only its public API and takes the floor-and-cap range `>= 2.46.0, < 3` (see [dependency constraints](development.md#gem-dependency-constraints)) | Requires an application-owned Async reactor and thread |
 | Falcon | Falcon and its native stack at newest allowed and at the floors (Falcon 0.57.0) | Native RPC and explicit Rack/Rails fallback have separate execution contracts |
 | Rails supported profile | Newest Rails/Action Pack 8.1.x | Native unary controller execution on both MRI versions |
 | Rails lowest allowed | The Action Pack floor 8.1.4.1 | MRI 3.4.12 only (`floors:rails`) |
@@ -377,7 +377,7 @@ The [#27](https://github.com/jimeh/connectrpc-ruby/issues/27) policy review on
 | [Native Connect client completion](#native-client-completion) | Deadline drain promised; bound without a deadline provisional | None |
 | [Native gRPC rich status](#native-grpc-rich-status) | Provisional | None |
 | [Falcon Connect H1 retirement](#falcon-connect-h1-retirement) | Streaming behavior promised; unary and Web read, budgets provisional | None |
-| [Server cancellation signal](#delivery-cancellation-and-metadata) | Promised on native HTTP/2 hosts; HTTP/1.1 hosts have no disconnect signal | None |
+| [Server cancellation signal](#delivery-cancellation-and-metadata) | Promised on native HTTP/2 hosts and Falcon HTTP/1.1; Rack and Rails have no disconnect signal | None |
 
 The other entries in this section describe scope and accepted limitations, and
 follow the ordinary compatibility rules.
@@ -602,11 +602,31 @@ with reason `:canceled`, while its handler still runs when:
   write abort, a `too_many_pings` decision, `close(grace:)` once its grace
   expires or with `grace: 0`, and owner abort.
 
+The signal is also **promised** on Falcon's native HTTP/1.1 path, for Connect
+unary and streaming and gRPC-Web calls. A call's Context is cancelled, with
+reason `:canceled`, while its handler still runs when:
+
+- the peer's EOF arrives after the request body is complete, including a
+  client half-close (`shutdown(SHUT_WR)`) and a TLS `close_notify`;
+- the peer resets the connection, or its TLS session fails;
+- a request body read fails because the peer reset or closed early;
+- a response write fails on the transport;
+- the host stops hard: `close(grace:)` once its grace expires or with
+  `grace: 0`, and owner abort.
+
+A later request on a connection already known gone starts cancelled. A
+graceful drain that finishes within its grace, normal completion and a byte
+the host reads from a pipelined next request do not cancel; after that byte the
+call is watched no further, as on Go's `net/http`. The host watches only once
+the request body is complete, so a client-stream handler still reading its
+input is not watched until it reaches EOF.
+
 Context observes the signal before teardown resumes or stops the handler, so
 `on_cancel` listeners have run and `cancelled?` is true when the handler
-unwinds. A client half-close, normal completion and a graceful drain that
-finishes within its grace never cancel, and neither does the
-`RST_STREAM(NO_ERROR)` that ends a stream after both sides finished. This follows grpc-go 1.85.0,
+unwinds. On HTTP/2, a client half-close (END_STREAM), normal completion and a
+graceful drain that finishes within its grace never cancel, and neither does the
+`RST_STREAM(NO_ERROR)` that ends a stream after both sides finished. HTTP/1.1
+has no request-level half-close, so there the transport's EOF cancels. This follows grpc-go 1.85.0,
 which cancels a handler on any peer reset and when its transport closes, and
 Go's `net/http`, which connect-go uses. Cancellation stays cooperative: a reset
 does not stop the handler task. A handler that reaches a commit point or
@@ -614,23 +634,25 @@ does not stop the handler task. A handler that reaches a commit point or
 the reset fails, which is not reported to `on_error`. A handler that retirement
 interrupts records its `Async::Cancel` as the error, usually without a status
 code. Listeners must stay short and nonblocking. They may now run in a host
-task, such as the connection reader, a request body timer, or a connection's
-or the host's cleanup task, so a listener that calls a blocking host API, such
-as `close`, breaks that rule.
+task, such as the connection reader, a request body timer, Falcon's HTTP/1.1
+disconnect watcher or connection task, or a connection's or the host's cleanup
+task, so a listener that calls a blocking host API, such as `close`, breaks
+that rule.
 
-HTTP/1.1 hosts (Falcon HTTP/1.1, Rack and Rails) have no peer disconnect
-signal: EOF, disconnect and host shutdown do not cancel Context. A handler
-whose HTTP/1.1 peer has gone keeps running until it finishes, a send fails or
-its deadline expires.
+Rack and Rails hosts have no peer disconnect signal: EOF, disconnect and host
+shutdown do not cancel Context. A handler whose peer has gone keeps running
+until it finishes, a send fails or its deadline expires.
 
 Rack env normalization loses the distinction between underscore and hyphen
 request metadata names. NetHTTP and rackup/WEBrick also coalesce some repeated
 fields. Native metadata acceptance is not narrowed to compensate.
 
-On a native HTTP/2 host, any peer reset, connection loss or retirement cancels
-a health Watch stream's Context and releases its watcher at once. A Watch whose
-peer disappears from an idle HTTP/1.1 connection keeps its watcher until its
-next send attempt fails, connection retirement or `shutdown`. Changes that
+On a native HTTP/2 host and on Falcon HTTP/1.1, any peer reset, connection loss
+or retirement cancels a health Watch stream's Context and releases its watcher
+at once; on Falcon HTTP/1.1 that includes the peer's EOF. After the client
+pipelines a next request on the Watch's connection, Falcon stops watching it,
+and the Watch keeps its watcher until its next send attempt fails, connection
+retirement or `shutdown`. Changes that
 coalesce back to the status it last sent cause no send; `max_watchers` bounds
 that cost.
 See the [health guide](../gems/connectrpc-health/README.md#watch-streams-the-server-cannot-see-end).

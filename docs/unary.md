@@ -645,7 +645,10 @@ cancel Context on any peer `RST_STREAM`, an abnormal local stream reset,
 connection loss and a hard stop, before input teardown or the handler's
 unwind; normal END_STREAM/half-close, normal completion and a graceful drain do
 not. The [support contract](support.md#delivery-cancellation-and-metadata)
-promises this signal. Rack/Rails and Falcon HTTP/1 add no peer detection or
+promises this signal. Falcon HTTP/1.1 also cancels Context on peer EOF or
+reset after the request body is complete, a request body read or response
+write that fails on the transport and a hard stop; a pipelined next request
+ends watching without a signal. Rack/Rails add no peer detection or
 token env injection. Synchronous adapters cannot interrupt
 blocked application code.
 See [design](design.md) for ownership and transport limits.
