@@ -398,9 +398,16 @@ RSpec.describe "gRPC public callers and status codec" do
     end
   end
 
-  it "replaces any custom status codec failure with an internal native terminal and reports it" do
+  def call_grpc(target, method, output)
+    incoming = StringIO.new(envelope("request"))
+    incoming.define_singleton_method(:read) { |n, **| super(n) }
+    target.call_grpc(path: method.path, http_method: "POST", headers: { "content-type" => ["application/grpc"] },
+                     input: incoming, output: output, publish: ->(_) {}, http2: true)
+  end
+
+  it "replaces a status codec's CodecError with an internal native terminal and reports it" do
     codec = Object.new
-    codec.define_singleton_method(:encode_status) { |_| nil.bytesize }
+    codec.define_singleton_method(:encode_status) { |_| raise ConnectRPC::CodecError, "private status failure" }
     codec.define_singleton_method(:decode_status) { |_, **| nil }
     detail = ConnectRPC::ErrorDetail.new(type: "opaque.Type", value: "x")
     detailed = ConnectRPC::Error.new(:not_found, "safe", details: [detail])
@@ -411,7 +418,7 @@ RSpec.describe "gRPC public callers and status codec" do
                                                           on_error: on_error)
     expect(fields).to eq("grpc-status" => ["13"], "grpc-message" => ["Cannot encode gRPC status"])
     expect([effective.code, effective.message]).to eq(["internal", "Cannot encode gRPC status"])
-    expect(reported.map(&:class)).to eq([NoMethodError])
+    expect(reported.map(&:class)).to eq([ConnectRPC::CodecError])
 
     method = rpc
     target = ConnectRPC::Server.new(services: [ConnectRPC::Service.new(name: method.service, rpcs: [method])],
@@ -422,11 +429,30 @@ RSpec.describe "gRPC public callers and status codec" do
     output.define_singleton_method(:write) { |*, **| nil }
     output.define_singleton_method(:finish) { |headers:| finished << headers }
     output.define_singleton_method(:abort) { nil }
-    incoming = StringIO.new(envelope("request"))
-    incoming.define_singleton_method(:read) { |n, **| super(n) }
-    target.call_grpc(path: method.path, http_method: "POST", headers: { "content-type" => ["application/grpc"] },
-                     input: incoming, output: output, publish: ->(_) {}, http2: true)
+    call_grpc(target, method, output)
     expect(finished).to eq([{ "grpc-status" => ["13"], "grpc-message" => ["Cannot encode gRPC status"] }])
+  end
+
+  it "lets any other exception raised while encoding the status, such as Thread#raise, propagate unchanged" do
+    interrupt = RuntimeError.new("interrupt")
+    allow(status_codec.class.send(:status_types).first).to receive(:encode).and_raise(interrupt)
+    detailed = ConnectRPC::Error.new(:not_found, "safe",
+                                     details: [ConnectRPC::ErrorDetail.new(type: "opaque.Type", value: "x")])
+    reported = []
+    expect do
+      grpc.terminal(detailed, ConnectRPC::Metadata.new, codec: status_codec, wire_limit: 1000, limit: 1000,
+                                                        on_error: ->(error) { reported << error })
+    end.to raise_error(be(interrupt))
+    expect(reported).to be_empty
+
+    method = rpc
+    target = ConnectRPC::Server.new(services: [ConnectRPC::Service.new(name: method.service, rpcs: [method])],
+                                    binding: binding, status_codec: status_codec, protocol: :grpc,
+                                    handlers: { method.path => ->(*) { raise detailed } })
+    output = Object.new
+    output.define_singleton_method(:write) { |*, **| nil }
+    output.define_singleton_method(:finish) { |**| raise "finished a terminal" }
+    expect { call_grpc(target, method, output) }.to raise_error(be(interrupt))
   end
 
   it "uses a unary custom invoker without handler entries and passes ordinary Context" do

@@ -90,7 +90,7 @@ module ConnectRPC
       raise ArgumentError, "Web capabilities must be distinct unary/server_stream symbols"
     end
 
-    def self.terminal(error, trailers, codec:, wire_limit:, limit:, on_error:) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+    def self.terminal(error, trailers, codec:, wire_limit:, limit:, on_error:) # rubocop:disable Metrics/AbcSize
       fields, effective = GRPCProtocol.terminal(error, trailers, codec: codec, wire_limit: wire_limit, limit: limit,
                                                                  on_error: on_error)
       bytes = fields.flat_map { |key, values| values.map { |value| "#{key}: #{value}\r\n" } }.join.b
@@ -101,13 +101,6 @@ module ConnectRPC
         Protocol.check_size!(bytes, wire_limit)
       end
       [[128, bytes.bytesize].pack("CN") + bytes, effective]
-    rescue Error
-      raise
-    rescue StandardError => e
-      on_error&.call(e)
-      terminal(Error.new(:internal, "Cannot encode gRPC status"), Metadata.new, codec: codec,
-                                                                                wire_limit: wire_limit, limit: limit,
-                                                                                on_error: nil)
     end
 
     class Framing < Streaming::Framing

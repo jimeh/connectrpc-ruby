@@ -113,6 +113,13 @@ provides it using canonical Any and Status descriptors in a private pool.
 Opaque detail types and bytes survive without registering their descriptors.
 Core has no protobuf runtime dependency.
 
+A status codec raises `CodecError` for a status it cannot encode. A server then
+replaces the gRPC or gRPC-Web terminal with `internal` "Cannot encode gRPC
+status" and records the `CodecError` as the call's failure. Any other
+exception raised while the terminal is encoded, such as a `RuntimeError` a
+timeout library delivers with `Thread#raise`, propagates unchanged and aborts
+the call like any other exception that escapes processing.
+
 `grpc_status_wire_limit` bounds the complete terminal field block, counting
 name bytes, value bytes and 32 bytes per occurrence. `grpc_status_limit` bounds
 decoded rich status bytes before protobuf parsing. Both default to 65,536.
