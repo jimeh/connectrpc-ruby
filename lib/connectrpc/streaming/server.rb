@@ -102,7 +102,7 @@ module ConnectRPC
       end
       render_stream_terminal(active, output)
     ensure
-      state&.session&.close
+      close_stream_session(state)
       state&.context&.close
     end
 

@@ -42,6 +42,7 @@ module ConnectRPC
       end
 
       def abandoned? = @abandoned
+      def closed? = @closed
       def consumed? = @eof
       def send_failure?(error) = error.equal?(@send_failure)
 

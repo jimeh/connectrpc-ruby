@@ -59,6 +59,7 @@ module ConnectRPC
     def emitted_trailers: (Metadata, Error?, Error?) -> Metadata
     def emitted_fields: (Metadata, Error?, Error?) -> headers
     def fail_unpublished_head: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState, String) -> bot
+    def close_stream_session: ((Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState)?) -> nil
     def grpc_head_failed?: (GRPCProtocol::ServerState | GRPCWeb::ServerState, Context) -> bool
     def publish_stream_head: (StreamingContext, Error?) -> void
     def stream_trailers: (Error?, Context) -> Metadata
@@ -256,6 +257,7 @@ module ConnectRPC
       def abandon: () -> nil
       def remote_completed?: (Exception) -> bool
       def abandoned?: () -> bool
+      def closed?: () -> bool
       def consumed?: () -> bool
       def owned_error?: (Exception) -> bool
       def send_failure?: (Exception) -> bool

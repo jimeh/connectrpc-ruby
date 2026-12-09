@@ -14,6 +14,7 @@ module ConnectRPC
       observe_stream_result(state, effective, trailers) if handler_error
       publish_stream_head(context, handler_error)
       emit_stream_terminal(bytes, output)
+      close_stream_session(state)
       context.commit! unless handler_error
       observe_stream_result(state, effective, trailers) unless handler_error
     end
@@ -25,6 +26,15 @@ module ConnectRPC
       error = state.error
       observe_stream_result(state, error) if error
       raise(error || Error.new(:internal, "#{protocol} headers were not published"))
+    end
+
+    # Closes the session once: when the terminal reaches the output, so a later
+    # send or receive, such as one from a processing_finished subscriber that
+    # kept the writer, raises as it does after the call returns, or at cleanup.
+    def close_stream_session(state)
+      session = state&.session
+      session.close unless session.nil? || session.closed?
+      nil
     end
 
     # Error-path observation runs first and can attempt the first publication,

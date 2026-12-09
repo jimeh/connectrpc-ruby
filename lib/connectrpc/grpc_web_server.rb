@@ -104,7 +104,7 @@ module ConnectRPC
       capture_stream_error(state) { execute_grpc_web(state, input, prepared, request, capabilities) }
       render_grpc_web_terminal(state, prepared)
     ensure
-      state.session&.close
+      close_stream_session(state)
       state.context&.close
     end
 
@@ -202,7 +202,7 @@ module ConnectRPC
       StreamHead.new(status: response.status, headers: response.headers)
     end
 
-    def render_grpc_web_terminal(state, output) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength
+    def render_grpc_web_terminal(state, output) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
       context = state.context ||= web_context(state, headers: {})
       check_web_head(state, context)
       failed = state.error
@@ -216,6 +216,8 @@ module ConnectRPC
       end
       publish_web_fallback(state) if state.rejection
       output.finish(terminal: bytes)
+      # A send after a rejected head keeps raising the call's error.
+      close_stream_session(state) unless state.rejection
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless failed
     end

@@ -437,6 +437,40 @@ RSpec.describe "Server stream terminal head and error metadata" do
     end
   end
 
+  # A successful call observes its outcome after the terminal reaches the
+  # output, so a processing_finished subscriber can still hold the writer.
+  describe "a send after a successful terminal" do
+    %i[connect grpc grpc_web].each do |protocol|
+      it "writes no #{protocol} message from a processing_finished subscriber after the terminal" do
+        retained = nil
+        rejected = []
+        observer = Object.new
+        observer.define_singleton_method(:start) { |_| observer }
+        observed = outcomes
+        observer.define_singleton_method(:processing_finished) do |outcome|
+          observed << outcome
+          retained.send_message("late")
+        rescue StandardError => e
+          rejected << e
+        end
+        instrumentation = ConnectRPC::Instrumentation.new(subscribers: [observer])
+        target = server(protocol, instrumentation: instrumentation) do |_, writer, _|
+          retained = writer
+          writer.send_message("reply")
+        end
+        events = []
+        expect(dispatch(target, protocol, events)).to be_nil
+        # Connect's end-stream message is its last body write.
+        body = events.select { |event| event.first == :write }.map(&:last).join
+        expect(body).to eq(protocol == :connect ? frame("reply") + frame(%({"metadata":{}}), 2) : frame("reply"))
+        expect(events.last.first).to eq(protocol == :connect ? :write : :finish)
+        expect(rejected.map { |error| [error.class, error.message] })
+          .to eq([[ConnectRPC::StreamStateError, "Stream scope is closed"]])
+        expect(outcomes.map(&:code)).to eq(["OK"])
+      end
+    end
+  end
+
   describe "M-3: streaming error metadata" do
     def failure
       ConnectRPC::Error.new(:aborted, "stop", metadata: { "x-err-meta" => ["meta"], "x-order" => ["meta"] },

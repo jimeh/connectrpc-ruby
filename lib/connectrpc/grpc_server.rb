@@ -58,7 +58,7 @@ module ConnectRPC
       capture_stream_error(active) { execute_grpc_handler(active, path, input, output) }
       render_grpc_terminal(active, output)
     ensure
-      state&.session&.close
+      close_stream_session(state)
       state&.context&.close
     end
 
@@ -149,6 +149,7 @@ module ConnectRPC
       observe_stream_result(state, effective, trailers) if state.error
       publish_grpc_head(state)
       output.finish(headers: fields)
+      close_stream_session(state)
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless state.error
     end
