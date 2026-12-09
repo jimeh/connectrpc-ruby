@@ -33,13 +33,14 @@ module ConnectRPC
       # Puma's closed-socket checks off for the whole server. Interrupts are
       # deferred from before the token is published until unenrolment ends,
       # except while the app runs, so a published token is always unenrolled.
-      def call(env)
+      def call(env) # rubocop:disable Metrics/MethodLength -- publication, the app and unenrolment share one mask
         predicate = env["puma.connection_closed?"]
         return @app.call(env) unless predicate.respond_to?(:call) && env["connectrpc.cancellation"].nil?
 
         Thread.handle_interrupt(Object => :never) do
-          token = env["connectrpc.cancellation"] = Token.new(@poller, predicate)
+          token = Token.new(@poller, predicate)
           begin
+            env["connectrpc.cancellation"] = token
             Thread.handle_interrupt(Object => :immediate) { @app.call(env) }
           ensure
             @poller.unenrol(token)
@@ -171,10 +172,14 @@ module ConnectRPC
         end
 
         # Core isolates only a listener's StandardError. This thread is shared
-        # by every enrolled request, so any listener exception stays with its
-        # own token: the other closed tokens still cancel and polling goes on.
+        # by every enrolled request, so any other listener exception stays with
+        # its own token: the other closed tokens still cancel and polling goes
+        # on. SystemExit propagates, because Kernel#exit on this thread must
+        # still end the process.
         def cancel(token)
           token.cancel
+        rescue SystemExit
+          raise
         rescue Exception # rubocop:disable Lint/RescueException
           nil
         end
@@ -198,9 +203,11 @@ module ConnectRPC
           @thread.name = "connectrpc-puma-disconnect"
         end
 
-        # Waits a full interval after the set becomes nonempty, whatever wakes
-        # the condition variable, then sweeps. A set that empties during the
-        # wait sends the thread back to its untimed park.
+        # Waits an interval after the set becomes nonempty, whatever wakes the
+        # condition variable, then sweeps. A set that empties during the wait
+        # sends the thread back to its untimed park. One that empties and
+        # refills before the thread wakes keeps the earlier deadline, so a new
+        # entry can be swept sooner than a full interval after it enrolled.
         def run
           loop do
             @mutex.synchronize { wait_for_sweep }

@@ -459,7 +459,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
       middleware = nil
       app = lambda { |env|
         token = env.fetch(key)
-        Thread.new { token.on_cancel { nil } }.join
+        joined(Thread.new { token.on_cancel { nil } }, "the cross-thread registration")
         inside = tick(middleware)
         [204, {}, []]
       }
@@ -467,7 +467,7 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
       middleware.call(puma_env)
       expect(inside).to eq(1)
       expect(tick(middleware)).to eq(0)
-      Thread.new { token.on_cancel { nil } }.join
+      joined(Thread.new { token.on_cancel { nil } }, "the registration after return")
       expect(tick(middleware)).to eq(0)
     end
 
@@ -527,6 +527,8 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
 
     it "unenrols a token an interrupt hits after publication and before the app runs" do
       middleware = described_class.new(->(_env) { [204, {}, []] }, interval: PumaDisconnectHarness::MANUAL)
+      spec = self
+      enrolled = []
       # As soon as the token is published, another thread registers a listener
       # on it, which enrols it, and a third raises into the request thread as
       # Puma's force shutdown does.
@@ -536,15 +538,38 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
           return value unless name == "connectrpc.cancellation"
 
           request = Thread.current
-          Thread.new { value.on_cancel { nil } }.join(5)
-          Thread.new { request.raise(Puma::ThreadPool::ForceShutdown, "force shutdown") }.join(5)
+          spec.joined(Thread.new { value.on_cancel { nil } }, "the registration at publication")
+          enrolled << spec.tick(middleware)
+          spec.joined(Thread.new { request.raise(Puma::ThreadPool::ForceShutdown, "force shutdown") }, "the raise")
           value
         end
       end
       env = publishing.new.merge!(puma_env)
       request = call_in_thread(middleware, env)
       expect { joined(request, "the request") }.to raise_error(Puma::ThreadPool::ForceShutdown, "force shutdown")
-      expect(env.fetch(key).on_cancel { nil }).to be_a(ConnectRPC::CancellationRegistration)
+      expect(enrolled).to eq([1])
+      expect(tick(middleware)).to eq(0)
+    end
+
+    it "unenrols a token whose publication raises after a listener enrolled it" do
+      middleware = described_class.new(->(_env) { [204, {}, []] }, interval: PumaDisconnectHarness::MANUAL)
+      spec = self
+      enrolled = []
+      # An env from upstream middleware whose setter lets a listener enrol the
+      # token and then raises on the request's own thread.
+      raising = Class.new(Hash) do
+        define_method(:[]=) do |name, value|
+          super(name, value)
+          return value unless name == "connectrpc.cancellation"
+
+          value.on_cancel { nil }
+          enrolled << spec.tick(middleware)
+          raise ArgumentError, "env setter failed"
+        end
+      end
+      env = raising.new.merge!(puma_env)
+      expect { middleware.call(env) }.to raise_error(ArgumentError, "env setter failed")
+      expect(enrolled).to eq([1])
       expect(tick(middleware)).to eq(0)
     end
 
@@ -822,6 +847,26 @@ RSpec.describe ConnectRPC::Rack::PumaDisconnect do
 
       it "recovers when the parent's sweep held the poll mutex at fork" do
         fork_scenario(0.006, gate_parent_sweep: true)
+      end
+
+      # Kernel#exit in a listener on the poller thread raises SystemExit there,
+      # which Ruby re-raises in the main thread to end the process. The shared
+      # thread's listener isolation must not swallow it. The child exits with
+      # exit! so it skips the parent's at_exit hooks.
+      it "lets a listener's exit end the process" do
+        child = fork do
+          release = Thread::Queue.new
+          app = lambda { |env|
+            env.fetch(key).on_cancel { exit(42) }
+            release.pop(timeout: 3)
+            [204, {}, []]
+          }
+          described_class.new(app, interval: 0.003).call(puma_env(-> { true }))
+          exit!(0)
+        rescue SystemExit => e
+          exit!(e.status)
+        end
+        expect(reap(child).exitstatus).to eq(42)
       end
     end
   end

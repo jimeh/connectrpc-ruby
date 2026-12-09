@@ -253,9 +253,10 @@ A controller RPC's Context is then cancelled with reason `:canceled` when its
 TCP client closes, half-closes or resets while the handler runs, and
 `on_cancel` listeners may run on the middleware's poller thread. The token
 reaches the controller through `transfer_response`; no Rails-specific code is
-involved. The middleware's limits apply: no signal behind a UNIX socket, where
-Ruby does not define `Socket::TCP_INFO`, or for a TLS `close_notify` without a
-FIN, and qualification on Linux only.
+involved. The middleware's limits apply. A request behind a UNIX socket gets no
+signal, because Puma checks only TCP sockets. Nor does any request where Ruby
+does not define `Socket::TCP_INFO`, or a TLS `close_notify` without a FIN. The
+middleware is qualified on Linux only.
 
 ## Rails on Falcon
 
