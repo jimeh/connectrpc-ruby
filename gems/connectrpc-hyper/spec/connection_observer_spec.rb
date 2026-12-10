@@ -84,6 +84,19 @@ RSpec.describe "Connection observer" do
   def observer_threads = Thread.list.select { |thread| thread.name == "connectrpc-hyper observer" && thread.alive? }
   def observer_thread(transport) = transport.instance_variable_get(:@observation_thread)
 
+  # Waits for the observer thread to exit after the final state, then
+  # expects the last event to be `:state_changed` to `closed` with zero
+  # counts. Returns every event.
+  def expect_closed_last(transport, log)
+    log.settle(:closed)
+    expect(observer_thread(transport).join(10)).to be_truthy
+    events = log.events
+    last = events.last
+    expect([last.type, last.state, last.active, last.draining, last.pending_calls])
+      .to eq([:state_changed, :closed, 0, 0, 0])
+    events
+  end
+
   describe "verdicts" do
     it "publishes a refused verdict with its duration and moves to transient_failure" do
       transport, log = observed
@@ -299,28 +312,31 @@ RSpec.describe "Connection observer" do
     end
 
     # A per-call dial finishes its handshake while forced teardown is parked
-    # after `shutdown` fired: its dispatcher is refused, yet h2 already
-    # offered the SETTINGS ACK. Forced teardown ended the dial, so close
-    # settles its attempt as an abandonment.
-    it "publishes no verdict for a per-call dial that forced teardown ended after its handshake" do
-      transport, log = observed(connections: :per_call)
-      native_driver = driver(transport)
-      native_driver.hold("connect:handshaken", 10)
-      native_driver.hold("force:shutdown", 10)
-      dialing = Thread.new { code_of { ok(peer["raw"], transport, timeout: 20) } }
-      wait_until("the handshake") { native_driver.reached("connect:handshaken") == 1 }
-      closer = Thread.new { transport.close(grace: 0) }
-      wait_until("forced teardown parked after shutdown") { native_driver.reached("force:shutdown") == 1 }
-      native_driver.release("connect:handshaken")
-      expect(dialing.value).to eq("unavailable")
-      native_driver.release("force:shutdown")
-      expect(closer.value).to be(false)
-      log.settle(:closed)
-      expect(log.of(:attempt_finished)).to be_empty
-      expect(log.recorder.attempts).to be_empty
-    ensure
-      %w[connect:handshaken force:shutdown].each { |point| native_driver&.release(point) }
-      closer&.join(10)
+    # after it refused spawns, before or after `shutdown` fired: its
+    # dispatcher is refused, yet h2 already offered the SETTINGS ACK. Forced
+    # teardown ended the dial, so close settles its attempt as an
+    # abandonment.
+    { "after spawns are refused" => "force:refused", "after shutdown fired" => "force:shutdown" }.each do |name, point|
+      it "publishes no verdict for a per-call dial that forced teardown ended after its handshake, #{name}" do
+        transport, log = observed(connections: :per_call)
+        native_driver = driver(transport)
+        native_driver.hold("connect:handshaken", 10)
+        native_driver.hold(point, 10)
+        dialing = Thread.new { code_of { ok(peer["raw"], transport, timeout: 20) } }
+        wait_until("the handshake") { native_driver.reached("connect:handshaken") == 1 }
+        closer = Thread.new { transport.close(grace: 0) }
+        wait_until("forced teardown parked #{name}") { native_driver.reached(point) == 1 }
+        native_driver.release("connect:handshaken")
+        expect(dialing.value).to eq("unavailable")
+        native_driver.release(point)
+        expect(closer.value).to be(false)
+        log.settle(:closed)
+        expect(log.of(:attempt_finished)).to be_empty
+        expect(log.recorder.attempts).to be_empty
+      ensure
+        ["connect:handshaken", point].each { |held| native_driver&.release(held) }
+        closer&.join(10)
+      end
     end
 
     # The caller leaves; the pool dial keeps the driver core alive, but the
@@ -554,8 +570,9 @@ RSpec.describe "Connection observer" do
 
     # The thread is killed while the transport is ready on two origins. A
     # GOAWAY then retires one origin's connection; the next call, on the
-    # other origin, restarts the thread, which republishes the state first.
-    it "restarts a killed observer thread on the next call, republishing the state first" do
+    # other origin, restarts the thread, which delivers the queued close,
+    # then republishes the state.
+    it "restarts a killed observer thread on the next call, republishing the state after the queued events" do
       transport, log = observed
       expect(ok(peer["raw_goaway"], transport)).to eq(MSG.new)
       expect(ok(peer["raw"], transport)).to eq(MSG.new)
@@ -567,8 +584,9 @@ RSpec.describe "Connection observer" do
       expect(ok(peer["raw"], transport)).to eq(MSG.new)
       log.settle(:ready, [1, 0, 0])
       first, second = log.events.drop(seen)
-      expect([first.type, first.state, first.previous_state, first.active]).to eq([:state_changed, :ready, :ready, 1])
-      expect([second.type, second.outcome]).to eq(%i[connection_closed goaway])
+      expect([first.type, first.state, first.outcome]).to eq(%i[connection_closed ready goaway])
+      expect([second.type, second.state, second.previous_state, second.active])
+        .to eq([:state_changed, :ready, :ready, 1])
       expect(log.recorder.gauges).to eq([[:ready], 1, 0, 0])
     end
 
@@ -651,19 +669,82 @@ RSpec.describe "Connection observer" do
       thread.join(10)
       expect([phase, thread.alive?]).to eq([:killed, false])
       expect(transport.close).to be(true)
-      log.settle(:closed)
+      events = expect_closed_last(transport, log)
+      expect(events.filter_map { |event| event.outcome if event.type == :attempt_finished }).to eq(%i[refused] * 3)
       expect(Array.new(delivered.size) { delivered.pop }).to eq(%i[refused refused refused refused])
       expect(transport.connection_events_dropped).to eq(0)
     end
 
+    # As above, but teardown publishes `closed` while the thread is held, so
+    # the restarted thread's first batch holds the verdicts with the final
+    # snapshot. The verdicts still come before the final closed.
+    it "delivers a killed thread's batch before the final closed when its restart finds the transport closed" do
+      latch = Queue.new
+      stalled = Queue.new
+      phase = :stall
+      transport, log = observed(gate: lambda { |event|
+        case phase
+        when :stall
+          phase = :stalled
+          stalled << true
+          latch.pop
+        when :kill
+          next unless event.type == :attempt_finished
+
+          phase = :killed
+          Thread.current.kill
+        end
+      })
+      origin = "http://127.0.0.1:#{closed_port}"
+      expect(code_of { ok(origin, transport) }).to eq("unavailable")
+      stalled.pop
+      3.times { expect(code_of { ok(origin, transport) }).to eq("unavailable") }
+      expect(transport.close).to be(true)
+      expect(driver(transport).observation.first).to eq(:closed)
+      phase = :kill
+      thread = observer_thread(transport)
+      latch << true
+      thread.join(10)
+      expect([phase, thread.alive?]).to eq([:killed, false])
+      expect(transport.close).to be(true)
+      events = expect_closed_last(transport, log)
+      expect(events.filter_map { |event| event.outcome if event.type == :attempt_finished }).to eq(%i[refused] * 3)
+    end
+
+    # The value lives only in the calling thread's fiber storage, and that
+    # thread has exited, so only the observer thread could still hold it.
     it "runs the observer without the fiber storage of the call that started its thread" do
       seen = Queue.new
-      transport = hyper(connection_observer: ->(_event) { seen << [Fiber[:request_id]] })
-      Thread.new do
-        Fiber[:request_id] = "first-call"
+      transport = hyper(connection_observer: ->(_event) { seen << [Fiber[:request_id], Fiber.current.storage] })
+      kept = Thread.new do
+        value = Object.new
+        Fiber[:request_id] = value
         expect(ok(peer["raw"], transport)).to eq(MSG.new)
-      end.join
-      expect(seen.pop(timeout: 10)).to eq([nil])
+        WeakRef.new(value)
+      end.value
+      expect(seen.pop(timeout: 10)).to eq([nil, {}])
+      expect(observer_thread(transport)).to be_alive
+      wait_until("the caller's fiber storage collected", timeout: 20) do
+        GC.start
+        !kept.weakref_alive?
+      end
+    end
+
+    # The observer runs on the thread's root fiber, where Fiber.yield raises
+    # FiberError, which the thread swallows like any StandardError.
+    it "keeps delivering after an observer calls Fiber.yield" do
+      yielded = Queue.new
+      transport, log = observed(gate: lambda { |_event|
+        next unless yielded.empty?
+
+        yielded << Thread.current
+        Fiber.yield
+      })
+      expect(ok(peer["raw"], transport)).to eq(MSG.new)
+      log.settle(:ready, [1, 0, 0])
+      expect(yielded.pop(timeout: 1)).to eq(observer_thread(transport))
+      expect(observer_thread(transport)).to be_alive
+      expect(log.outcomes(:attempt_finished)).to eq([:ready])
     end
 
     # The child calls a host the environment sends through an unusable
@@ -814,6 +895,59 @@ RSpec.describe "Connection observer" do
       expect(output.lines.map(&:chomp)).to eq(
         ["true", "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]",
          "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "[:parent, true]"]
+      )
+    end
+
+    # The child's observer is held, then killed, in the callback for its
+    # reset, so the first close's thread delivers nothing. The second close
+    # restarts it without a driver: it delivers the reset again (with the
+    # reset state as `previous_state`), then closed.
+    it "restarts a forked unused child's killed observer thread on the next close, delivering closed" do
+      output, status = ruby_child(<<~RUBY)
+        events = Queue.new
+        $gate = nil
+        transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
+          $gate&.call(event)
+          events << event
+        end)
+        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+        parent = nil
+        parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
+        reader, writer = IO.pipe
+        pid = fork do
+          events.clear
+          blocked = Queue.new
+          armed = true
+          $gate = lambda do |event|
+            next unless armed && event.state == :idle
+
+            armed = false
+            blocked << Thread.current
+            Queue.new.pop
+          end
+          writer.puts transport.close.inspect
+          thread = blocked.pop(timeout: 5)
+          writer.puts thread.equal?(transport.instance_variable_get(:@observation_thread)).inspect
+          thread.kill.join
+          writer.puts transport.close.inspect
+          loop do
+            event = events.pop(timeout: 5)
+            writer.puts event&.deconstruct.inspect
+            break if event.nil? || event.state == :closed
+          end
+          writer.puts transport.instance_variable_get(:@observation_thread).join(5).nil?.inspect
+        ensure
+          exit!(0)
+        end
+        writer.close
+        Process.wait(pid)
+        puts reader.read
+        p [:parent, transport.close]
+      RUBY
+      expect(status).to be_success, output
+      expect(output.lines.map(&:chomp)).to eq(
+        ["true", "true", "true", "[:state_changed, :idle, :idle, nil, nil, 0, 0, 0]",
+         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "false", "[:parent, true]"]
       )
     end
 

@@ -617,10 +617,11 @@ impl DriverCore {
     /// Observed, the dial is the caller's `attempt`: a failure is its verdict,
     /// except a setup timeout after the call deadline passed, which is the
     /// call's expiry and abandons the attempt. A dial that returns after
-    /// forced teardown fired abandons it too, however it ended: a per-call or
-    /// unshared dial can still finish hyper's handshake, and h2 offer its
-    /// SETTINGS ACK, after close refused its dispatcher. A connection carries
-    /// the attempt to its counting point.
+    /// forced teardown started (the tracker refuses spawns) abandons it too,
+    /// however it ended: a per-call or unshared dial can still finish hyper's
+    /// handshake, and h2 offer its SETTINGS ACK, after close refused its
+    /// dispatcher, also before `shutdown` fires. A connection carries the
+    /// attempt to its counting point.
     async fn dial(
         self: &Arc<Self>,
         origin: &Origin,
@@ -653,8 +654,10 @@ impl DriverCore {
             .map_err(|_| Failure::new("connect_timeout", "connection setup timed out"))
             .and_then(|connected| connected);
         // Forced teardown ended the dial, whatever it reached: close settles
-        // its attempt as an abandonment, unsettled.
-        let attempt = attempt.filter(|_| !self.shutdown.fired());
+        // its attempt as an abandonment, unsettled. `force` refuses spawns
+        // before it fires `shutdown`, and only `force` does, so the refusal
+        // covers both and the window between them.
+        let attempt = attempt.filter(|_| !self.tracker.refusing());
         match connected {
             Ok(mut connected) => {
                 self.opened.fetch_add(1, Ordering::SeqCst);
@@ -1270,6 +1273,9 @@ impl DriverCore {
     /// and maps it to a forced phrase.
     pub async fn force(&self) {
         self.tracker.refuse();
+        // Spec hold point: it parks forced teardown after spawns are refused
+        // and before `shutdown` fires.
+        self.holds.reach("force:refused").await;
         self.shutdown.fire();
         // Spec hold point: it parks forced teardown after `shutdown` fired and
         // before any task is aborted.

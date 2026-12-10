@@ -725,28 +725,37 @@ this section:
   before first use starts the dispatcher thread, which publishes `closed`. A
   forked child that closes before it built its own driver, or inherits the
   parent's pending close, starts a feed-less dispatcher, which publishes the
-  child's reset to `idle`, then `closed`, both with zero counts. A `close` after the transport closed restarts a
-  dispatcher killed before it delivered `closed`.
+  child's reset to `idle`, then `closed`, both with zero counts. A `close`
+  after the transport closed restarts a dispatcher this process started and
+  that was killed before it delivered `closed`: on the process's own driver
+  feed, or feed-less in a child that never built a driver. A child never
+  restarts its parent's dispatcher.
 - A forked child's first dispatcher publishes `:state_changed` to `idle`
   with zero counts, `previous_state` the inherited last-published state (nil
-  when the parent published none), before it reads the child's queue; a
-  restart in the same process instead republishes the current snapshot.
+  only when the parent never started an observer), before it reads the
+  child's queue; a restart in the same process instead republishes the
+  current snapshot. The reset counts as owed until the observer returned, so
+  a dispatcher killed inside that callback has its restart deliver the reset
+  again (at least once), with `idle` as `previous_state`.
   Fork is told from restart by the driver: one built while `@driver_pid`
   named another process is a fork.
 - A dispatcher keeps the events it took and has not delivered, and removes
   each before it calls the observer, so a killed one delivers an event at
-  most once. A restart in the same process delivers the remainder after its
-  republished state.
-- The dispatcher thread runs the observer in a fiber with empty storage, so
-  callbacks never see or retain the first caller's `Fiber[]` values.
+  most once. A restart in the same process delivers the remainder, with the
+  last published state, then republishes the current state as one
+  `:state_changed`, so a final `closed` stays the last event.
+- The dispatcher thread is created from a blocking fiber with empty storage,
+  so its root fiber, which runs the observer, never sees or retains the first
+  caller's `Fiber[]` values, and a callback's `Fiber.yield` raises
+  `FiberError` (swallowed) instead of ending the thread.
 - An unshared dial opens its attempt before it counts in `pending_calls`;
   `claim` opens a pool dial's under the origin lock as it creates the dial,
   before any caller can join it, so a snapshot never shows a pending call on
   an idle origin.
-- A per-call or unshared dial that returns after forced teardown fired
-  (`shutdown`) abandons its attempt, even if hyper's handshake finished and
-  h2 offered its SETTINGS ACK. A `:ready` reached during the grace stays a
-  verdict.
+- A per-call or unshared dial that returns after forced teardown started
+  (the tracker refuses spawns, before `shutdown` fires) abandons its attempt,
+  even if hyper's handshake finished and h2 offered its SETTINGS ACK. A
+  `:ready` reached during the grace stays a verdict.
 - A per-call HTTP/2 call whose TLS server chose HTTP/1.1 settles the
   connection `:ready` (HTTP/1.1 is ready at its handshake), then closes it
   unused, publishing `:connection_closed`; the call fails with the ALPN
@@ -761,8 +770,10 @@ this section:
   connection on such a GOAWAY by itself, which would hide a missing
   refusal.
 - New spec hold points: `wire:acked` (the verdict is recorded),
-  `dial:unshared` (only unshared dials, before they dial) and `dial:deciding`
-  (only pool dials, after a successful dial and before the pooling decision).
+  `dial:unshared` (only unshared dials, before they dial), `dial:deciding`
+  (only pool dials, after a successful dial and before the pooling decision)
+  and `force:refused` (forced teardown, after it refuses spawns and before
+  `shutdown` fires).
   The test-only reader is the native driver's `observation`
   (`[state, active, draining, pending_calls, attempts, dropped]`).
 

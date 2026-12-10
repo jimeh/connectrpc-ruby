@@ -423,6 +423,11 @@ impl Tracker {
         self.tasks.lock().unwrap_or_else(|e| e.into_inner()).sealed = true;
     }
 
+    /// True once `refuse` or `seal` ran; a tracker never unseals.
+    pub fn refusing(&self) -> bool {
+        self.tasks.lock().unwrap_or_else(|e| e.into_inner()).sealed
+    }
+
     /// Refuses every later spawn and aborts every registered task.
     pub fn seal(&self) {
         let mut state = self.tasks.lock().unwrap_or_else(|e| e.into_inner());

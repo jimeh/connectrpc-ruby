@@ -218,8 +218,10 @@ module ConnectRPC
           Thread.handle_interrupt(Object => :never) do
             inherit_fork_state
             if @state == :closed
-              # Restarts a thread killed before it delivered the final state.
-              observe if @driver_pid == Process.pid
+              # Restarts a thread killed before it delivered the final state:
+              # only this process's, on its own driver's feed, or feed-less
+              # when this process never built a driver.
+              observe(feed: @driver_pid == Process.pid) if @observation_pid == Process.pid
               next @close_outcome
             end
             # A forked child that never built its own driver has nothing to drain.
@@ -307,18 +309,23 @@ module ConnectRPC
 
       # Starts the observer thread for this process's driver, or restarts a
       # dead one, unless it already published the final state. Called under
-      # the lock; the thread references only its Observation.
-      def observe
+      # the lock; the thread references only its Observation. Without
+      # `feed`, the thread publishes only `closed` (after a reset it still
+      # owes), for a process that never built a driver.
+      def observe(feed: true)
         return unless @observer
         return if @observation_thread&.alive? || @observation&.finished?
 
-        start_observation(@driver.feed)
+        start_observation(feed ? @driver.feed : nil)
       end
 
       # The first thread of a driver built after fork resets the child's
-      # state; any other replaces a killed thread of this process.
+      # state; any other replaces a killed thread of this process. Records
+      # the process that owns the observation, so a child never restarts its
+      # parent's.
       def start_observation(feed, fork: @forked)
         @observation, @observation_thread = Observation.start(feed, @observer, @observation, fork: fork)
+        @observation_pid = Process.pid
         @forked = false
       rescue ThreadError
         nil

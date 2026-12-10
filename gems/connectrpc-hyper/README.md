@@ -361,9 +361,11 @@ each with the last published state and the current counts, then
 `:counts_changed` when only the counts did. So the last event always carries
 the current state and counts, also when traffic stops. The observer runs
 outside every transport lock, and a slow observer never delays calls.
-`StandardError`s it raises are swallowed. The thread runs the observer in a
-fiber of its own, so it never sees the fiber storage (`Fiber[]`) of the call
-that started it.
+`StandardError`s it raises are swallowed. The thread starts with empty fiber
+storage, so the observer never sees, and the thread never keeps alive, the
+fiber storage (`Fiber[]`) of the call that started it. The observer runs on
+the thread's root fiber, where `Fiber.yield` raises `FiberError`, which is
+swallowed like any other error.
 
 At most 256 `:attempt_finished` and `:connection_closed` events wait for the
 thread. A full queue drops new ones, and `connection_events_dropped` counts
@@ -377,19 +379,23 @@ still open. When teardown is immediate the two can coalesce into one
 `:state_changed` to `closed`; the last event is always that one. A `close`
 before the first call still starts the thread and publishes `closed`. A
 thread that is killed restarts on the next call or `close`, also a `close`
-after the transport closed, and first republishes the current state as
-`:state_changed`, then delivers the events the killed thread had taken but
-not delivered. An event the observer was running when the thread was killed
-counts as delivered, so no event arrives twice.
+after the transport closed, and first delivers the events the killed thread
+had taken but not delivered, then republishes the current state as
+`:state_changed`, so a final `closed` stays the last event. An event the
+observer was running when the thread was killed counts as delivered, so no
+event arrives twice, except a forked child's reset to `idle`: the restart
+delivers that one again, with `idle` as `previous_state`.
 
 A forked child keeps the parent's events: its gauges show the parent's
 values until its first call or `close`, which starts its own thread. That
 thread first publishes `:state_changed` to `idle` with zero counts, with the
-parent's last published state (or nil) as `previous_state`, then the
-child's own events and state, and never replays the parent's queue. A child
+parent's last published state as `previous_state` (nil only when the
+parent never started an observer), then the child's own events and state,
+and never replays the parent's queue. A child
 that closes before it used the transport, including one forked while the
 parent's `close` was pending, publishes the same reset, then
-`:state_changed` to `closed` with zero counts.
+`:state_changed` to `closed` with zero counts; a later `close` restarts its
+thread if it was killed first.
 
 The thread references only the observer and the native queue, never the
 transport, so a transport whose observer does not reference it is still
