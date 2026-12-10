@@ -1256,8 +1256,9 @@ servers do not answer it with `too_many_pings`.
   `active` while open and not retiring, whether leased or idle; it counts in
   `draining` while retiring, until its tasks join. A connection that a
   finished call's cleanup finds not reusable, such as after a
-  `Connection: close` response, counts in `draining` once that cleanup retires
-  it, and the transport publishes that count before removing it.
+  `Connection: close` response, counts in `draining` from when that cleanup
+  retires it until its removal. The transport publishes that count, unless
+  another delivery is running then, which may report only the removal.
   `pending_calls` counts calls waiting for a lease or for their own dial, and
   `pending_bytes` is always 0.
   Each dial is one attempt: a verdict publishes `:attempt_finished`, while a dial
@@ -1274,10 +1275,12 @@ servers do not answer it with `too_many_pings`.
   delivered state and counts still match the transport once it returns. As on
   the H2 transports, its observer's `StandardError`s, including an
   `Async::TimeoutError`, are ignored. Deliveries run synchronously on the
-  owner reactor, in the fiber of a call or `close` that publishes, and a
-  running delivery also delivers what other calls changed meanwhile. Time the
-  observer spends counts against the deadline of whichever call is delivering,
-  or against `close`'s grace. An interrupted delivery, such as one whose call
+  owner reactor, in a task of the call or `close` that publishes, or of the
+  transport's abort when its owner exits, and a running delivery also
+  delivers what other calls changed meanwhile. Observer time reduces the
+  remaining deadline of the call that is delivering. During `close`, the
+  opening delivery uses part of the grace period, and later deliveries can
+  extend `close` beyond it. An interrupted delivery, such as one whose call
   was cancelled, may already have reached the observer, so the next delivery
   repeats the current state or counts even when they have not changed since
   the last completed one, but not an interrupted attempt, admission or close
