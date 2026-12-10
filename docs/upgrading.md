@@ -5,6 +5,18 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.1
+
+### New options
+
+These are additive; existing code needs no change.
+
+- `ConnectRPC::Async::HTTP1Transport.new` takes `connection_observer:`, which
+  receives the same `ConnectionEvent` values as `Transport`, so
+  `ConnectRPC::Metrics::ConnectionObserver` records HTTP/1.1 connections too.
+  It defaults to nil, which publishes nothing. See
+  [Observing connections](../gems/connectrpc-async/README.md#observing-connections).
+
 ## 0.5.0
 
 ### Behavior changes

@@ -87,6 +87,18 @@ module ConnectRPC
         end
 
         def self.connection_closed?(error) = CONNECTION_CLOSED.any? { |closed| error.is_a?(closed) }
+
+        # The ConnectionEvent outcome of a failed connection attempt.
+        def self.attempt_outcome(error)
+          case error
+          when Errno::ECONNREFUSED then :refused
+          when ::Async::TimeoutError, Errno::ETIMEDOUT then :timeout
+          when OpenSSL::SSL::SSLError then :tls
+          when ::Protocol::HTTP2::Error then :protocol
+          when EOFError, Errno::ECONNRESET, Errno::EPIPE, IOError then :closed
+          else :other
+          end
+        end
       end
 
       def self.now = Process.clock_gettime(Process::CLOCK_MONOTONIC)

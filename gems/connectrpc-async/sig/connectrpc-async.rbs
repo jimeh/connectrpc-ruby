@@ -199,9 +199,10 @@ module ConnectRPC
     end
     # proxy: (since 0.3.0) is resolved as Transport resolves it. An https://
     # origin tunnels through the proxy with CONNECT; an http:// origin sends
-    # absolute-form requests to it, as NetHTTP does.
+    # absolute-form requests to it, as NetHTTP does. connection_observer:
+    # (since 0.5.1) receives ConnectionEvent values on the owner reactor.
     class HTTP1Transport
-      def initialize: (origin: String, ?ca_file: String?, ?certificate_chain: Array[String]?, ?private_key: String?, ?connection_limit: Integer, ?max_requests: Integer, ?connect_timeout: Numeric, ?proxy: :environment | String | URI::Generic | nil) -> void
+      def initialize: (origin: String, ?ca_file: String?, ?certificate_chain: Array[String]?, ?private_key: String?, ?connection_limit: Integer, ?max_requests: Integer, ?connect_timeout: Numeric, ?connection_observer: (_ConnectionObserver | ^(ConnectionEvent) -> void)?, ?proxy: :environment | String | URI::Generic | nil) -> void
       def streaming_capabilities: () -> Array[:server_stream | :client_stream]
       def open_stream: [T] (StreamRequest) { (_StreamExchange) -> T } -> T
       def call: (TransportRequest) -> TransportResponse
