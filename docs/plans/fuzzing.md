@@ -705,12 +705,17 @@ or inside a payload.
      encodings, invalid UTF-8, repeated entries and values at digit-count
      limits. It returns a value or raises the documented `Error` with the
      model's code; it never raises another exception.
-   - Web `accept` caps: the property counts calls to the per-entry parser
-     (`GRPCWeb.accept_entry`) and asserts that a value over 8 KiB is rejected
-     before any split and more than 32 entries are rejected with no entry
-     parsed, while 32 valid entries parse each once (`grpc_web.rb:24-36`). A
-     planted fault that moves the entry cap below per-entry parsing fails it,
-     although the response stays the same 406.
+   - Web `accept` caps: the property passes `accept` values whose `split` is
+     counted and counts calls to the per-entry parser (`GRPCWeb.accept_entry`),
+     because the response is the same 406 whichever guard rejects
+     (`grpc_web.rb:24-36`). Total `accept` bytes over 8 KiB, summed across
+     values, are rejected with no split, and exactly 8 KiB is split; more than
+     32 comma-split elements, blanks and trailing empties included, are
+     rejected with no entry parsed, while 32 valid entries parse each once.
+     Corpus cases pin two 4,100-byte values (rejected, no split) and 31 valid
+     entries plus two blanks (rejected, no parse). Planted faults that move
+     the byte cap below the split, or the entry cap below per-entry parsing,
+     fail the property.
    - Timeouts: parsed values match the model's from the protocol's unit table
      with the zero widening, not from `TIME_UNITS`. The model computes the exact
      wire duration as a rational (amount times unit), and the parsed Float must
@@ -1203,7 +1208,7 @@ order follows D1's rank.
 
 | Concern | Evidence |
 | --- | --- |
-| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, a gRPC client reading trailers before EOF, a client that skips or swallows a failing `finish`, the Web `accept` entry cap moved below per-entry parsing, `disabled` not set on an unknown frame kind. |
+| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, a gRPC client reading trailers before EOF, a client that skips or swallows a failing `finish`, the Web `accept` byte cap moved below the split or its entry cap below per-entry parsing, `disabled` not set on an unknown frame kind. |
 | A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero `grpc-timeout` values in every unit, a rejected `connect-timeout-ms: 0`, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
 | Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
@@ -1361,5 +1366,9 @@ An eighteenth round placed transport `finish` last in the terminal model, so
 its failure overrides an OK or remote outcome, stated the absent-HEADERS
 corpus outcome, and made the Web `accept` caps observable by counting
 per-entry parses.
+
+A nineteenth round made the `accept` byte cap observable by counting splits,
+stated that it sums all values and that the entry cap counts blanks, and
+pinned a corpus case for each.
 
 No questions remain open.
