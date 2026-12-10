@@ -653,13 +653,17 @@ or inside a payload.
      which [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952.html) section 2.3.1
      defines as FHCRC
      and the decoder accepts, so the reference cannot decide FHCRC members by
-     itself. The harness first checks the stored 16-bit header CRC against the
+     itself. For each FHCRC member, in order and before handing it to the
+     reference, the harness checks the stored 16-bit header CRC against the
      low 16 bits of the CRC-32 of the header bytes before it, as section 2.3.1
-     defines. A mismatch is malformed, because it precedes any output. A match
-     goes to the reference with the flag cleared and the two CRC bytes
-     removed, so output and limit decisions follow the rules below. The corpus
-     pins one member of each kind: the decoder returns the payload for a correct
-     header CRC and raises `Malformed` for a corrupt one. The reference reads
+     defines. A header that ends before its CRC, or a mismatch, is malformed,
+     because it precedes any output. A match goes to the reference as a copy
+     with the flag cleared and the two CRC bytes removed, so output and limit
+     decisions follow the rules below, and the next member starts in the
+     original input two bytes after the offset the reference reports in the
+     copy. The corpus pins a member of each kind, where the decoder returns the
+     payload for a correct header CRC and raises `Malformed` for a corrupt one,
+     and an FHCRC member followed by a plain member. The reference reads
      each member in bounded pieces under the same output limit, and members are
      decided in order: a member with no fault decodes, output past the limit is
      `resource_exhausted`, and a reader error is malformed. A member that both
@@ -1224,7 +1228,7 @@ order follows D1's rank.
 | Concern | Evidence |
 | --- | --- |
 | A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, a gRPC client reading trailers before EOF, a client that skips or swallows a failing `finish`, the Web `accept` byte cap moved below the split or its entry cap below per-entry parsing, `disabled` not set on an unknown frame kind. |
-| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero `grpc-timeout` values in every unit, a rejected `connect-timeout-ms: 0`, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
+| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs plus the supported-behaviour controls D3 adds, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero `grpc-timeout` values in every unit, a rejected `connect-timeout-ms: 0`, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
 | Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
 | Determinism | Two runs with the same seed produce identical case logs; a new property leaves the others' cases unchanged. |
@@ -1394,5 +1398,9 @@ counts as one element without a split.
 A twenty-first round had the gzip harness decide FHCRC members itself, by
 checking the header CRC and handing a matching member to the reference with the
 flag and CRC bytes removed, because the reference rejects every FHCRC member.
+
+A twenty-second round made that check per member, mapped the reference's
+next-member offset back to the original input, and added an FHCRC member
+followed by a plain one to the corpus.
 
 No questions remain open.
