@@ -107,9 +107,9 @@ Server response heads:
 Client response heads:
 
 - The client reads a stream's head lazily, on the first `receive` or
-  `headers` (`streaming/session_messages.rb:10-12`, `:114-121`), and also when
-  it recovers a remote error after a send failure
-  (`streaming/session_completion.rb:8-25`). Core then validates it: Connect
+  `headers` (`streaming/session_messages.rb:10-12`, `:114-121`), and also
+  while it tries to recover a remote error after a send failure, whether or
+  not one arrives (`streaming/session_completion.rb:8-25`). Core then validates it: Connect
   streams check status 200, content type and encoding
   (`streaming/session_io.rb:93-125`); gRPC checks fields, media type, an
   initial `grpc-status` and encoding, and accepts a trailers-only head
@@ -357,8 +357,8 @@ transport returned to it, before protocol validation, with the head's status:
 Consequences, documented in the design and package guides:
 
 - The event is lazy for streams, as connect-go's interceptor view is: core
-  reads the head on the first `receive` or `headers`, or when it recovers a
-  remote error after a send failure. A bidi caller that sends before reading
+  reads the head on the first `receive` or `headers`, or while it tries to
+  recover a remote error after a send failure, whether or not one arrives. A bidi caller that sends before reading
   sees a later offset than the head's arrival. grpc-go fires `InHeader` from
   its reader instead; matching it needs every transport to report arrival
   (D3 alternative B).
