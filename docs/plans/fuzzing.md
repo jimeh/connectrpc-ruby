@@ -183,16 +183,18 @@ Query, header and status parsing:
   directly: a header whose name is a UTF-8 string with an invalid byte
   (`"x-\xFF"`) makes `downcase` in `Protocol.headers` raise `ArgumentError`, and
   so does an invalid byte in a `content-type` value, through `GRPCWeb.intent?`
-  (`grpc_web.rb:13-15`) or the codec match. On a server without
-  instrumentation or a host lifecycle, `Server#call` answers 500 `internal` and
-  reports the error to `on_error` once a Connect request reaches
-  normalization: at `server.rb:189` for POST and `:235` for GET, both inside
-  the generic rescue (`:201-207`). A server without Connect answers 415 and an
-  unsupported method 405 before that (`server.rb:176-181`), and an oversized
-  GET query fails first at `:234` (D2). A gRPC-Web-enabled server reaches the
-  same GET path, because `request_protocol` classifies a Connect GET without
-  touching the headers (`server.rb:65-73`). Once normalization runs on any
-  other path, the `ArgumentError` escapes:
+  (`grpc_web.rb:13-15`) or the codec match. On a server without instrumentation
+  or a host lifecycle, `Server#call` answers 500 `internal` and reports the
+  error to `on_error` once a Connect request reaches normalization: at
+  `server.rb:189` for POST and `:235` for GET, both inside the generic rescue
+  (`:201-207`). Once `process_call` is reached, a server without Connect answers
+  415 and an unsupported method 405 before that (`server.rb:176-181`), and an
+  oversized GET query fails first at `:234` (D2). A gRPC-Web-enabled server
+  reaches the same GET path, because `request_protocol` classifies a Connect GET
+  without touching the headers (`server.rb:65-73`); for any other request it
+  normalizes in `cors_response` and `request_protocol` first
+  (`server.rb:96-98`), so the name raises there before any 415 or 405. Once
+  normalization runs on any other path, the `ArgumentError` escapes:
   - the public `request_protocol` (`server.rb:65-73`), reached through
     `start_call` (`:87`, `:108`), the gRPC-Web check in `Server#call` (`:98`)
     and `cors_response` (`lib/connectrpc/grpc_web_cors.rb:71`), and called
@@ -364,7 +366,7 @@ the failure. Rank decides phase order.
 | 1 | Envelope reader | `Streaming::Framing` and its gRPC and Web subclasses | Wrong frames or a hang when a prefix or payload splits across reads; payload read before the wire bound is checked; decoded bound skipped after inflate; wrong error code or direction; input over-read | Specs use whole or one-byte reads; peers choose their own segmentation |
 | 2 | Terminal and end of input | `Session` receive, `accept_terminal`, `verify_tail`, `request_complete?`, gRPC trailers, Web tail check | Success before a valid terminal or EOF; a second terminal, data after a terminal or a missing terminal accepted; wrong response count | Fixed examples of each malformation, never combined or truncated at random points |
 | 3 | gRPC-Web input and output | `GRPCWeb::Input`, `GRPCWeb.terminal`, `GRPCWeb::Output` | Wrong bytes when quartets and padding split across reads; encoded and decoded bounds checked on the wrong side of decoding; partial quartet or short Content-Length accepted; a response terminal that is missing, misplaced, mis-sized or over its limit | No conformance text axis; fixed size lists only |
-| 4 | Gzip decode | `Compression.decode` and its three callers | Member boundary or trailing-data errors; output retained past the limit; a native error that escapes as an unexpected exception; caller mapping in the wrong direction | Fixed corrupt inputs; no mutation of valid members |
+| 4 | Gzip decode | `Compression.decode` and its three callers | Member boundary or trailing-data errors; output retained past the limit; a native error that escapes as an unexpected exception; caller mapping in the wrong direction | Fixed corrupt inputs and single-byte CRC and ISIZE mutations of one valid member (`spec/gzip_spec.rb:166-183`); none randomized or combined across members |
 | 5 | GET query | `GetQuery.parse`, `.payload`, `.decode_base64` | Wrong control values under percent-encoding variants; caps applied to encoded instead of decoded bytes; unknown values retained; long gaps between deadline checks | Fixed query list |
 | 6 | Header, status and timeout fields | The header parsers listed above, `Protocol.headers`, `Protocol.metadata`, `Server#request_protocol`, `cors_response` and the server entry points (`call`, `call_stream`, `call_grpc`, `call_grpc_web`) | An exception other than the documented `Error` (see the observed header-name case); wrong code or direction; Accept work beyond its caps | Each parser has a few fixed values |
 | 7 | JSON terminals and error bodies | `Streaming.parse_terminal`, `Protocol.parse_error`, `wire_error_fields` | Exceptions other than the mapped ones on deep, wrong-typed or invalid-encoding JSON; local diagnostics leaking into public messages | Fixed shapes copied from connect-go's tolerated set |
@@ -686,14 +688,17 @@ or inside a payload.
      it. Both parsers build a `Deadline` on the default monotonic clock, which
      adds the clock's value and keeps decaying (`deadline.rb:7-19`), so the
      property stubs that clock at zero through construction and observation,
-     making `remaining` equal the parsed Float; zero timeouts go through
-     `Deadline.expired` (`deadline.rb:21-27`) and are checked with `expired?`.
-     Encoder bounds compare the exact wire duration with the budget's exact
-     value (`Float#to_r`), not two Floats. Encoder round trips run under a
-     frozen clock at zero (`Deadline` takes a `clock:` and adds the budget to
-     its value, `deadline.rb:11-19`, so a large clock value would absorb
-     nanosecond budgets), so the tolerance measures only encoding, over Float
-     budgets the format can represent: `GRPCProtocol.timeout` and
+     making `remaining` equal the parsed Float. The stub wraps only the parse
+     and observation calls, so the per-case deadline and shrink cap keep real
+     time. A zero `grpc-timeout` goes through `Deadline.expired`
+     (`deadline.rb:21-27`) and is checked with `expired?`, while
+     `connect-timeout-ms: 0` fails `invalid_argument` "Invalid Connect timeout"
+     (`server.rb:446-447`). Encoder bounds compare the exact wire duration with
+     the budget's exact value (`Float#to_r`), not two Floats. Encoder round
+     trips run under a frozen clock at zero (`Deadline` takes a `clock:` and
+     adds the budget to its value, `deadline.rb:11-19`, so a large clock value
+     would absorb nanosecond budgets), so the tolerance measures only encoding,
+     over Float budgets the format can represent: `GRPCProtocol.timeout` and
      `Deadline#timeout_ms` produce values within one unit of the budget and no
      less than the budget minus 1 ns, a tolerance for the budget's Float
      representation. The encoders do not round strictly upward (a budget of
@@ -1166,7 +1171,7 @@ order follows D1's rank.
 | Concern | Evidence |
 | --- | --- |
 | A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
-| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero timeouts in every unit, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
+| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero `grpc-timeout` values in every unit, a rejected `connect-timeout-ms: 0`, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
 | Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
 | Determinism | Two runs with the same seed produce identical case logs; a new property leaves the others' cases unchanged. |
@@ -1301,5 +1306,11 @@ parsers so their Float is observable, required the frame tap to go through
 vectored writes split across slices, separated the POST and GET
 normalization sites in the header-name facts, and linked the RFC 9112
 terminator and obs-fold rules.
+
+A fifteenth round found nothing medium or higher; it scoped the header-name
+415 and 405 to requests that reach `process_call`, separated the zero
+`grpc-timeout` and rejected `connect-timeout-ms: 0` outcomes, kept the clock
+stub off the per-case deadline, and credited the existing fixed gzip
+mutations.
 
 No questions remain open.
