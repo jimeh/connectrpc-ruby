@@ -87,8 +87,9 @@ module FuzzCampaign
     end
   end
 
-  # Tracks the progress file: the case that started and has not finished,
-  # and whether any case started at all.
+  # Tracks the progress file: the case that started last and has not
+  # finished, every start without a matching finish, and whether any case
+  # started at all.
   class Progress
     attr_reader :open, :started
 
@@ -98,6 +99,7 @@ module FuzzCampaign
       @buffer = +""
       @open = nil
       @started = false
+      @unmatched = {}
     end
 
     # Reads the records appended since the last call. Returns how many cases
@@ -108,18 +110,34 @@ module FuzzCampaign
       lines.count { |record| apply(record) }
     end
 
+    # The start records no finish matched, in the order they started.
+    def unfinished = @unmatched.values.flatten
+
     private
 
     def apply(record)
       case record["event"]
       when "start"
         @open = record
+        (@unmatched[key(record)] ||= []) << record
         @started = true
       when "finish"
         @open = nil if @open && same?(@open, record)
+        match(record)
         false
       end
     end
+
+    # Matches a finish with the latest unmatched start of its case or attempt.
+    def match(finish)
+      starts = @unmatched[key(finish)]
+      return unless starts
+
+      starts.pop
+      @unmatched.delete(key(finish)) if starts.empty?
+    end
+
+    def key(record) = record.values_at("property", "case", "attempt")
 
     def lines
       chunk = File.open(@path, "rb") do |file|
@@ -302,7 +320,7 @@ module FuzzCampaign
 
   # Runs one worker under the deadlines and writes the report.
   class Supervisor
-    Outcome = Struct.new(:status, :process, :elapsed, :case, :phase, :problems, :open, keyword_init: true)
+    Outcome = Struct.new(:status, :process, :elapsed, :case, :phase, :problems, :unfinished, keyword_init: true)
 
     def self.monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
@@ -340,7 +358,7 @@ module FuzzCampaign
     def check(outcome)
       return unless outcome.process && %w[passed failed].include?(outcome.status)
 
-      outcome.problems = @lane.problems(Records.read(@directory), filtered: @filtered, open: outcome.open)
+      outcome.problems = @lane.problems(Records.read(@directory), filtered: @filtered, unfinished: outcome.unfinished)
       outcome.status = "failed" unless outcome.problems.empty?
     end
 
@@ -373,7 +391,7 @@ module FuzzCampaign
              else progress.open unless process.success?
              end
       Outcome.new(status: status, process: process, elapsed: self.class.monotonic - started, case: kase,
-                  phase: progress.started ? "cases" : "setup", open: progress.open)
+                  phase: progress.started ? "cases" : "setup", unfinished: progress.unfinished)
     end
 
     def spawn_worker(command)

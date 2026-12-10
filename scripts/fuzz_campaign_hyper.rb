@@ -29,18 +29,37 @@ module FuzzCampaign
                                          filtered: !arguments.empty?, lane: lane))
     end
 
-    # The selection as the worker's environment record states it. The
-    # launcher makes a relative CONNECTRPC_FUZZ_REPLAY absolute against the
-    # root, where both this process and the worker start.
-    def selection(settings, env)
+    # The selection as the worker's environment record states it.
+    def selection(settings, env) = { "seed" => settings.seed, "cases" => settings.cases, **narrowing(env) }
+
+    # CONNECTRPC_FUZZ_ONLY, _CASE and _REPLAY as the environment record
+    # states them. The launcher makes a relative CONNECTRPC_FUZZ_REPLAY
+    # absolute against the root, where both this process and the worker
+    # start.
+    def narrowing(env)
       only, index, replay = %w[ONLY CASE REPLAY].map { |name| env.fetch("CONNECTRPC_FUZZ_#{name}", "") }
-      { "seed" => settings.seed, "cases" => settings.cases,
-        "only" => (only.split(",").map(&:strip).reject(&:empty?) unless only.empty?),
+      { "only" => (only.split(",").map(&:strip).reject(&:empty?) unless only.empty?),
         "case" => (number(index) unless index.empty?),
         "replay" => (File.expand_path(replay, ROOT) unless replay.empty?) }
     end
 
     def number(text) = Integer(text, 10, exception: false) || text
+
+    # Why a focused run (`mise run hyper:fuzz`, gems/connectrpc-hyper/scripts/fuzz.rb)
+    # whose test binary exited 0 fails, from the records it wrote to
+    # directory: the campaign lane's checks against the run's selection, with
+    # the harness's default case multiplier of 1. Test binary arguments
+    # (filtered) narrow the run to the properties that ran.
+    def focused_problems(directory, env, filtered:)
+      records = Records.read(directory)
+      unless records.any? { |record| record["type"] == "environment" }
+        return ["no property test ran; no fuzz_ test matched the test binary arguments"]
+      end
+
+      cases = env.fetch("CONNECTRPC_FUZZ_CASES", "")
+      selection = { "cases" => cases.empty? ? 1.0 : Float(cases, exception: false), **narrowing(env) }
+      Check.new(records, selection, filtered: filtered).problems([])
+    end
 
     # The supervisor's view of the hyper lane.
     class Lane
@@ -63,8 +82,8 @@ module FuzzCampaign
       def replay_hint = "mise run hyper:fuzz"
       def runtime(_env) = nil
 
-      def problems(records, filtered:, open: nil)
-        Check.new(records, @selection, filtered: filtered).problems(open)
+      def problems(records, filtered:, unfinished: [], **)
+        Check.new(records, @selection, filtered: filtered).problems(unfinished)
       end
     end
 
@@ -98,10 +117,12 @@ module FuzzCampaign
     # What a clean hyper run requires. libtest has no suite hooks and the
     # properties load no coverage helper, so in place of the core lane's
     # coverage and end records it requires: an environment record matching
-    # the run's selection; the `finished` record; no case left open; exactly
-    # one passed record per selected property; and every planned generated
-    # case run, at least half of them executed or, for a replay, every row of
-    # the file for each property that ran, with at least one row run.
+    # the run's selection; the `finished` record; no case or attempt that
+    # started without finishing; exactly one passed record per selected
+    # property; and every planned generated case run, at least half of them
+    # executed, where the plan is the property's base case count at the run's
+    # multiplier (one case for CONNECTRPC_FUZZ_CASE) or, for a replay, every
+    # row of the file for each property that ran, with at least one row run.
     class Check
       def initialize(records, selection, filtered:)
         @of = records.group_by { |record| record["type"] }
@@ -110,21 +131,25 @@ module FuzzCampaign
         @properties = @of.fetch("property", [])
       end
 
-      def problems(open)
+      def problems(unfinished)
         reported = @of.fetch("problem", []).map { |record| record["message"] }
         environment = @of.fetch("environment", []).last
         return reported + ["the worker never recorded its environment"] unless environment
 
-        reported + mismatches(environment) + ending(open) + Records.broken(@properties) + property_problems(environment)
+        reported + mismatches(environment) + ending(unfinished) + Records.broken(@properties) +
+          property_problems(environment)
       end
 
       private
 
       # The launcher records the end only after the binary exits 0, which
-      # every case must have finished before.
-      def ending(open)
+      # every case and shrink attempt must have finished before.
+      def ending(unfinished)
         problems = @of.key?("finished") ? [] : ["the worker never recorded its end"]
-        open ? problems + ["case #{open['case']} of #{open['property']} started without finishing"] : problems
+        problems + unfinished.map do |start|
+          "case #{start['case']}#{" attempt #{start['attempt']}" if start['attempt']} of #{start['property']} " \
+            "started without finishing"
+        end
       end
 
       def mismatches(environment)
@@ -174,11 +199,33 @@ module FuzzCampaign
       def generated(name, record)
         planned, generated, discarded = record.values_at("planned", "generated", "discarded").map(&:to_i)
         ran = generated + discarded
-        problems = ran == planned ? [] : ["property #{name} ran #{ran} of #{planned} planned generated cases"]
+        problems = plan(name, record["base"], record["planned"])
+        problems << "property #{name} ran #{ran} of #{planned} planned generated cases" unless ran == planned
         return problems if @selection["case"] || generated * 2 >= planned
 
         problems + ["property #{name} executed #{generated} of #{planned} planned generated cases; " \
                     "the rest were discarded"]
+      end
+
+      # The plan a record states must be the one the run's selection gives:
+      # one case for CONNECTRPC_FUZZ_CASE, otherwise the property's base case
+      # count at the run's multiplier, rounded up as the worker rounds it.
+      def plan(name, base, planned)
+        unless base.is_a?(Integer) && base.positive?
+          return ["property #{name} recorded base case count #{base.inspect}, not a positive integer"]
+        end
+
+        expected, basis = expected_plan(base)
+        return [] if planned == expected
+
+        ["property #{name} planned #{planned.inspect} generated cases, not #{expected} (#{basis})"]
+      end
+
+      def expected_plan(base)
+        return [1, "CONNECTRPC_FUZZ_CASE"] if @selection["case"]
+
+        cases = @selection["cases"]
+        [(base * cases).ceil, format("%<base>d at multiplier %<cases>g", base: base, cases: cases)]
       end
 
       def replayed(name, record)

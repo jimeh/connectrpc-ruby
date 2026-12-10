@@ -73,11 +73,12 @@ pub struct Property {
 // ---------------------------------------------------------------------------
 // JSON: the corpus format (D7) without a JSON crate.
 
+/// `Int` is i128 so that every u64 seed and case index round-trips.
 #[derive(Clone, Debug)]
 pub enum Json {
     Null,
     Bool(bool),
-    Int(i64),
+    Int(i128),
     Float(f64),
     Str(String),
     Arr(Vec<Json>),
@@ -120,25 +121,25 @@ impl From<bool> for Json {
 
 impl From<u32> for Json {
     fn from(value: u32) -> Self {
-        Json::Int(i64::from(value))
+        Json::Int(i128::from(value))
     }
 }
 
 impl From<u64> for Json {
     fn from(value: u64) -> Self {
-        Json::Int(i64::try_from(value).unwrap_or(i64::MAX))
+        Json::Int(i128::from(value))
     }
 }
 
 impl From<usize> for Json {
     fn from(value: usize) -> Self {
-        Json::Int(i64::try_from(value).unwrap_or(i64::MAX))
+        Json::Int(i128::try_from(value).unwrap_or(i128::MAX))
     }
 }
 
 impl From<i64> for Json {
     fn from(value: i64) -> Self {
-        Json::Int(value)
+        Json::Int(i128::from(value))
     }
 }
 
@@ -179,7 +180,7 @@ impl Json {
 
     pub fn as_i64(&self) -> Option<i64> {
         match self {
-            Json::Int(value) => Some(*value),
+            Json::Int(value) => i64::try_from(*value).ok(),
             _ => None,
         }
     }
@@ -369,7 +370,7 @@ impl Parser<'_> {
             self.at += 1;
         }
         let text = std::str::from_utf8(&self.bytes[start..self.at]).unwrap_or("");
-        if let Ok(value) = text.parse::<i64>() {
+        if let Ok(value) = text.parse::<i128>() {
             return Ok(Json::Int(value));
         }
         text.parse::<f64>()
@@ -999,11 +1000,11 @@ struct Counts {
 }
 
 /// What the runner reports: the minimized case and its failure, or a
-/// shrink attempt that hung and ended shrinking.
+/// shrink attempt that hung and ended shrinking, with its expected outcome.
 struct Shrunk {
     best: Case,
     failure: Failure,
-    hung: Option<(Case, Tracked)>,
+    hung: Option<(Case, Json, Tracked)>,
 }
 
 enum Tried {
@@ -1105,6 +1106,12 @@ impl Runner {
 
     /// The property record (campaign only) and the summary line.
     fn report(&self, status: &str, elapsed: Duration) {
+        println!("{}", self.write_record(status, elapsed));
+    }
+
+    /// Writes the property record (campaign only) and returns the summary
+    /// line.
+    fn write_record(&self, status: &str, elapsed: Duration) -> String {
         let counts = &self.counts;
         let outcomes = self
             .outcomes
@@ -1131,6 +1138,7 @@ impl Runner {
             ("generated", counts.generated.into()),
             ("discarded", counts.discarded.into()),
             ("targeted", counts.targeted.into()),
+            ("base", self.property.cases.into()),
             ("planned", self.planned().into()),
             ("outcomes", Json::Obj(outcomes)),
         ]);
@@ -1139,12 +1147,12 @@ impl Runner {
         }
         let env = env();
         if status == "skipped" {
-            println!(
+            format!(
                 "Property tests: {} skipped by CONNECTRPC_FUZZ_ONLY",
                 self.name()
-            );
+            )
         } else {
-            println!(
+            format!(
                 "Property tests (CONNECTRPC_FUZZ_SEED={}, CONNECTRPC_FUZZ_CASES={:?}): {}: corpus {}, pending {}, generated {}, discarded {}",
                 env.seed,
                 env.scale,
@@ -1153,7 +1161,7 @@ impl Runner {
                 counts.pending,
                 counts.generated,
                 counts.discarded
-            );
+            )
         }
     }
 
@@ -1366,12 +1374,12 @@ impl Runner {
                 .map_or(Json::Null, |trace| (self.property.outcome)(&trace));
             (shrunk.best.clone(), expected, shrunk.failure.clone())
         });
-        if let Some((hung, attempt)) = shrunk.hung {
+        if let Some((hung, hung_outcome, attempt)) = shrunk.hung {
             self.hung_attempt(
                 &label,
                 (&case, &outcome, &failure),
                 minimized,
-                hung,
+                (hung, hung_outcome),
                 attempt,
             );
         }
@@ -1621,9 +1629,11 @@ impl Runner {
     }
 
     /// Runs one shrink candidate under its own records. A candidate counts
-    /// only when it fails with the same kind. No attempt starts unless a
-    /// whole case window remains before the cap; a hung attempt stays open
-    /// until its failure file is written.
+    /// only when it fails with the same kind. No attempt starts, and none
+    /// runs its case, unless a whole case window remains before the cap, so
+    /// the time its record and model take counts against the cap. An attempt
+    /// whose model leaves no window finishes as discarded without running. A
+    /// hung attempt stays open until its failure file is written.
     fn attempt(
         &mut self,
         shrunk: &mut Shrunk,
@@ -1631,7 +1641,8 @@ impl Runner {
         label: &Label,
         candidate: Case,
     ) -> Tried {
-        if Instant::now() + CASE_DEADLINE > deadline {
+        let window = || Instant::now() + CASE_DEADLINE <= deadline;
+        if !window() {
             return Tried::Stop;
         }
         self.attempts += 1;
@@ -1640,9 +1651,13 @@ impl Runner {
             record.finish("discarded");
             return Tried::Other;
         };
+        if !window() {
+            record.finish("discarded");
+            return Tried::Stop;
+        }
         match self.execute(&candidate, &expected) {
             Exec::Hang => {
-                shrunk.hung = Some((candidate, record));
+                shrunk.hung = Some((candidate, (self.property.outcome)(&expected), record));
                 Tried::Stop
             }
             Exec::Pass(_) => {
@@ -1803,14 +1818,16 @@ impl Runner {
     /// A case that missed its deadline: writes its failure file, finishes
     /// its record as a hang, writes the replay lines to stderr and exits.
     fn hang(&mut self, case: &Case, outcome: &Json, label: &Label, record: Tracked) -> ! {
-        let failure = Self::hang_failure();
-        let written = self.write_failure(
-            label,
-            "",
-            &[self.entry(case, outcome, &failure, "original", label)],
-        );
-        let text = self.describe(label, case, &failure);
-        self.exit_hung(record, written.map(|path| (path, None)), text)
+        exit_hung(|| {
+            let failure = Self::hang_failure();
+            let written = self.write_failure(
+                label,
+                "",
+                &[self.entry(case, outcome, &failure, "original", label)],
+            );
+            let text = self.describe(label, case, &failure);
+            self.report_hang(record, written.map(|path| (path, None)), text);
+        })
     }
 
     /// A shrink attempt that hung: the failure file holds the best case,
@@ -1821,48 +1838,48 @@ impl Runner {
         label: &Label,
         original: (&Case, &Json, &Failure),
         minimized: Option<(Case, Json, Failure)>,
-        hung: Case,
+        (hung, hung_outcome): (Case, Json),
         attempt: Tracked,
     ) -> ! {
-        let (case, outcome, failure) = original;
-        let hang = Self::hang_failure();
-        let hung_outcome = (self.property.model)(&hung)
-            .map_or(Json::Null, |trace| (self.property.outcome)(&trace));
-        let hung_entry = self.entry(&hung, &hung_outcome, &hang, "shrink attempt", label);
-        let mut entries = Vec::new();
-        if let Some((best, expected, best_failure)) = &minimized {
-            entries.push(self.entry(best, expected, best_failure, "minimized", label));
-        }
-        entries.push(self.entry(case, outcome, failure, "original", label));
-        entries.push(hung_entry.clone());
-        let written = self.write_failure(label, "", &entries).and_then(|path| {
-            Ok((
-                path,
-                Some(self.write_failure(label, "-hang", &[hung_entry])?),
-            ))
-        });
-        let mut text = self.describe(label, case, failure);
-        let _ = write!(
-            text,
-            "\n  shrink attempt {} hung (no completion within {}s) and ended shrinking; the failure file holds it as a separate case\n  hung input: {}, chunks {}",
-            attempt.attempt.unwrap_or(0),
-            CASE_DEADLINE.as_secs(),
-            hex_preview(&hung.input),
-            Json::Arr(hung.chunks.iter().take(24).cloned().collect())
-        );
-        self.exit_hung(attempt, written, text)
+        exit_hung(|| {
+            let (case, outcome, failure) = original;
+            let hang = Self::hang_failure();
+            let hung_entry = self.entry(&hung, &hung_outcome, &hang, "shrink attempt", label);
+            let mut entries = Vec::new();
+            if let Some((best, expected, best_failure)) = &minimized {
+                entries.push(self.entry(best, expected, best_failure, "minimized", label));
+            }
+            entries.push(self.entry(case, outcome, failure, "original", label));
+            entries.push(hung_entry.clone());
+            let written = self.write_failure(label, "", &entries).and_then(|path| {
+                Ok((
+                    path,
+                    Some(self.write_failure(label, "-hang", &[hung_entry])?),
+                ))
+            });
+            let mut text = self.describe(label, case, failure);
+            let _ = write!(
+                text,
+                "\n  shrink attempt {} hung (no completion within {}s) and ended shrinking; the failure file holds it as a separate case\n  hung input: {}, chunks {}",
+                attempt.attempt.unwrap_or(0),
+                CASE_DEADLINE.as_secs(),
+                hex_preview(&hung.input),
+                Json::Arr(hung.chunks.iter().take(24).cloned().collect())
+            );
+            self.report_hang(attempt, written, text);
+        })
     }
 
-    /// The D4 order: failure file, finish record, stderr, exit. Every path
-    /// exits, also when a write fails: the record then finishes as an error
-    /// if it can and the error goes to stderr.
-    fn exit_hung(
+    /// The D4 order: failure file, finish record, stderr, then exit. If the
+    /// failure file was not written, the record finishes as an error if it
+    /// can and the error goes to stderr. Only fallible writes follow, and
+    /// stdout comes last, so a closed or full stdout cannot stop the exit.
+    fn report_hang(
         &self,
         mut record: Tracked,
         written: io::Result<(PathBuf, Option<PathBuf>)>,
         mut text: String,
-    ) -> ! {
-        let mut stderr = io::stderr();
+    ) {
         match written {
             Ok((path, hang_file)) => {
                 let finished = record.try_finish("hang");
@@ -1898,14 +1915,31 @@ impl Runner {
                 }
             }
         }
-        self.report("aborted", Duration::ZERO);
+        let summary = self.write_record("aborted", Duration::ZERO);
+        let mut stderr = io::stderr();
         let _ = writeln!(
             stderr,
             "{text}\nThe case thread is still running, so the process exits."
         );
         let _ = stderr.flush();
-        std::process::exit(1);
+        let mut stdout = io::stdout();
+        let _ = writeln!(stdout, "{summary}");
+        let _ = stdout.flush();
     }
+}
+
+/// Runs a hang's report and exits with status 1 whatever it does: a panic in
+/// the report would otherwise reach libtest, which runs the next test beside
+/// the stuck case thread.
+fn exit_hung(report: impl FnOnce()) -> ! {
+    if let Err(payload) = panic::catch_unwind(AssertUnwindSafe(report)) {
+        let _ = writeln!(
+            io::stderr(),
+            "Reporting the hang panicked: {}; the process exits.",
+            payload_text(payload.as_ref())
+        );
+    }
+    std::process::exit(1);
 }
 
 #[cfg(test)]
@@ -1926,6 +1960,17 @@ mod tests {
         );
         assert!(Json::parse("{\"a\":1} x").is_err());
         assert!(Json::parse("[1,]").is_err());
+    }
+
+    /// Seeds and case indexes are u64, so records and failure files must
+    /// carry values above i64::MAX unchanged to replay them.
+    #[test]
+    fn json_keeps_every_u64() {
+        for value in [1u64 << 63, u64::MAX] {
+            let text = value.to_string();
+            assert_eq!(Json::from(value).to_string(), text);
+            assert_eq!(Json::parse(&text), Ok(Json::from(value)));
+        }
     }
 
     #[test]

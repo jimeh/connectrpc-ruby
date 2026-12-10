@@ -1035,10 +1035,17 @@ records it.
 seed, 1,000 generated cases each. `mise run hyper:fuzz` runs only them
 (`cargo test --locked --lib fuzz_ -- --nocapture` on `hyper:check`'s target
 directory) and prints a line per property with its corpus, pending, generated
-and discarded counts. Test binary arguments follow `--`, for example
-`mise run hyper:fuzz -- fuzz_frame_tap_write`. A relative
-`CONNECTRPC_FUZZ_REPLAY` is taken from the repository root. The run fails when
-`CONNECTRPC_FUZZ_ONLY` names no declared property or a replay runs no row.
+and discarded counts. To run one property, name it in `CONNECTRPC_FUZZ_ONLY`,
+as in `CONNECTRPC_FUZZ_ONLY=frame_tap.write mise run hyper:fuzz`. Test binary
+arguments follow `--`. A test name there does not narrow the run, since the
+task passes its own `fuzz_` filter and libtest runs every test that matches
+any filter; `--skip fuzz_frame_tap_read` does. A relative
+`CONNECTRPC_FUZZ_REPLAY` is taken from the repository root. The run writes
+campaign records to a temporary directory and, once the test binary exits 0,
+checks them as the [campaign lane](#hyper-fuzz-campaign) does. It fails when
+`CONNECTRPC_FUZZ_ONLY` names no declared property, when test binary arguments
+leave no property test to run, when a replay runs no row or skips a row of a
+property that ran, and when a property did not run its planned cases.
 libtest runs the two properties on parallel threads, so a
 `CONNECTRPC_FUZZ_LOG` file interleaves them unless `--test-threads=1` is
 passed. Each property's lines are the same for the same seed.
@@ -1058,7 +1065,9 @@ role and the panic's file and line. Each case runs on its own thread under a
 5-second deadline. libtest cannot stop a stuck thread, so a case that misses
 its deadline writes its failure file and its `hang` finish record, prints the
 case and its replay commands on stderr and exits the test process with status
-1, before any later case starts. A hung shrink attempt ends the process the
+1, before any later case starts. Everything after the deadline uses writes
+that may fail, with stdout last, so a closed or full stdout cannot keep the
+process from exiting. A hung shrink attempt ends the process the
 same way. The failure file keeps the attempt as a separate case, and a second
 `-hang` file holds it alone, with its own replay command.
 
@@ -1086,13 +1095,16 @@ when:
 
 - its environment record matches the run's seed, case multiplier and
   `CONNECTRPC_FUZZ_ONLY`, `_CASE` and `_REPLAY`;
-- the launcher recorded the end, and no case is left open;
+- the launcher recorded the end, and every case and shrink attempt that
+  started also finished;
 - each selected property has exactly one `passed` record. The selected
   properties are those `CONNECTRPC_FUZZ_ONLY` names, or every declared
   property, or, with test binary arguments, the properties that ran;
-- every planned generated case ran, generated or discarded, and at least half
-  were executed. For a replay, the property ran every row of the file that
-  names it, and the replay ran at least one row.
+- each property's record plans its base case count at the run's multiplier,
+  rounded up, or one case for `CONNECTRPC_FUZZ_CASE`; every planned generated
+  case ran, generated or discarded; and at least half were executed. For a
+  replay, the property ran every row of the file that names it, and the
+  replay ran at least one row.
 
 On a local Linux x86-64 machine, a clean default run took 224 seconds, about
 a fifth of the run deadline, as in the core lane. A cold build of the test
@@ -1102,8 +1114,12 @@ file of such a run is about 100 MB. Reproduce a run with its seed and multiplier
 `spec/campaign_supervisor_spec.rb` drives the hyper lane with scripted test
 binaries through the real launcher: a pass, a missing environment record, a
 selection mismatch, a missing or repeated property, a short run, a run that
-discarded every case, a case left open on exit 0, replays that skip rows or
-run none, a failed binary, a stall and a failed build.
+discarded every case, plans other than the base count at the multiplier or one
+case for `CONNECTRPC_FUZZ_CASE`, a case or shrink attempt left open on exit 0,
+also behind later ones that finished, replays that skip rows or run none, a
+failed binary, a stall and a failed build. It drives the focused launcher with
+a scripted `cargo`: a pass, a failing binary, no property run, replays that
+skip rows or run none, and a wrong plan.
 
 ## Optional Sentry development
 
