@@ -39,8 +39,13 @@ module ConnectRPC
         # Delivers a state change first, then staged events in order, then a
         # count change, until nothing differs from the last delivered event.
         # Returns false at once while another fiber delivers; that fiber
-        # delivers what was staged. An interruption leaves the rest staged
-        # for the next flush. Returns whether it delivered anything.
+        # delivers what was staged. Returns whether it delivered anything.
+        #
+        # The last delivered state and counts change only once the observer
+        # returns. An interruption, including an Async::TimeoutError, leaves
+        # them, so the next flush delivers the interrupted state and counts
+        # again; a staged event it interrupted is not delivered again, and
+        # the rest stay staged.
         def flush
           return false if @delivering
 
@@ -50,9 +55,8 @@ module ConnectRPC
             loop do
               state, *counts = @snapshot.call
               if state != @state
-                previous = @state
+                deliver(:state_changed, state, counts, previous_state: @state)
                 @state = state
-                deliver(:state_changed, state, counts, previous_state: previous)
               elsif (staged = @staged.shift)
                 type, outcome, duration = staged
                 deliver(type, state, counts, outcome: outcome, duration: duration)
@@ -61,6 +65,7 @@ module ConnectRPC
               else
                 break
               end
+              @counts = counts
               delivered = true
             end
           ensure
@@ -71,8 +76,9 @@ module ConnectRPC
 
         private
 
+        # Ignores the observer's StandardError, except an Async::TimeoutError:
+        # that can be the delivering caller's own timeout, an interruption.
         def deliver(type, state, counts, previous_state: nil, outcome: nil, duration: nil)
-          @counts = counts
           active, draining, pending_calls = counts
           event = ConnectionEvent.new(
             type: type, state: state, previous_state: previous_state, outcome: outcome, duration: duration,
@@ -80,6 +86,8 @@ module ConnectRPC
           )
           begin
             @observer.call(event)
+          rescue ::Async::TimeoutError
+            raise
           rescue StandardError
             nil
           end

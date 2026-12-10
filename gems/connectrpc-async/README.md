@@ -1254,8 +1254,11 @@ servers do not answer it with `too_many_pings`.
   `ConnectRPC::Metrics::ConnectionObserver` records it unchanged. An
   `HTTP1Transport` connection serves one call at a time, so it counts in
   `active` while open and not retiring, whether leased or idle; it counts in
-  `draining` while retiring, until its tasks join. `pending_calls` counts calls
-  waiting for a lease or for their own dial, and `pending_bytes` is always 0.
+  `draining` while retiring, until its tasks join. A connection that a finished
+  call's cleanup finds not reusable, such as after a `Connection: close`
+  response, publishes its `draining` count only when that cleanup ends, just
+  before its removal. `pending_calls` counts calls waiting for a lease or for
+  their own dial, and `pending_bytes` is always 0.
   Each dial is one attempt: a verdict publishes `:attempt_finished`, while a dial
   that its call, deadline or `close` ended first publishes none and does not
   change the last verdict. Its `:connection_closed` outcome is always
@@ -1267,7 +1270,12 @@ servers do not answer it with `too_many_pings`.
   ends. `HTTP1Transport` has no `connection_state` reader. While one delivery
   runs, others are queued for it; an observer that stalls past 1024 queued
   attempt, admission and close events drops the newer ones, and the last
-  delivered state and counts still match the transport once it returns.
+  delivered state and counts still match the transport once it returns. An
+  `Async::TimeoutError` raised out of its observer, such as the delivering
+  caller's own `with_timeout` expiring, is not ignored: it propagates after the
+  transport's bookkeeping. When a delivery is interrupted, the next one repeats
+  its state and counts, but not an interrupted attempt, admission or close
+  event.
 
 ## ThreadedTransport behavior
 

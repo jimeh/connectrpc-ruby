@@ -306,9 +306,7 @@ module ConnectRPC
         check_operation!(operation)
         request = operation.fetch(:request)
         started = Internal.now
-        timeout_expires = started + @connect_timeout
         deadline_expires = started + request.deadline.remaining if request.deadline
-        expires = deadline_expires ? [timeout_expires, deadline_expires].min : timeout_expires
         check_operation!(operation)
         resource.attempt = :open
         resource.started_at = started
@@ -323,39 +321,35 @@ module ConnectRPC
             check_request!(request)
             check_operation!(operation)
             dial(operation, resource)
-            socket = resource.raw
-            if @snapshot
-              socket = resource.socket = @snapshot.socket(resource.raw)
-              socket.hostname = Internal::TLS.server_name(@origin.hostname)
-              socket.connect
-              socket.post_connection_check(@origin.hostname)
-              unless [nil, "http/1.1"].include?(socket.alpn_protocol)
-                raise Internal::ALPNError, "HTTP/1.1 ALPN is required"
-              end
-            end
-            resource.socket = socket
+            resource.socket = handshake(resource)
             check_request!(request)
             check_operation!(operation)
-            resource.connection = Internal::HTTP1Connection.new(Internal::HTTP1Stream.new(socket, resource))
-            # The verdict precedes lifecycle detachment, which can yield.
+            resource.connection = Internal::HTTP1Connection.new(Internal::HTTP1Stream.new(resource.socket, resource))
+            # Either verdict precedes lifecycle detachment, which can yield.
             settle_attempt(operation, resource, :ready)
+          rescue StandardError => e
+            settle_failure(operation, resource, e)
+            raise
           end
         rescue StandardError => e
           request.lifecycle&.record_failure(e)
-          settle_failure(operation, resource, e)
           raise
         end
         resource.setup = task
         operation.fetch(:tasks)[task] = false
         begin
           flush
+          # connect_timeout bounds the dial, not the publication before it.
+          timeout_expires = Internal.now + @connect_timeout
         ensure
           task.run unless task.finished?
         end
-        Internal.wait(task, expires)
+        Internal.wait(task, deadline_expires ? [timeout_expires, deadline_expires].min : timeout_expires)
       rescue Internal::Expired => e
-        # Only connect_timeout expiring strictly first is the dial's verdict.
-        if !deadline_expires || timeout_expires < deadline_expires
+        # Only connect_timeout expiring strictly first, before the call or the
+        # transport ended the dial, is its verdict.
+        if timeout_expires && (!deadline_expires || timeout_expires < deadline_expires) &&
+           !local_end?(operation, resource)
           settle_attempt(operation, resource, :failed, :timeout)
         end
         error = e
@@ -371,13 +365,18 @@ module ConnectRPC
       # A dial's failure is its verdict, unless its call or the transport
       # ended it first: then it is abandoned.
       def settle_failure(operation, resource, error)
-        request = operation.fetch(:request)
-        if error.is_a?(Error) || @forced || operation[:cleaned] || operation[:retiring] || resource.aborted? ||
-           (request.cancellation ? request.cancellation.cancelled? : request.deadline&.expired?)
+        if error.is_a?(Error) || local_end?(operation, resource)
           settle_attempt(operation, resource, :abandoned)
         else
           settle_attempt(operation, resource, :failed, Internal::ClientFailure.attempt_outcome(error))
         end
+      end
+
+      # Whether the dial's call or the transport ended it.
+      def local_end?(operation, resource)
+        request = operation.fetch(:request)
+        @forced || operation[:cleaned] || operation[:retiring] || resource.aborted? ||
+          (request.cancellation ? request.cancellation.cancelled? : request.deadline&.expired?)
       end
 
       # Records the dial's one verdict or abandonment; later calls do nothing.
@@ -409,6 +408,20 @@ module ConnectRPC
         # The raw socket is published, so an abort wakes the exchange.
         Internal::ProxyTunnel.establish(resource.raw, @origin.hostname, @origin.port, proxy, tls: true)
         check_operation!(operation)
+      end
+
+      # Returns the connection's socket: the raw socket, or its TLS session
+      # with an HTTPS origin.
+      def handshake(resource)
+        return resource.raw unless @snapshot
+
+        socket = resource.socket = @snapshot.socket(resource.raw)
+        socket.hostname = Internal::TLS.server_name(@origin.hostname)
+        socket.connect
+        socket.post_connection_check(@origin.hostname)
+        raise Internal::ALPNError, "HTTP/1.1 ALPN is required" unless [nil, "http/1.1"].include?(socket.alpn_protocol)
+
+        socket
       end
 
       def dispatch(operation, streaming: false)
@@ -635,9 +648,9 @@ module ConnectRPC
               unless reusable && !operation[:retiring] && resource&.connection&.viable?
                 operation[:retiring] = true
                 resource&.abort
-                flush
                 # Final descriptor release belongs to the owner after this
-                # child's lifecycle detachment and all worker joins.
+                # child's lifecycle detachment and all worker joins. The owner
+                # publishes too: the owner's wait on this task is bounded.
               end
             end
           end
@@ -685,7 +698,7 @@ module ConnectRPC
           @progress.signal
           @waiting.delete(operation)
           settle_attempt(operation, resource, :abandoned) if resource
-          pending = Internal::Teardown.capture { flush }
+          pending = capture_flush
           interruption ||= pending
         end
         raise interruption if interruption
@@ -714,7 +727,7 @@ module ConnectRPC
             interruption ||= e
           end
         end
-        pending = Internal::Teardown.capture { flush }
+        pending = capture_flush
         interruption || pending
       end
 
@@ -773,7 +786,7 @@ module ConnectRPC
         @idle.delete(resource)
         release_lease(resource)
         @progress.signal
-        escapes << Internal::Teardown.capture { flush }
+        escapes << capture_flush
         escapes.map! { |error| Internal::Teardown.escape(error) } if teardown
         interruption = escapes.compact.first
         raise interruption if interruption
@@ -812,7 +825,7 @@ module ConnectRPC
           escapes << Internal::Teardown.capture { retire_idle(resource, teardown: true) }
         end
         @progress.signal
-        escapes << Internal::Teardown.capture { flush }
+        escapes << capture_flush
         Internal::Teardown.finish(escapes)
       end
 
@@ -825,7 +838,7 @@ module ConnectRPC
         escapes = [Internal::Teardown.capture { force_operations }]
         if @state != :closed && @leases.empty? && @calls.keys.all? { |operation| operation[:cleanup_complete] }
           finish_closed(false)
-          escapes << Internal::Teardown.capture { flush }
+          escapes << capture_flush
         end
         escapes << Internal::Teardown.capture { Internal.cancel(@lifetime) } if @state == :closed
         Internal::Teardown.finish(escapes)
@@ -843,10 +856,21 @@ module ConnectRPC
       # Publishes after bookkeeping. Without an observer it does nothing.
       def flush = @connection_events ? @connection_events.flush : false
 
+      # Publishes from a disposition path. Returns the publication's
+      # interruption, including an Async::TimeoutError the observer raised,
+      # such as the delivering caller's own timeout, for the caller to raise
+      # after disposition; a StandardError is reported like other teardown.
+      def capture_flush
+        flush
+        nil
+      rescue Exception => e # rubocop:disable Lint/RescueException -- disposition continues; its caller raises the interruption
+        e.is_a?(::Async::TimeoutError) ? e : Internal::Teardown.escape(e)
+      end
+
       # Publishes from a path that may be unwinding: an interruption of the
       # publication is raised only when no other error is escaping.
       def flush_after(error)
-        pending = Internal::Teardown.capture { flush }
+        pending = capture_flush
         raise pending if pending && !error
       end
 

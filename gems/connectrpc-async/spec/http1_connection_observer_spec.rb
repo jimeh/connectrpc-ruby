@@ -103,10 +103,14 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
   end
 
   # A lifecycle whose detach runs the given block in each activated task.
-  def detach_lifecycle(&)
+  def detach_lifecycle(&) = hooked_lifecycle(detach: proc(&))
+
+  # A lifecycle whose attach and detach run the given callables in each
+  # activated task.
+  def hooked_lifecycle(attach: -> {}, detach: ->(_token) {})
     observer = Object.new
-    observer.define_singleton_method(:attach) { nil }
-    observer.define_singleton_method(:detach, &)
+    observer.define_singleton_method(:attach) { attach.call }
+    observer.define_singleton_method(:detach) { |token| detach.call(token) }
     subscriber = Object.new
     subscriber.define_singleton_method(:start) { |_| observer }
     ConnectRPC::Instrumentation.new(subscribers: [subscriber])
@@ -237,6 +241,140 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
     end
   end
 
+  it "settles a TLS verification failure before a held lifecycle detach" do
+    events = []
+    transport = nil
+    release = Async::Promise.new
+    # Holds the dial task's detach until the connect timeout's expiry ends the
+    # call and its cleanup cancels the dial task.
+    lifecycle = detach_lifecycle do |_token|
+      release.wait if transport.instance_variable_get(:@leases).any? { |lease| lease.setup.equal?(Async::Task.current) }
+    end
+    with_raw_http1(peer: ok_peer, tls: true) do |_, origin|
+      with_ca(tls_material.fetch(:client_ca)) do |wrong|
+        transport = described_class.new(origin: origin, ca_file: wrong, connect_timeout: 0.2,
+                                        connection_observer: recording(events))
+        rpc_error(nil) { transport.call(request(origin).tap { |outgoing| outgoing.lifecycle = lifecycle }) }
+        attempts = typed(events, :attempt_finished)
+        expect(attempts.map(&:outcome)).to eq([:tls])
+        expect(attempts.first.duration).to be < 0.2
+        expect(events.last.state).to eq(:transient_failure)
+      ensure
+        release.resolve(nil)
+        transport&.close(grace: 0)
+      end
+    end
+  end
+
+  it "starts the connect timeout after the dial's connecting delivery" do
+    events = []
+    connect_timeout = 0.2
+    observer = lambda do |event|
+      events << event
+      if event.type == :state_changed && event.state == :connecting
+        # connect_timeout is the boundary under test: this delivery outlasts it
+        # on the monotonic clock before the dial runs.
+        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+        sleep(0.01) while Process.clock_gettime(Process::CLOCK_MONOTONIC) - started < connect_timeout * 2
+      end
+      metrics.call(event)
+    end
+    with_raw_http1(peer: ok_peer, tls: true, connect_timeout: connect_timeout,
+                   connection_observer: observer) do |transport, origin|
+      response = begin
+        transport.call(request(origin))
+      rescue ConnectRPC::Error => e
+        e
+      end
+      expect(typed(events, :attempt_finished).map(&:outcome)).to eq([:ready])
+      expect(response.body).to eq("ok")
+      expect(current_state).to eq(["ready"])
+    end
+  end
+
+  it "abandons a dial whose connect timeout expires after a forced close started" do
+    events = []
+    entered = Async::Promise.new
+    release = Async::Promise.new
+    dial_release = Async::Promise.new
+    transport = nil
+    # Holds the first call's cleanup task, which the forced close waits on for
+    # up to CLEANUP_SECONDS before it cleans up the second call.
+    held_cleanup = detach_lifecycle do |_token|
+      next unless transport.instance_variable_get(:@calls).keys.any? do |operation|
+        operation[:cleanup_task].equal?(Async::Task.current)
+      end
+
+      entered.resolve(nil)
+      release.wait
+    end
+    # Holds the second call's dial task before it opens a socket.
+    held_dial = hooked_lifecycle(attach: lambda do
+      dialing = transport.instance_variable_get(:@leases).any? { |lease| lease.setup.equal?(Async::Task.current) }
+      dial_release.wait if dialing
+    end)
+    peer_entered = Async::Queue.new
+    peer_release = Async::Queue.new
+    with_raw_http1(peer: held_peer(peer_entered, peer_release), connection_limit: 2, connect_timeout: 0.3,
+                   connection_observer: recording(events)) do |current, origin, _, task|
+      transport = current
+      first = task.async do
+        rpc_error(nil) { transport.call(request(origin).tap { |outgoing| outgoing.lifecycle = held_cleanup }) }
+      end
+      peer_entered.dequeue
+      second = task.async do
+        rpc_error(nil) { transport.call(request(origin).tap { |outgoing| outgoing.lifecycle = held_dial }) }
+      end
+      wait_until(task, "second dial starts") { counts(events.last) == [1, 0, 1] }
+      dial = transport.instance_variable_get(:@leases).find { |lease| lease.attempt == :open }
+      closer = task.async { transport.close(grace: 0) }
+      entered.wait
+      # The second dial's connect timeout expires after the close forced it.
+      wait_until(task, "second dial's connect timeout") { dial.attempt != :open }
+      release.resolve(nil)
+      expect(closer.wait).to be(false)
+      [first, second].each(&:wait)
+      expect(typed(events, :attempt_finished).map(&:outcome)).to eq([:ready])
+      expect(current_state).to eq(["closed"])
+      expect(count_gauges).to eq("active" => 0, "draining" => 0, "pending_calls" => 0)
+    ensure
+      release.resolve(nil)
+      dial_release.resolve(nil)
+    end
+  end
+
+  it "converges after a call is cancelled while its connecting delivery is held" do
+    events = []
+    entered = Async::Promise.new
+    armed = true
+    observer = lambda do |event|
+      events << event
+      if armed && event.type == :state_changed && event.state == :connecting
+        armed = false
+        entered.resolve(nil)
+        # The call's cleanup cancels this delivering task.
+        Async::Promise.new.wait
+      end
+      metrics.call(event)
+    end
+    with_raw_http1(peer: ok_peer, connection_observer: observer) do |transport, origin, _, task|
+      source = ConnectRPC::CancellationSource.new
+      outgoing = request(origin).tap { |value| value.cancellation = source.token }
+      caller = task.async { rpc_error(nil) { transport.call(outgoing) } }
+      entered.wait
+      source.cancel
+      caller.wait
+      expect(typed(events, :attempt_finished)).to be_empty
+      expect(current_state).to eq(["idle"])
+      expect(count_gauges).to eq("active" => 0, "draining" => 0, "pending_calls" => 0)
+
+      expect(transport.call(request(origin)).body).to eq("ok")
+      expect(typed(events, :attempt_finished).map(&:outcome)).to eq([:ready])
+      expect(current_state).to eq(["ready"])
+      expect(count_gauges).to eq("active" => 1, "draining" => 0, "pending_calls" => 0)
+    end
+  end
+
   it "counts a connection as active while leased and while parked" do
     events = []
     entered = Async::Queue.new
@@ -304,7 +442,7 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
       entered.resolve(nil)
       release.wait
     end
-    with_http1_peer(response: http1_wire(fields: "Connection: close\r\n"),
+    with_http1_peer(response: http1_wire("no", status: "HTTP/1.1 503 Service Unavailable"),
                     connection_observer: recording(events)) do |current, origin, _, _, task|
       transport = current
       call = task.async { transport.call(request(origin).tap { |outgoing| outgoing.lifecycle = lifecycle }) }
@@ -313,12 +451,102 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
       expect(count_gauges).to eq("active" => 0, "draining" => 1, "pending_calls" => 0)
       expect(typed(events, :connection_closed)).to be_empty
       release.resolve(nil)
-      expect(call.wait.body).to eq("ok")
+      expect(call.wait.status).to eq(503)
       expect(typed(events, :connection_closed).size).to eq(1)
       expect(counts(events.last)).to eq([0, 0, 0])
       expect(events.last.state).to eq(:idle)
     ensure
       release.resolve(nil)
+    end
+  end
+
+  it "keeps a complete response that its cleanup task finds not reusable while the observer stalls" do
+    events = []
+    transport = nil
+    stalled = Async::Promise.new
+    observer = lambda do |event|
+      events << event
+      # Only a delivery from the time-bounded cleanup task stalls.
+      in_cleanup = transport.instance_variable_get(:@calls).keys.any? do |operation|
+        operation[:cleanup_task].equal?(Async::Task.current)
+      end
+      stalled.wait if in_cleanup
+      metrics.call(event)
+    end
+    with_http1_peer(response: http1_wire(fields: "Connection: close\r\n"),
+                    connection_observer: observer) do |current, origin|
+      transport = current
+      expect(transport.call(request(origin)).body).to eq("ok")
+      expect(typed(events, :connection_closed).size).to eq(1)
+      expect(counts(events.last)).to eq([0, 0, 0])
+      expect(count_gauges).to eq("active" => 0, "draining" => 0, "pending_calls" => 0)
+    ensure
+      stalled.resolve(nil)
+    end
+  end
+
+  it "publishes one connection_closed for a stale idle connection retired at acquire" do
+    events = []
+    close_first = Async::Promise.new
+    # The first connection closes once its one response's connection is parked.
+    peer = lambda do |native, socket, _raw, index|
+      loop do
+        incoming = native.read_request
+        break unless incoming
+
+        incoming.last&.each { |_| nil }
+        socket.write(http1_wire)
+        native.send_end_stream!
+        next unless index == 1
+
+        close_first.wait
+        break
+      end
+    end
+    with_raw_http1(peer: peer, connection_observer: recording(events)) do |transport, origin, accepted, task|
+      expect(transport.call(request(origin)).body).to eq("ok")
+      close_first.resolve(nil)
+      wait_until(task, "server closes the idle connection") { accepted.first.closed? }
+      published = events.size
+      expect(transport.call(request(origin)).body).to eq("ok")
+      expect(accepted.size).to eq(2)
+      expect(events.drop(published).map { |event| [event.type, event.state, *counts(event)] }).to eq(
+        [[:state_changed, :idle, 0, 0, 0], [:connection_closed, :idle, 0, 0, 0],
+         [:state_changed, :connecting, 0, 0, 1], [:state_changed, :ready, 1, 0, 0],
+         [:attempt_finished, :ready, 1, 0, 0]]
+      )
+    end
+  end
+
+  it "publishes one connection_closed before the resend's dial when a stale GET is resent" do
+    events = []
+    served = Hash.new(0)
+    # The first connection closes after reading its second request.
+    peer = lambda do |native, socket, _raw, index|
+      loop do
+        incoming = native.read_request
+        break unless incoming
+
+        incoming.last&.each { |_| nil }
+        served[index] += 1
+        break if index == 1 && served[index] == 2
+
+        socket.write(http1_wire)
+        native.send_end_stream!
+      end
+    end
+    with_raw_http1(peer: peer, connection_observer: recording(events)) do |transport, origin, accepted|
+      expect(transport.call(request("#{origin}/get", method: "GET")).body).to eq("ok")
+      published = events.size
+      expect(transport.call(request("#{origin}/get", method: "GET")).body).to eq("ok")
+      expect(served).to eq(1 => 2, 2 => 1)
+      expect(accepted.size).to eq(2)
+      # The first attempt's cleanup retires its connection, which drains until removed.
+      expect(events.drop(published).map { |event| [event.type, event.state, *counts(event)] }).to eq(
+        [[:state_changed, :idle, 0, 1, 0], [:connection_closed, :idle, 0, 0, 0],
+         [:state_changed, :connecting, 0, 0, 1], [:state_changed, :ready, 1, 0, 0],
+         [:attempt_finished, :ready, 1, 0, 0]]
+      )
     end
   end
 
@@ -418,6 +646,51 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
     end
   end
 
+  it "delivers the closed state again after its delivery is interrupted" do
+    entered = Async::Promise.new
+    release = Async::Promise.new
+    armed = true
+    delivering = nil
+    observer = lambda do |event|
+      if armed && event.type == :state_changed && event.state == :closed
+        armed = false
+        delivering = Async::Task.current
+        entered.resolve(nil)
+        release.wait
+      end
+      metrics.call(event)
+    end
+    with_http1_peer(response: http1_wire, connection_observer: observer) do |transport, origin, _, _, task|
+      expect(transport.call(request(origin)).body).to eq("ok")
+      closer = task.async { transport.close }
+      entered.wait
+      delivering.cancel
+      closer.wait
+      expect(transport.inspect).to include("state=closed")
+      expect(current_state).to eq(["closed"])
+      expect(count_gauges).to eq("active" => 0, "draining" => 0, "pending_calls" => 0)
+    ensure
+      release.resolve(nil)
+    end
+  end
+
+  it "publishes closed with zero counts when its owner exits without close" do
+    events = []
+    with_http1_peer(response: http1_wire) do |_, origin, _, _, task|
+      owner = task.async do
+        transport = described_class.new(origin: origin, connection_observer: recording(events))
+        expect(transport.call(request(origin)).body).to eq("ok")
+      end
+      owner.wait
+      wait_until(task, "the owner guard closes the transport") { events.last.state == :closed }
+      expect(states(events).last(2)).to eq([%i[ready closing], %i[closing closed]])
+      expect(counts(events.last)).to eq([0, 0, 0])
+      expect(typed(events, :connection_closed)).to be_empty
+      expect(current_state).to eq(["closed"])
+      expect(count_gauges).to eq("active" => 0, "draining" => 0, "pending_calls" => 0)
+    end
+  end
+
   it "publishes no verdict for dials a forced close abandons and ends closed with zero counts" do
     events = []
     held = Async::Queue.new
@@ -484,6 +757,32 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
       error = rpc_error { transport.call(request(origin)) }
       expect(error.message).to include("admission is closed")
       expect(typed(events, :admission_rejected).size).to eq(1)
+    end
+  end
+
+  it "raises the caller's own Async timeout out of a held admission rejection delivery" do
+    events = []
+    stalled = Async::Promise.new
+    observer = lambda do |event|
+      events << event
+      stalled.wait if event.type == :admission_rejected
+      metrics.call(event)
+    end
+    entered = Async::Queue.new
+    release = Async::Queue.new
+    with_raw_http1(peer: held_peer(entered, release), max_requests: 1,
+                   connection_observer: observer) do |transport, origin, _, task|
+      held = task.async { transport.call(request(origin)) }
+      entered.dequeue
+      # The rejected caller's own timeout fires while its delivery is held.
+      expect { task.with_timeout(0.1) { transport.call(request(origin)) } }.to raise_error(Async::TimeoutError)
+      expect(typed(events, :admission_rejected).size).to eq(1)
+      expect(recorder.total(:client_admission_rejected_total)).to eq(0)
+      release.enqueue(true)
+      expect(held.wait.body).to eq("ok")
+      expect(typed(events, :admission_rejected).size).to eq(1)
+    ensure
+      stalled.resolve(nil)
     end
   end
 
