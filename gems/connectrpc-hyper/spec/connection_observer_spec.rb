@@ -343,7 +343,9 @@ RSpec.describe "Connection observer" do
     # collected transport's driver closes the observer at once.
     it "publishes closed and no verdict when a transport is collected while its pool dial is held" do
       log = ObservedLog.new
-      thread = held_transport(log)
+      # Built on a thread that exits, so no stale slot on this thread's
+      # machine stack keeps the transport alive.
+      thread = Thread.new { held_transport(log) }.value
       wait_until("the transport collected", timeout: 20) do
         GC.start
         log.events.last&.state == :closed
@@ -483,6 +485,9 @@ RSpec.describe "Connection observer" do
       tag = "retry-#{rand(1 << 30)}"
       expect(ok(peer["raw"], transport)).to eq(MSG.new)
       expect(ok(peer["raw"], transport, "refuse-once:#{tag}")).to eq(MSG.new)
+      # The first call already left ready [1, 0, 0]; the retry connection's
+      # close is the event that ends its own.
+      log.wait("the retry connection closed") { |events| events.any? { |event| event.type == :connection_closed } }
       log.settle(:ready, [1, 0, 0])
       # Only counted connections publish a close.
       expect(log.outcomes(:attempt_finished)).to eq(%i[ready ready])
@@ -770,17 +775,380 @@ RSpec.describe "Connection observer" do
       expect(log.outcomes(:attempt_finished)).to eq([:ready])
     end
 
-    # The child calls a host the environment sends through an unusable
-    # proxy, so its call builds its driver and starts its observer thread,
-    # then fails before any native operation. The child reads its first
-    # event before it closes, since a close the thread has not yet seen
-    # would coalesce with the republication; every later event comes before
-    # its final closed.
-    it "publishes idle and zero counts in a forked child without traffic, keeping the parent's connection" do
-      environment = { "HTTPS_PROXY" => "1://unusable", "NO_PROXY" => "127.0.0.1" }
-      output, status = ruby_child(<<~RUBY, env: environment)
-        require "connectrpc/metrics"
-        # The state gauges set to 1 and the active connections gauge.
+    describe "in a forked child" do
+      before { skip "fork is unavailable" unless Process.respond_to?(:fork) }
+
+      # The child calls a host the environment sends through an unusable
+      # proxy, so its call builds its driver and starts its observer thread,
+      # then fails before any native operation. The child reads its first
+      # event before it closes, since a close the thread has not yet seen
+      # would coalesce with the republication; every later event comes before
+      # its final closed.
+      it "publishes idle and zero counts in a forked child without traffic, keeping the parent's connection" do
+        environment = { "HTTPS_PROXY" => "1://unusable", "NO_PROXY" => "127.0.0.1" }
+        output, status = ruby_child(<<~RUBY, env: environment)
+          require "connectrpc/metrics"
+          # The state gauges set to 1 and the active connections gauge.
+          class Recorder
+            def initialize = @series = {}
+            def increment(*) = nil
+            def observe(*) = nil
+            def set(key, labels, value) = @series[[key, labels]] = value
+
+            def gauges
+              states = @series.filter_map { |(key, labels), value| labels[:state] if key == :client_connection_state && value == 1 }
+              [states, @series.find { |(key, labels), _| key == :client_connections && labels[:state] == "active" }&.last]
+            end
+          end
+          recorder = Recorder.new
+          metrics = ConnectRPC::Metrics::ConnectionObserver.new(recorder: recorder, definitions: ConnectRPC::Metrics::Definitions.new,
+                                                                transport: "hyper")
+          events = Queue.new
+          transport = ConnectRPC::Hyper::Transport.new(
+            ca_file: #{File.join(peer.certs, 'ca.pem').dump}, connection_observer: lambda do |event|
+              metrics.call(event)
+              events << event
+            end
+          )
+          client(#{peer['grpc_tls'].dump}, transport).unary(MSG.new, timeout: 5)
+          parent = nil
+          parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
+          reader, writer = IO.pipe
+          writer.sync = true
+          pid = fork do
+            writer.puts "inherited \#{recorder.gauges.inspect}"
+            begin
+              client("https://peer.invalid:1", transport).unary(MSG.new, timeout: 5)
+            rescue ConnectRPC::Error => e
+              writer.puts "call \#{e.message}"
+            end
+            writer.puts events.pop(timeout: 5)&.deconstruct.inspect
+            writer.puts "child \#{recorder.gauges.inspect}"
+            transport.close
+            loop do
+              event = events.pop(timeout: 5)
+              writer.puts event&.deconstruct.inspect
+              break if event.nil? || event.state == :closed
+            end
+          rescue Exception => e # rubocop:disable Lint/RescueException
+            writer.puts "child \#{e.class}: \#{e.message} \#{e.backtrace.first(3)}"
+          ensure
+            exit!(0)
+          end
+          writer.close
+          Process.wait(pid)
+          puts reader.read
+          client(#{peer['grpc_tls'].dump}, transport).unary(MSG.new, timeout: 5)
+          p [:parent, transport.instance_variable_get(:@driver).opened, transport.close]
+        RUBY
+        expect(status).to be_success, output
+        lines = output.lines.map(&:chomp)
+        expect(lines.first(4)).to eq(['inherited [["ready"], 1]', "call HTTP transport failed: invalid proxy address",
+                                      "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]", 'child [["idle"], 0]'])
+        rest = lines[4...-1]
+        expect(rest).to all(match(/\A\[:state_changed, :(closing|closed), /))
+        expect(rest.last).to start_with("[:state_changed, :closed, ")
+        expect(lines.last).to eq("[:parent, 1, true]")
+      end
+
+      # The child's observer thread is held before its first look at the native
+      # queue until the child's first call, and so its dial, has ended. Each
+      # line is an event and the recorder's gauges after it.
+      it "publishes the reset to idle first in a forked child whose first dial ended before its thread ran" do
+        output, status = ruby_child(<<~RUBY)
+          require "connectrpc/metrics"
+          #{fork_recorder}
+          recorder = Recorder.new
+          metrics = ConnectRPC::Metrics::ConnectionObserver.new(recorder: recorder, definitions: ConnectRPC::Metrics::Definitions.new,
+                                                                transport: "hyper")
+          events = Queue.new
+          transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
+            metrics.call(event)
+            events << [event.type, event.state, event.previous_state, event.outcome, event.active, event.draining,
+                       event.pending_calls, *recorder.gauges]
+          end)
+          client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+          parent = nil
+          parent = events.pop until parent && parent[1] == :ready && parent[6].zero?
+          reader, writer = IO.pipe
+          pid = fork do
+            events.clear
+            gate = Queue.new
+            ConnectRPC::Hyper.const_get(:Observation).prepend(Module.new do
+              define_method(:run) do |*args, **options|
+                gate.pop
+                super(*args, **options)
+              end
+            end)
+            client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+            gate << true
+            loop do
+              event = events.pop(timeout: 5)
+              writer.puts event.inspect
+              break if event.nil? || (event[0] == :state_changed && event[1] == :ready)
+            end
+          ensure
+            exit!(0)
+          end
+          writer.close
+          Process.wait(pid)
+          puts reader.read
+        RUBY
+        expect(status).to be_success, output
+        expect(output.lines.map(&:chomp)).to eq(
+          ['[:state_changed, :idle, :ready, nil, 0, 0, 0, ["idle"], 0]',
+           '[:attempt_finished, :idle, nil, :ready, 1, 0, 0, ["idle"], 1]',
+           '[:state_changed, :ready, :idle, nil, 1, 0, 0, ["ready"], 1]']
+        )
+      end
+
+      it "publishes idle, then closed, with zero counts in a forked child that closes before it used the transport" do
+        output, status = ruby_child(<<~RUBY)
+          events = Queue.new
+          transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
+          client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+          parent = nil
+          parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
+          reader, writer = IO.pipe
+          pid = fork do
+            events.clear
+            writer.puts transport.close.inspect
+            2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
+          ensure
+            exit!(0)
+          end
+          writer.close
+          Process.wait(pid)
+          puts reader.read
+          p [:parent, transport.close]
+        RUBY
+        expect(status).to be_success, output
+        expect(output.lines.map(&:chomp)).to eq(
+          ["true", "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]",
+           "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "[:parent, true]"]
+        )
+      end
+
+      # The child's observer is held, then killed, in the callback for its
+      # reset, so the first close's thread delivers nothing. The second close
+      # restarts it without a driver: it delivers the reset again (with the
+      # reset state as `previous_state`), then closed.
+      it "restarts a forked unused child's killed observer thread on the next close, delivering closed" do
+        output, status = ruby_child(<<~RUBY)
+          events = Queue.new
+          $gate = nil
+          transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
+            $gate&.call(event)
+            events << event
+          end)
+          client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+          parent = nil
+          parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
+          reader, writer = IO.pipe
+          pid = fork do
+            events.clear
+            blocked = Queue.new
+            armed = true
+            $gate = lambda do |event|
+              next unless armed && event.state == :idle
+
+              armed = false
+              blocked << Thread.current
+              Queue.new.pop
+            end
+            writer.puts transport.close.inspect
+            thread = blocked.pop(timeout: 5)
+            writer.puts thread.equal?(transport.instance_variable_get(:@observation_thread)).inspect
+            thread.kill.join
+            writer.puts transport.close.inspect
+            loop do
+              event = events.pop(timeout: 5)
+              writer.puts event&.deconstruct.inspect
+              break if event.nil? || event.state == :closed
+            end
+            writer.puts transport.instance_variable_get(:@observation_thread).join(5).nil?.inspect
+          ensure
+            exit!(0)
+          end
+          writer.close
+          Process.wait(pid)
+          puts reader.read
+          p [:parent, transport.close]
+        RUBY
+        expect(status).to be_success, output
+        expect(output.lines.map(&:chomp)).to eq(
+          ["true", "true", "true", "[:state_changed, :idle, :idle, nil, nil, 0, 0, 0]",
+           "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "false", "[:parent, true]"]
+        )
+      end
+
+      # The child builds its own driver without traffic, so its feed stays
+      # empty and idle. Its thread is killed inside the reset callback; the
+      # restart redelivers the reset and must not republish the same idle.
+      it "redelivers a killed forked child's reset once, without republishing an unchanged idle" do
+        output, status = ruby_child(<<~RUBY)
+          events = Queue.new
+          $gate = nil
+          transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
+            events << event
+            $gate&.call(event)
+          end)
+          client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+          parent = nil
+          parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
+          reader, writer = IO.pipe
+          pid = fork do
+            events.clear
+            blocked = Queue.new
+            armed = true
+            $gate = lambda do |event|
+              next unless armed && event.state == :idle
+
+              armed = false
+              blocked << Thread.current
+              Queue.new.pop
+            end
+            transport.send(:driver)
+            blocked.pop(timeout: 5).kill.join
+            transport.send(:driver)
+            # Closed only once the restarted thread published its first batch
+            # and waits on the feed, so a republished idle would precede it.
+            restarted = transport.instance_variable_get(:@observation_thread)
+            deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+            until restarted.status == "sleep" && restarted.backtrace.to_a.any? { |line| line.include?("Feed#take") }
+              raise "the restarted thread never waited" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+              Thread.pass
+            end
+            writer.puts transport.close.inspect
+            loop do
+              event = events.pop(timeout: 5)
+              writer.puts event&.deconstruct.inspect
+              break if event.nil? || event.state == :closed
+            end
+          ensure
+            exit!(0)
+          end
+          writer.close
+          Process.wait(pid)
+          puts reader.read
+        RUBY
+        expect(status).to be_success, output
+        closed, *events = output.lines.map(&:chomp)
+        redelivered = "[:state_changed, :idle, :idle, nil, nil, 0, 0, 0]"
+        # close may publish `closing` before `closed`, or coalesce them.
+        expect([closed, events.first, events.count(redelivered)])
+          .to eq(["true", "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]", 1])
+        expect(events.last).to match(/\A\[:state_changed, :closed, :(idle|closing), nil, nil, 0, 0, 0\]\z/)
+      end
+
+      # The parent's close is held after teardown, before Ruby records its
+      # outcome, while its observer thread has already published `closed` and
+      # finished. A child forked then inherits the pending close; its first
+      # observer start fails, and the retry must not take the parent's
+      # finished observation for its own.
+      it "retries a forked child's failed observer start when the parent's observer had finished" do
+        output, status = ruby_child(<<~RUBY)
+          events = Queue.new
+          transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
+          client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+          parent_pid = Process.pid
+          reached = Queue.new
+          release = Queue.new
+          ConnectRPC::Hyper::Transport.prepend(Module.new do
+            define_method(:record_close) do |outcome|
+              if Process.pid == parent_pid && reached.empty?
+                reached << true
+                release.pop
+              end
+              super(outcome)
+            end
+            private :record_close
+          end)
+          closer = Thread.new { transport.close }
+          reached.pop(timeout: 5) or raise "the parent's teardown never ended"
+          transport.instance_variable_get(:@observation_thread).join(5) or raise "the parent's observer never finished"
+          reader, writer = IO.pipe
+          pid = fork do
+            events.clear
+            starts = 0
+            ConnectRPC::Hyper.const_get(:Observation).singleton_class.prepend(Module.new do
+              define_method(:start) do |*args, **options|
+                starts += 1
+                raise ThreadError, "injected" if starts == 1
+
+                super(*args, **options)
+              end
+            end)
+            writer.puts transport.close.inspect
+            writer.puts transport.close.inspect
+            2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
+            writer.puts starts
+          ensure
+            exit!(0)
+          end
+          writer.close
+          Process.wait(pid)
+          puts reader.read
+          release << true
+          p [:parent, closer.value]
+        RUBY
+        expect(status).to be_success, output
+        expect(output.lines.map(&:chomp)).to eq(
+          ["true", "true", "[:state_changed, :idle, :closed, nil, nil, 0, 0, 0]",
+           "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "2", "[:parent, true]"]
+        )
+      end
+
+      # A held stream keeps the parent's close pending across the fork, so the
+      # child inherits `closing` from the parent's last publication.
+      it "publishes idle, then closed, in a forked child that inherits the parent's pending close" do
+        from = peer.mark
+        key = peer.hold_key
+        output, status = ruby_child(<<~RUBY)
+          events = Queue.new
+          transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
+          held = Queue.new
+          holder = Thread.new do
+            client(#{peer['grpc_h2c'].dump}, transport).server_stream(MSG.new(value: "hold:#{key}"), timeout: 30) do |reader|
+              held << reader.receive.value
+              reader.each { nil }
+            end
+          rescue ConnectRPC::Error
+            nil
+          end
+          held.pop
+          closer = Thread.new { transport.close(grace: 30) }
+          loop do
+            parent = events.pop(timeout: 10)
+            raise "the parent never published closing" unless parent
+            break if parent.state == :closing
+          end
+          reader, writer = IO.pipe
+          pid = fork do
+            events.clear
+            writer.puts transport.close.inspect
+            2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
+          ensure
+            exit!(0)
+          end
+          writer.close
+          Process.wait(pid)
+          puts reader.read
+          holder.kill.join
+          closer.join
+        RUBY
+        expect(status).to be_success, output
+        expect(output.lines.map(&:chomp)).to eq(
+          ["true", "[:state_changed, :idle, :closing, nil, nil, 0, 0, 0]",
+           "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]"]
+        )
+        peer.wait_event(peer.hold_done(key), from: from)
+      end
+
+      # The state gauges set to 1 and the active connections gauge, for a
+      # child Ruby.
+      def fork_recorder = <<~RUBY
         class Recorder
           def initialize = @series = {}
           def increment(*) = nil
@@ -792,367 +1160,8 @@ RSpec.describe "Connection observer" do
             [states, @series.find { |(key, labels), _| key == :client_connections && labels[:state] == "active" }&.last]
           end
         end
-        recorder = Recorder.new
-        metrics = ConnectRPC::Metrics::ConnectionObserver.new(recorder: recorder, definitions: ConnectRPC::Metrics::Definitions.new,
-                                                              transport: "hyper")
-        events = Queue.new
-        transport = ConnectRPC::Hyper::Transport.new(
-          ca_file: #{File.join(peer.certs, 'ca.pem').dump}, connection_observer: lambda do |event|
-            metrics.call(event)
-            events << event
-          end
-        )
-        client(#{peer['grpc_tls'].dump}, transport).unary(MSG.new, timeout: 5)
-        parent = nil
-        parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
-        reader, writer = IO.pipe
-        writer.sync = true
-        pid = fork do
-          writer.puts "inherited \#{recorder.gauges.inspect}"
-          begin
-            client("https://peer.invalid:1", transport).unary(MSG.new, timeout: 5)
-          rescue ConnectRPC::Error => e
-            writer.puts "call \#{e.message}"
-          end
-          writer.puts events.pop(timeout: 5)&.deconstruct.inspect
-          writer.puts "child \#{recorder.gauges.inspect}"
-          transport.close
-          loop do
-            event = events.pop(timeout: 5)
-            writer.puts event&.deconstruct.inspect
-            break if event.nil? || event.state == :closed
-          end
-        rescue Exception => e # rubocop:disable Lint/RescueException
-          writer.puts "child \#{e.class}: \#{e.message} \#{e.backtrace.first(3)}"
-        ensure
-          exit!(0)
-        end
-        writer.close
-        Process.wait(pid)
-        puts reader.read
-        client(#{peer['grpc_tls'].dump}, transport).unary(MSG.new, timeout: 5)
-        p [:parent, transport.instance_variable_get(:@driver).opened, transport.close]
       RUBY
-      expect(status).to be_success, output
-      lines = output.lines.map(&:chomp)
-      expect(lines.first(4)).to eq(['inherited [["ready"], 1]', "call HTTP transport failed: invalid proxy address",
-                                    "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]", 'child [["idle"], 0]'])
-      rest = lines[4...-1]
-      expect(rest).to all(match(/\A\[:state_changed, :(closing|closed), /))
-      expect(rest.last).to start_with("[:state_changed, :closed, ")
-      expect(lines.last).to eq("[:parent, 1, true]")
     end
-
-    # The child's observer thread is held before its first look at the native
-    # queue until the child's first call, and so its dial, has ended. Each
-    # line is an event and the recorder's gauges after it.
-    it "publishes the reset to idle first in a forked child whose first dial ended before its thread ran" do
-      output, status = ruby_child(<<~RUBY)
-        require "connectrpc/metrics"
-        #{fork_recorder}
-        recorder = Recorder.new
-        metrics = ConnectRPC::Metrics::ConnectionObserver.new(recorder: recorder, definitions: ConnectRPC::Metrics::Definitions.new,
-                                                              transport: "hyper")
-        events = Queue.new
-        transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
-          metrics.call(event)
-          events << [event.type, event.state, event.previous_state, event.outcome, event.active, event.draining,
-                     event.pending_calls, *recorder.gauges]
-        end)
-        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
-        parent = nil
-        parent = events.pop until parent && parent[1] == :ready && parent[6].zero?
-        reader, writer = IO.pipe
-        pid = fork do
-          events.clear
-          gate = Queue.new
-          ConnectRPC::Hyper.const_get(:Observation).prepend(Module.new do
-            define_method(:run) do |*args, **options|
-              gate.pop
-              super(*args, **options)
-            end
-          end)
-          client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
-          gate << true
-          loop do
-            event = events.pop(timeout: 5)
-            writer.puts event.inspect
-            break if event.nil? || (event[0] == :state_changed && event[1] == :ready)
-          end
-        ensure
-          exit!(0)
-        end
-        writer.close
-        Process.wait(pid)
-        puts reader.read
-      RUBY
-      expect(status).to be_success, output
-      expect(output.lines.map(&:chomp)).to eq(
-        ['[:state_changed, :idle, :ready, nil, 0, 0, 0, ["idle"], 0]',
-         '[:attempt_finished, :idle, nil, :ready, 1, 0, 0, ["idle"], 1]',
-         '[:state_changed, :ready, :idle, nil, 1, 0, 0, ["ready"], 1]']
-      )
-    end
-
-    it "publishes idle, then closed, with zero counts in a forked child that closes before it used the transport" do
-      output, status = ruby_child(<<~RUBY)
-        events = Queue.new
-        transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
-        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
-        parent = nil
-        parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
-        reader, writer = IO.pipe
-        pid = fork do
-          events.clear
-          writer.puts transport.close.inspect
-          2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
-        ensure
-          exit!(0)
-        end
-        writer.close
-        Process.wait(pid)
-        puts reader.read
-        p [:parent, transport.close]
-      RUBY
-      expect(status).to be_success, output
-      expect(output.lines.map(&:chomp)).to eq(
-        ["true", "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]",
-         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "[:parent, true]"]
-      )
-    end
-
-    # The child's observer is held, then killed, in the callback for its
-    # reset, so the first close's thread delivers nothing. The second close
-    # restarts it without a driver: it delivers the reset again (with the
-    # reset state as `previous_state`), then closed.
-    it "restarts a forked unused child's killed observer thread on the next close, delivering closed" do
-      output, status = ruby_child(<<~RUBY)
-        events = Queue.new
-        $gate = nil
-        transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
-          $gate&.call(event)
-          events << event
-        end)
-        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
-        parent = nil
-        parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
-        reader, writer = IO.pipe
-        pid = fork do
-          events.clear
-          blocked = Queue.new
-          armed = true
-          $gate = lambda do |event|
-            next unless armed && event.state == :idle
-
-            armed = false
-            blocked << Thread.current
-            Queue.new.pop
-          end
-          writer.puts transport.close.inspect
-          thread = blocked.pop(timeout: 5)
-          writer.puts thread.equal?(transport.instance_variable_get(:@observation_thread)).inspect
-          thread.kill.join
-          writer.puts transport.close.inspect
-          loop do
-            event = events.pop(timeout: 5)
-            writer.puts event&.deconstruct.inspect
-            break if event.nil? || event.state == :closed
-          end
-          writer.puts transport.instance_variable_get(:@observation_thread).join(5).nil?.inspect
-        ensure
-          exit!(0)
-        end
-        writer.close
-        Process.wait(pid)
-        puts reader.read
-        p [:parent, transport.close]
-      RUBY
-      expect(status).to be_success, output
-      expect(output.lines.map(&:chomp)).to eq(
-        ["true", "true", "true", "[:state_changed, :idle, :idle, nil, nil, 0, 0, 0]",
-         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "false", "[:parent, true]"]
-      )
-    end
-
-    # The child builds its own driver without traffic, so its feed stays
-    # empty and idle. Its thread is killed inside the reset callback; the
-    # restart redelivers the reset and must not republish the same idle.
-    it "redelivers a killed forked child's reset once, without republishing an unchanged idle" do
-      output, status = ruby_child(<<~RUBY)
-        events = Queue.new
-        $gate = nil
-        transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
-          events << event
-          $gate&.call(event)
-        end)
-        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
-        parent = nil
-        parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
-        reader, writer = IO.pipe
-        pid = fork do
-          events.clear
-          blocked = Queue.new
-          armed = true
-          $gate = lambda do |event|
-            next unless armed && event.state == :idle
-
-            armed = false
-            blocked << Thread.current
-            Queue.new.pop
-          end
-          transport.send(:driver)
-          blocked.pop(timeout: 5).kill.join
-          transport.send(:driver)
-          # Closed only once the restarted thread published its first batch
-          # and waits on the feed, so a republished idle would precede it.
-          restarted = transport.instance_variable_get(:@observation_thread)
-          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
-          until restarted.status == "sleep" && restarted.backtrace.to_a.any? { |line| line.include?("Feed#take") }
-            raise "the restarted thread never waited" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
-
-            Thread.pass
-          end
-          writer.puts transport.close.inspect
-          loop do
-            event = events.pop(timeout: 5)
-            writer.puts event&.deconstruct.inspect
-            break if event.nil? || event.state == :closed
-          end
-        ensure
-          exit!(0)
-        end
-        writer.close
-        Process.wait(pid)
-        puts reader.read
-      RUBY
-      expect(status).to be_success, output
-      closed, *events = output.lines.map(&:chomp)
-      redelivered = "[:state_changed, :idle, :idle, nil, nil, 0, 0, 0]"
-      # close may publish `closing` before `closed`, or coalesce them.
-      expect([closed, events.first, events.count(redelivered)])
-        .to eq(["true", "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]", 1])
-      expect(events.last).to match(/\A\[:state_changed, :closed, :(idle|closing), nil, nil, 0, 0, 0\]\z/)
-    end
-
-    # The parent's close is held after teardown, before Ruby records its
-    # outcome, while its observer thread has already published `closed` and
-    # finished. A child forked then inherits the pending close; its first
-    # observer start fails, and the retry must not take the parent's
-    # finished observation for its own.
-    it "retries a forked child's failed observer start when the parent's observer had finished" do
-      output, status = ruby_child(<<~RUBY)
-        events = Queue.new
-        transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
-        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
-        parent_pid = Process.pid
-        reached = Queue.new
-        release = Queue.new
-        ConnectRPC::Hyper::Transport.prepend(Module.new do
-          define_method(:record_close) do |outcome|
-            if Process.pid == parent_pid && reached.empty?
-              reached << true
-              release.pop
-            end
-            super(outcome)
-          end
-          private :record_close
-        end)
-        closer = Thread.new { transport.close }
-        reached.pop(timeout: 5) or raise "the parent's teardown never ended"
-        transport.instance_variable_get(:@observation_thread).join(5) or raise "the parent's observer never finished"
-        reader, writer = IO.pipe
-        pid = fork do
-          events.clear
-          starts = 0
-          ConnectRPC::Hyper.const_get(:Observation).singleton_class.prepend(Module.new do
-            define_method(:start) do |*args, **options|
-              starts += 1
-              raise ThreadError, "injected" if starts == 1
-
-              super(*args, **options)
-            end
-          end)
-          writer.puts transport.close.inspect
-          writer.puts transport.close.inspect
-          2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
-          writer.puts starts
-        ensure
-          exit!(0)
-        end
-        writer.close
-        Process.wait(pid)
-        puts reader.read
-        release << true
-        p [:parent, closer.value]
-      RUBY
-      expect(status).to be_success, output
-      expect(output.lines.map(&:chomp)).to eq(
-        ["true", "true", "[:state_changed, :idle, :closed, nil, nil, 0, 0, 0]",
-         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "2", "[:parent, true]"]
-      )
-    end
-
-    # A held stream keeps the parent's close pending across the fork, so the
-    # child inherits `closing` from the parent's last publication.
-    it "publishes idle, then closed, in a forked child that inherits the parent's pending close" do
-      from = peer.mark
-      key = peer.hold_key
-      output, status = ruby_child(<<~RUBY)
-        events = Queue.new
-        transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
-        held = Queue.new
-        holder = Thread.new do
-          client(#{peer['grpc_h2c'].dump}, transport).server_stream(MSG.new(value: "hold:#{key}"), timeout: 30) do |reader|
-            held << reader.receive.value
-            reader.each { nil }
-          end
-        rescue ConnectRPC::Error
-          nil
-        end
-        held.pop
-        closer = Thread.new { transport.close(grace: 30) }
-        loop do
-          parent = events.pop(timeout: 10)
-          raise "the parent never published closing" unless parent
-          break if parent.state == :closing
-        end
-        reader, writer = IO.pipe
-        pid = fork do
-          events.clear
-          writer.puts transport.close.inspect
-          2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
-        ensure
-          exit!(0)
-        end
-        writer.close
-        Process.wait(pid)
-        puts reader.read
-        holder.kill.join
-        closer.join
-      RUBY
-      expect(status).to be_success, output
-      expect(output.lines.map(&:chomp)).to eq(
-        ["true", "[:state_changed, :idle, :closing, nil, nil, 0, 0, 0]",
-         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]"]
-      )
-      peer.wait_event(peer.hold_done(key), from: from)
-    end
-
-    # The state gauges set to 1 and the active connections gauge, for a
-    # child Ruby.
-    def fork_recorder = <<~RUBY
-      class Recorder
-        def initialize = @series = {}
-        def increment(*) = nil
-        def observe(*) = nil
-        def set(key, labels, value) = @series[[key, labels]] = value
-
-        def gauges
-          states = @series.filter_map { |(key, labels), value| labels[:state] if key == :client_connection_state && value == 1 }
-          [states, @series.find { |(key, labels), _| key == :client_connections && labels[:state] == "active" }&.last]
-        end
-      end
-    RUBY
   end
 
   # The observer blocks on a latch at its first event while calls continue,
