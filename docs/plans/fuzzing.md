@@ -594,6 +594,17 @@ or inside a payload.
      fails with its framing error (D2 order), which the corpus pins;
    - malformed: anything else, which fails with the model's first error.
 
+   Transport completion comes last: after the terminal parse, the count check
+   and, for Connect, `verify_tail`, the client calls `finish` before it raises
+   a remote error or returns (`session_completion.rb:54-63`, `:77-91`). A
+   script's failing `finish` therefore turns an OK completion or a valid
+   remote failure into that failure, and ranks below the earlier checks. A
+   script with no final HEADERS fails `finish` as production does, so that
+   corpus case expects `internal` "Missing final gRPC HEADERS". The corpus
+   pairs one response and valid OK trailers with a failing `finish` and with
+   a succeeding one, and a planted fault that skips or swallows `finish`
+   fails the property.
+
    The server side checks `request_complete?` and the Web tail check the same
    way. gRPC cases vary trailers-only heads and trailers.
 3. **gRPC-Web input and output.**
@@ -622,10 +633,10 @@ or inside a payload.
      `GRPCProtocol.terminal` does, before Web serialization: the binary status
      details from `codec.encode_status` are checked against the status limit
      (`grpc.rb:126-127`), then the field block, where each field counts its name
-     and value plus 32 bytes and the details field counts their base64 spelling,
-     against the smaller of the status wire limit and the gRPC field limit
-     (`lib/connectrpc/grpc.rb:37-46`, `:122-143`). Over either, the terminal is
-     the minimal replacement. The Web line size check that follows
+     and value plus 32 bytes and the details field's value is the base64
+     spelling, against the smaller of the status wire limit and the gRPC field
+     limit (`lib/connectrpc/grpc.rb:37-46`, `:122-143`). Over either, the
+     terminal is the minimal replacement. The Web line size check that follows
      (`grpc_web.rb:96-101`) cannot fire once both pass, so the property does not
      plant a fault there. When even the minimal status cannot fit, the expected
      outcome is a `resource_exhausted` raise with the output aborted and no
@@ -694,6 +705,12 @@ or inside a payload.
      encodings, invalid UTF-8, repeated entries and values at digit-count
      limits. It returns a value or raises the documented `Error` with the
      model's code; it never raises another exception.
+   - Web `accept` caps: the property counts calls to the per-entry parser
+     (`GRPCWeb.accept_entry`) and asserts that a value over 8 KiB is rejected
+     before any split and more than 32 entries are rejected with no entry
+     parsed, while 32 valid entries parse each once (`grpc_web.rb:24-36`). A
+     planted fault that moves the entry cap below per-entry parsing fails it,
+     although the response stays the same 406.
    - Timeouts: parsed values match the model's from the protocol's unit table
      with the zero widening, not from `TIME_UNITS`. The model computes the exact
      wire duration as a rational (amount times unit), and the parsed Float must
@@ -1186,7 +1203,7 @@ order follows D1's rank.
 
 | Concern | Evidence |
 | --- | --- |
-| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, a gRPC client reading trailers before EOF, `disabled` not set on an unknown frame kind. |
+| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, a gRPC client reading trailers before EOF, a client that skips or swallows a failing `finish`, the Web `accept` entry cap moved below per-entry parsing, `disabled` not set on an unknown frame kind. |
 | A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero `grpc-timeout` values in every unit, a rejected `connect-timeout-ms: 0`, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
 | Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
@@ -1339,5 +1356,10 @@ A seventeenth round made the scripted gRPC exchange refuse trailers before
 EOF and fail `finish` as the production exchanges can, separated a final
 field block without `grpc-status` from absent final HEADERS, and limited the
 GET retention claim to what the parsed controls show.
+
+An eighteenth round placed transport `finish` last in the terminal model, so
+its failure overrides an OK or remote outcome, stated the absent-HEADERS
+corpus outcome, and made the Web `accept` caps observable by counting
+per-entry parses.
 
 No questions remain open.
