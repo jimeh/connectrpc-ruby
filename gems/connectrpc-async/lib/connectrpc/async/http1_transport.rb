@@ -37,9 +37,8 @@ module ConnectRPC
         @waiting = {}.compare_by_identity
         # Whether the last dial verdict failed.
         @failed = false
-        if connection_observer
-          @observation = Internal::HTTP1Observation.new(connection_observer, method(:observed_snapshot))
-        end
+        @connection_events = connection_observer &&
+                             Internal::HTTP1Observation.new(connection_observer, method(:observed_snapshot))
         @state = :running
         install_owner_guard
       end
@@ -50,7 +49,7 @@ module ConnectRPC
 
       def call(request)
         check_affinity!
-        @observation&.check_reentry!
+        @connection_events&.check_reentry!
         CallCancellation.with_request(request) do |outgoing|
           sent = first_attempt(outgoing)
           deferred = sent.lifecycle unless sent.equal?(outgoing)
@@ -81,7 +80,7 @@ module ConnectRPC
         raise ArgumentError, "A streaming block is required" unless block_given?
 
         check_affinity!
-        @observation&.check_reentry!
+        @connection_events&.check_reentry!
         CallCancellation.with_request(request) do |outgoing|
           with_operation(outgoing) do |operation|
             operate(operation) { dispatch(operation, streaming: true) }
@@ -92,7 +91,7 @@ module ConnectRPC
 
       def close(grace: 5)
         check_affinity!
-        @observation&.check_reentry!
+        @connection_events&.check_reentry!
         super
       end
 
@@ -161,9 +160,9 @@ module ConnectRPC
         raise Error.new(:unavailable, "HTTP/1 transport admission is closed"), cause: nil unless @state == :running
 
         if @calls.size >= @max_requests
-          if @observation
-            @observation.stage(:admission_rejected)
-            @observation.flush
+          if @connection_events
+            @connection_events.stage(:admission_rejected)
+            @connection_events.flush
           end
           raise Error.new(:unavailable, "HTTP/1 transport admission is full"), cause: nil
         end
@@ -391,7 +390,8 @@ module ConnectRPC
         return if verdict == :abandoned
 
         @failed = verdict == :failed
-        @observation&.stage(:attempt_finished, outcome: outcome || :ready, duration: Internal.now - resource.started_at)
+        @connection_events&.stage(:attempt_finished, outcome: outcome || :ready,
+                                                     duration: Internal.now - resource.started_at)
       end
 
       # Publishes the raw socket to the origin or its proxy. An https://
@@ -835,13 +835,13 @@ module ConnectRPC
       # reported closed exactly once.
       def release_lease(resource)
         removed = @leases.delete(resource)
-        return unless removed && @observation && @state == :running && resource.attempt == :ready
+        return unless removed && @connection_events && @state == :running && resource.attempt == :ready
 
-        @observation.stage(:connection_closed, outcome: :closed)
+        @connection_events.stage(:connection_closed, outcome: :closed)
       end
 
       # Publishes after bookkeeping. Without an observer it does nothing.
-      def flush = @observation ? @observation.flush : false
+      def flush = @connection_events ? @connection_events.flush : false
 
       # Publishes from a path that may be unwinding: an interruption of the
       # publication is raised only when no other error is escaping.
