@@ -43,8 +43,9 @@ module ConnectRPC
         [observation, thread]
       end
 
-      # The last published state: nil before a forked child's reset only
-      # when the parent never started an observer.
+      # The last published state: before a forked child's reset, the state
+      # its parent's observation last stored, nil when that observation had
+      # none (the parent never started one, or forked before its own reset).
       attr_reader :state
 
       # Events taken from the feed and not yet handed to the observer. A
@@ -55,6 +56,7 @@ module ConnectRPC
         @feed = feed
         @observer = observer
         @counts = nil
+        @last = nil
         @finished = false
         @republish = !fork && !previous.nil?
         @reset = fork || (@republish && previous.resetting?)
@@ -101,12 +103,13 @@ module ConnectRPC
       end
 
       # The undelivered events first, with the last published state, then
-      # the state or the counts when they moved. A republication always
-      # publishes the state, so the final `closed` stays the last event.
+      # the state or the counts when they moved. A republication publishes
+      # the state, so the final `closed` stays the last event, unless the
+      # last event already was that state change (a reset just delivered).
       def publish(snapshot, republish:)
         state, *counts = snapshot
         emit_undelivered(counts)
-        if republish || state != @state
+        if (republish && @last != [:state_changed, state, counts]) || state != @state
           transition(state, counts)
         elsif counts != @counts
           emit(:counts_changed, counts)
@@ -136,6 +139,7 @@ module ConnectRPC
       # An event in the last published state with `counts`.
       def emit(type, counts, previous_state: nil, outcome: nil, duration: nil)
         @counts = counts
+        @last = [type, @state, counts]
         active, draining, pending_calls = counts
         @observer.call(ConnectionEvent.new(type: type, state: @state, previous_state: previous_state, outcome: outcome,
                                            duration: duration, active: active, draining: draining,

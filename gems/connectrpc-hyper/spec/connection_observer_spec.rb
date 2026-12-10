@@ -582,12 +582,35 @@ RSpec.describe "Connection observer" do
       peer.command("raw-goaway rawgo")
       wait_until("the GOAWAY observed") { driver(transport).observation[1] == 1 }
       expect(ok(peer["raw"], transport)).to eq(MSG.new)
-      log.settle(:ready, [1, 0, 0])
+      # The queued close alone already shows ready with one connection, so
+      # wait for the republication itself.
+      log.wait("the republished state") { |events| events.drop(seen).any? { |event| event.type == :state_changed } }
       first, second = log.events.drop(seen)
       expect([first.type, first.state, first.outcome]).to eq(%i[connection_closed ready goaway])
       expect([second.type, second.state, second.previous_state, second.active])
         .to eq([:state_changed, :ready, :ready, 1])
       expect(log.recorder.gauges).to eq([[:ready], 1, 0, 0])
+    end
+
+    # Each error a start can raise (Thread.new's, or the empty-storage
+    # fiber's when no stack is left) leaves the start to a later close.
+    [ThreadError, FiberError].each do |error|
+      it "retries an observer thread whose start raised #{error} on the next close" do
+        observation = ConnectRPC::Hyper.const_get(:Observation)
+        starts = 0
+        allow(observation).to receive(:start).and_wrap_original do |original, *args, **options|
+          starts += 1
+          raise error, "injected" if starts == 1
+
+          original.call(*args, **options)
+        end
+        transport, log = observed
+        expect(transport.close).to be(true)
+        expect([starts, observer_thread(transport), log.events]).to eq([1, nil, []])
+        expect(transport.close).to be(true)
+        expect_closed_last(transport, log)
+        expect(starts).to eq(2)
+      end
     end
 
     it "restarts a killed observer thread on close, delivering the final closed" do
@@ -949,6 +972,66 @@ RSpec.describe "Connection observer" do
         ["true", "true", "true", "[:state_changed, :idle, :idle, nil, nil, 0, 0, 0]",
          "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "false", "[:parent, true]"]
       )
+    end
+
+    # The child builds its own driver without traffic, so its feed stays
+    # empty and idle. Its thread is killed inside the reset callback; the
+    # restart redelivers the reset and must not republish the same idle.
+    it "redelivers a killed forked child's reset once, without republishing an unchanged idle" do
+      output, status = ruby_child(<<~RUBY)
+        events = Queue.new
+        $gate = nil
+        transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
+          events << event
+          $gate&.call(event)
+        end)
+        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+        parent = nil
+        parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
+        reader, writer = IO.pipe
+        pid = fork do
+          events.clear
+          blocked = Queue.new
+          armed = true
+          $gate = lambda do |event|
+            next unless armed && event.state == :idle
+
+            armed = false
+            blocked << Thread.current
+            Queue.new.pop
+          end
+          transport.send(:driver)
+          blocked.pop(timeout: 5).kill.join
+          transport.send(:driver)
+          # Closed only once the restarted thread published its first batch
+          # and waits on the feed, so a republished idle would precede it.
+          restarted = transport.instance_variable_get(:@observation_thread)
+          deadline = Process.clock_gettime(Process::CLOCK_MONOTONIC) + 10
+          until restarted.status == "sleep" && restarted.backtrace.to_a.any? { |line| line.include?("Feed#take") }
+            raise "the restarted thread never waited" if Process.clock_gettime(Process::CLOCK_MONOTONIC) > deadline
+
+            Thread.pass
+          end
+          writer.puts transport.close.inspect
+          loop do
+            event = events.pop(timeout: 5)
+            writer.puts event&.deconstruct.inspect
+            break if event.nil? || event.state == :closed
+          end
+        ensure
+          exit!(0)
+        end
+        writer.close
+        Process.wait(pid)
+        puts reader.read
+      RUBY
+      expect(status).to be_success, output
+      closed, *events = output.lines.map(&:chomp)
+      redelivered = "[:state_changed, :idle, :idle, nil, nil, 0, 0, 0]"
+      # close may publish `closing` before `closed`, or coalesce them.
+      expect([closed, events.first, events.count(redelivered)])
+        .to eq(["true", "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]", 1])
+      expect(events.last).to match(/\A\[:state_changed, :closed, :(idle|closing), nil, nil, 0, 0, 0\]\z/)
     end
 
     # A held stream keeps the parent's close pending across the fork, so the

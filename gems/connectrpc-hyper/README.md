@@ -384,13 +384,16 @@ had taken but not delivered, then republishes the current state as
 `:state_changed`, so a final `closed` stays the last event. An event the
 observer was running when the thread was killed counts as delivered, so no
 event arrives twice, except a forked child's reset to `idle`: the restart
-delivers that one again, with `idle` as `previous_state`.
+delivers that one again, with `idle` as `previous_state`, and then does not
+republish an unchanged `idle`. A thread that could not start is retried the
+same way.
 
 A forked child keeps the parent's events: its gauges show the parent's
 values until its first call or `close`, which starts its own thread. That
 thread first publishes `:state_changed` to `idle` with zero counts, with the
-parent's last published state as `previous_state` (nil only when the
-parent never started an observer), then the child's own events and state,
+parent's last published state as `previous_state` (nil when the parent
+never started an observer, or was itself a child forked again before its
+own reset), then the child's own events and state,
 and never replays the parent's queue. A child
 that closes before it used the transport, including one forked while the
 parent's `close` was pending, publishes the same reset, then

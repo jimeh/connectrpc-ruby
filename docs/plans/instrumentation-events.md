@@ -728,11 +728,15 @@ this section:
   child's reset to `idle`, then `closed`, both with zero counts. A `close`
   after the transport closed restarts a dispatcher this process started and
   that was killed before it delivered `closed`: on the process's own driver
-  feed, or feed-less in a child that never built a driver. A child never
-  restarts its parent's dispatcher.
+  feed, or feed-less in a child that never built a driver. A process owns
+  its dispatcher from its first start attempt, so a later call or `close`
+  also retries a start that failed (`ThreadError`, or `FiberError` for the
+  empty-storage fiber it starts from). A child never restarts its parent's
+  dispatcher.
 - A forked child's first dispatcher publishes `:state_changed` to `idle`
-  with zero counts, `previous_state` the inherited last-published state (nil
-  only when the parent never started an observer), before it reads the
+  with zero counts, `previous_state` the state the parent's observation last
+  stored (nil when it had none: the parent never started one, or was itself
+  a child forked again before its own reset), before it reads the
   child's queue; a restart in the same process instead republishes the
   current snapshot. The reset counts as owed until the observer returned, so
   a dispatcher killed inside that callback has its restart deliver the reset
@@ -743,7 +747,9 @@ this section:
   each before it calls the observer, so a killed one delivers an event at
   most once. A restart in the same process delivers the remainder, with the
   last published state, then republishes the current state as one
-  `:state_changed`, so a final `closed` stays the last event.
+  `:state_changed`, so a final `closed` stays the last event. It skips that
+  republication when the last event already was the same state change with
+  the same counts, such as a reset it just redelivered.
 - The dispatcher thread is created from a blocking fiber with empty storage,
   so its root fiber, which runs the observer, never sees or retains the first
   caller's `Fiber[]` values, and a callback's `Fiber.yield` raises

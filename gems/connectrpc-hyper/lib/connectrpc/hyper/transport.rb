@@ -280,7 +280,10 @@ module ConnectRPC
       # Its observer still gets the child's own final state: the reset to
       # `idle`, then `closed`, both with zero counts.
       def close_unused_child
-        start_observation(nil, fork: true) if @observer
+        if @observer
+          @forked = true
+          start_observation(nil)
+        end
         finish_close(true)
       end
 
@@ -319,15 +322,17 @@ module ConnectRPC
         start_observation(feed ? @driver.feed : nil)
       end
 
-      # The first thread of a driver built after fork resets the child's
-      # state; any other replaces a killed thread of this process. Records
-      # the process that owns the observation, so a child never restarts its
-      # parent's.
-      def start_observation(feed, fork: @forked)
-        @observation, @observation_thread = Observation.start(feed, @observer, @observation, fork: fork)
+      # The first thread of a driver built after fork, or of a child closed
+      # without one, resets the child's state; any other replaces a killed
+      # thread of this process. The process owns the observation from its
+      # first attempt, so a later close retries a start that failed, and a
+      # child never restarts its parent's. A failed start (no thread, or no
+      # stack for the fiber it starts from) keeps a child's reset owed.
+      def start_observation(feed)
         @observation_pid = Process.pid
+        @observation, @observation_thread = Observation.start(feed, @observer, @observation, fork: @forked)
         @forked = false
-      rescue ThreadError
+      rescue ThreadError, FiberError
         nil
       end
 
