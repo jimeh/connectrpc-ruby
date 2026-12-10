@@ -705,13 +705,21 @@ or inside a payload.
      encodings, invalid UTF-8, repeated entries and values at digit-count
      limits. It returns a value or raises the documented `Error` with the
      model's code; it never raises another exception.
-   - Web `accept` caps: the property passes `accept` values whose `split` is
-     counted and counts calls to the per-entry parser (`GRPCWeb.accept_entry`),
-     because the response is the same 406 whichever guard rejects
-     (`grpc_web.rb:24-36`). Total `accept` bytes over 8 KiB, summed across
-     values, are rejected with no split, and exactly 8 KiB is split; more than
-     32 comma-split elements, blanks and trailing empties included, are
-     rejected with no entry parsed, while 32 valid entries parse each once.
+   - Web `accept` caps: the property calls `GRPCWeb.representation` directly
+     (a private constant, reached with `const_get`), passes `accept` values
+     whose `split` is counted, and counts calls to the per-entry parser
+     (`GRPCWeb.accept_entry`), because the response is the same 406 whichever
+     guard rejects (`grpc_web.rb:24-36`). Counts are per call: an accepted
+     request through a server entry point negotiates twice, in the preflight
+     and again for the response (`grpc_web_server.rb:48`, `:81`), while a
+     rejected one stops at the first. Total `accept` bytes over 8 KiB, summed
+     across values, are rejected with no split, and exactly 8 KiB is split;
+     more than 32 raw elements are rejected with no entry parsed, while 32
+     valid entries parse each once. Raw elements are the comma-split pieces
+     of each value, blanks and trailing empties included, and an entirely
+     empty value counts as one element without a split, because
+     `"".split(",", -1)` returns none (`grpc_web.rb:29`); the corpus seeds 32
+     and 33 empty values from `spec/grpc_web_spec.rb:75-82`.
      Corpus cases pin two 4,100-byte values (rejected, no split) and 31 valid
      entries plus two blanks (rejected, no parse). Planted faults that move
      the byte cap below the split, or the entry cap below per-entry parsing,
@@ -1370,5 +1378,10 @@ per-entry parses.
 A nineteenth round made the `accept` byte cap observable by counting splits,
 stated that it sums all values and that the entry cap counts blanks, and
 pinned a corpus case for each.
+
+A twentieth round made the `accept` cap property call
+`GRPCWeb.representation` directly, with counts per negotiation because an
+accepted server request negotiates twice, and stated that an empty value
+counts as one element without a split.
 
 No questions remain open.
