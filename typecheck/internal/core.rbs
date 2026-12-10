@@ -237,6 +237,7 @@ module ConnectRPC
     def report_unexpected: (StandardError, ?(^(StandardError) -> void | _ServerErrorHandler)?) -> nil
     def terminal_error: (Error, Context?, _Cancellation?) -> Error
     def error_response: (Error, Context?, ?Instrumentation::Handle?) -> TransportResponse
+    def native_rejection: (TransportResponse, Instrumentation::Handle?) -> TransportResponse
   end
 end
 
@@ -253,13 +254,15 @@ module ConnectRPC
     class Callbacks
       def self.discover: (Object, Instrumentation) -> Callbacks
       def self.callback: (Object, Symbol, Instrumentation) -> untyped
-      def initialize: (attach: (^() -> Object?)?, detach: (^(Object?) -> void)?, processing_finished: (^(Outcome) -> void)?, finished: (^(Completion) -> void)?, message_received: (^(Integer) -> void)?, message_sent: (^(Integer) -> void)?) -> void
+      def initialize: (attach: (^() -> Object?)?, detach: (^(Object?) -> void)?, processing_finished: (^(Outcome) -> void)?, finished: (^(Completion) -> void)?, message_received: (^(Integer) -> void)?, message_sent: (^(Integer) -> void)?, response_started: (^(ResponseStart) -> void)?, request_ended: (^(RequestEnd) -> void)?) -> void
       attr_reader attach: (^() -> Object?)?
       attr_reader detach: (^(Object?) -> void)?
       attr_reader processing_finished: (^(Outcome) -> void)?
       attr_reader finished: (^(Completion) -> void)?
       attr_reader message_received: (^(Integer) -> void)?
       attr_reader message_sent: (^(Integer) -> void)?
+      attr_reader response_started: (^(ResponseStart) -> void)?
+      attr_reader request_ended: (^(RequestEnd) -> void)?
     end
     class Handle
       type pending = { delivery: delivery, error: Exception?, decision: decision, http_status: Integer? }
@@ -275,6 +278,8 @@ module ConnectRPC
       @notifying_processing: bool?
       @processing_held: bool?
       @host_rejected: bool?
+      @response_started: bool?
+      @request_ended: bool?
       @failures: Array[Exception]?
       FAILURE_LIMIT: Integer
       def initialize: (Instrumentation, Object, String?, Array[Object]) -> void
@@ -287,9 +292,12 @@ module ConnectRPC
       def processing_finished: (code: String?, ?http_status: Integer?, ?normalized_error: Exception?, ?error: Exception?, ?response_bytes: Integer?, ?response_metadata: headers | Metadata, ?response_trailers: headers | Metadata) -> nil
       def message_received: (Integer) -> nil
       def message_sent: (Integer) -> nil
+      def response_started: (Integer) -> nil
+      def request_ended: () -> nil
       def forgive: (*Exception?) -> nil
       private
       def notify_message: (:message_received | :message_sent, Integer) -> nil
+      def each_live_observer: () { (Callbacks) -> void } -> nil
       def detach_tokens: (Array[[(^(Object?) -> void)?, Object?]]) -> nil
       def with_processing_completion: [T] () { () -> T } -> T
       def complete_processing: () -> nil

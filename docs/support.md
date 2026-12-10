@@ -346,6 +346,10 @@ interfaces are shared with streaming and gRPC execution.
   Since 0.5.0 it also covers the `connectrpc.cancellation` Rack env key, whose
   value a host supplies and which must satisfy `_Cancellation`
   ([connectrpc-rack](../gems/connectrpc-rack/README.md#host-cancellation-token)).
+  Since 0.5.1 it also covers the optional `response_started` and
+  `request_ended` observer callbacks and their `Instrumentation::ResponseStart`
+  and `Instrumentation::RequestEnd` records
+  ([design](design.md#rpc-lifecycle-observation)).
 
 Rails' private configuration hooks are also deliberate extension points. The
 inventory classifies the Web protocol/status/CORS hooks as `supported`, and the

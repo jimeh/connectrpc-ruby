@@ -42,6 +42,15 @@ These are additive; existing code needs no change.
   lost. Without the option nothing changes. See
   [connection observer](../gems/connectrpc-hyper/README.md#connection-observer).
 
+### New lifecycle callbacks
+
+- Instrumentation observers may implement `response_started(start)` and
+  `request_ended(ended)`, which receive the new
+  `Instrumentation::ResponseStart` and `Instrumentation::RequestEnd` records.
+  Core discovers them like the other optional callbacks, so existing
+  subscribers need no change and see no difference. See
+  [RPC lifecycle observation](design.md#rpc-lifecycle-observation).
+
 ## 0.5.0
 
 ### Behavior changes

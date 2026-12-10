@@ -10,12 +10,16 @@ module ConnectRPC
                           :request_bytes, :response_bytes, :request_metadata, :response_metadata,
                           :response_trailers)
     Completion = Data.define(:outcome, :processing_state, :decision, :delivery, :error, :http_status, :duration)
+    # Offsets are monotonic seconds since the handle started, the origin of Completion#duration.
+    ResponseStart = Data.define(:offset, :http_status)
+    RequestEnd = Data.define(:offset)
     # @type var empty: headers
     empty = {}
     EMPTY_HEADERS = empty.freeze
     private_constant :EMPTY_HEADERS
 
-    Callbacks = Data.define(:attach, :detach, :processing_finished, :finished, :message_received, :message_sent)
+    Callbacks = Data.define(:attach, :detach, :processing_finished, :finished, :message_received, :message_sent,
+                            :response_started, :request_ended)
     private_constant :Callbacks
 
     class Callbacks
@@ -24,7 +28,9 @@ module ConnectRPC
             processing_finished: callback(observer, :processing_finished, bus),
             finished: callback(observer, :finished, bus),
             message_received: callback(observer, :message_received, bus),
-            message_sent: callback(observer, :message_sent, bus))
+            message_sent: callback(observer, :message_sent, bus),
+            response_started: callback(observer, :response_started, bus),
+            request_ended: callback(observer, :request_ended, bus))
       end
 
       # Reflection ends here; only typed callback records reach lifecycle work.
@@ -175,6 +181,26 @@ module ConnectRPC
         notify_message(:message_sent, bytes)
       end
 
+      # Internal. Core fires once when a server commits its response head or a
+      # client first holds the head a transport returned.
+      def response_started(http_status)
+        return if @terminal || @response_started
+
+        @response_started = true
+        start = ResponseStart.new(offset: now - @started_at, http_status: http_status)
+        each_live_observer { |callbacks| callbacks.response_started&.call(start) }
+      end
+
+      # Internal. Core fires once when the request stream ends by the caller's
+      # or handler's own action: a claimed client half-close or a server EOF read.
+      def request_ended
+        return if @terminal || @request_ended
+
+        @request_ended = true
+        ended = RequestEnd.new(offset: now - @started_at)
+        each_live_observer { |callbacks| callbacks.request_ended&.call(ended) }
+      end
+
       def host_rejected? = !!@host_rejected
 
       # The first recorded failure is the call's error.
@@ -286,6 +312,17 @@ module ConnectRPC
         @observers.each do |callbacks|
           callback = name == :message_received ? callbacks.message_received : callbacks.message_sent
           @bus.safely { callback&.call(bytes) }
+        end
+        nil
+      end
+
+      # Checks the terminal state before each delivery: an observer that yields
+      # can let the host finish the handle, and no delivery starts after that.
+      def each_live_observer
+        @observers.each do |callbacks|
+          break if @terminal
+
+          @bus.safely { yield callbacks }
         end
         nil
       end

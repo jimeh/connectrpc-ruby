@@ -3,7 +3,7 @@
 module ConnectRPC
   class Server
     # Explicit native-host SPI. Portable adapters retain the unary entry point.
-    def call_stream(path:, http_method:, headers:, input:, output:, publish:, lifecycle: nil, cancellation: nil, # rubocop:disable Metrics/MethodLength
+    def call_stream(path:, http_method:, headers:, input:, output:, publish:, lifecycle: nil, cancellation: nil, # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
                     http2: false, capabilities: nil)
       capabilities = stream_capabilities(http2, capabilities)
       unless capabilities
@@ -12,15 +12,16 @@ module ConnectRPC
       end
 
       if @methods[path].is_a?(BidiStreamMethod) && !capabilities.include?(:bidi_stream)
-        return bare(505, {}, cancellation: cancellation)
+        return native_rejection(bare(505, {}, cancellation: cancellation), lifecycle)
       end
 
-      return bare(415, {}, cancellation: cancellation) unless @protocol.include?(:connect)
+      return native_rejection(bare(415, {}, cancellation: cancellation), lifecycle) unless @protocol.include?(:connect)
 
       values = Protocol.headers(headers)
       codec = Streaming.codec(Protocol.single(values, "content-type"))
       rejection = stream_preflight(http_method, codec, cancellation)
-      return rejection if rejection || !codec
+      return native_rejection(rejection, lifecycle) if rejection
+      return unless codec
 
       execute_native_stream(path, values, codec, http_method: http_method,
                                                  input: input, output: output, publish: publish,

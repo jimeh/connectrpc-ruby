@@ -50,7 +50,7 @@ module ConnectRPC
       def wait: (Numeric?) -> Numeric
       def single_response?: (declaration) -> bool
       def decode_error: (bool) -> :internal
-      def leading: (_GRPCStreamExchange, Streaming::Framing, Array[encoding], Numeric?, input: _StreamingInput) -> Metadata
+      def leading: (_GRPCStreamExchange, Streaming::Framing, Array[encoding], Numeric?, input: _StreamingInput, ?lifecycle: Instrumentation::Handle?) -> Metadata
       def reject_media: (_StreamingInput, _GRPCStreamExchange, GRPCHead, Numeric?) -> bot
       def recoverable?: (_GRPCStreamExchange) -> bool
       def terminal: (_GRPCStreamExchange, Metadata) -> [Error?, Metadata]

@@ -78,7 +78,7 @@ module ConnectRPC
 
   interface _Subscriber
     # Observers may implement any of attach, detach, processing_finished, finished,
-    # message_received and message_sent.
+    # message_received, message_sent and, since 0.5.1, response_started and request_ended.
     # Ruby's optional structural methods are deliberately not required here.
     def start: (Instrumentation::Call) -> Object?
   end
@@ -134,6 +134,22 @@ module ConnectRPC
       attr_reader duration: Float
     end
 
+    # Since 0.5.1. Seconds since the lifecycle started, the origin of Completion#duration,
+    # and the HTTP status of the head a server committed or a client received.
+    class ResponseStart
+      def initialize: (offset: Float, http_status: Integer) -> void
+        | (Float, Integer) -> void
+      attr_reader offset: Float
+      attr_reader http_status: Integer
+    end
+
+    # Since 0.5.1. Seconds since the lifecycle started, the origin of Completion#duration.
+    class RequestEnd
+      def initialize: (offset: Float) -> void
+        | (Float) -> void
+      attr_reader offset: Float
+    end
+
     class Handle
       def record_failure: (Exception) -> nil
       def host_rejected!: () -> bool
@@ -177,6 +193,14 @@ module ConnectRPC
   end
   interface _ObserverMessageSent
     def message_sent: (Integer) -> void
+  end
+  # Since 0.5.1.
+  interface _ObserverResponseStarted
+    def response_started: (Instrumentation::ResponseStart) -> void
+  end
+  # Since 0.5.1.
+  interface _ObserverRequestEnded
+    def request_ended: (Instrumentation::RequestEnd) -> void
   end
 
   module Bindings

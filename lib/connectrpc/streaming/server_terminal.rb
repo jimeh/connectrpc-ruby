@@ -107,7 +107,11 @@ module ConnectRPC
     end
 
     def streaming_context(state, headers: state.headers)
-      leading = ->(snapshot) { state.publish.call(stream_head(snapshot, state.codec, state.encoding)) }
+      leading = lambda do |snapshot|
+        head = stream_head(snapshot, state.codec, state.encoding)
+        state.publish.call(head)
+        state.lifecycle&.response_started(head.status)
+      end
       StreamingContext.new(publish: leading, request_metadata: Protocol.metadata(headers),
                            deadline: request_deadline(headers),
                            cancellation: state.cancellation, lifecycle: state.lifecycle)

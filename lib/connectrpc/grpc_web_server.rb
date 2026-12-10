@@ -37,8 +37,11 @@ module ConnectRPC
       work = lambda do
         rejection = web_preflight(http_method, values, cancellation)
         if rejection
+          response = cors_response(path: path, http_method: http_method, headers: values, response: rejection) ||
+                     rejection
+          lifecycle&.response_started(response.status)
           lifecycle&.processing_finished(code: nil, http_status: rejection.status)
-          next cors_response(path: path, http_method: http_method, headers: values, response: rejection) || rejection
+          next response
         end
 
         request = GRPCWeb.media(Protocol.single(values, "content-type")) #: GRPCWeb::representation
@@ -141,6 +144,8 @@ module ConnectRPC
         raise Error.new(:unimplemented, "Expected exactly one request"), cause: nil
       end
 
+      state.lifecycle&.request_ended
+
       context.check!
       if declaration.is_a?(Method)
         session.send_message(invoke_unary(declaration, message, context, :grpc_web))
@@ -188,6 +193,7 @@ module ConnectRPC
       end
       state.publish.call(head)
       state.published = true
+      state.lifecycle&.response_started(head.status)
       nil
     end
 
@@ -269,10 +275,12 @@ module ConnectRPC
     # The rejected head never reached the host publisher, so this is its only
     # invocation. The fallback carries no application metadata. When it fails
     # too, the call aborts with its own error.
-    def publish_web_fallback(state)
+    def publish_web_fallback(state) # rubocop:disable Metrics/MethodLength
       failure = begin
-        state.publish.call(web_head(state, {}))
+        head = web_head(state, {})
+        state.publish.call(head)
         state.published = true
+        state.lifecycle&.response_started(head.status)
         nil
       rescue StandardError => e
         e

@@ -27,12 +27,17 @@ module ConnectRPC
       owned = nil
       # @type var error: Exception?
       error = nil
-      return bare(415, {}, cancellation: cancellation) unless http2 && @protocol.include?(:grpc)
-      return bare(405, { "allow" => ["POST"] }, cancellation: cancellation) unless http_method == "POST"
+      unless http2 && @protocol.include?(:grpc)
+        return native_rejection(bare(415, {}, cancellation: cancellation), lifecycle)
+      end
+      unless http_method == "POST"
+        return native_rejection(bare(405, { "allow" => ["POST"] }, cancellation: cancellation), lifecycle)
+      end
 
       values = Protocol.headers(headers)
       unless GRPCProtocol.media?(Protocol.single(values, "content-type"))
-        return bare(415, { "accept-post" => [GRPCProtocol::CONTENT_TYPE] }, cancellation: cancellation)
+        rejection = bare(415, { "accept-post" => [GRPCProtocol::CONTENT_TYPE] }, cancellation: cancellation)
+        return native_rejection(rejection, lifecycle)
       end
 
       lifecycle, owned = begin_native_processing(path, values, lifecycle, http_method)
@@ -103,8 +108,10 @@ module ConnectRPC
     end
 
     def publish_grpc_snapshot(state, metadata)
-      state.publish.call(grpc_head(metadata, state.encoding))
+      head = grpc_head(metadata, state.encoding)
+      state.publish.call(head)
       state.published = true
+      state.lifecycle&.response_started(head.status)
       nil
     end
 
