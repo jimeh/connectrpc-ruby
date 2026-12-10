@@ -539,6 +539,19 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
     end
   end
 
+  it "publishes draining for a Connection: close response once its cleanup ends, before removal" do
+    events = []
+    with_http1_peer(response: http1_wire(fields: "Connection: close\r\n"),
+                    connection_observer: recording(events)) do |transport, origin|
+      expect(transport.call(request(origin)).body).to eq("ok")
+      drained = events.index { |event| counts(event) == [0, 1, 0] }
+      closed = events.index { |event| event.type == :connection_closed }
+      expect(drained).not_to be_nil
+      expect(drained).to be < closed
+      expect(counts(events.last)).to eq([0, 0, 0])
+    end
+  end
+
   it "publishes one connection_closed for a stale idle connection retired at acquire" do
     events = []
     close_first = Async::Promise.new

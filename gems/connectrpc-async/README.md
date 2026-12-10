@@ -1254,11 +1254,10 @@ servers do not answer it with `too_many_pings`.
   `ConnectRPC::Metrics::ConnectionObserver` records it unchanged. An
   `HTTP1Transport` connection serves one call at a time, so it counts in
   `active` while open and not retiring, whether leased or idle; it counts in
-  `draining` while retiring, until its tasks join. Only a retired exchange,
-  such as one that failed or received a non-200 response, publishes
-  `draining`. A connection that a finished call's cleanup finds not reusable,
-  such as after a `Connection: close` response, leaves `active` when it is
-  removed, without a published `draining` count. `pending_calls` counts calls
+  `draining` while retiring, until its tasks join. A connection that a
+  finished call's cleanup finds not reusable, such as after a
+  `Connection: close` response, retires once that cleanup ends and publishes
+  its `draining` count just before its removal. `pending_calls` counts calls
   waiting for a lease or for their own dial, and `pending_bytes` is always 0.
   Each dial is one attempt: a verdict publishes `:attempt_finished`, while a dial
   that its call, deadline or `close` ended first publishes none and does not
@@ -1273,12 +1272,15 @@ servers do not answer it with `too_many_pings`.
   attempt, admission and close events drops the newer ones, and the last
   delivered state and counts still match the transport once it returns. As on
   the H2 transports, its observer's `StandardError`s, including an
-  `Async::TimeoutError`, are ignored. An interrupted delivery, such as one
-  whose call was cancelled, may already have reached the observer, so the next
-  delivery repeats the current state or counts even when they have not changed
-  since the last completed one, but not an interrupted attempt, admission or
-  close event. A repeated state that the observer already recorded adds one
-  to `client_connection_state_changes_total`.
+  `Async::TimeoutError`, are ignored. Deliveries run on the fiber of the call
+  or `close` that changed the transport, so time the observer spends counts
+  against that call's deadline or that `close`'s grace. An interrupted
+  delivery, such as one whose call was cancelled, may already have reached the
+  observer, so the next delivery repeats the current state or counts even when
+  they have not changed since the last completed one, but not an interrupted
+  attempt, admission or close event. A repeated state names the interrupted
+  state as its `previous_state`, and if the observer already recorded it, adds
+  one to `client_connection_state_changes_total`.
 
 ## ThreadedTransport behavior
 
