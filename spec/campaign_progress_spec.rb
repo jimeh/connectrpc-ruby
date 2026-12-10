@@ -150,6 +150,32 @@ RSpec.describe Fuzz::Runner do
     expect(@hung.map(&:alive?)).to eq([false])
   end
 
+  it "finishes a hung case as an error, stops its thread and raises when the failure file fails" do
+    expect do
+      run(probe(inputs: %w[stuck], hang: %w[stuck])) do |runner|
+        allow(runner).to receive(:write_failure).and_raise(Errno::ENOSPC)
+      end
+    end.to raise_error(Errno::ENOSPC)
+    expect(outcomes).to eq(["error"])
+    expect(@events.last).to eq([:stop])
+    expect(@hung.map(&:alive?)).to eq([false])
+  end
+
+  # A full disk can fail the hang's finish record after its failure file.
+  it "stops a hung case's or shrink attempt's thread and raises when its hang finish record fails" do
+    allow(Fuzz::Progress).to receive(:finish).and_wrap_original do |original, *arguments|
+      raise Errno::ENOSPC if arguments.last == "hang"
+
+      original.call(*arguments)
+    end
+    [probe(inputs: %w[stuck], hang: %w[stuck]), probe(inputs: ["abcd"], hang: %w[ab cd])].each do |property|
+      @hung.clear
+      expect { run(property) }.to raise_error(Errno::ENOSPC)
+      expect(@hung.size).to eq(1)
+      expect(@hung.map(&:alive?)).to eq([false])
+    end
+  end
+
   context "with a corpus case that matches the model but not its pinned outcome" do
     let(:corpus) { [corpus_entry("ok", 1, outcome: { "end" => "pinned" })] }
 

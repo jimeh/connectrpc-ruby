@@ -194,14 +194,18 @@ module FuzzCampaign
     end
   end
 
-  # Bounds a console write: a closed console raises, which is ignored, and a
-  # full one blocks, so the write runs in a thread killed after
+  # What a console write can raise: a closed console, or one whose encoding
+  # cannot take the output.
+  CONSOLE_ERRORS = [IOError, SystemCallError, EncodingError].freeze
+
+  # Bounds a console write: a failing console raises, which is ignored, and
+  # a full one blocks, so the write runs in a thread killed after
   # CONSOLE_BOUND.
   def self.console(&)
     writer = Thread.new do
       Thread.current.report_on_exception = false
       yield
-    rescue IOError, SystemCallError
+    rescue *CONSOLE_ERRORS
       nil
     end
     writer.kill unless writer.join(CONSOLE_BOUND)
@@ -260,7 +264,7 @@ module FuzzCampaign
         @console.write(chunk)
         @console.flush
       end
-    rescue IOError, SystemCallError
+    rescue *CONSOLE_ERRORS
       @failed = true
     end
   end
@@ -349,24 +353,25 @@ module FuzzCampaign
     # returns the status and, for a stall, the case that stalled. Each wait
     # ends by the run deadline. An exit counts, passed or failed, only when a
     # wait that ended before the deadline observed it; otherwise the deadline
-    # wins, also when it passes while the records are read.
+    # wins, also when it passes while the records are read. A due deadline
+    # kills before the records are read, so reading cannot delay the kill.
     def watch(waiter, progress, deadline)
       opened = nil
       loop do
         exited = wait(waiter, deadline)
-        return [exit_status(waiter)] if exited && self.class.monotonic < deadline
+        return stop(waiter, "deadline") if expired?(deadline)
+        return [exit_status(waiter)] if exited
 
-        started = progress.poll.positive?
-        now = self.class.monotonic
-        opened = now if started
-        return stop(waiter, "deadline") if now >= deadline
-        return stop(waiter, "stalled", progress.open) if stalled?(progress, opened, now)
+        opened = self.class.monotonic if progress.poll.positive?
+        return stop(waiter, "deadline") if expired?(deadline)
+        return stop(waiter, "stalled", progress.open) if stalled?(progress, opened)
       end
     end
 
     def wait(waiter, deadline) = waiter.join((deadline - self.class.monotonic).clamp(0, POLL))
+    def expired?(deadline) = self.class.monotonic >= deadline
     def exit_status(waiter) = waiter.value.success? ? "passed" : "failed"
-    def stalled?(progress, opened, now) = progress.open && now - opened >= @settings.stall
+    def stalled?(progress, opened) = progress.open && self.class.monotonic - opened >= @settings.stall
 
     # Kills the worker and waits for it, so the records read afterwards name
     # the case running at the kill. The warning waits for the report, since
@@ -455,8 +460,8 @@ module FuzzCampaign
       return "The run deadline expired #{PHASES.fetch(run['phase'])}; no case was running." if run["phase"]
       return unless open
 
-      "## Interrupted case\n\nCase `#{open['case']}`#{" (shrink attempt #{open['attempt']})" if open['attempt']} " \
-        "of `#{open['property']}` #{verb(run)}. Seed #{open['seed']}. #{replay(open)}"
+      "## Interrupted case\n\nCase #{code(open['case'])}#{" (shrink attempt #{open['attempt']})" if open['attempt']} " \
+        "of #{code(open['property'])} #{verb(run)}. Seed #{open['seed']}. #{replay(open)}"
     end
 
     def verb(run)
@@ -473,17 +478,28 @@ module FuzzCampaign
     def replay(open)
       env = last("environment")
       only = "CONNECTRPC_FUZZ_ONLY=#{shell(open['property'])}"
-      target = env.dig("files", open["property"])&.then { |file| " -- #{shell(file)}" }
+      target = spec_target(env, open["property"])
       if open["case"].is_a?(Integer)
-        return "Replay with `CONNECTRPC_FUZZ_SEED=#{shell(open['seed'])} #{only} " \
-               "CONNECTRPC_FUZZ_CASE=#{open['case']} mise run fuzz#{target}`."
+        command = "CONNECTRPC_FUZZ_SEED=#{shell(open['seed'])} #{only} CONNECTRPC_FUZZ_CASE=#{open['case']}"
+        return "Replay with #{code("#{command} mise run fuzz#{target}")}."
       end
 
       source = "CONNECTRPC_FUZZ_REPLAY=#{shell(env['replay'])} " if env["replay"]
-      "Replay its corpus case with `#{source}#{only} mise run fuzz#{target}`."
+      "Replay its corpus case with #{code("#{source}#{only} mise run fuzz#{target}")}."
     end
 
+    def spec_target(env, property) = env.dig("files", property)&.then { |file| " -- #{shell(file)}" }
     def shell(value) = Shellwords.escape(value.to_s)
+
+    # A Markdown code span that holds text whatever backticks it contains:
+    # its fence is longer than any backtick run inside, and a backtick at
+    # either end gets a space between it and the fence.
+    def code(text)
+      text = text.to_s
+      fence = "`" * ((text.scan(/`+/).map(&:size).max || 0) + 1)
+      pad = text.start_with?("`") || text.end_with?("`") ? " " : ""
+      "#{fence}#{pad}#{text}#{pad}#{fence}"
+    end
 
     def properties
       rows = of("property").map do |record|
@@ -511,7 +527,7 @@ module FuzzCampaign
       files = Dir.glob(File.join(@directory, "failures/**/*.jsonl"))
       return if files.empty?
 
-      lines = files.map { |file| "- `#{file.delete_prefix("#{ROOT}/")}`" }
+      lines = files.map { |file| "- #{code(file.delete_prefix("#{ROOT}/"))}" }
       "## Failure files\n\n#{lines.join("\n")}\n\n" \
         "Replay one with `CONNECTRPC_FUZZ_REPLAY=<file> CONNECTRPC_FUZZ_ONLY=<property> mise run fuzz -- <spec file>`."
     end
@@ -519,7 +535,10 @@ module FuzzCampaign
 
   module_function
 
+  # stdout is synchronous so that a full console only ever blocks a bounded
+  # write, never the flush at exit.
   def main(arguments, env = ENV)
+    $stdout.sync = true
     settings = read_settings(env)
     directory = File.join(ROOT, "vendor/fuzz/campaign", RUBY_VERSION)
     command = [RbConfig.ruby, "-S", "bundle", "_4.0.23_", "exec", "rspec", "--options", OPTIONS, *arguments]
@@ -534,7 +553,7 @@ module FuzzCampaign
   def read_settings(env)
     Settings.from(env)
   rescue ArgumentError => e
-    warn("Fuzz campaign: #{e.message}")
+    console { warn("Fuzz campaign: #{e.message}") }
     exit(1)
   end
 end

@@ -560,11 +560,11 @@ module Fuzz
     # Writes the failure file with the hung shrink attempt as a separate
     # case, then finishes the attempt as a hang and stops its thread.
     def report_hung_attempt(original, minimized, shrinker, label)
-      hung = hang_result(shrinker.hung, "no completion within #{CASE_DEADLINE}s; not minimized")
-      path = write_failure(label, [entry(minimized, "minimized", label), entry(original, "original", label),
-                                   entry(hung, "shrink attempt", label)])
-      @hung_attempt.finish("hang")
-      stop(shrinker.worker, path)
+      path = closing_hang(shrinker.worker, @hung_attempt) do
+        hung = hang_result(shrinker.hung, "no completion within #{CASE_DEADLINE}s; not minimized")
+        write_failure(label, [entry(minimized, "minimized", label), entry(original, "original", label),
+                              entry(hung, "shrink attempt", label)])
+      end
       raise_failure(message(original, minimized, label, path,
                             "a shrink attempt hung and ended shrinking; the failure file holds it as a separate case"))
     end
@@ -573,8 +573,29 @@ module Fuzz
     # report: the attempt finishes as an error, its thread is still stopped,
     # and the exception propagates.
     def abandon_hung_attempt(worker)
-      @hung_attempt.finish("error")
+      finish_error(@hung_attempt)
       stop(worker, nil)
+    end
+
+    # Writes a hang's failure file (the block), then its finish record, then
+    # stops the stuck thread (D4). The thread is stopped even when a write
+    # raises: the record then finishes as an error if it can, and the first
+    # error propagates. Returns the failure file's path.
+    def closing_hang(worker, record)
+      path = yield
+      record.finish("hang")
+      path
+    ensure
+      finish_error(record)
+      stop(worker, path)
+    end
+
+    # Finishes a record that is still open as an error; a progress write that
+    # fails here must not replace the error already propagating.
+    def finish_error(record)
+      record.finish("error")
+    rescue IOError, SystemCallError
+      nil
     end
 
     # Returns [Failure, nil] for a candidate that fails the same way, nil for
@@ -608,10 +629,11 @@ module Fuzz
     def hang!(kase, worker, label, record)
       progress = (worker[:fuzz_inputs] || []).map(&:progress)
       backtrace = Array(worker.backtrace).first(12)
-      hung = hang_result(kase, "no completion within #{CASE_DEADLINE}s; not minimized")
-      path = write_failure(label, [entry(hung, "original", label)])
-      record.finish("hang")
-      stop(worker, path)
+      hung = nil
+      path = closing_hang(worker, record) do
+        hung = hang_result(kase, "no completion within #{CASE_DEADLINE}s; not minimized")
+        write_failure(label, [entry(hung, "original", label)])
+      end
       raise_failure(message(hung, nil, label, path,
                             "last reads: #{progress.join('; ')}\n  thread backtrace:\n    #{backtrace.join("\n    ")}"))
     end

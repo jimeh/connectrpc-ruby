@@ -263,15 +263,17 @@ record carries the case's final disposition: `pass`, `fail`, `pending`,
 `discarded`, `hang` or `error`. A failing case finishes before it is shrunk,
 and each shrink attempt has its own pair with its attempt number. A hung case
 or shrink attempt stays open until its failure file is written, then finishes
-as `hang` before its thread is joined. If the failure file for a hung shrink
-attempt cannot be written, the attempt finishes as `error`, its thread is
-still stopped, and the write error propagates. When a case has started without
+as `hang` before its thread is joined. If the failure file or the finish record
+of a hung case or shrink attempt cannot be written, the thread is still
+stopped, the record finishes as `error` if it can, and the first write error
+propagates. When a case has started without
 finishing within the stall deadline, which must exceed the in-process
 5-second case deadline plus its 2-second kill bound, the supervisor kills the
 process group, for example a worker stuck in native code or stopped with
 `SIGSTOP`. At the run deadline it kills the group whatever the worker is
-doing. An exit counts, passed or failed, only when the supervisor observed it
-before the deadline; any later exit reports the deadline.
+doing, before it reads any further records. An exit counts, passed or failed,
+only when the supervisor observed it before the deadline; any later exit
+reports the deadline.
 The report then names the case, with its seed, case index and replay command:
 as stalled (the case open when the supervisor decided to kill), as incomplete
 (the case open when the deadline's kill landed), or, when the worker exited
@@ -315,10 +317,10 @@ Ruby replaces it, so copy it aside first to keep it:
   problems and any interrupted case;
 - `progress.jsonl`: the start and finish records;
 - `failures/<target>/`: failure files, in the corpus format above;
-- `output.log`: the RSpec output, which the supervisor also prints. A closed
-  or slow console loses output only on the console, never in the log or by
-  blocking the worker, and the supervisor prints a kill's warning after the
-  report is written;
+- `output.log`: the RSpec output, which the supervisor also prints. A closed,
+  slow or unencodable console loses output only on the console, never in the
+  log or by blocking the worker, and the supervisor prints a kill's warning
+  after the report is written;
 - `summary.md`: the result, the reproduce command, any problems, the
   interrupted case and a table of the properties, rendered from the JSON lines
   also after a kill.

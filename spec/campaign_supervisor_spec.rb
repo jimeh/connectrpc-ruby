@@ -342,6 +342,42 @@ RSpec.describe FuzzCampaign::Supervisor do
       end
     end
 
+    # The wrapped wait moves the clock past the deadline once the worker has
+    # written its start record; reading the records then must wait for the
+    # kill.
+    it "kills a live worker at a due deadline before reading its records" do
+      polls = []
+      expired = false
+      status, run, = supervise(<<~RUBY) do
+        environment(properties: ["envelope.direction"])
+        progress("start", "envelope.direction", 5)
+        sleep
+      RUBY
+        progress_path = File.join(@directory, "progress.jsonl")
+        allow(Process).to receive(:detach).and_wrap_original do |detach, pid|
+          @waiter = detach.call(pid).tap do |waiter|
+            allow(waiter).to receive(:join).and_wrap_original do |join, *arguments|
+              join.call(*arguments).tap do
+                next if expired || !File.size?(progress_path)
+
+                expired = true
+                @expire.call
+              end
+            end
+          end
+        end
+        allow(FuzzCampaign::Progress).to receive(:new).and_wrap_original do |new, *arguments|
+          new.call(*arguments).tap do |progress|
+            allow(progress).to receive(:poll).and_wrap_original do |poll|
+              poll.call.tap { polls << [expired, @waiter.alive?] }
+            end
+          end
+        end
+      end
+      expect([status, run.dig("case", "case")]).to eq(["deadline", 5])
+      expect(polls.select(&:first)).to eq([[true, false]])
+    end
+
     # The worker exits on a signal the wrapped poll sends once it has read
     # the start record, after moving the clock past the deadline, and the
     # poll returns only once the worker is reaped.
@@ -387,6 +423,18 @@ RSpec.describe FuzzCampaign::Supervisor do
                                              "--", "spec/fuzz terminal_spec.rb"])
   end
 
+  it "fences an interrupted case's replay command so a backtick in a path cannot end it" do
+    FileUtils.mkdir_p(@directory)
+    FuzzCampaign::Records.append(@directory, type: "environment", replay: "vendor/fuzz/my`rows.jsonl",
+                                             files: { "terminal.grpc_client" => "spec/fuzz_terminal_spec.rb" })
+    FuzzCampaign::Records.append(@directory, type: "supervisor", status: "deadline", signal: 9, elapsed: 1, seed: 42,
+                                             case: { property: "terminal.grpc_client", case: "rows.jsonl:4", seed: 42 })
+    summary = File.read(FuzzCampaign::Summary.new(@directory).write)
+    fence, command = summary.match(/Replay its corpus case with (`+) ?(.+?) ?\1\./).captures
+    expect(command.scan(/`+/).map(&:size).max).to be < fence.size
+    expect(Shellwords.split(command).first).to eq("CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/my`rows.jsonl")
+  end
+
   context "with a console that fails" do
     # Runs the supervisor with $stdout or $stderr replaced by console, in a
     # thread joined under a bound, and returns the status, the supervisor's
@@ -407,15 +455,23 @@ RSpec.describe FuzzCampaign::Supervisor do
       $stdout, $stderr = original.values_at(:stdout, :stderr)
     end
 
-    # A pipe whose reader is closed, and one whose buffer is full and never
-    # read.
+    # A pipe whose reader is closed, one whose buffer is full and never
+    # read, and a console whose encoding cannot take the output.
     def consoles
       closed_reader, closed = IO.pipe
       closed_reader.close
       full_reader, full = IO.pipe
       loop { full.write_nonblock("x" * 65_536) }
     rescue IO::WaitWritable
-      { "closed" => closed, "full" => full }.tap { @pipes = [closed, full_reader, full] }
+      @pipes = [closed, full_reader, full]
+      { "closed" => closed, "full" => full, "unencodable" => unencodable }
+    end
+
+    def unencodable
+      Object.new.tap do |console|
+        def console.write(*) = raise(Encoding::UndefinedConversionError, "unencodable console")
+        def console.flush = nil
+      end
     end
 
     after { @pipes&.each(&:close) }
@@ -439,6 +495,21 @@ RSpec.describe FuzzCampaign::Supervisor do
         expect([kind, result&.first, result&.dig(1, "case", "case")]).to eq([kind, "stalled", 7])
         expect(result.last).to include("Case `7` of `envelope.direction` stalled and was killed.")
       end
+    end
+
+    it "makes main exit non-zero on an invalid setting when stderr is full" do
+      original = $stderr
+      $stderr = consoles.fetch("full")
+      runner = Thread.new do
+        Thread.current.report_on_exception = false
+        FuzzCampaign.main([], { "CONNECTRPC_FUZZ_STALL" => "7" })
+      rescue SystemExit => e
+        e.status
+      end
+      expect(runner.join(10)&.value).to eq(1)
+    ensure
+      $stderr = original
+      runner&.kill
     end
 
     it "makes main exit with the campaign status when stdout is closed" do
