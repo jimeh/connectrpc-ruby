@@ -107,9 +107,9 @@ Server response heads:
 Client response heads:
 
 - The client reads a stream's head lazily, on the first `receive` or
-  `headers` (`streaming/session_messages.rb:10-12`, `:114-121`), and also when
-  it recovers a remote error after a send failure
-  (`streaming/session_completion.rb:8-25`). Core then validates it: Connect
+  `headers` (`streaming/session_messages.rb:10-12`, `:114-121`), and also
+  while it tries to recover a remote error after a send failure, whether or
+  not one arrives (`streaming/session_completion.rb:8-25`). Core then validates it: Connect
   streams check status 200, content type and encoding
   (`streaming/session_io.rb:93-125`); gRPC checks fields, media type, an
   initial `grpc-status` and encoding, and accepts a trailers-only head
@@ -357,8 +357,8 @@ transport returned to it, before protocol validation, with the head's status:
 Consequences, documented in the design and package guides:
 
 - The event is lazy for streams, as connect-go's interceptor view is: core
-  reads the head on the first `receive` or `headers`, or when it recovers a
-  remote error after a send failure. A bidi caller that sends before reading
+  reads the head on the first `receive` or `headers`, or while it tries to
+  recover a remote error after a send failure, whether or not one arrives. A bidi caller that sends before reading
   sees a later offset than the head's arrival. grpc-go fires `InHeader` from
   its reader instead; matching it needs every transport to report arrival
   (D3 alternative B).
@@ -487,16 +487,21 @@ help text are unchanged; the exposition golden spec grows by the new series
 only.
 
 OTel: span attributes `connectrpc.response.start_offset` and
-`connectrpc.request.end_offset` (double, seconds from the handle's start),
-set when the event fires while the span records. Attributes match the
-existing `connectrpc.processing.duration` and are queryable; span events
-would be the first events this adapter emits, against its README's fixed
-attribute model (Q4).
+`connectrpc.request.end_offset` (double, seconds from the handle's start).
+Each value is recorded when its event fires and written when the span
+finishes, after the other attributes, because the SDK keeps the first
+attributes set up to its count limit; an application that ends the span
+before the lifecycle finishes loses them, as it loses the other terminal
+attributes (Jim's decision on 2026-12-10, during phase 3 review). Attributes
+match the existing `connectrpc.processing.duration` and are queryable; span
+events would be the first events this adapter emits, against its README's
+fixed attribute model (Q4).
 
 Sentry: the same two keys as span data, set while the span is open. A nested
-server span finishes at `processing_finished`, so on Rack, Rails and Testing
-a buffered gRPC-Web or streaming handler error, whose head comes after that
-notification, records no start offset; the README states that.
+server span finishes at `processing_finished`, so it records no start offset
+for a head published after that notification: on Rack, Rails and Testing, a
+buffered gRPC-Web call that fails before core publishes its head, so any head
+that error rendering publishes comes later. The README states that.
 
 ### D7. hyper connection observations
 

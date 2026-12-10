@@ -121,6 +121,16 @@ Documented limits:
 - Rack and Rails delivery facts, including an abort after the response, are
   recorded nowhere, because Sentry's middleware has already sent its
   transaction.
+- A nested server span ends at `processing_finished`, so it records no
+  `connectrpc.response.start_offset` when core publishes the response head
+  after that notification. On Rack, Rails and Testing that happens when a
+  buffered gRPC-Web call fails before core publishes its head, as with a
+  handler error or an unsupported request encoding. Any head that error
+  rendering then publishes comes after the notification. A head published
+  before `processing_finished` keeps the offset, such as a preflight
+  rejection's or one core publishes as it starts sending the response
+  message, even if the call fails afterwards. Owned transactions and client
+  spans stay open until terminal completion and record it.
 - Spans nested under a promoted child stay in the original parent's recorder
   and are orphaned or dropped.
 - A parent finished concurrently on another thread between the check and its
@@ -168,8 +178,19 @@ success, lower-case Connect error codes, upper-case gRPC codes including
 `http.response.status_code`, `server.address`/`server.port`, measured wire bytes
 (`connectrpc.request.wire_bytes`, `connectrpc.response.wire_bytes`),
 `connectrpc.processing.duration`, `connectrpc.processing.state`,
-`connectrpc.decision` and `connectrpc.delivery`. There are no payloads,
-metadata, URLs, query strings or exception text on spans.
+`connectrpc.decision`, `connectrpc.delivery` and, since 0.5.1,
+`connectrpc.response.start_offset` and `connectrpc.request.end_offset`. There
+are no payloads, metadata, URLs, query strings or exception text on spans.
+
+The two offsets are seconds from the start of core's lifecycle, which begins
+just after the span starts, to the response head and to the end of the request
+stream, with the meaning `connectrpc-otel`'s attributes of the same names have
+([processing and delivery](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md#processing-and-delivery)).
+Each is set when core fires its callback while the span is open, so a span the
+application finished itself takes no later offset; Connect unary has no
+request end on either role. A nested server span ends at
+`processing_finished`, so it records only the offsets that come before it; see
+the [documented limits](#lifetime-model).
 
 The RPC data names follow the OpenTelemetry
 [semantic conventions 1.45.0](https://github.com/open-telemetry/semantic-conventions/blob/v1.45.0/docs/rpc/README.md),
