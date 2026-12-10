@@ -8,7 +8,9 @@
 #   ruby scripts/fuzz.rb [RSPEC ARGS...]
 require "rbconfig"
 
-SPEC_PATH = %r{\A(?:\./)?spec/(?:\S+/)?(?:[^/\s]+_spec\.rb(?::[\d:]+|\[[\d:,]+\])?)?\z}
+# A spec directory or file, relative or absolute, with an optional line or id
+# selector. Option values such as `-I lib` or `--example '[gRPC]'` do not match.
+SPEC_PATH = %r{(?:\A|/)spec/?\z|_spec\.rb(?::[\d:]+|\[[\d:,]+\])?\z}
 
 root = File.expand_path("..", __dir__)
 args = ARGV.dup

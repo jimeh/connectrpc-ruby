@@ -99,8 +99,12 @@ module Fuzz
 
   # Names the first outcome field that differs, nested fields joined by dots.
   # An end or result field carries its expected value, so shrinking keeps the
-  # failure the model expected rather than drifting to another one.
+  # failure the model expected rather than drifting to another one. Against
+  # alternatives, it diffs the one whose end or result the observation
+  # reached, or else the first.
   def difference(expected, observed)
+    return "any:#{difference(alternative(expected['any'], observed), observed)}" if any?(expected)
+
     key = differing_key(expected, observed)
     return "value" unless key
     return "#{key}.#{difference(expected[key], observed[key])}" if expected[key].is_a?(Hash)
@@ -109,9 +113,19 @@ module Fuzz
   end
 
   def differing_key(expected, observed)
-    return unless expected.is_a?(Hash) && observed.is_a?(Hash) && expected.keys != ["any"]
+    return unless expected.is_a?(Hash) && observed.is_a?(Hash)
 
     (expected.keys | observed.keys).find { |name| !match?(expected[name], observed[name]) }
+  end
+
+  def any?(expected) = expected.is_a?(Hash) && expected.keys == ["any"]
+
+  def alternative(options, observed)
+    reached = options.find do |option|
+      option.is_a?(Hash) && observed.is_a?(Hash) &&
+        %w[end result].any? { |key| option.key?(key) && match?(option[key], observed[key]) }
+    end
+    reached || options.first
   end
 
   # The first backtrace line inside lib/, relative to the checkout.
@@ -124,11 +138,12 @@ module Fuzz
     { "crash" => { "class" => error.class.name, "message" => text(error.message), "frame" => library_frame(error) } }
   end
 
-  # A diagnostic string that JSON can carry: valid UTF-8 as is, anything else
-  # as "hex:" and its bytes, so failure files and pending outcomes stay exact.
+  # A diagnostic that JSON can carry: valid UTF-8 as a string, anything else
+  # as {"hex" => bytes}, which no string equals, so failure files and pending
+  # outcomes stay exact.
   def text(value)
     utf8 = value.dup.force_encoding(Encoding::UTF_8)
-    utf8.valid_encoding? ? utf8 : "hex:#{value.b.unpack1('H*')}"
+    utf8.valid_encoding? ? utf8 : { "hex" => value.b.unpack1("H*") }
   end
 
   # Property names declared per target, so corpus and replay rows that name
@@ -161,6 +176,7 @@ module Fuzz
 
     def counts = @counts ||= {}
     def skipped = @skipped ||= []
+    def ran = @ran ||= []
 
     def record(name, **values)
       entry = counts[name] ||= Hash.new(0)
@@ -169,18 +185,29 @@ module Fuzz
 
     def skip(name) = skipped << name
 
-    # A replay that ran fewer rows than the file holds for the selected
-    # properties, including none, fails the run.
+    # A replay fails when it runs no row, when a row names no property the
+    # loaded specs declare, or when a property that ran skipped one of its
+    # rows. Rows of properties that RSpec or CONNECTRPC_FUZZ_ONLY left out
+    # need not run.
     def check_replay!
       path = Fuzz.replay_path
       return unless path
 
-      rows = Fuzz.load_cases(path).select { |entry| Fuzz.selected?(entry["property"]) }
+      rows = Fuzz.load_cases(path)
+      unknown = unknown_rows(rows)
+      expected = rows.count { |entry| ran.include?(entry["property"]) }
       replayed = counts.values.sum { |entry| entry[:corpus] }
-      return if rows.any? && replayed == rows.size
+      return if unknown.empty? && replayed.positive? && replayed == expected
 
-      raise "CONNECTRPC_FUZZ_REPLAY ran #{replayed} of #{rows.size} selected rows in #{path}; " \
-            "check the file and the property names it uses"
+      raise "CONNECTRPC_FUZZ_REPLAY ran #{replayed} of #{expected} rows for the properties that ran in #{path}; " \
+            "rows naming no loaded property: [#{unknown}]"
+    end
+
+    # Lines of rows whose property no loaded spec declares, joined; empty when
+    # every row names a declared property.
+    def unknown_rows(rows)
+      declared = Fuzz.registry.values.flatten
+      rows.reject { |entry| declared.include?(entry["property"]) }.map { |entry| entry["line"] }.join(", ")
     end
 
     def report
@@ -229,6 +256,7 @@ module Fuzz
     end
 
     def run
+      Summary.ran << @name
       check_names unless Fuzz.replay_path
       corpus_entries.each { |entry| run_corpus(entry) }
       return if Fuzz.replay_path
@@ -311,7 +339,8 @@ module Fuzz
       return if status == :pass
       return Summary.record(@name, pending: 1) if pending_variant?(kase, detail)
 
-      fail_case(kase, expected, detail, index, shrink: true)
+      # D4: a hang, including a progress-budget violation, is not shrunk.
+      fail_case(kase, expected, detail, index, shrink: detail.kind != "progress")
     end
 
     def count_generated(expected)

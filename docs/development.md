@@ -177,7 +177,7 @@ paths or RSpec options after `--`. Its coverage report covers only those specs.
 | `CONNECTRPC_FUZZ_CASES` | 1 | Multiplier for every property's generated case count, such as `0.1` or `20`. |
 | `CONNECTRPC_FUZZ_ONLY` | all | Comma-separated property names to run; the others are skipped and listed as skipped in the summary. |
 | `CONNECTRPC_FUZZ_CASE` | none | Run only this generated case index of each selected property, without the corpus. |
-| `CONNECTRPC_FUZZ_REPLAY` | none | Run only the cases in this JSON lines file, such as a failure file, instead of the corpus and generated cases. The run fails unless it replays every row whose property is selected, and at least one. |
+| `CONNECTRPC_FUZZ_REPLAY` | none | Run only the cases in this JSON lines file, such as a failure file, instead of the corpus and generated cases. The run fails when it replays no row, when a row names no property the loaded specs declare, or when a property that ran skipped one of its rows. |
 | `CONNECTRPC_FUZZ_LOG` | none | Append one line per case (property, case label, case digest) to this file. Two runs with the same seed log the same lines per property; RSpec's random example order interleaves properties differently unless `--seed` is also fixed. |
 
 Each run first replays the property's corpus cases, then its generated cases,
@@ -187,7 +187,8 @@ properties skipped by `CONNECTRPC_FUZZ_ONLY`. A property also fails when it
 executes fewer than half its planned generated cases, when a corpus row names
 no property its target declares, or when its generator misses its coverage
 floor for the outcome class it targets. A generated failure is minimized over the
-input bytes and then the read chunking, with a 30-second cap. The failure
+input bytes and then the read chunking, with a 30-second cap; a hang or a read
+budget violation is reported unshrunk. The failure
 message shows the property, seed, case, configuration, original and minimized
 input in hex, the expected and observed outcomes and two replay commands, for
 example:
