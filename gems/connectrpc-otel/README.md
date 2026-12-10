@@ -226,12 +226,12 @@ commits a response head, rejections included. A client records it when core
 first holds the head its transport returned, before validation. A Connect
 unary offset includes the body download. Streams and gRPC read the head
 lazily: on the first `receive` or `headers`, once a gRPC unary call has sent
-its one request, or when core recovers a remote error after a send failure. The end
-offset is a client's half-close, once core claimed it and the transport's
-`close_send` returned without raising, or a server's first clean end of input.
-Connect unary records it on neither role, and a server handler that never
-reads to the end of its request records none. They are attributes, not span
-events.
+its one request, or while core tries to recover a remote error after a send
+failure, whether or not one arrives. The end offset is a client's half-close,
+once core claimed it and the transport's `close_send` returned without
+raising, or a server's first clean end of input. Connect unary records it on
+neither role, and a server handler that never reads to the end of its request
+records none. They are attributes, not span events.
 
 ### Host notes
 
