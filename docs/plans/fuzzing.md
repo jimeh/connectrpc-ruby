@@ -417,8 +417,8 @@ the code with one of:
    The CONNECT head model takes the HTTP/1.1 head grammar
    ([RFC 9112 section 4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4),
    [section 5](https://www.rfc-editor.org/rfc/rfc9112.html#section-5)) as its
-   baseline and restates it as the language all three readers share, apart from the
-   bare-CR divergence D3 item 9 records (`net_http.rb:160-162`,
+   baseline and restates it as the language all three readers share, apart from
+   the bare-CR divergence D3 item 9 records (`net_http.rb:160-162`,
    `proxy_tunnel.rb:23-25`, `conn.rs:812-826`, `:875-894`): a line ends at
    `\r?\n` and the head at the first `\r?\n\r?\n`, so bare and mixed LF endings
    are accepted, which RFC 9112 section 2.2 only permits; the version is only
