@@ -121,7 +121,7 @@ module ConnectRPC
       end
       private_constant :Getter
 
-      class Observer
+      class Observer # rubocop:disable Metrics/ClassLength -- one observer per span, with its bounded metadata capture
         def initialize(span, context, role, capture, protocol)
           @protocol = protocol
           @span = span
@@ -135,6 +135,10 @@ module ConnectRPC
         def detach(token) = OpenTelemetry::Context.detach(token)
 
         def processing_finished(outcome) = record(outcome)
+
+        # Offsets are seconds since the lifecycle started, just after this span did.
+        def response_started(start) = @span.set_attribute("connectrpc.response.start_offset", start.offset)
+        def request_ended(ended) = @span.set_attribute("connectrpc.request.end_offset", ended.offset)
 
         def finished(completion) # rubocop:disable Metrics/MethodLength, Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
           # An earlier observer's fatal exit can skip processing_finished.

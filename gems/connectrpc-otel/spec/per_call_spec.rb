@@ -59,9 +59,14 @@ RSpec.describe "PerCallTransport tracing" do
       pair = spans.select { |span| span.trace_id == parent.context.trace_id }
       caller = pair.find { |span| span.kind == :client }
       check_parents(parent, caller, pair.find { |span| span.kind == :server }, observed.fetch(name))
-      attributes = caller.attributes.reject { |key, _| key.end_with?(".duration") || key == "server.port" }
-      [caller.name, attributes, caller.status.code]
+      [caller.name, comparable(caller.attributes), caller.status.code]
     end
+  end
+
+  # Durations, ports and offsets vary by run; compare which offsets each transport recorded.
+  def comparable(attributes)
+    attributes.reject { |key, _| key.end_with?(".duration") || key == "server.port" }
+              .to_h { |key, value| [key, key.end_with?("_offset") ? :recorded : value] }
   end
 
   # The client span is the parent's child and the server span, active in the

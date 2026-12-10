@@ -271,7 +271,19 @@ module ConnectRPC
           @recorded = false
         end
 
+        # Offsets are seconds since the lifecycle started, just after this span did.
+        def response_started(start) = record_offset("connectrpc.response.start_offset", start.offset)
+        def request_ended(ended) = record_offset("connectrpc.request.end_offset", ended.offset)
+
         private
+
+        # Only an open span takes an offset: a later one would fall after the span's end.
+        def record_offset(key, offset)
+          span = @span
+          span.set_data(key, offset) if span && open?
+        end
+
+        def open? = true
 
         # Outcome facts are recorded once, by whichever callback arrives first.
         # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
@@ -514,6 +526,9 @@ module ConnectRPC
           scope.set_span(@span)
           scope
         end
+
+        # Nested server spans close at processing_finished, client spans at finished.
+        def open? = !@closed
 
         def close
           return if @closed

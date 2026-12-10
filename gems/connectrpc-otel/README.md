@@ -212,6 +212,22 @@ capture request URLs, query controls or payloads. Generic HTTP instrumentation
 and host/proxy logs have their own application-owned redaction policies.
 Successful processing followed by delivery abort retains `OK` and ends ERROR.
 
+Since 0.5.1, `connectrpc.response.start_offset` and
+`connectrpc.request.end_offset` are double seconds from the start of core's
+lifecycle, which begins just after the span starts, to the response head and
+to the end of the request stream. Each is set when core fires the
+`response_started` or `request_ended` callback
+([design](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md#rpc-lifecycle-observation)),
+so both mean local acceptance, not delivery, and a span without the event has
+no attribute. A server records the start offset when core commits a response
+head, rejections included. A client records it when core first holds the head
+its transport returned, before validation: a unary offset includes the body
+download, and a stream's head is read lazily on the first `receive` or
+`headers`. The end offset is a client's claimed half-close or a server's first
+clean end of input. Connect unary records it on neither role, and a server
+handler that never reads to the end of its request records none. They are
+attributes, not span events.
+
 ### Host notes
 
 Configure native hosts through their Server. Lifecycle handles are passed

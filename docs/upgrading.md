@@ -61,6 +61,20 @@ These are additive; existing code needs no change.
   subscribers need no change and see no difference. See
   [RPC lifecycle observation](design.md#rpc-lifecycle-observation).
 
+### New span attributes
+
+- connectrpc-otel spans record `connectrpc.response.start_offset` and
+  `connectrpc.request.end_offset`, and connectrpc-sentry spans and
+  transactions record the same keys as span data: seconds from the start of
+  the RPC's lifecycle to its response head and to the end of its request
+  stream, from the new lifecycle callbacks. No action is needed; existing
+  attributes are unchanged. A span records an offset only when its event
+  fires, so Connect unary spans have no request end offset, and a nested
+  Sentry server span on Rack, Rails or Testing has no start offset for a
+  gRPC-Web or streaming handler error. See
+  [OTel processing and delivery](../gems/connectrpc-otel/README.md#processing-and-delivery)
+  and [Sentry data and privacy](../gems/connectrpc-sentry/README.md#data-and-privacy).
+
 ## 0.5.0
 
 ### Behavior changes
