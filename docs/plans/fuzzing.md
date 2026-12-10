@@ -409,13 +409,21 @@ the code with one of:
    deliberately accepts more, such as a zero `grpc-timeout` in any unit and with
    any allowed number of digits (`0S`, `000m`) as an already expired deadline,
    although the grammar asks for a positive value (`grpc.rb:154-160`,
-   `spec/grpc_spec.rb:64`), the HTTP/1.1 head grammar for CONNECT replies
-   ([RFC 9112 section 4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)),
-   widened to accept a status line without the space the grammar requires after
-   the code (`HTTP/1.1 200`), as all three readers do (`net_http.rb:161`,
-   `proxy_tunnel.rb:24`, `conn.rs:885-889`) and a shared corpus case pins, and
-   the repository's documented limits and error table. The model has no
+   `spec/grpc_spec.rb:64`), the CONNECT reply head language below, and the
+   repository's documented limits and error table. The model has no
    incremental state and no limits other than the documented ones.
+
+   The CONNECT head model takes the HTTP/1.1 head grammar
+   ([RFC 9112 section 4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4),
+   [section 5](https://www.rfc-editor.org/rfc/rfc9112.html#section-5)) as its
+   baseline and restates it as the language all three readers share
+   (`net_http.rb:161-162`, `proxy_tunnel.rb:24-25`, `conn.rs:875-894`): the
+   version is only `HTTP/1.0` or `HTTP/1.1`, narrower than the grammar; the
+   status line may end at the code with no space (`HTTP/1.1 200`), which the
+   grammar requires; the reason may hold any bytes except CR and LF, including
+   controls the grammar excludes; and a field line is checked only for a
+   `token:` prefix, not against the field-value grammar. A shared corpus case
+   pins each of these differences.
 
    Where a reader checks incrementally, the first error depends on where the
    read boundaries fall. The model then takes the case's read boundaries as
@@ -737,14 +745,20 @@ or inside a payload.
      agree, outside the recorded divergences.
    - The Ruby readers take scripted sockets. hyper's `read_head` takes a
      concrete `Socket`, so phase 6 ships a private peek-and-consume trait that a
-     test implements, which returns exactly the scheduled bytes for each peek.
+     test implements. Each peek returns the scheduled piece clipped to the
+     window `read_head` asks for (at most 16 KiB or the room left), and an
+     unconsumed remainder stays for the next peek, as TCP's `peek` does.
      `read_head` decides surplus from what each peek returned, so replay must
-     reproduce those boundaries. Alternative: a loopback pair with the test
-     writing each piece after observing the previous one consumed. Rejected: TCP
-     may coalesce writes into one peek, so the same seed can miss a regression
-     that depends on where a peek ends. Driving only `head_end_at` and
-     `check_status` would leave the carried three-byte scan untested and does
-     not complete phase 6.
+     reproduce those boundaries. The trait reaches the whole reply decision in
+     `tunnel` after the request write, through `check_status` and the
+     strict-mode surplus rejection (`conn.rs:794-807`), so the property asserts
+     production's classification, not one the test derives from `read_head`'s
+     result; phase 6's planted fault that accepts surplus in strict mode fails
+     it. Alternative: a loopback pair with the test writing each piece after
+     observing the previous one consumed. Rejected: TCP may coalesce writes into
+     one peek, so the same seed can miss a regression that depends on where a
+     peek ends. Driving only `head_end_at` and `check_status` would leave the
+     carried three-byte scan untested and does not complete phase 6.
 
 ### D4. Shared invariants
 
@@ -1019,7 +1033,8 @@ lane, show the clean run, and phase 6, which adds CONNECT properties to the core
 and hyper lanes, shows it for both.
 
 Alternatives: no campaign (gating tier only), which explores only the fixed
-seeds; or a weekly schedule, which halves the cost and the exploration.
+seeds; or a weekly schedule, which runs one seventh as many scheduled campaigns
+at the same per-run budget.
 
 ### D9. Findings
 
@@ -1100,7 +1115,7 @@ order follows D1's rank.
 | 3 | gRPC-Web input and output (rank 3) and gzip decode (rank 4) | core | Planted faults; corpus seeded with the existing fixed cases that still apply; a clean `fuzz:campaign` run at the configured count (Campaign row) |
 | 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name case fails before its fix; the value-side and GET cadence cases fail before their fixes or land as `pending`; `rbs:check`; a clean `fuzz:campaign` run at the configured count (Campaign row) |
 | 5 | hyper frame tap (rank 8): Rust properties, shrinker and failure files, `frame_tap.jsonl`, `hyper:fuzz`, the serial `hyper:fuzz:campaign` lane in `fuzz.yml` | core (the shared fixture), `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; every CI job selected, since `spec/fixtures/fuzz/**` selects them all; lane evidence as in D8 |
-| 6 | CONNECT heads (rank 9): shared case file, NetHTTP, Async and hyper properties with a `Socket` driver for `read_head`, `async:fuzz`, the `async:fuzz:campaign` lane | core, `connectrpc-async`, `connectrpc-hyper`, workflows | Each reader's spec reads the shared file; `hyper:package` still builds; lane evidence as in D8 for the Async lane, and clean configured-count runs of the core, hyper and Async lanes |
+| 6 | CONNECT heads (rank 9): shared case file, NetHTTP, Async and hyper properties with a scripted peek-and-consume driver that reaches `tunnel`'s reply decision, `async:fuzz`, the `async:fuzz:campaign` lane | core, `connectrpc-async`, `connectrpc-hyper`, workflows | Each reader's spec reads the shared file; `hyper:package` still builds; lane evidence as in D8 for the Async lane, and clean configured-count runs of the core, hyper and Async lanes |
 
 ## Verification map
 
@@ -1223,5 +1238,11 @@ widened the CONNECT status line to the readers' accepted form without a
 reason, chose the scripted peek-and-consume driver for hyper so replay keeps
 peek boundaries, made phase 6 depend on phase 5, and listed the clean runs
 for every lane phase 6 touches.
+
+A twelfth round restated the CONNECT head model as the readers' shared
+language (versions 1.0 and 1.1, any reason bytes but CR and LF, `token:`
+field prefixes, no required space after the code), made the scripted hyper
+driver clip peeks to the requested window and reach `tunnel`'s status and
+strict-mode decision, and corrected the weekly-schedule comparison.
 
 No questions remain open.
