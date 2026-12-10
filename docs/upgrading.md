@@ -42,6 +42,16 @@ These are additive; existing code needs no change.
   lost. Without the option nothing changes. See
   [connection observer](../gems/connectrpc-hyper/README.md#connection-observer).
 
+### New metrics
+
+- `connectrpc/metrics`, and so connectrpc-prometheus and connectrpc-yabeda,
+  record two new always-on histograms,
+  `<namespace>_server_response_start_seconds` and
+  `<namespace>_client_response_start_seconds`, with the base labels and the
+  duration buckets. Scrapes show their new series; no action is needed,
+  and existing metric names, labels, buckets and help text are unchanged. See
+  [Metrics](../gems/connectrpc-prometheus/README.md#metrics).
+
 ### New lifecycle callbacks
 
 - Instrumentation observers may implement `response_started(start)` and

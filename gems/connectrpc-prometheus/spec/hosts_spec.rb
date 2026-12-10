@@ -68,6 +68,8 @@ RSpec.describe "Host completion classification" do
       expect(active.wait.message.name).to eq("admitted")
       wait_until(task, "admitted completion") { in_flight.zero? }
       expect(value(:grpc_server_handled_total, MetricsHelpers::ECHO_LABELS.merge(grpc_code: "OK"))).to eq(2)
+      # Only the two handled calls committed a head; the refused stream wrote none.
+      expect(total(:grpc_server_response_start_seconds, **MetricsHelpers::ECHO_LABELS)).to eq(2)
     ensure
       release&.enqueue(true)
       second_transport&.close(grace: 0)
@@ -90,6 +92,8 @@ RSpec.describe "Host completion classification" do
       labels = MetricsHelpers::ECHO_LABELS.merge(rpc_protocol: "grpc")
       expect(value(:grpc_server_rejected_total, labels.merge(reason: "unprocessed"))).to eq(1)
       expect(total(:grpc_server_handled_total)).to eq(0)
+      # The rejection committed a head, so the response start histogram counts it.
+      expect(total(:grpc_server_response_start_seconds, **labels)).to eq(1)
       expect(in_flight).to eq(0)
     ensure
       transport&.close(grace: 0)
@@ -106,6 +110,8 @@ RSpec.describe "Host completion classification" do
         expect(value(:grpc_server_rejected_total, MetricsHelpers::ECHO_LABELS.merge(reason: "host_rejected")))
           .to eq(1)
         expect(in_flight).to eq(0)
+        # The listener's own 501 is not a core head.
+        expect(total(:grpc_server_response_start_seconds)).to eq(0)
       end
     end
   end

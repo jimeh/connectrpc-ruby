@@ -3,7 +3,9 @@
 Status: implemented in [#66](https://github.com/jimeh/connectrpc-ruby/pull/66),
 with the connection gauges and Host fallback follow-up in
 [#100](https://github.com/jimeh/connectrpc-ruby/pull/100); see
-[Follow-up (#70)](#follow-up-70). The contract below is kept as approved.
+[Follow-up (#70)](#follow-up-70). The response start histograms came later,
+from D6 of the [instrumentation events plan](instrumentation-events.md). The
+contract below is kept as approved.
 Base: `fc80614`. Branch `feat/metrics-prometheus-yabeda`, PR title
 `feat: add Prometheus and Yabeda metrics packages`. The draft had a
 cross-engine plan review; accepted findings were checked against the code.

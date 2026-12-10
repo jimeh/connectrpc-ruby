@@ -2198,6 +2198,7 @@
     "ConnectRPC::Metrics::Subscriber::Observer#message_sent": {"kind":"method","visibility":"public","parameters":"bytes","classification":"internal"},
     "ConnectRPC::Metrics::Subscriber::Observer#reject": {"kind":"method","visibility":"private","parameters":"reason","classification":"internal"},
     "ConnectRPC::Metrics::Subscriber::Observer#rejection": {"kind":"method","visibility":"private","parameters":"completion","classification":"internal"},
+    "ConnectRPC::Metrics::Subscriber::Observer#response_started": {"kind":"method","visibility":"public","parameters":"start","classification":"internal"},
     "ConnectRPC::Metrics::Subscriber::Observer.code": {"kind":"method","visibility":"public","parameters":"outcome","classification":"internal"}
   },
   "lib/connectrpc/protocol.rb": {

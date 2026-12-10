@@ -41,6 +41,10 @@ RSpec.describe ConnectRPC::Yabeda::Metrics do
       expect(adapter.counters.fetch(metric("grpc_#{role}_msg_sent_total")).fetch(labels)).to eq(1)
       expect(adapter.histograms.fetch(metric("grpc_#{role}_msg_sent")).fetch(labels)).to eq(7)
       expect(adapter.histograms.fetch(metric("grpc_#{role}_handling")).fetch(labels)).to be_a(Float)
+      # The failed call's head counts too, so both methods have a response start.
+      response_start = adapter.histograms.fetch(metric("grpc_#{role}_response_start"))
+      expect(response_start.keys).to contain_exactly(labels, labels.merge(grpc_method: "Fail"))
+      expect(response_start.values).to all(be_a(Float).and(be >= 0))
     end
     expect(errors).to be_empty
   end
@@ -126,6 +130,7 @@ RSpec.describe ConnectRPC::Yabeda::Metrics do
     end
     expect(exported.keys).to match_array(expected.keys)
     expect(expected.keys).to include("grpc_server_handling_seconds", "grpc_client_msg_received_bytes",
+                                     "grpc_server_response_start_seconds", "grpc_client_response_start_seconds",
                                      "grpc_server_handled_total", "grpc_client_connection_state",
                                      "grpc_client_connections", "grpc_client_pending_calls")
     exported.each do |name, declared|

@@ -722,8 +722,9 @@ a call cancelled, abandoned or expired before core reads the head fire
 nothing. Connect unary fires when `_Transport#call` returns, so its offset
 includes the body download: time to the full response, not to its first byte.
 Streams and gRPC read the head lazily, on the first `receive` or `headers` or
-when core recovers a remote error after a send failure, so a bidi caller that
-sends before reading sees a later offset than the head's arrival.
+while core tries to recover a remote error after a send failure, whether or
+not one arrives, so a bidi caller that sends before reading sees a later
+offset than the head's arrival.
 
 `request_ended` fires once when the request stream ends by the caller's or
 handler's own action. On a client, it fires when `close_send` claims the
