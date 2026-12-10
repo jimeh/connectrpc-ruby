@@ -93,7 +93,9 @@ Since 0.5.1, `grpc_server_response_start` and `grpc_client_response_start`
 (exported as `<group>_{server,client}_response_start_seconds`) measure seconds
 from a call's start until the server committed, or the client received, its
 response head. They count every committed or received head, rejections and
-error statuses included, so their counts can exceed `handled_total`.
+error statuses included, so their counts can exceed `handled_total`; a call
+that never commits or receives a head records nothing. The connectrpc-prometheus
+README below lists which rejections write a head.
 
 The [connectrpc-prometheus README](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-prometheus/README.md#metrics)
 is the reference for metrics, labels (tags), completion classification, message
