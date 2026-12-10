@@ -44,8 +44,8 @@ module ConnectRPC
       end
 
       # The last published state: before a forked child's reset, the state
-      # its parent's observation last stored, nil when that observation had
-      # none (the parent never started one, or forked before its own reset).
+      # stored in the observation its parent held (possibly inherited from an
+      # earlier ancestor), nil when none stored one.
       attr_reader :state
 
       # Events taken from the feed and not yet handed to the observer. A

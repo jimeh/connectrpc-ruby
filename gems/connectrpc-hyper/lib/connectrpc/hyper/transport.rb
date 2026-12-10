@@ -317,9 +317,18 @@ module ConnectRPC
       # owes), for a process that never built a driver.
       def observe(feed: true)
         return unless @observer
-        return if @observation_thread&.alive? || @observation&.finished?
+        return if observing?
 
         start_observation(feed ? @driver.feed : nil)
+      end
+
+      # A live thread, or one that published the final state. While a
+      # child's reset is owed, its observation is still the parent's, whose
+      # finish says nothing about the child.
+      def observing?
+        return true if @observation_thread&.alive?
+
+        !@forked && @observation&.finished? == true
       end
 
       # The first thread of a driver built after fork, or of a child closed

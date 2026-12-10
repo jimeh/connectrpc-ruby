@@ -1393,6 +1393,7 @@
     "ConnectRPC::Hyper::Transport#inspect": {"kind":"method","visibility":"public","parameters":"","classification":"supported"},
     "ConnectRPC::Hyper::Transport#native_keepalive": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Hyper::Transport#observe": {"kind":"method","visibility":"private","parameters":"feed: true","classification":"internal"},
+    "ConnectRPC::Hyper::Transport#observing?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Hyper::Transport#observer!": {"kind":"method","visibility":"private","parameters":"observer","classification":"internal"},
     "ConnectRPC::Hyper::Transport#open_grpc_stream": {"kind":"method","visibility":"public","parameters":"request, &","classification":"supported"},
     "ConnectRPC::Hyper::Transport#open_stream": {"kind":"method","visibility":"public","parameters":"request, &","classification":"supported"},

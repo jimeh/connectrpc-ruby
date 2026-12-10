@@ -734,9 +734,9 @@ this section:
   empty-storage fiber it starts from). A child never restarts its parent's
   dispatcher.
 - A forked child's first dispatcher publishes `:state_changed` to `idle`
-  with zero counts, `previous_state` the state the parent's observation last
-  stored (nil when it had none: the parent never started one, or was itself
-  a child forked again before its own reset), before it reads the
+  with zero counts, `previous_state` the state stored in the observation the
+  parent holds (its own, or one inherited from an earlier ancestor; nil when
+  none stored one), before it reads the
   child's queue; a restart in the same process instead republishes the
   current snapshot. The reset counts as owed until the observer returned, so
   a dispatcher killed inside that callback has its restart deliver the reset

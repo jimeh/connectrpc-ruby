@@ -391,9 +391,10 @@ same way.
 A forked child keeps the parent's events: its gauges show the parent's
 values until its first call or `close`, which starts its own thread. That
 thread first publishes `:state_changed` to `idle` with zero counts, with the
-parent's last published state as `previous_state` (nil when the parent
-never started an observer, or was itself a child forked again before its
-own reset), then the child's own events and state,
+state stored in the observation the parent holds as `previous_state`
+(usually the parent's last published state; an earlier ancestor's when the
+parent never started its own; nil when none stored one), then the child's
+own events and state,
 and never replays the parent's queue. A child
 that closes before it used the transport, including one forked while the
 parent's `close` was pending, publishes the same reset, then

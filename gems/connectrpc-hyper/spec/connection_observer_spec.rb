@@ -1034,6 +1034,64 @@ RSpec.describe "Connection observer" do
       expect(events.last).to match(/\A\[:state_changed, :closed, :(idle|closing), nil, nil, 0, 0, 0\]\z/)
     end
 
+    # The parent's close is held after teardown, before Ruby records its
+    # outcome, while its observer thread has already published `closed` and
+    # finished. A child forked then inherits the pending close; its first
+    # observer start fails, and the retry must not take the parent's
+    # finished observation for its own.
+    it "retries a forked child's failed observer start when the parent's observer had finished" do
+      output, status = ruby_child(<<~RUBY)
+        events = Queue.new
+        transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
+        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+        parent_pid = Process.pid
+        reached = Queue.new
+        release = Queue.new
+        ConnectRPC::Hyper::Transport.prepend(Module.new do
+          define_method(:record_close) do |outcome|
+            if Process.pid == parent_pid && reached.empty?
+              reached << true
+              release.pop
+            end
+            super(outcome)
+          end
+          private :record_close
+        end)
+        closer = Thread.new { transport.close }
+        reached.pop(timeout: 5) or raise "the parent's teardown never ended"
+        transport.instance_variable_get(:@observation_thread).join(5) or raise "the parent's observer never finished"
+        reader, writer = IO.pipe
+        pid = fork do
+          events.clear
+          starts = 0
+          ConnectRPC::Hyper.const_get(:Observation).singleton_class.prepend(Module.new do
+            define_method(:start) do |*args, **options|
+              starts += 1
+              raise ThreadError, "injected" if starts == 1
+
+              super(*args, **options)
+            end
+          end)
+          writer.puts transport.close.inspect
+          writer.puts transport.close.inspect
+          2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
+          writer.puts starts
+        ensure
+          exit!(0)
+        end
+        writer.close
+        Process.wait(pid)
+        puts reader.read
+        release << true
+        p [:parent, closer.value]
+      RUBY
+      expect(status).to be_success, output
+      expect(output.lines.map(&:chomp)).to eq(
+        ["true", "true", "[:state_changed, :idle, :closed, nil, nil, 0, 0, 0]",
+         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "2", "[:parent, true]"]
+      )
+    end
+
     # A held stream keeps the parent's close pending across the fork, so the
     # child inherits `closing` from the parent's last publication.
     it "publishes idle, then closed, in a forked child that inherits the parent's pending close" do
