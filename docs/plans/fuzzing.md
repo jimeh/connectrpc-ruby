@@ -396,23 +396,26 @@ show read-boundary state or error direction, which are the main risks here.
 No property uses the code under test as its only oracle. Each property compares
 the code with one of:
 
-1. **A spec-level model.** A whole-buffer reference written in spec support
-   from the protocol text, not from the implementation: the envelope grammar
+1. **A spec-level model.** A whole-buffer reference written in spec support from
+   the protocol text, not from the implementation: the envelope grammar
    ([Connect protocol](https://connectrpc.com/docs/protocol/#streaming-request),
    `connectFlagEnvelopeEndStream` at
    [protocol_connect.go#L48](https://github.com/connectrpc/connect-go/blob/v1.21.1/protocol_connect.go#L48)),
    the gRPC field grammars and timeout units
    ([PROTOCOL-HTTP2.md#L31-L39](https://github.com/grpc/grpc/blob/v1.76.0/doc/PROTOCOL-HTTP2.md#L31-L39),
    [#L109-L114](https://github.com/grpc/grpc/blob/v1.76.0/doc/PROTOCOL-HTTP2.md#L109-L114)),
-   whose `grpc-status` grammar (`1*DIGIT`) already allows the leading zeros
-   the repository accepts (`spec/grpc_spec.rb:14-20`), widened where the
-   repository deliberately accepts more, such as a zero `grpc-timeout` in any
-   unit and with any allowed number of digits (`0S`, `000m`) as an already
-   expired deadline, although the grammar asks for a positive value
-   (`grpc.rb:154-160`, `spec/grpc_spec.rb:64`), the HTTP/1.1 head grammar for
-   CONNECT replies, and the repository's documented limits and
-   error table. The model has no incremental state and no limits other than
-   the documented ones.
+   whose `grpc-status` grammar (`1*DIGIT`) already allows the leading zeros the
+   repository accepts (`spec/grpc_spec.rb:14-20`), widened where the repository
+   deliberately accepts more, such as a zero `grpc-timeout` in any unit and with
+   any allowed number of digits (`0S`, `000m`) as an already expired deadline,
+   although the grammar asks for a positive value (`grpc.rb:154-160`,
+   `spec/grpc_spec.rb:64`), the HTTP/1.1 head grammar for CONNECT replies
+   ([RFC 9112 section 4](https://www.rfc-editor.org/rfc/rfc9112.html#section-4)),
+   widened to accept a status line without the space the grammar requires after
+   the code (`HTTP/1.1 200`), as all three readers do (`net_http.rb:161`,
+   `proxy_tunnel.rb:24`, `conn.rs:885-889`) and a shared corpus case pins, and
+   the repository's documented limits and error table. The model has no
+   incremental state and no limits other than the documented ones.
 
    Where a reader checks incrementally, the first error depends on where the
    read boundaries fall. The model then takes the case's read boundaries as
@@ -733,13 +736,15 @@ or inside a payload.
      readers' results are compared for the same case where their observations
      agree, outside the recorded divergences.
    - The Ruby readers take scripted sockets. hyper's `read_head` takes a
-     concrete `Socket`, so phase 6 must ship one of two drivers for it: a
-     private peek-and-consume trait that a test can implement, or a loopback
-     pair with the test writing each piece after observing the previous one
-     consumed. A loopback driver records what each peek returned, because TCP
-     may not reproduce the same peek boundaries on replay. Driving only
-     `head_end_at` and `check_status` would leave the
-     carried three-byte scan untested and does not complete phase 6.
+     concrete `Socket`, so phase 6 ships a private peek-and-consume trait that a
+     test implements, which returns exactly the scheduled bytes for each peek.
+     `read_head` decides surplus from what each peek returned, so replay must
+     reproduce those boundaries. Alternative: a loopback pair with the test
+     writing each piece after observing the previous one consumed. Rejected: TCP
+     may coalesce writes into one peek, so the same seed can miss a regression
+     that depends on where a peek ends. Driving only `head_end_at` and
+     `check_status` would leave the carried three-byte scan untested and does
+     not complete phase 6.
 
 ### D4. Shared invariants
 
@@ -754,9 +759,12 @@ Every case of every property also checks:
   marker's declared input predicate (the property, entry point, field and input
   class, such as invalid UTF-8 in that field) and reproduces the pinned outcome
   exactly: for an exception, its class, message and raising library frame; for a
-  wrong response, its public code and message or HTTP status, and, when the
-  response comes from the generic rescue (`server.rb:201-207`), the cause
-  reported to `on_error` by class, message and raising library frame. A
+  wrong response, its public code and message or HTTP status, and, when that
+  response is a generic `internal` converted from a non-`Error` exception, the
+  cause reported to `on_error` by class, message and raising library frame. That
+  covers every conversion point: Connect's rescue (`server.rb:201-207`) and the
+  streaming rescue that gRPC, gRPC-Web and `call_stream` share
+  (`streaming/server.rb:117-125`, reporting through `server.rb:486-490`). A
   different failure inside the predicate, including another exception of the
   same class, fails, and outside the predicate every rule applies unchanged.
   This applies the same way to the D3 assertions a value-side finding breaks,
@@ -1007,7 +1015,8 @@ lane: a planted failure, a planted hang, a timed-out shrink attempt, a run
 deadline expiring during an active case and one expiring in setup each exit
 non-zero with the expected report, and a clean run at the configured count
 finishes within the deadline. Phases 3 and 4, which add targets to the core
-lane, show the clean run.
+lane, show the clean run, and phase 6, which adds CONNECT properties to the core
+and hyper lanes, shows it for both.
 
 Alternatives: no campaign (gating tier only), which explores only the fixed
 seeds; or a weekly schedule, which halves the cost and the exploration.
@@ -1080,17 +1089,18 @@ Phase 1 adds a row for property tests to the evidence table in
 
 Each phase is one PR. Phases 2 to 6 depend on phase 1. Phases 3 to 6 also depend
 on phase 2, because their evidence includes campaign runs and phases 5 and 6 add
-campaign lanes. Otherwise the phases are independent, and their order follows
-D1's rank.
+campaign lanes. Phase 6 also depends on phase 5 for the Rust harness,
+`hyper:fuzz` and the hyper lane. Otherwise the phases are independent, and their
+order follows D1's rank.
 
 | Phase | Scope | Packages | Evidence |
 | --- | --- | --- | --- |
 | 1 | `spec/support/fuzz.rb` (generators, shrinker, seeds, per-case deadline, failure files), corpus layout, `mise run fuzz`; envelope reader (rank 1) and terminal and end of input (rank 2); development and support docs | core | Properties fail first on planted faults (verification map); measured gating time |
-| 2 | Campaign: `fuzz:campaign` and its helper, `fuzz.yml` with the core lane, alerts, `docs/ci.md` | core, workflows | `lint:workflows`, `scheduled_alert_spec.rb`, local `mise run fuzz:campaign` runs covering the verification map's Campaign row (planted failure, planted hang, active-case and setup deadlines) before merge; the first dispatched run after merge |
+| 2 | Campaign: `fuzz:campaign` and its helper, `fuzz.yml` with the core lane, alerts, `docs/ci.md` | core, workflows | `lint:workflows`, `scheduled_alert_spec.rb`, local `mise run fuzz:campaign` runs covering the verification map's Campaign row (planted failure, planted hang, timed-out shrink attempt, active-case and setup deadlines, and a clean run at the configured count) before merge; the first dispatched run after merge |
 | 3 | gRPC-Web input and output (rank 3) and gzip decode (rank 4) | core | Planted faults; corpus seeded with the existing fixed cases that still apply; a clean `fuzz:campaign` run at the configured count (Campaign row) |
 | 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name case fails before its fix; the value-side and GET cadence cases fail before their fixes or land as `pending`; `rbs:check`; a clean `fuzz:campaign` run at the configured count (Campaign row) |
 | 5 | hyper frame tap (rank 8): Rust properties, shrinker and failure files, `frame_tap.jsonl`, `hyper:fuzz`, the serial `hyper:fuzz:campaign` lane in `fuzz.yml` | core (the shared fixture), `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; every CI job selected, since `spec/fixtures/fuzz/**` selects them all; lane evidence as in D8 |
-| 6 | CONNECT heads (rank 9): shared case file, NetHTTP, Async and hyper properties with a `Socket` driver for `read_head`, `async:fuzz`, the `async:fuzz:campaign` lane | core, `connectrpc-async`, `connectrpc-hyper`, workflows | Each reader's spec reads the shared file; `hyper:package` still builds; lane evidence as in D8 |
+| 6 | CONNECT heads (rank 9): shared case file, NetHTTP, Async and hyper properties with a `Socket` driver for `read_head`, `async:fuzz`, the `async:fuzz:campaign` lane | core, `connectrpc-async`, `connectrpc-hyper`, workflows | Each reader's spec reads the shared file; `hyper:package` still builds; lane evidence as in D8 for the Async lane, and clean configured-count runs of the core, hyper and Async lanes |
 
 ## Verification map
 
@@ -1207,5 +1217,11 @@ to give the invalid name one position on every configuration, added the
 positive `content-length` shortcut, pinned the `on_error` cause for pending
 generic `internal` responses, made phases 3 and 4 depend on phase 2, and
 corrected the Web `accept` raising frame.
+
+An eleventh round pinned the `on_error` cause at the streaming rescue too,
+widened the CONNECT status line to the readers' accepted form without a
+reason, chose the scripted peek-and-consume driver for hyper so replay keeps
+peek boundaries, made phase 6 depend on phase 5, and listed the clean runs
+for every lane phase 6 touches.
 
 No questions remain open.
