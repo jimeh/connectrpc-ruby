@@ -90,7 +90,8 @@ pub struct Wire {
     /// The first GOAWAY's error code, stored before `goaway` leaves NONE.
     goaway_code: AtomicU32,
     /// The first GOAWAY arrived before the server's SETTINGS: the server
-    /// refused the connection before it started HTTP/2.
+    /// refused the connection before it started HTTP/2. Stored after
+    /// `goaway`.
     refused: AtomicBool,
     /// Notified when `acked` or the first GOAWAY is recorded.
     changed: Notify,
@@ -196,10 +197,12 @@ impl Wire {
         }
         if current == NONE {
             self.goaway_code.store(code, Ordering::SeqCst);
-            self.refused.store(!self.server_started(), Ordering::SeqCst);
         }
         self.goaway.store(last, Ordering::SeqCst);
         if current == NONE {
+            // After `goaway`: a dial that reads `refused` then finds the
+            // code through `goaway_code`.
+            self.refused.store(!self.server_started(), Ordering::SeqCst);
             self.changed.notify_waiters();
             self.hooks.end(Reason::Goaway);
         }

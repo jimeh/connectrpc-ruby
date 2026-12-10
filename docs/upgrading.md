@@ -16,7 +16,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   `unavailable` (`HTTP transport failed: timed out`) at `connect_timeout`,
   where those calls waited until their own deadlines before. The first call on
   a new HTTP/2 connection now waits one more round trip before its request
-  goes out; calls on an existing connection do not. A connection that ends
+  goes out; calls on an existing connection do not. With
+  `connections: :per_call`, every call dials its own connection, so every
+  HTTP/2 call pays that round trip. A connection that ends
   before its preface, such as a TLS 1.3 server rejecting a missing client
   certificate, fails the dial with that connection's failure as before. See
   [the preface](../gems/connectrpc-hyper/README.md#the-http2-preface).

@@ -217,9 +217,13 @@ module ConnectRPC
         @lock.synchronize do
           Thread.handle_interrupt(Object => :never) do
             inherit_fork_state
-            next @close_outcome if @state == :closed
+            if @state == :closed
+              # Restarts a thread killed before it delivered the final state.
+              observe if @driver_pid == Process.pid
+              next @close_outcome
+            end
             # A forked child that never built its own driver has nothing to drain.
-            next finish_close(true) unless @driver_pid == Process.pid
+            next close_unused_child unless @driver_pid == Process.pid
 
             if @state == :open
               @close_grace = grace
@@ -270,10 +274,19 @@ module ConnectRPC
         @close_outcome = outcome
       end
 
+      # Closes a forked child's transport that never built its own driver.
+      # Its observer still gets the child's own final state: the reset to
+      # `idle`, then `closed`, both with zero counts.
+      def close_unused_child
+        start_observation(nil, fork: true) if @observer
+        finish_close(true)
+      end
+
       # A child that inherits another process's pending close has no driver
-      # to drain; a transport closed before fork stays closed.
+      # to drain, and publishes its own final state as an unused child does;
+      # a transport closed before fork stays closed.
       def inherit_fork_state
-        finish_close(true) if @state == :closing && @close_pid != Process.pid
+        close_unused_child if @state == :closing && @close_pid != Process.pid
       end
 
       def state
@@ -299,15 +312,25 @@ module ConnectRPC
         return unless @observer
         return if @observation_thread&.alive? || @observation&.finished?
 
-        @observation, @observation_thread = Observation.start(@driver.feed, @observer, @observation)
+        start_observation(@driver.feed)
+      end
+
+      # The first thread of a driver built after fork resets the child's
+      # state; any other replaces a killed thread of this process.
+      def start_observation(feed, fork: @forked)
+        @observation, @observation_thread = Observation.start(feed, @observer, @observation, fork: fork)
+        @forked = false
       rescue ThreadError
         nil
       end
 
+      # A driver that replaces another process's (a forked child's first)
+      # marks the next observation as the child's reset.
       def build_driver
         roots, chain, key = @tls
         @driver = Native::Driver.new(@connections == :pooled, @http2, @idle_timeout&.to_f, @connect_timeout.to_f,
                                      native_keepalive, roots || [], chain, key, tunnel_limits, !@observer.nil?)
+        @forked = !@driver_pid.nil?
         @driver_pid = Process.pid
       rescue Native::Failure => e
         raise unless e.kind == :tls_config

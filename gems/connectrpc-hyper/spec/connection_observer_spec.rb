@@ -26,8 +26,9 @@ RSpec.describe "Connection observer" do
 
   # An HTTP/2 server scripted at the byte level: on each connection it reads
   # the client's preface, writes `reply`, then only reads. With `tls` it
-  # first negotiates h2 with the peer's server certificate.
-  def scripted_server(reply, tls: false)
+  # first negotiates h2 with the peer's server certificate, after
+  # `accept_delay` seconds.
+  def scripted_server(reply, tls: false, accept_delay: nil)
     listener = TCPServer.new("127.0.0.1", 0)
     port = listener.addr[1]
     context = scripted_tls if tls
@@ -37,7 +38,7 @@ RSpec.describe "Connection observer" do
       loop do
         socket = listener.accept
         sockets << socket
-        Thread.new(socket) { |client| serve_scripted(client, context, reply, sockets) }
+        Thread.new(socket) { |client| serve_scripted(client, context, reply, sockets, accept_delay) }
       end
     rescue IOError, SystemCallError
       nil
@@ -50,9 +51,12 @@ RSpec.describe "Connection observer" do
     "#{tls ? 'https' : 'http'}://127.0.0.1:#{port}"
   end
 
-  def serve_scripted(client, context, reply, sockets)
+  def serve_scripted(client, context, reply, sockets, accept_delay)
     Thread.current.report_on_exception = false
     if context
+      # The time spent before the handshake completes is what a preface
+      # deadline spec measures, so this wall-clock wait is deliberate.
+      sleep(accept_delay) if accept_delay
       client = OpenSSL::SSL::SSLSocket.new(client, context).tap(&:accept)
       sockets << client
     end
@@ -130,22 +134,32 @@ RSpec.describe "Connection observer" do
       expect([failed.duration, ready.duration]).to all(be >= 0.3)
     end
 
+    # h2 fails the connection for the invalid frames. A valid GOAWAY before
+    # any SETTINGS fails the dial through the tap: the connection's
+    # dispatcher task is held unpolled, so its end cannot. connect_timeout
+    # stays short, so a dial that missed the GOAWAY fails as :timeout.
     {
-      "a SETTINGS frame on stream 1" => [4, 0, 1, ""],
-      "a GOAWAY on stream 1" => [7, 0, 1, [0, 0].pack("NN")],
-      "a GOAWAY shorter than 8 bytes" => [7, 0, 0, [0].pack("N")]
-    }.each do |name, (type, flags, stream, payload)|
+      "a SETTINGS frame on stream 1" => [[4, 0, 1, ""], :protocol, false],
+      "a GOAWAY on stream 1" => [[7, 0, 1, [0, 0].pack("NN")], :protocol, false],
+      "a GOAWAY shorter than 8 bytes" => [[7, 0, 0, [0].pack("N")], :protocol, false],
+      "a NO_ERROR GOAWAY" => [[7, 0, 0, [0, 0].pack("NN")], :closed, true],
+      "a GOAWAY with PROTOCOL_ERROR" => [[7, 0, 0, [0, 2].pack("NN")], :protocol, true]
+    }.each do |name, ((type, flags, stream, payload), outcome, tap)|
       it "fails the verdict for #{name} in place of the server's SETTINGS, never ready" do
         origin = scripted_server(frame(type, flags, stream, payload.b))
-        transport, log = observed
+        transport, log = observed(connect_timeout: 2)
         native_driver = driver(transport)
         native_driver.hold("wire:settings", 0)
-        expect(code_of { ok(origin, transport) }).to eq("unavailable")
+        native_driver.hold("dispatcher", 10) if tap
+        error = error_of { ok(origin, transport) }
+        expect([error&.code, error&.message]).to eq(["unavailable", "HTTP transport failed: connection closed"])
         log.settle(:transient_failure)
-        expect(log.outcomes(:attempt_finished)).to eq([:protocol])
+        expect(log.outcomes(:attempt_finished)).to eq([outcome])
         expect(log.events.map(&:state)).not_to include(:ready)
         # The tap recognised SETTINGS (or gave up reading) all the same.
         expect(native_driver.reached("wire:settings")).to eq(type == 4 ? 1 : 0)
+      ensure
+        native_driver&.release("dispatcher")
       end
     end
 
@@ -160,14 +174,14 @@ RSpec.describe "Connection observer" do
   end
 
   describe "preface deadline" do
-    # A TLS peer that never sends SETTINGS. The hold spends 0.4 s of the 1 s
-    # connect_timeout after the handshake; a timer restarted at the handshake
-    # would fail the dial at about 1.4 s.
+    # A TLS peer that completes its side of the TLS handshake only after
+    # 0.5 s, then never sends SETTINGS. Half of the 1 s connect_timeout is
+    # spent before the handshake completes, so a timer restarted at the
+    # handshake would fail the dial at about 1.5 s. Call deadlines are 5 s.
     { pooled: 2, per_call: 1 }.each do |connections, callers|
       it "fails a #{connections} dial whose server never sends SETTINGS at connect_timeout from dial start" do
-        origin = scripted_server("", tls: true)
+        origin = scripted_server("", tls: true, accept_delay: 0.5)
         transport, log = observed(connections: connections, connect_timeout: 1, **tls_options)
-        driver(transport).hold("connect:handshaken", 0.4)
         started = monotonic
         calls = Array.new(callers) do
           Thread.new { [code_of { ok(origin, transport, timeout: 5) }, monotonic - started] }
@@ -179,6 +193,23 @@ RSpec.describe "Connection observer" do
         expect(attempt.duration).to be_between(0.95, 1.3)
         expect(outcomes).to all(match(["unavailable", be_between(0.95, 1.3)]))
       end
+    end
+  end
+
+  describe "keepalive before the preface" do
+    # hyper probes a connection waiting for its preface when
+    # permit_without_calls is set; the scripted peer never answers.
+    it "fails a dial whose keepalive timed out before the server's SETTINGS with :timeout" do
+      origin = scripted_server("")
+      keepalive = ConnectRPC::Keepalive.new(time: 0.2, timeout: 0.2, permit_without_calls: true)
+      transport, log = observed(connect_timeout: 10, keepalive: keepalive)
+      started = monotonic
+      error = error_of { ok(origin, transport, timeout: 20) }
+      expect([error&.code, error&.message]).to eq(["unavailable", "HTTP transport failed: timed out"])
+      expect(monotonic - started).to be < 5
+      expect(transport.close).to be(true)
+      log.settle(:closed)
+      expect(log.outcomes(:attempt_finished)).to eq([:timeout])
     end
   end
 
@@ -265,6 +296,31 @@ RSpec.describe "Connection observer" do
       expect(log.of(:attempt_finished)).to be_empty
       expect(log.of(:connection_closed)).to be_empty
       expect(log.recorder.gauges).to eq([[:closed], 0, 0, 0])
+    end
+
+    # A per-call dial finishes its handshake while forced teardown is parked
+    # after `shutdown` fired: its dispatcher is refused, yet h2 already
+    # offered the SETTINGS ACK. Forced teardown ended the dial, so close
+    # settles its attempt as an abandonment.
+    it "publishes no verdict for a per-call dial that forced teardown ended after its handshake" do
+      transport, log = observed(connections: :per_call)
+      native_driver = driver(transport)
+      native_driver.hold("connect:handshaken", 10)
+      native_driver.hold("force:shutdown", 10)
+      dialing = Thread.new { code_of { ok(peer["raw"], transport, timeout: 20) } }
+      wait_until("the handshake") { native_driver.reached("connect:handshaken") == 1 }
+      closer = Thread.new { transport.close(grace: 0) }
+      wait_until("forced teardown parked after shutdown") { native_driver.reached("force:shutdown") == 1 }
+      native_driver.release("connect:handshaken")
+      expect(dialing.value).to eq("unavailable")
+      native_driver.release("force:shutdown")
+      expect(closer.value).to be(false)
+      log.settle(:closed)
+      expect(log.of(:attempt_finished)).to be_empty
+      expect(log.recorder.attempts).to be_empty
+    ensure
+      %w[connect:handshaken force:shutdown].each { |point| native_driver&.release(point) }
+      closer&.join(10)
     end
 
     # The caller leaves; the pool dial keeps the driver core alive, but the
@@ -445,6 +501,21 @@ RSpec.describe "Connection observer" do
       log.settle(:ready, [1, 0, 0])
       expect(log.outcomes(:attempt_finished)).to eq([:ready])
     end
+
+    # The HTTP/1.1 connection was ready at its handshake; the gRPC call
+    # cannot use it, so it closes unused. close flushes every earlier event.
+    it "counts and closes a per-call connection whose TLS server chose HTTP/1.1 for a gRPC call" do
+      transport, log = observed(connections: :per_call, **tls_options)
+      error = error_of { raw_call(peer["connect_tls_h1"], "ok", transport: transport) }
+      expect([error&.code, error&.message]).to eq(["unavailable", "HTTP transport failed: ALPN negotiation failed"])
+      expect(transport.close).to be(true)
+      log.settle(:closed)
+      expect(log.outcomes(:attempt_finished)).to eq([:ready])
+      expect(log.outcomes(:connection_closed)).to eq([:closed])
+      # The close comes after the call ended, so its counts are back to zero.
+      closed, = log.of(:connection_closed)
+      expect([closed.active, closed.draining, closed.pending_calls]).to eq([0, 0, 0])
+    end
   end
 
   describe "lifecycle" do
@@ -498,6 +569,7 @@ RSpec.describe "Connection observer" do
       first, second = log.events.drop(seen)
       expect([first.type, first.state, first.previous_state, first.active]).to eq([:state_changed, :ready, :ready, 1])
       expect([second.type, second.outcome]).to eq(%i[connection_closed goaway])
+      expect(log.recorder.gauges).to eq([[:ready], 1, 0, 0])
     end
 
     it "restarts a killed observer thread on close, delivering the final closed" do
@@ -511,6 +583,87 @@ RSpec.describe "Connection observer" do
       log.settle(:closed)
       expect(log.recorder.gauges).to eq([[:closed], 0, 0, 0])
       expect(log.outcomes(:connection_closed)).to eq([:goaway])
+    end
+
+    # The observer holds the thread at `closing` while teardown publishes
+    # `closed`; the thread is killed before it delivers it. close returned,
+    # so only a later close can restart it.
+    it "restarts a thread killed after teardown published closed on the next close" do
+      latch = Queue.new
+      gated = Queue.new
+      armed = false
+      transport, log = observed(gate: lambda { |event|
+        next unless armed
+
+        armed = false
+        gated << event
+        latch.pop
+      })
+      native_driver = driver(transport)
+      expect(ok(peer["raw"], transport)).to eq(MSG.new)
+      log.settle(:ready, [1, 0, 0])
+      native_driver.hold("force:shutdown", 10)
+      armed = true
+      closer = Thread.new { transport.close(grace: 0) }
+      expect(gated.pop(timeout: 10)&.state).to eq(:closing)
+      native_driver.release("force:shutdown")
+      expect(closer.value).to be(true).or be(false)
+      thread = observer_thread(transport)
+      thread.kill.join
+      expect(transport.close).to be(true).or be(false)
+      log.settle(:closed)
+      expect(log.recorder.gauges).to eq([[:closed], 0, 0, 0])
+    ensure
+      native_driver&.release("force:shutdown")
+    end
+
+    # The observer holds the thread at its first event while four calls are
+    # refused, so their verdicts wait in one native batch; the thread is
+    # killed at the first of them. The gate sees every event delivered, the
+    # killed one included.
+    it "delivers the rest of a killed thread's batch after it restarts, each verdict once" do
+      latch = Queue.new
+      stalled = Queue.new
+      delivered = Queue.new
+      phase = :stall
+      transport, log = observed(gate: lambda { |event|
+        delivered << event.outcome if event.type == :attempt_finished
+        case phase
+        when :stall
+          phase = :stalled
+          stalled << true
+          latch.pop
+        when :kill
+          next unless event.type == :attempt_finished
+
+          phase = :killed
+          Thread.current.kill
+        end
+      })
+      origin = "http://127.0.0.1:#{closed_port}"
+      expect(code_of { ok(origin, transport) }).to eq("unavailable")
+      stalled.pop
+      3.times { expect(code_of { ok(origin, transport) }).to eq("unavailable") }
+      wait_until("the verdicts queued") { driver(transport).observation.first == :transient_failure }
+      phase = :kill
+      thread = observer_thread(transport)
+      latch << true
+      thread.join(10)
+      expect([phase, thread.alive?]).to eq([:killed, false])
+      expect(transport.close).to be(true)
+      log.settle(:closed)
+      expect(Array.new(delivered.size) { delivered.pop }).to eq(%i[refused refused refused refused])
+      expect(transport.connection_events_dropped).to eq(0)
+    end
+
+    it "runs the observer without the fiber storage of the call that started its thread" do
+      seen = Queue.new
+      transport = hyper(connection_observer: ->(_event) { seen << [Fiber[:request_id]] })
+      Thread.new do
+        Fiber[:request_id] = "first-call"
+        expect(ok(peer["raw"], transport)).to eq(MSG.new)
+      end.join
+      expect(seen.pop(timeout: 10)).to eq([nil])
     end
 
     # The child calls a host the environment sends through an unusable
@@ -585,6 +738,146 @@ RSpec.describe "Connection observer" do
       expect(rest.last).to start_with("[:state_changed, :closed, ")
       expect(lines.last).to eq("[:parent, 1, true]")
     end
+
+    # The child's observer thread is held before its first look at the native
+    # queue until the child's first call, and so its dial, has ended. Each
+    # line is an event and the recorder's gauges after it.
+    it "publishes the reset to idle first in a forked child whose first dial ended before its thread ran" do
+      output, status = ruby_child(<<~RUBY)
+        require "connectrpc/metrics"
+        #{fork_recorder}
+        recorder = Recorder.new
+        metrics = ConnectRPC::Metrics::ConnectionObserver.new(recorder: recorder, definitions: ConnectRPC::Metrics::Definitions.new,
+                                                              transport: "hyper")
+        events = Queue.new
+        transport = ConnectRPC::Hyper::Transport.new(connection_observer: lambda do |event|
+          metrics.call(event)
+          events << [event.type, event.state, event.previous_state, event.outcome, event.active, event.draining,
+                     event.pending_calls, *recorder.gauges]
+        end)
+        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+        parent = nil
+        parent = events.pop until parent && parent[1] == :ready && parent[6].zero?
+        reader, writer = IO.pipe
+        pid = fork do
+          events.clear
+          gate = Queue.new
+          ConnectRPC::Hyper.const_get(:Observation).prepend(Module.new do
+            define_method(:run) do |*args, **options|
+              gate.pop
+              super(*args, **options)
+            end
+          end)
+          client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+          gate << true
+          loop do
+            event = events.pop(timeout: 5)
+            writer.puts event.inspect
+            break if event.nil? || (event[0] == :state_changed && event[1] == :ready)
+          end
+        ensure
+          exit!(0)
+        end
+        writer.close
+        Process.wait(pid)
+        puts reader.read
+      RUBY
+      expect(status).to be_success, output
+      expect(output.lines.map(&:chomp)).to eq(
+        ['[:state_changed, :idle, :ready, nil, 0, 0, 0, ["idle"], 0]',
+         '[:attempt_finished, :idle, nil, :ready, 1, 0, 0, ["idle"], 1]',
+         '[:state_changed, :ready, :idle, nil, 1, 0, 0, ["ready"], 1]']
+      )
+    end
+
+    it "publishes idle, then closed, with zero counts in a forked child that closes before it used the transport" do
+      output, status = ruby_child(<<~RUBY)
+        events = Queue.new
+        transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
+        client(#{peer['grpc_h2c'].dump}, transport).unary(MSG.new, timeout: 5)
+        parent = nil
+        parent = events.pop until parent && parent.state == :ready && parent.pending_calls.zero?
+        reader, writer = IO.pipe
+        pid = fork do
+          events.clear
+          writer.puts transport.close.inspect
+          2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
+        ensure
+          exit!(0)
+        end
+        writer.close
+        Process.wait(pid)
+        puts reader.read
+        p [:parent, transport.close]
+      RUBY
+      expect(status).to be_success, output
+      expect(output.lines.map(&:chomp)).to eq(
+        ["true", "[:state_changed, :idle, :ready, nil, nil, 0, 0, 0]",
+         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]", "[:parent, true]"]
+      )
+    end
+
+    # A held stream keeps the parent's close pending across the fork, so the
+    # child inherits `closing` from the parent's last publication.
+    it "publishes idle, then closed, in a forked child that inherits the parent's pending close" do
+      from = peer.mark
+      key = peer.hold_key
+      output, status = ruby_child(<<~RUBY)
+        events = Queue.new
+        transport = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { events << event })
+        held = Queue.new
+        holder = Thread.new do
+          client(#{peer['grpc_h2c'].dump}, transport).server_stream(MSG.new(value: "hold:#{key}"), timeout: 30) do |reader|
+            held << reader.receive.value
+            reader.each { nil }
+          end
+        rescue ConnectRPC::Error
+          nil
+        end
+        held.pop
+        closer = Thread.new { transport.close(grace: 30) }
+        loop do
+          parent = events.pop(timeout: 10)
+          raise "the parent never published closing" unless parent
+          break if parent.state == :closing
+        end
+        reader, writer = IO.pipe
+        pid = fork do
+          events.clear
+          writer.puts transport.close.inspect
+          2.times { writer.puts events.pop(timeout: 5)&.deconstruct.inspect }
+        ensure
+          exit!(0)
+        end
+        writer.close
+        Process.wait(pid)
+        puts reader.read
+        holder.kill.join
+        closer.join
+      RUBY
+      expect(status).to be_success, output
+      expect(output.lines.map(&:chomp)).to eq(
+        ["true", "[:state_changed, :idle, :closing, nil, nil, 0, 0, 0]",
+         "[:state_changed, :closed, :idle, nil, nil, 0, 0, 0]"]
+      )
+      peer.wait_event(peer.hold_done(key), from: from)
+    end
+
+    # The state gauges set to 1 and the active connections gauge, for a
+    # child Ruby.
+    def fork_recorder = <<~RUBY
+      class Recorder
+        def initialize = @series = {}
+        def increment(*) = nil
+        def observe(*) = nil
+        def set(key, labels, value) = @series[[key, labels]] = value
+
+        def gauges
+          states = @series.filter_map { |(key, labels), value| labels[:state] if key == :client_connection_state && value == 1 }
+          [states, @series.find { |(key, labels), _| key == :client_connections && labels[:state] == "active" }&.last]
+        end
+      end
+    RUBY
   end
 
   # The observer blocks on a latch at its first event while calls continue,

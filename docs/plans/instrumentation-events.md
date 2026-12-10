@@ -723,15 +723,43 @@ this section:
 - `closing` may coalesce into `closed` when teardown is immediate; the last
   event is always `:state_changed` to `closed` with zero counts. A `close`
   before first use starts the dispatcher thread, which publishes `closed`. A
-  forked child that closes before it built its own driver publishes nothing,
-  so its inherited gauges keep the parent's values.
-- A caller opens its dial's attempt before it counts in `pending_calls`, a
-  pool dial's before its task spawns, so a snapshot never shows a pending
-  call on an idle origin.
+  forked child that closes before it built its own driver, or inherits the
+  parent's pending close, starts a feed-less dispatcher, which publishes the
+  child's reset to `idle`, then `closed`, both with zero counts. A `close` after the transport closed restarts a
+  dispatcher killed before it delivered `closed`.
+- A forked child's first dispatcher publishes `:state_changed` to `idle`
+  with zero counts, `previous_state` the inherited last-published state (nil
+  when the parent published none), before it reads the child's queue; a
+  restart in the same process instead republishes the current snapshot.
+  Fork is told from restart by the driver: one built while `@driver_pid`
+  named another process is a fork.
+- A dispatcher keeps the events it took and has not delivered, and removes
+  each before it calls the observer, so a killed one delivers an event at
+  most once. A restart in the same process delivers the remainder after its
+  republished state.
+- The dispatcher thread runs the observer in a fiber with empty storage, so
+  callbacks never see or retain the first caller's `Fiber[]` values.
+- An unshared dial opens its attempt before it counts in `pending_calls`;
+  `claim` opens a pool dial's under the origin lock as it creates the dial,
+  before any caller can join it, so a snapshot never shows a pending call on
+  an idle origin.
+- A per-call or unshared dial that returns after forced teardown fired
+  (`shutdown`) abandons its attempt, even if hyper's handshake finished and
+  h2 offered its SETTINGS ACK. A `:ready` reached during the grace stays a
+  verdict.
+- A per-call HTTP/2 call whose TLS server chose HTTP/1.1 settles the
+  connection `:ready` (HTTP/1.1 is ready at its handshake), then closes it
+  unused, publishing `:connection_closed`; the call fails with the ALPN
+  phrase, as pooled and unshared dials already settle through `park_h1`.
 - With `permit_without_calls: true`, hyper's keepalive also probes a
   connection waiting for its preface, so a silent peer can end the dial
-  before `connect_timeout`. hyper's keepalive error carries no I/O or h2
-  cause, so that dial fails `:closed` rather than `:timeout`.
+  before `connect_timeout`. The dispatcher records hyper's keepalive
+  timeout, so that dial fails `:timeout` (`timed out`), as the preface
+  deadline does.
+- The GOAWAY-before-SETTINGS verdict specs hold the connection's dispatcher
+  task, so only the tap's refusal can end the dial: hyper otherwise ends the
+  connection on such a GOAWAY by itself, which would hide a missing
+  refusal.
 - New spec hold points: `wire:acked` (the verdict is recorded),
   `dial:unshared` (only unshared dials, before they dial) and `dial:deciding`
   (only pool dials, after a successful dial and before the pooling decision).

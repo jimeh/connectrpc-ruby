@@ -579,10 +579,15 @@ impl Hooks {
         self.failure.get()
     }
 
+    /// The dispatcher's failure was hyper's keepalive timeout.
+    pub fn timed_out(&self) -> bool {
+        self.timed_out.load(Ordering::SeqCst)
+    }
+
     /// The dispatcher's end, by its failure: hyper's keepalive timeout, or
     /// any other end.
     pub fn end_reason(&self) -> Reason {
-        if self.timed_out.load(Ordering::SeqCst) {
+        if self.timed_out() {
             Reason::KeepaliveTimeout
         } else {
             Reason::Closed

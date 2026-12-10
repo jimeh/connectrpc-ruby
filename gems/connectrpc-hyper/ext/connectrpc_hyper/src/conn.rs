@@ -646,9 +646,13 @@ pub async fn connect(
 
 /// Why an HTTP/2 connection ended before the server's preface: the
 /// connection future's failure (a TLS alert, or h2 rejecting the server's
-/// SETTINGS or GOAWAY), else the server's GOAWAY, else a closed connection.
+/// SETTINGS or GOAWAY; hyper's keepalive timing out is a timeout, as the
+/// preface deadline is), else the server's GOAWAY, else a closed connection.
 fn preface_failure(hooks: &Hooks, wire: &Wire, fault: &TlsFault) -> Failure {
     if let Some(failure) = hooks.failure() {
+        if hooks.timed_out() {
+            return Failure::new("timeout", "timed out");
+        }
         return failure.clone();
     }
     match wire.goaway_code() {

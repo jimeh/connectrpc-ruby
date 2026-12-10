@@ -257,7 +257,7 @@ drains as above. An HTTP/1.1 connection is ready when its handshake returns.
 A configured keepalive with `permit_without_calls: true` also probes a
 connection that waits for its preface, so a silent peer can end that wait
 after `time` plus `timeout`, before `connect_timeout`; the dial then fails
-with `HTTP transport failed: connection closed`. Without
+with `HTTP transport failed: timed out`, as the preface deadline does. Without
 `permit_without_calls`, keepalive does not probe a connection with no calls,
 so `connect_timeout` ends the wait.
 
@@ -318,15 +318,17 @@ HTTP/1.1.
 - `:attempt_finished` reports a dial's verdict and its `duration` in seconds
   from dial start, on a monotonic clock. `:ready` means the
   [preface](#the-http2-preface) arrived over HTTP/2, or the handshake
-  returned over HTTP/1.1. A failure is `:refused`, `:timeout` (including the
-  preface deadline), `:tls`, `:protocol` (h2 rejected the server's frames, or
-  a GOAWAY with an error code), `:closed` (the connection ended, or a
-  NO_ERROR GOAWAY) or `:other` (name resolution, unreachable hosts, proxy
-  failures and ALPN). A dial that ends locally before its verdict publishes
-  nothing: a call that owns its dial cancelled or past its deadline, `close`,
-  garbage collection, or a pool dial whose connection the pool does not use
-  because another usable one is already pooled. A pool waiter that leaves
-  does not end the shared dial.
+  returned over HTTP/1.1, also when the call then needs HTTP/2 and fails
+  with the ALPN phrase. A failure is `:refused`, `:timeout` (including the
+  preface deadline and a keepalive timeout before the preface), `:tls`,
+  `:protocol` (h2 rejected the server's frames, or a GOAWAY with an error
+  code), `:closed` (the connection ended, or a NO_ERROR GOAWAY) or `:other`
+  (name resolution, unreachable hosts and proxy failures). A dial that ends
+  locally before its verdict publishes nothing: a call that owns its dial
+  cancelled or past its deadline, `close` (including a dial that returns
+  after forced teardown began), garbage collection, or a pool dial whose
+  connection the pool does not use because another usable one is already
+  pooled. A pool waiter that leaves does not end the shared dial.
 - `active` counts ready connections that admit calls: a pooled HTTP/2
   connection, a retry's own HTTP/2 connection and a per-call connection while
   they serve calls, and an HTTP/1.1 connection, leased or parked idle. A
@@ -359,7 +361,9 @@ each with the last published state and the current counts, then
 `:counts_changed` when only the counts did. So the last event always carries
 the current state and counts, also when traffic stops. The observer runs
 outside every transport lock, and a slow observer never delays calls.
-`StandardError`s it raises are swallowed.
+`StandardError`s it raises are swallowed. The thread runs the observer in a
+fiber of its own, so it never sees the fiber storage (`Fiber[]`) of the call
+that started it.
 
 At most 256 `:attempt_finished` and `:connection_closed` events wait for the
 thread. A full queue drops new ones, and `connection_events_dropped` counts
@@ -372,15 +376,20 @@ grace, then `closed` with zero counts once teardown ends, settling any dial
 still open. When teardown is immediate the two can coalesce into one
 `:state_changed` to `closed`; the last event is always that one. A `close`
 before the first call still starts the thread and publishes `closed`. A
-thread that is killed restarts on the next call or `close` and first
-republishes the current state as `:state_changed`.
+thread that is killed restarts on the next call or `close`, also a `close`
+after the transport closed, and first republishes the current state as
+`:state_changed`, then delivers the events the killed thread had taken but
+not delivered. An event the observer was running when the thread was killed
+counts as delivered, so no event arrives twice.
 
 A forked child keeps the parent's events: its gauges show the parent's
 values until its first call or `close`, which starts its own thread. That
-thread first publishes `:state_changed` to the child's own state, `idle`
-with zero counts, with the parent's last published state as
-`previous_state`, and never replays the parent's queue. A child that closes
-before it used the transport publishes nothing.
+thread first publishes `:state_changed` to `idle` with zero counts, with the
+parent's last published state (or nil) as `previous_state`, then the
+child's own events and state, and never replays the parent's queue. A child
+that closes before it used the transport, including one forked while the
+parent's `close` was pending, publishes the same reset, then
+`:state_changed` to `closed` with zero counts.
 
 The thread references only the observer and the native queue, never the
 transport, so a transport whose observer does not reference it is still

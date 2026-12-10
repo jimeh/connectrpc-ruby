@@ -185,8 +185,13 @@ enum Claim {
     Lease(Lease),
     /// Dial a connection for this call only.
     Dial,
-    /// Wait for the pool dial; `start` when this caller created it.
-    Wait { dial: Arc<Dial>, start: bool },
+    /// Wait for the pool dial; `start` when this caller created it, with
+    /// the dial's attempt, opened under the origin's lock.
+    Wait {
+        dial: Arc<Dial>,
+        start: bool,
+        attempt: Option<Attempt>,
+    },
 }
 
 struct H2Conn {
@@ -611,8 +616,11 @@ impl DriverCore {
     ///
     /// Observed, the dial is the caller's `attempt`: a failure is its verdict,
     /// except a setup timeout after the call deadline passed, which is the
-    /// call's expiry and abandons the attempt. A connection carries the
-    /// attempt to its counting point.
+    /// call's expiry and abandons the attempt. A dial that returns after
+    /// forced teardown fired abandons it too, however it ended: a per-call or
+    /// unshared dial can still finish hyper's handshake, and h2 offer its
+    /// SETTINGS ACK, after close refused its dispatcher. A connection carries
+    /// the attempt to its counting point.
     async fn dial(
         self: &Arc<Self>,
         origin: &Origin,
@@ -644,6 +652,9 @@ impl DriverCore {
             .await
             .map_err(|_| Failure::new("connect_timeout", "connection setup timed out"))
             .and_then(|connected| connected);
+        // Forced teardown ended the dial, whatever it reached: close settles
+        // its attempt as an abandonment, unsettled.
+        let attempt = attempt.filter(|_| !self.shutdown.fired());
         match connected {
             Ok(mut connected) => {
                 self.opened.fetch_add(1, Ordering::SeqCst);
@@ -661,9 +672,11 @@ impl DriverCore {
         }
     }
 
-    /// Opens a connection attempt to `origin`. Callers open it before they
-    /// count themselves pending, so a published snapshot never shows a
-    /// pending caller on an idle origin.
+    /// Opens a connection attempt to `origin`. An unshared dial's caller
+    /// opens it before it counts itself pending, and `claim` opens a pool
+    /// dial's under the origin's lock as it creates the dial, before any
+    /// caller can join it, so a snapshot never shows a pending call on an
+    /// idle origin.
     fn attempt(&self, origin: &Origin) -> Option<Attempt> {
         self.observer
             .as_ref()
@@ -716,7 +729,7 @@ impl DriverCore {
         // nor dials after a pool dial negotiated HTTP/1.1.
         let mut share = self.config.settings.http2;
         loop {
-            let (dial, pending) = match self.claim(&entry, require_h2, exclude, share)? {
+            let (dial, pending) = match self.claim(&entry, origin, require_h2, exclude, share)? {
                 Claim::Lease(lease) => match self.ready(lease).await? {
                     Some(lease) => return Ok(lease),
                     None => continue,
@@ -725,8 +738,11 @@ impl DriverCore {
                     let connected = self.unshared(origin, deadline).await?;
                     return self.fresh_lease(connected, Some(&entry), require_h2);
                 }
-                Claim::Wait { dial, start } => {
-                    let attempt = if start { self.attempt(origin) } else { None };
+                Claim::Wait {
+                    dial,
+                    start,
+                    attempt,
+                } => {
                     let pending = self.pending();
                     if start {
                         self.tracker.spawn(self.clone().pool_dial(
@@ -869,6 +885,7 @@ impl DriverCore {
     /// One look at the origin under its lock: a usable connection, or else
     /// the pool dial to join or start. Deciding both under one lock means a
     /// caller never misses a connection pooled between its look and its join.
+    /// A dial's attempt opens here too (lock order: origin, then observer).
     /// The caller spawns a dial it started after the lock is released: a
     /// sealed tracker drops the task at once, and its `Publish` takes this
     /// lock.
@@ -882,6 +899,7 @@ impl DriverCore {
     fn claim(
         self: &Arc<Self>,
         entry: &Arc<OriginEntry>,
+        origin: &Origin,
         require_h2: bool,
         exclude: Option<u64>,
         share: bool,
@@ -939,11 +957,18 @@ impl DriverCore {
             return Ok(Claim::Wait {
                 dial: dial.clone(),
                 start: false,
+                attempt: None,
             });
         }
         let dial = Arc::new(Dial::default());
         state.dialing = Some(dial.clone());
-        Ok(Claim::Wait { dial, start: true })
+        // Opened with the dial, under this lock: a caller that joins it
+        // counts as pending only once its origin is connecting.
+        Ok(Claim::Wait {
+            dial,
+            start: true,
+            attempt: self.attempt(origin),
+        })
     }
 
     /// The lease of a connection this call dialed: its counting point.
@@ -1016,8 +1041,15 @@ impl DriverCore {
                 if require_h2 {
                     // ALPN chose HTTP/1.1: fail before any request is queued.
                     // The untouched socket stays available to unary calls.
-                    if let Some(entry) = entry {
-                        self.park_h1(entry.clone(), conn, attempt);
+                    match entry {
+                        Some(entry) => self.park_h1(entry.clone(), conn, attempt),
+                        // Per-call: the connection was ready at its handshake.
+                        // It closes unused here, and its tenure with it.
+                        None => {
+                            if let Some(attempt) = attempt {
+                                attempt.ready(&conn.tenure.0);
+                            }
+                        }
                     }
                     return Err(Failure::new("alpn", "HTTP/2 was not negotiated"));
                 }
