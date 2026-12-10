@@ -368,7 +368,7 @@ the failure. Rank decides phase order.
 | 2 | Terminal and end of input | `Session` receive, `accept_terminal`, `verify_tail`, `request_complete?`, gRPC trailers, Web tail check | Success before a valid terminal or EOF; a second terminal, data after a terminal or a missing terminal accepted; wrong response count | Fixed examples of each malformation, never combined or truncated at random points |
 | 3 | gRPC-Web input and output | `GRPCWeb::Input`, `GRPCWeb.terminal`, `GRPCWeb::Output` | Wrong bytes when quartets and padding split across reads; encoded and decoded bounds checked on the wrong side of decoding; partial quartet or short Content-Length accepted; a response terminal that is missing, misplaced, mis-sized or over its limit | No conformance text axis; fixed size lists only |
 | 4 | Gzip decode | `Compression.decode` and its three callers | Member boundary or trailing-data errors; output retained past the limit; a native error that escapes as an unexpected exception; caller mapping in the wrong direction | Fixed corrupt inputs, including single-byte CRC and ISIZE flips and a corrupt member after a valid one (`spec/gzip_spec.rb:166-183`); no randomized mutations |
-| 5 | GET query | `GetQuery.parse`, `.payload`, `.decode_base64` | Wrong control values under percent-encoding variants; caps applied to encoded instead of decoded bytes; unknown values retained; long gaps between deadline checks | Fixed query list |
+| 5 | GET query | `GetQuery.parse`, `.payload`, `.decode_base64` | Wrong control values under percent-encoding variants; caps applied to encoded instead of decoded bytes; unknown values returned in the parsed controls; long gaps between deadline checks | Fixed query list |
 | 6 | Header, status and timeout fields | The header parsers listed above, `Protocol.headers`, `Protocol.metadata`, `Server#request_protocol`, `cors_response` and the server entry points (`call`, `call_stream`, `call_grpc`, `call_grpc_web`) | An exception other than the documented `Error` (see the observed header-name case); wrong code or direction; Accept work beyond its caps | Each parser has a few fixed values |
 | 7 | JSON terminals and error bodies | `Streaming.parse_terminal`, `Protocol.parse_error`, `wire_error_fields` | Exceptions other than the mapped ones on deep, wrong-typed or invalid-encoding JSON; local diagnostics leaking into public messages | Fixed shapes copied from connect-go's tolerated set |
 | 8 | hyper frame tap | `wire::Frames` and the `Wire` record | A panic on a short or odd frame; a GOAWAY, SETTINGS, offered HEADERS or ACK missed or invented, or `disabled` or `refused` set wrongly, when headers split across reads; all of these drive retry eligibility and the preface verdict | Hand-written sequences split one byte at a time |
@@ -392,8 +392,9 @@ Falcon's Upgrade body framing is covered by its fixed specs and needs no
 property: the choice is between two upstream framings, not a parser.
 
 Excluded: upstream parsers (HTTP/1.1, HTTP/2, HPACK, protobuf, JSON), which
-their own projects own, and handler or binding behaviour. A property may still
-feed upstream parsers malformed input to check how our code maps their errors.
+belong to their own projects, and handler or binding behaviour. A property may
+still feed upstream parsers malformed input to check how our code maps their
+errors.
 
 Alternative: rank by line count or coverage gaps. Rejected: coverage does not
 show read-boundary state or error direction, which are the main risks here.
@@ -550,15 +551,25 @@ or inside a payload.
    - Over-long chunks: an input that returns more than `exact` still needs fails
      "Input exceeded requested fragment"; one that returns more than the 16 KiB
      request but no more than is still needed is accepted, as today.
-2. **Terminal and end of input.** Generated response streams (data
-   envelopes, terminals with and without errors, trailing bytes, truncation
-   anywhere) run through the public client calls for each streaming method
-   kind and gRPC unary over a scripted exchange, so each takes its real
-   receive path: gRPC unary and client streaming drain surplus messages with
-   `skip_data: true` (`lib/connectrpc/streaming/client_execution.rb:98-123`),
-   and every frame after the first follows the skip-path rules in item 1.
-   Connect unary has no envelopes; its error body is item 7's. The model sorts
-   each into one of three outcomes:
+2. **Terminal and end of input.** Generated response streams (data envelopes,
+   terminals with and without errors, trailing bytes, truncation anywhere) run
+   through the public client calls for each streaming method kind and gRPC unary
+   over a scripted exchange, so each takes its real receive path: gRPC unary and
+   client streaming drain surplus messages with `skip_data: true`
+   (`lib/connectrpc/streaming/client_execution.rb:98-123`), and every frame
+   after the first follows the skip-path rules in item 1. The scripted exchange
+   keeps the production exchanges' contract: `response_trailers` raises
+   `StreamStateError` until the response reaches EOF
+   (`gems/connectrpc-async/lib/connectrpc/async/stream_exchange.rb:324-328`,
+   `gems/connectrpc-hyper/lib/connectrpc/hyper/exchange.rb:47-51`), unlike the
+   fixed gRPC fixture, which returns trailers at once and whose `finish` does
+   nothing (`spec/grpc_spec.rb:98-104`), and scripts may make `finish` fail. A
+   final field block without `grpc-status` reaches the parser's HTTP fallback
+   (`grpc.rb:85-89`), while absent final HEADERS is the transport's failure, as
+   hyper's `finish` raises "Missing final gRPC HEADERS" (`exchange.rb:59`); the
+   corpus keeps both. A planted fault that reads trailers before EOF fails at
+   the script. Connect unary has no envelopes; its error body is item 7's. The
+   model sorts each into one of three outcomes:
    - valid OK completion: an OK terminal, then EOF, with exactly one response
      for unary and client streaming and any number including zero for server
      streaming and bidi; only this outcome succeeds;
@@ -610,9 +621,9 @@ or inside a payload.
      `grpc-status` and fields. The model decides replacement the way
      `GRPCProtocol.terminal` does, before Web serialization: the binary status
      details from `codec.encode_status` are checked against the status limit
-     (`grpc.rb:126-127`), then the field block, which counts their base64
-     spelling, counting each field's name and value plus 32 bytes, against the
-     smaller of the status wire limit and the gRPC field limit
+     (`grpc.rb:126-127`), then the field block, where each field counts its name
+     and value plus 32 bytes and the details field counts their base64 spelling,
+     against the smaller of the status wire limit and the gRPC field limit
      (`lib/connectrpc/grpc.rb:37-46`, `:122-143`). Over either, the terminal is
      the minimal replacement. The Web line size check that follows
      (`grpc_web.rb:96-101`) cannot fire once both pass, so the property does not
@@ -651,10 +662,12 @@ or inside a payload.
      `Malformed`, for every other `Zlib::Error` the inflater raises on generated
      input, and for over-limit output.
 5. **GET query.**
-   - For generated control and unknown fields with random percent-encoding,
-     `+` for space and field order, parsed controls equal the model's.
-     Repeated known keys, malformed escapes and noncanonical base64 fail
-     `invalid_argument`. Caps apply to decoded bytes.
+   - For generated control and unknown fields with random percent-encoding, `+`
+     for space and field order, parsed controls equal the model's, and unknown
+     fields are absent from them; whether the parser buffers an unknown value
+     before dropping it is not observed, so it is not claimed. Repeated known
+     keys, malformed escapes and noncanonical base64 fail `invalid_argument`.
+     Caps apply to decoded bytes.
    - Payload: canonical padded and unpadded URL-safe base64, generated from
      known bytes, decodes to those bytes, and a plain `message` returns its
      bytes when they are valid UTF-8. Through the server, the GET query limit
@@ -1173,7 +1186,7 @@ order follows D1's rank.
 
 | Concern | Evidence |
 | --- | --- |
-| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
+| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, a gRPC client reading trailers before EOF, `disabled` not set on an unknown frame kind. |
 | A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero `grpc-timeout` values in every unit, a rejected `connect-timeout-ms: 0`, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
 | Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
@@ -1321,5 +1334,10 @@ details while the field block counts their base64 spelling, with a boundary
 case, described CORS and the explicit `request_protocol` call as alternative
 normalization routes, corrected the gzip evidence cell, and dropped an
 unsourced upstream fuzzing claim.
+
+A seventeenth round made the scripted gRPC exchange refuse trailers before
+EOF and fail `finish` as the production exchanges can, separated a final
+field block without `grpc-status` from absent final HEADERS, and limited the
+GET retention claim to what the parsed controls show.
 
 No questions remain open.
