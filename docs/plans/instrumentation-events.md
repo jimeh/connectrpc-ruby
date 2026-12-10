@@ -487,14 +487,15 @@ help text are unchanged; the exposition golden spec grows by the new series
 only.
 
 OTel: span attributes `connectrpc.response.start_offset` and
-`connectrpc.request.end_offset` (double, seconds from the handle's start),
-set when the event fires while the span records. Attributes match the
-existing `connectrpc.processing.duration` and are queryable; span events
-would be the first events this adapter emits, against its README's fixed
-attribute model (Q4). Phase 3 records each value when its event fires and
-writes it when the span finishes, after the other attributes, because the
-SDK keeps the first attributes set up to its count limit (Jim's decision on
-2026-12-10, during phase 3 review).
+`connectrpc.request.end_offset` (double, seconds from the handle's start).
+Each value is recorded when its event fires and written when the span
+finishes, after the other attributes, because the SDK keeps the first
+attributes set up to its count limit; an application that ends the span
+before the lifecycle finishes loses them, as it loses the other terminal
+attributes (Jim's decision on 2026-12-10, during phase 3 review). Attributes
+match the existing `connectrpc.processing.duration` and are queryable; span
+events would be the first events this adapter emits, against its README's
+fixed attribute model (Q4).
 
 Sentry: the same two keys as span data, set while the span is open. A nested
 server span finishes at `processing_finished`, so on Rack, Rails and Testing

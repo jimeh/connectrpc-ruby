@@ -70,8 +70,9 @@ These are additive; existing code needs no change.
   stream, from the new lifecycle callbacks. No action is needed; existing
   attributes are unchanged. A span records an offset only when its event
   fires, so Connect unary spans have no request end offset, and a nested
-  Sentry server span on Rack, Rails or Testing has no start offset for a
-  gRPC-Web or streaming call that fails before its response head. Under an
+  Sentry server span has no start offset when core publishes the response head
+  after `processing_finished`, as on Rack, Rails and Testing for a gRPC-Web or
+  streaming handler error before its first response message. Under an
   OpenTelemetry span attribute count limit the offsets are dropped before any
   other attribute. See
   [OTel processing and delivery](../gems/connectrpc-otel/README.md#processing-and-delivery)
