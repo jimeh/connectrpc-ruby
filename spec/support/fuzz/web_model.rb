@@ -278,6 +278,7 @@ module Fuzz
       unless payload.empty? || payload.end_with?("\r\n")
         raise Failure.new("web-terminal", "the terminal does not end with CRLF")
       end
+      raise Failure.new("web-terminal", "the terminal is one empty line") if payload == "\r\n"
 
       # Exactly one CRLF ends each line, so an empty line is malformed.
       payload.delete_suffix("\r\n").split("\r\n", -1).each_with_object({}) do |line, fields|

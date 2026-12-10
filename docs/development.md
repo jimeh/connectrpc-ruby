@@ -166,8 +166,9 @@ generated inputs, chunkings, limits, peer terminals, base64 flush groups, Web
 handlers and gzip members. The runner, generators and shrinker live in
 `spec/support/fuzz.rb`; the specs load it with `require_relative` and are
 tagged `:fuzz`. No gem is involved. Loading `spec/support/fuzz/gzip_model.rb`
-prepends a recorder to `Zlib::Inflate#inflate` that only records while a gzip
-case sets its fiber-local log, so other specs see the native method.
+prepends recorders to `Zlib::Inflate#inflate` for its outputs and native
+errors. They only record while a gzip case sets their fiber-local logs, so
+other specs see the native behaviour.
 
 The properties are part of `mise run test`, so `specs` runs them on both Rubies
 with the fixed default seed. Case counts are sized so they add about 10
