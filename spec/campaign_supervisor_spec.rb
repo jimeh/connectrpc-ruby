@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
+require "fileutils"
 require "json"
+require "open3"
 require "rbconfig"
 require "shellwords"
 require "stringio"
@@ -569,5 +571,329 @@ RSpec.describe FuzzCampaign::Settings do
     expect { FuzzCampaign.main([], { "CONNECTRPC_FUZZ_CASES" => "0" }) }
       .to raise_error(SystemExit) { |error| expect(error.status).not_to eq(0) }
       .and output(/CONNECTRPC_FUZZ_CASES/).to_stderr
+  end
+end
+
+# The hyper lane against scripted test binaries run through the real launcher,
+# gems/connectrpc-hyper/scripts/fuzz.rb, which appends the `finished` record
+# only after the binary exits 0. Each binary appends the records the Rust
+# harness (ext/connectrpc_hyper/src/fuzz/mod.rs) writes.
+RSpec.describe FuzzCampaign::Hyper do
+  around do |example|
+    Dir.mktmpdir("connectrpc-fuzz-hyper-") do |directory|
+      @directory = File.join(directory, "report")
+      @binary = File.join(directory, "fuzz-binary")
+      example.run
+    end
+  end
+
+  # Runs a scripted binary whose Ruby source is body, after binary_helpers,
+  # or a build that returns problem. Returns the status, the supervisor's
+  # record and the summary.
+  def supervise(body, selection: {}, stall: 20, filtered: false, problem: nil, cases: 3.0)
+    File.write(@binary, "#!#{RbConfig.ruby}\nrequire \"json\"\n#{binary_helpers}\n#{body}\n")
+    File.chmod(0o755, @binary)
+    build = ->(_directory) { problem ? [nil, problem] : [@binary, nil] }
+    selection = { "seed" => 42, "cases" => cases, "only" => nil, "case" => nil, "replay" => nil }.merge(selection)
+    lane = described_class::Lane.new(selection, [], build: build)
+    settings = FuzzCampaign::Settings.new(seed: 42, cases: cases, deadline: 20, stall: stall)
+    supervisor = FuzzCampaign::Supervisor.new(directory: @directory, settings: settings, command: nil,
+                                              filtered: filtered, lane: lane)
+    allow(supervisor).to receive(:warn)
+    status = supervisor.run
+    [status, records.last, File.read(supervisor.summary_path)]
+  end
+
+  def binary_helpers = <<~RUBY
+    def record(type, **fields)
+      return unless ENV.key?("CONNECTRPC_FUZZ_REPORT")
+
+      File.open(File.join(ENV.fetch("CONNECTRPC_FUZZ_REPORT"), "campaign.jsonl"), "a") do |file|
+        file.puts(JSON.generate({ type: type, **fields }))
+      end
+    end
+
+    def progress(event, name, index, **fields)
+      return unless ENV.key?("CONNECTRPC_FUZZ_PROGRESS")
+
+      File.open(ENV.fetch("CONNECTRPC_FUZZ_PROGRESS"), "a") do |file|
+        file.puts(JSON.generate({ event: event, property: name, seed: 42, case: index, **fields }))
+      end
+    end
+
+    PROPERTIES = ["frame_tap.read", "frame_tap.write"].freeze
+
+    def environment(seed: 42, only: nil, replay: nil, cases: 3.0, index: nil)
+      record("environment", lane: "hyper", seed: seed, cases: cases, only: only, case: index, replay: replay,
+                            properties: PROPERTIES, replay_task: "hyper:fuzz")
+    end
+
+    def property(name, status: "passed", base: 1, planned: 3, generated: 3, discarded: 0, corpus: 2)
+      progress("start", name, 0)
+      progress("finish", name, 0, outcome: "pass")
+      record("property", property: name, file: "ext/connectrpc_hyper/src/wire/fuzz.rs", status: status,
+                         elapsed: 0.1, floor: 0.25, corpus: corpus, pending: 0, generated: generated,
+                         discarded: discarded, targeted: generated, base: base, planned: planned,
+                         outcomes: { "started" => generated })
+    end
+
+    def clean_run(ran: PROPERTIES, only: nil, cases: 3.0, index: nil, **fields)
+      environment(only: only, cases: cases, index: index)
+      ran.each { |name| property(name, **fields) }
+    end
+  RUBY
+
+  def records = File.readlines(File.join(@directory, "campaign.jsonl")).map { |line| JSON.parse(line) }
+
+  it "passes a clean run once the launcher records the binary's end, and runs the binary serially" do
+    status, run, summary = supervise(<<~RUBY)
+      abort "arguments" unless ARGV == ["fuzz_", "--test-threads=1", "--nocapture"]
+      clean_run
+    RUBY
+    expect(status).to eq("passed")
+    expect(records.map { |record| record["type"] }.last(2)).to eq(%w[finished supervisor])
+    expect(run).to include("status" => "passed", "exit_status" => 0)
+    expect(summary).to start_with("# Hyper fuzz campaign\n\nResult: **passed** (exit 0)")
+    expect(summary).to include("CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_CASES=3 mise run hyper:fuzz:campaign`.",
+                               "| frame_tap.read | passed | 2 | 0 | 3 | 0 | 100.0% (25%) | 0.1 | started 3 |")
+  end
+
+  it "fails a clean exit without the environment record, or one that ran with another selection" do
+    status, run, = supervise('property("frame_tap.read")')
+    expect([status, run["problems"]]).to eq(["failed", ["the worker never recorded its environment"]])
+
+    status, run, = supervise("environment(seed: 41)\nPROPERTIES.each { |name| property(name) }")
+    expect([status, run["problems"]]).to eq(["failed", ["the worker ran with seed 41, not 42"]])
+  end
+
+  it "fails a clean exit that skipped a selected property or recorded one twice" do
+    status, run, = supervise('clean_run(ran: ["frame_tap.read"])')
+    expect([status, run["problems"]]).to eq(["failed", ["declared property frame_tap.write did not run"]])
+    expect(supervise('clean_run(ran: ["frame_tap.read"], only: ["frame_tap.read"])',
+                     selection: { "only" => ["frame_tap.read"] }).first).to eq("passed")
+    expect(supervise('clean_run(ran: ["frame_tap.read"])', filtered: true).first).to eq("passed")
+
+    status, run, = supervise('clean_run(ran: ["frame_tap.read", "frame_tap.read", "frame_tap.write"])')
+    expect([status, run["problems"]]).to eq(["failed", ["property frame_tap.read recorded 2 results"]])
+  end
+
+  it "fails a short run and a run whose generated cases were all discarded" do
+    status, run, summary = supervise("clean_run(generated: 2)")
+    expect([status, run["problems"]]).to eq(["failed", ["property frame_tap.read ran 2 of 3 planned generated cases",
+                                                        "property frame_tap.write ran 2 of 3 planned generated cases"]])
+    expect(summary).to include("- property frame_tap.read ran 2 of 3 planned generated cases")
+
+    status, run, = supervise("clean_run(generated: 0, discarded: 3)")
+    expect([status, run["problems"]]).to eq(["failed", %w[frame_tap.read frame_tap.write].map do |name|
+      "property #{name} executed 0 of 3 planned generated cases; the rest were discarded"
+    end])
+  end
+
+  it "fails a run whose records plan other than each base case count at the run's multiplier" do
+    [0, 1].each do |planned|
+      status, run, = supervise("clean_run(cases: 300.0, base: 1000, planned: #{planned}, generated: #{planned})",
+                               cases: 300.0)
+      expect([status, run["problems"]]).to eq(["failed", %w[frame_tap.read frame_tap.write].map do |name|
+        "property #{name} planned #{planned} generated cases, not 300000 (1000 at multiplier 300)"
+      end])
+    end
+    expect(supervise("clean_run(cases: 300.0, base: 1000, planned: 300_000, generated: 300_000)",
+                     cases: 300.0).first).to eq("passed")
+
+    status, run, = supervise("clean_run(base: 0, planned: 0, generated: 0)")
+    expect([status, run["problems"]]).to eq(["failed", %w[frame_tap.read frame_tap.write].map do |name|
+      "property #{name} recorded base case count 0, not a positive integer"
+    end])
+  end
+
+  it "plans one generated case for a CONNECTRPC_FUZZ_CASE run" do
+    body = "clean_run(index: 9, base: 1000, planned: %<planned>d, generated: %<planned>d)"
+    expect(supervise(format(body, planned: 1), selection: { "case" => 9 }).first).to eq("passed")
+
+    status, run, = supervise(format(body, planned: 3), selection: { "case" => 9 })
+    expect([status, run["problems"]]).to eq(["failed", %w[frame_tap.read frame_tap.write].map do |name|
+      "property #{name} planned 3 generated cases, not 1 (CONNECTRPC_FUZZ_CASE)"
+    end])
+  end
+
+  it "fails an exit 0 that left an earlier case or attempt open behind later ones that finished" do
+    status, run, summary = supervise(<<~RUBY)
+      clean_run
+      progress("start", "frame_tap.read", 7)
+      progress("start", "frame_tap.read", 8)
+      progress("finish", "frame_tap.read", 8, outcome: "pass")
+      progress("start", "frame_tap.write", 4, attempt: 1)
+      progress("start", "frame_tap.write", 4, attempt: 2)
+      progress("finish", "frame_tap.write", 4, attempt: 2, outcome: "pass")
+    RUBY
+    expect([status, run["exit_status"], run["problems"]])
+      .to eq(["failed", 0, ["case 7 of frame_tap.read started without finishing",
+                            "case 4 attempt 1 of frame_tap.write started without finishing"]])
+    expect(summary).to include("- case 7 of frame_tap.read started without finishing")
+  end
+
+  it "fails an exit 0 that left a case open" do
+    status, run, summary = supervise("clean_run\nprogress(\"start\", \"frame_tap.write\", 2)")
+    expect([status, run["exit_status"], run["problems"]])
+      .to eq(["failed", 0, ["case 2 of frame_tap.write started without finishing"]])
+    expect(summary).to include("- case 2 of frame_tap.write started without finishing")
+  end
+
+  it "fails a replay that skipped rows or ran none" do
+    replay = File.join(File.dirname(@directory), "replay.jsonl")
+    File.write(replay, "#{JSON.generate(property: 'frame_tap.read')}\n" * 2)
+    selection = { "replay" => replay, "only" => ["frame_tap.read"] }
+    body = "environment(only: [\"frame_tap.read\"], replay: #{replay.inspect})\n" \
+           "property(\"frame_tap.read\", planned: 0, generated: 0, corpus: %d)"
+    expect(supervise(format(body, 2), selection: selection).first).to eq("passed")
+
+    status, run, = supervise(format(body, 1), selection: selection)
+    expect([status, run["problems"]]).to eq(["failed", ["property frame_tap.read replayed 1 of 2 rows in #{replay}"]])
+
+    File.write(replay, "")
+    status, run, = supervise(format(body, 0), selection: selection)
+    expect([status, run["problems"]]).to eq(["failed", ["the replay ran no row"]])
+  end
+
+  it "records no end when the binary fails, and names a stalled case with the hyper replay command" do
+    status, run, = supervise("clean_run\nexit 3")
+    expect([status, run["exit_status"]]).to eq(["failed", 3])
+    expect(records.map { |record| record["type"] }).not_to include("finished")
+
+    status, run, summary = supervise(<<~RUBY, stall: 0.5)
+      environment
+      progress("start", "frame_tap.read", 5)
+      Process.kill("STOP", Process.pid)
+    RUBY
+    expect([status, run.dig("case", "case")]).to eq(["stalled", 5])
+    expect(summary).to include("Case `5` of `frame_tap.read` stalled and was killed. Seed 42. Replay with " \
+                               "`CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_ONLY=frame_tap.read " \
+                               "CONNECTRPC_FUZZ_CASE=5 mise run hyper:fuzz`.")
+  end
+
+  it "fails without starting a worker when the test binary does not build" do
+    expect(Process).not_to receive(:spawn)
+    status, run, summary = supervise("", problem: "the test binary did not build (exit 101); see build.log")
+    expect([status, run["exit_status"], run["problems"]])
+      .to eq(["failed", nil, ["the test binary did not build (exit 101); see build.log"]])
+    expect(summary).to include("Result: **failed** (no worker started)",
+                               "- the test binary did not build (exit 101); see build.log")
+  end
+
+  # The focused `mise run hyper:fuzz` path of the launcher, with a scripted
+  # `cargo` on PATH in place of `cargo test`: it gets the launcher's arguments
+  # and writes the records the Rust harness writes. Returns the exit status
+  # and stderr.
+  def launch(body, *, env: {})
+    bin = File.join(File.dirname(@directory), "bin")
+    FileUtils.mkdir_p(bin)
+    File.write(File.join(bin, "cargo"), "#!#{RbConfig.ruby}\nrequire \"json\"\n#{binary_helpers}\n#{body}\n")
+    File.chmod(0o755, File.join(bin, "cargo"))
+    variables = %w[SEED CASES ONLY CASE REPLAY REPORT PROGRESS].to_h { |name| ["CONNECTRPC_FUZZ_#{name}", nil] }
+    _, errors, status = Open3.capture3(variables.merge("PATH" => "#{bin}:#{ENV.fetch('PATH')}", **env), RbConfig.ruby,
+                                       File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"),
+                                       *)
+    [status.exitstatus, errors]
+  end
+
+  describe "the focused launcher" do
+    it "passes a run whose records show every selected property passed in full" do
+      status, errors = launch(<<~RUBY)
+        abort "arguments" unless ARGV == %w[test --locked --lib fuzz_ -- --nocapture]
+        clean_run(cases: 1.0, base: 3)
+      RUBY
+      expect([status, errors]).to eq([0, ""])
+    end
+
+    it "keeps a failing test binary's exit status" do
+      expect(launch("clean_run(cases: 1.0, base: 3)\nexit 3")).to eq([3, ""])
+    end
+
+    it "fails an exit 0 whose test binary arguments selected no property test" do
+      status, errors = launch("", "--exact", "fuzz_frame_tap_read", env: { "CONNECTRPC_FUZZ_ONLY" => "nope" })
+      expect([status, errors]).to eq([1, "hyper:fuzz: no property test ran; no fuzz_ test matched the test " \
+                                         "binary arguments\n"])
+    end
+
+    it "fails an exit 0 whose replay ran no row or skipped rows of a property that ran" do
+      replay = File.join(File.dirname(@directory), "replay.jsonl")
+      File.write(replay, "#{JSON.generate(property: 'frame_tap.write')}\n" * 2)
+      body = "environment(cases: 1.0, replay: #{replay.inspect})\nproperty(\"frame_tap.%s\", planned: 0, " \
+             "generated: 0, corpus: %d)"
+      status, errors = launch(format(body, "read", 0), "--skip", "fuzz_frame_tap_write",
+                              env: { "CONNECTRPC_FUZZ_REPLAY" => replay })
+      expect([status, errors]).to eq([1, "hyper:fuzz: the replay ran no row\n"])
+
+      status, errors = launch(format(body, "write", 1), "--skip", "fuzz_frame_tap_read",
+                              env: { "CONNECTRPC_FUZZ_REPLAY" => replay })
+      expect([status, errors]).to eq([1, "hyper:fuzz: property frame_tap.write replayed 1 of 2 rows in #{replay}\n"])
+      expect(launch(format(body, "write", 2), "--skip", "fuzz_frame_tap_read",
+                    env: { "CONNECTRPC_FUZZ_REPLAY" => replay })).to eq([0, ""])
+    end
+
+    it "exits by the signal that ended cargo" do
+      bin = File.join(File.dirname(@directory), "bin")
+      FileUtils.mkdir_p(bin)
+      File.write(File.join(bin, "cargo"), "#!#{RbConfig.ruby}\nProcess.kill(\"INT\", Process.pid)\nsleep\n")
+      File.chmod(0o755, File.join(bin, "cargo"))
+      _, status = Open3.capture2e({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, RbConfig.ruby,
+                                  File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"))
+      expect(status.termsig).to eq(Signal.list.fetch("INT"))
+    end
+
+    # A signal sent to the launcher alone, as mise forwards TERM to its task,
+    # must reach cargo rather than leave it running without its report
+    # directory.
+    %w[TERM HUP QUIT].each do |signal|
+      it "forwards #{signal} to cargo and exits by it" do
+        base = File.dirname(@directory)
+        bin = File.join(base, "bin")
+        started = File.join(base, "cargo.pid")
+        received = File.join(base, "cargo.signal")
+        FileUtils.mkdir_p(bin)
+        File.write(File.join(bin, "cargo"), <<~RUBY)
+          #!#{RbConfig.ruby}
+          Signal.trap(#{signal.inspect}) do
+            File.write(#{received.inspect}, #{signal.inspect})
+            Signal.trap(#{signal.inspect}, "SYSTEM_DEFAULT")
+            Process.kill(#{signal.inspect}, Process.pid)
+          end
+          File.write(#{started.inspect}, Process.pid.to_s)
+          sleep
+        RUBY
+        File.chmod(0o755, File.join(bin, "cargo"))
+        launcher = Process.spawn({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, RbConfig.ruby,
+                                 File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"),
+                                 out: File::NULL, err: File::NULL, pgroup: true)
+        begin
+          deadline = Fuzz.now + 10
+          sleep(0.01) until File.size?(started) || Fuzz.now > deadline
+          expect(File.size?(started)).to be_truthy, "cargo never started"
+          Process.kill(signal, launcher)
+          _, status = Process.wait2(launcher)
+          expect([status.termsig, File.exist?(received) && File.read(received)])
+            .to eq([Signal.list.fetch(signal), signal])
+        ensure
+          begin
+            Process.kill("KILL", -launcher)
+          rescue Errno::ESRCH
+            nil
+          end
+          begin
+            Process.wait(launcher)
+          rescue Errno::ECHILD
+            nil
+          end
+        end
+      end
+    end
+
+    it "fails an exit 0 that planned other than each property's base case count" do
+      status, errors = launch("clean_run(cases: 2.0, base: 3, planned: 3, generated: 3)",
+                              env: { "CONNECTRPC_FUZZ_CASES" => "2" })
+      expect([status, errors]).to eq([1, %w[read write].map do |name|
+        "hyper:fuzz: property frame_tap.#{name} planned 3 generated cases, not 6 (3 at multiplier 2)\n"
+      end.join])
+    end
   end
 end

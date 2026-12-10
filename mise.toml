@@ -749,6 +749,23 @@ tools."aqua:EmbarkStudios/cargo-deny" = "0.20.2"
 tools."aqua:rustsec/rustsec/cargo-audit" = "0.23.0"
 run = "ruby gems/connectrpc-hyper/scripts/run.rb check"
 
+# The Rust property tests also run inside hyper:check's cargo test; this runs
+# only them, with --nocapture so each property prints its counts.
+[tasks."hyper:fuzz"]
+description = "Run the connectrpc-hyper Rust property tests (fuzz_*) alone with the fixed seed (accepts test binary arguments; see docs/development.md)"
+depends = ["hyper:tools"]
+tools.rust = "1.98.0"
+run = "ruby gems/connectrpc-hyper/scripts/fuzz.rb"
+
+# Non-gating, run nightly by .github/workflows/fuzz.yml. scripts/fuzz_campaign.rb
+# builds the test binary, then supervises it serially with a recorded seed, a
+# run deadline and a stall deadline; reports go to vendor/hyper/fuzz/campaign/.
+[tasks."hyper:fuzz:campaign"]
+description = "Run the connectrpc-hyper property-test campaign with a random recorded seed and a large case count (accepts test binary arguments; see docs/development.md)"
+depends = ["hyper:tools"]
+tools.rust = "1.98.0"
+run = "ruby scripts/fuzz_campaign.rb --lane hyper"
+
 [tasks."hyper:build"]
 description = "Build isolated core and connectrpc-hyper source archives"
 depends = ["hyper:setup"]

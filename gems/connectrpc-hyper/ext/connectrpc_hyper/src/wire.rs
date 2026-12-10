@@ -574,6 +574,9 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for Tap<T> {
 }
 
 #[cfg(test)]
+pub(crate) mod fuzz;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
