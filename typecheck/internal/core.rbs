@@ -405,6 +405,7 @@ module ConnectRPC
         def initialize: (_Recorder, Hash[Symbol, Symbol], bool, labels) -> void
         def message_received: (Integer) -> void
         def message_sent: (Integer) -> void
+        def response_started: (Instrumentation::ResponseStart) -> void
         def finished: (Instrumentation::Completion) -> void
         def self.code: (Instrumentation::Outcome?) -> String?
         private

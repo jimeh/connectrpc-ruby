@@ -162,6 +162,7 @@ Base labels `B` are `grpc_type`, `grpc_service`, `grpc_method` and
 | `grpc_{server,client}_handling_seconds` | histogram | B | with handled, processing duration |
 | `grpc_{server,client}_msg_received_total`, `_msg_sent_total` | counter | B | per message, live |
 | `grpc_{server,client}_msg_received_bytes`, `_msg_sent_bytes` | histogram | B | per message |
+| `grpc_{server,client}_response_start_seconds` | histogram | B | response head committed or received, see below; since 0.5.1 |
 | `grpc_server_rejected_total` | counter | B, `reason` | lifecycle finish, see below |
 | `grpc_server_delivery_aborted_total` | counter | B | handled and delivery aborted |
 | `grpc_client_connection_attempts_total` | counter | `transport`, `outcome` | Async attempt finished |
@@ -209,16 +210,26 @@ histogram; average messages per stream is `msg_*_total / handled_total`.
   `grpc_client_pending_calls` counts calls waiting to acquire a connection;
   calls that find spare capacity never appear in it. Both return to 0 after the
   transport closes and every call still unwinding at close has ended. There is
-  no pending-bytes gauge. `HTTP1Transport` and server
-  hosts publish no connection gauges.
+  no pending-bytes gauge. Server hosts publish no connection gauges.
 - Message sizes are encoded payload bytes as framed: after compression,
   excluding the 5-byte envelope prefix, end-stream and trailer frames, gRPC-Web
   text base64 and GET query expansion. Receive counts after a successful decode.
   A send counts after local frame emission; it is not evidence of peer receipt.
   Discarded or undecodable messages are not counted.
+- Since 0.5.1, `grpc_{server,client}_response_start_seconds` records the
+  `offset` of the lifecycle's `response_started` callback: seconds from the
+  call's start until the server committed its response head locally, or until
+  the client first held the head its transport returned. It counts every
+  committed or received head, rejections and error statuses included, so its
+  count can exceed `handled_total`. Admission and host rejections write no core
+  head and are not counted. A server head is local acceptance, not delivery. A
+  client's Connect unary offset includes the body download, and client streams
+  read the head lazily, on the first `receive` or `headers`. See
+  [RPC lifecycle observation](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md#rpc-lifecycle-observation)
+  for every fire point.
 - Durations use `[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]`
-  seconds (Go's defaults; also connection attempts). Sizes use
-  `[64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304]` bytes.
+  seconds (Go's defaults; also response start and connection attempts). Sizes
+  use `[64, 256, 1024, 4096, 16384, 65536, 262144, 1048576, 4194304]` bytes.
 
 ### Compatibility with go-grpc-prometheus
 
@@ -226,8 +237,8 @@ Names, help text, label names and code strings match go-grpc-middleware
 `providers/prometheus`. `namespace:` swaps the `grpc` prefix. The compatibility
 promise covers queries that aggregate by or without labels, the common
 dashboard form. `rpc_protocol` adds a label, so recording rules that match exact
-label sets need `sum without (rpc_protocol) (...)`. The byte histograms,
-rejection, delivery and connection metrics are additions.
+label sets need `sum without (rpc_protocol) (...)`. The byte and response start
+histograms, rejection, delivery and connection metrics are additions.
 
 ## Development
 

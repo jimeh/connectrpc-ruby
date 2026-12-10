@@ -4,6 +4,10 @@ definitions = ConnectRPC::Metrics::Definitions.new(namespace: "rpc", duration_bu
 instrument = definitions.fetch(:server_handled_total)
 [definitions.full_name(instrument), instrument.kind, instrument.labels.size, instrument.buckets&.size,
  definitions.instruments.size, definitions.namespace, ConnectRPC::Metrics::BASE_LABELS.size].inspect
+%i[server_response_start_seconds client_response_start_seconds].map do |key|
+  response_start = definitions.fetch(key)
+  [definitions.full_name(response_start), response_start.kind, response_start.labels.size, response_start.buckets&.size]
+end.inspect
 recorder = APIRecorder.new
 subscriber = ConnectRPC::Metrics::Subscriber.new(recorder: recorder, definitions: definitions)
 ConnectRPC::Instrumentation.new(subscribers: [subscriber])

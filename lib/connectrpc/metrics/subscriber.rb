@@ -32,7 +32,7 @@ module ConnectRPC
     # Instrumentation subscriber recording the fixed RPC metric set through a recorder.
     class Subscriber
       ROLE_KEYS = %i[started_total handled_total handling_seconds msg_received_total msg_sent_total
-                     msg_received_bytes msg_sent_bytes].freeze
+                     msg_received_bytes msg_sent_bytes response_start_seconds].freeze
       SERVER_KEYS = %i[rejected_total delivery_aborted_total].freeze
       private_constant :ROLE_KEYS, :SERVER_KEYS
 
@@ -72,6 +72,11 @@ module ConnectRPC
         def message_sent(bytes)
           @recorder.increment(@keys.fetch(:msg_sent_total), @labels, 1)
           @recorder.observe(@keys.fetch(:msg_sent_bytes), @labels, bytes)
+        end
+
+        # Every committed or received head counts, rejections included.
+        def response_started(start)
+          @recorder.observe(@keys.fetch(:response_start_seconds), @labels, start.offset)
         end
 
         # Completion classification; see docs/plans/metrics.md and the package READMEs.

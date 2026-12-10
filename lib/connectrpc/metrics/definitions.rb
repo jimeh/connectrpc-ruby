@@ -80,6 +80,7 @@ module ConnectRPC
         help = UPSTREAM_HELP.fetch(role)
         on = role == :server ? "on the server" : "by the client"
         by = role == :server ? "by the server" : "by the client"
+        head = role == :server ? "the server committed its response head" : "the client received the response head"
         base = BASE_LABELS
         instruments = [
           counter(role, "started_total", base, help.fetch(:started)),
@@ -90,7 +91,9 @@ module ConnectRPC
           histogram(role, "msg_received", :bytes, base, sizes,
                     "Histogram of encoded message sizes (bytes) received #{on}."),
           histogram(role, "msg_sent", :bytes, base, sizes,
-                    "Histogram of encoded message sizes (bytes) sent #{by}.")
+                    "Histogram of encoded message sizes (bytes) sent #{by}."),
+          histogram(role, "response_start", :seconds, base, durations,
+                    "Histogram of time (seconds) from RPC start until #{head}.")
         ]
         return instruments unless role == :server
 

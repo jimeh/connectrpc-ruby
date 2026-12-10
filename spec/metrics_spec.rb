@@ -34,9 +34,9 @@ RSpec.describe "Backend-neutral metrics" do
   end
   let(:base) { { grpc_type: "unary", grpc_service: "metrics.v1.Echo", grpc_method: "Say", rpc_protocol: "connect" } }
 
-  def server(handler = ->(message, _) { message }, **)
+  def server(handler = ->(message, _) { message }, instrumentation: bus, **)
     ConnectRPC::Server.new(services: [ConnectRPC::Service.new(name: rpc.service, rpcs: [rpc])], binding: binding,
-                           handlers: { rpc.path => handler }, instrumentation: bus, **)
+                           handlers: { rpc.path => handler }, instrumentation: instrumentation, **)
   end
 
   def post(target, path: rpc.path, body: "hello")
@@ -44,14 +44,14 @@ RSpec.describe "Backend-neutral metrics" do
                 input: StringIO.new(body))
   end
 
-  def client(target)
+  def client(target, instrumentation: bus)
     transport = Object.new
     transport.define_singleton_method(:call) do |request|
       target.call(path: request.url.path, http_method: request.http_method, headers: request.headers,
                   input: StringIO.new(request.body))
     end
     ConnectRPC::Client.new(base_url: "https://example.invalid", binding: binding, transport: transport,
-                           instrumentation: bus)
+                           instrumentation: instrumentation)
   end
 
   def in_flight(role)
@@ -75,6 +75,24 @@ RSpec.describe "Backend-neutral metrics" do
         expect(in_flight(role)).to eq(0)
       end
       expect(recorder.total(:server_rejected_total)).to eq(0)
+    end
+
+    it "records each role's response start offset with the call's labels" do
+      starts = []
+      recording = Object.new
+      recording.define_singleton_method(:start) do |call|
+        Object.new.tap do |observer|
+          observer.define_singleton_method(:response_started) { |start| starts << [call.role, start] }
+        end
+      end
+      both = ConnectRPC::Instrumentation.new(subscribers: [metrics, recording])
+      target = server(->(*) { raise ConnectRPC::Error.new(:not_found, "no") }, instrumentation: both)
+      expect { client(target, instrumentation: both).call(rpc, "hello") }.to raise_error(ConnectRPC::Error)
+      observed = recorder.calls.select { |op, key| op == :observe && key.to_s.end_with?("_response_start_seconds") }
+      expect(observed).to eq(starts.map do |role, start|
+        [:observe, :"#{role}_response_start_seconds", base, start.offset]
+      end)
+      expect(starts.map { |role, start| [role, start.http_status] }).to eq([[:server, 404], [:client, 404]])
     end
 
     it "maps a returned error code to its Go name" do
@@ -129,8 +147,10 @@ RSpec.describe "Backend-neutral metrics" do
       expect(response.status).to eq(405)
       handle.finish(delivery: :completed, http_status: 405)
       grpc = base.merge(rpc_protocol: "grpc")
-      expect(recorder.calls).to eq([[:increment, :server_started_total, grpc, 1],
-                                    [:increment, :server_rejected_total, grpc.merge(reason: "unprocessed"), 1]])
+      # The rejection's committed head counts in the response start histogram, not in handled_total.
+      expect(recorder.calls).to match([[:increment, :server_started_total, grpc, 1],
+                                       [:observe, :server_response_start_seconds, grpc, be_a(Float).and(be >= 0)],
+                                       [:increment, :server_rejected_total, grpc.merge(reason: "unprocessed"), 1]])
     end
 
     it "classifies a code-less outcome without an error as unprocessed" do
@@ -186,11 +206,11 @@ RSpec.describe "Backend-neutral metrics" do
         "grpc_server_handling_seconds" => :histogram, "grpc_server_msg_received_total" => :counter,
         "grpc_server_msg_sent_total" => :counter, "grpc_server_msg_received_bytes" => :histogram,
         "grpc_server_msg_sent_bytes" => :histogram, "grpc_server_rejected_total" => :counter,
-        "grpc_server_delivery_aborted_total" => :counter,
+        "grpc_server_delivery_aborted_total" => :counter, "grpc_server_response_start_seconds" => :histogram,
         "grpc_client_started_total" => :counter, "grpc_client_handled_total" => :counter,
         "grpc_client_handling_seconds" => :histogram, "grpc_client_msg_received_total" => :counter,
         "grpc_client_msg_sent_total" => :counter, "grpc_client_msg_received_bytes" => :histogram,
-        "grpc_client_msg_sent_bytes" => :histogram,
+        "grpc_client_msg_sent_bytes" => :histogram, "grpc_client_response_start_seconds" => :histogram,
         "grpc_client_connection_attempts_total" => :counter, "grpc_client_connection_attempt_seconds" => :histogram,
         "grpc_client_connection_state_changes_total" => :counter, "grpc_client_connection_state" => :gauge,
         "grpc_client_admission_rejected_total" => :counter, "grpc_client_connections" => :gauge,
@@ -203,6 +223,11 @@ RSpec.describe "Backend-neutral metrics" do
       expect(definitions.fetch(:server_handling_seconds).buckets).to eq(
         [0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]
       )
+      %i[server client].each do |role|
+        response_start = definitions.fetch(:"#{role}_response_start_seconds")
+        expect(response_start.labels).to eq(ConnectRPC::Metrics::BASE_LABELS)
+        expect(response_start.buckets).to eq(definitions.fetch(:"#{role}_handling_seconds").buckets)
+      end
       expect(definitions.fetch(:client_msg_sent_bytes).buckets.last).to eq(4_194_304)
       expect(definitions.fetch(:server_handled_total).labels).to eq(
         %i[grpc_type grpc_service grpc_method rpc_protocol grpc_code]
@@ -215,6 +240,7 @@ RSpec.describe "Backend-neutral metrics" do
       custom = described_class.new(namespace: :rpc, duration_buckets: [1, 2], size_buckets: [10])
       expect(custom.full_name(custom.fetch(:client_handling_seconds))).to eq("rpc_client_handling_seconds")
       expect(custom.fetch(:client_connection_attempt_seconds).buckets).to eq([1, 2])
+      expect(custom.fetch(:server_response_start_seconds).buckets).to eq([1, 2])
       expect(custom.fetch(:server_msg_received_bytes).buckets).to eq([10])
     end
 

@@ -65,6 +65,36 @@ RSpec.describe "Prometheus exposition" do
     expect(text).to include("# TYPE grpc_client_connection_state gauge")
   end
 
+  it "adds only the response start histograms to the exported families" do
+    call_echo(bus, fail_code: :failed_precondition)
+    text = exposition
+    rpc = %w[started_total:counter handled_total:counter handling_seconds:histogram msg_received_total:counter
+             msg_sent_total:counter msg_received_bytes:histogram msg_sent_bytes:histogram
+             response_start_seconds:histogram]
+    server = %w[server_rejected_total:counter server_delivery_aborted_total:counter]
+    connection = %w[client_connection_attempts_total:counter client_connection_attempt_seconds:histogram
+                    client_connection_state_changes_total:counter client_connection_state:gauge
+                    client_admission_rejected_total:counter client_connections:gauge client_pending_calls:gauge]
+    families = rpc.map { |family| "server_#{family}" } + server + rpc.map { |family| "client_#{family}" } + connection
+    expect(text.lines.grep(/\A# TYPE /).map(&:chomp)).to eq(families.map do |family|
+      name, type = family.split(":")
+      "# TYPE grpc_#{name} #{type}"
+    end)
+    echo = 'grpc_type="unary",grpc_service="example.v1.EchoService",grpc_method="Echo",rpc_protocol="connect"'
+    failed = echo.sub('"Echo"', '"Fail"')
+    { "server" => "the server committed its response head",
+      "client" => "the client received the response head" }.each do |role, head|
+      name = "grpc_#{role}_response_start_seconds"
+      expect(text).to include("# TYPE #{name} histogram\n" \
+                              "# HELP #{name} Histogram of time (seconds) from RPC start until #{head}.\n")
+      expect(section(text, "#{name}_bucket").map { |line| line[/le="([^"]+)"/, 1] }.uniq).to eq(
+        %w[0.005 0.01 0.025 0.05 0.1 0.25 0.5 1 2.5 5 10 +Inf]
+      )
+      # The failed call's head counts too: every committed or received head, not only handled successes.
+      expect(section(text, "#{name}_count")).to eq(["#{name}_count{#{echo}} 1.0", "#{name}_count{#{failed}} 1.0"])
+    end
+  end
+
   it "exports connection count gauges with help, labels and initial zero samples" do
     metrics.connection_observer(transport: "billing")
     text = exposition
