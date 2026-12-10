@@ -142,12 +142,15 @@ func handleRaw(tag string, conn net.Conn, options rawOptions) {
 	if options.maxStreams > 0 {
 		settings = append(settings, http2.Setting{ID: http2.SettingMaxConcurrentStreams, Val: options.maxStreams})
 	}
+	// Registered before its SETTINGS go out, under the lock a control
+	// command's write takes, so a command sent once the client saw the
+	// preface reaches this connection, and never writes before SETTINGS.
 	c.mu.Lock()
-	must(c.framer.WriteSettings(settings...))
-	c.mu.Unlock()
 	rawConns.Lock()
 	rawConns.byTag[tag] = append(rawConns.byTag[tag], c)
 	rawConns.Unlock()
+	must(c.framer.WriteSettings(settings...))
+	c.mu.Unlock()
 	defer func() {
 		rawConns.Lock()
 		list := rawConns.byTag[tag]

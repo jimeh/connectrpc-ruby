@@ -34,16 +34,28 @@
 //! vouch for answers "no".
 //!
 //! The tap also records that the server started HTTP/2 (its first non-ACK
-//! SETTINGS frame, RFC 9113 3.4), for the pool dial's waiters (pool.rs).
+//! SETTINGS frame, RFC 9113 3.4), a conservative signal for the retries, and
+//! the readiness verdict a dial waits for (`acked`): the first SETTINGS ACK
+//! the client offers to the socket. h2 0.4.20 buffers that ACK only after it
+//! decoded and validated the server's SETTINGS (`frame/settings.rs`
+//! `Settings::load` rejects a nonzero stream id, bad lengths and bad
+//! values), stored it (`proto/settings.rs` `recv_settings`) and, in
+//! `poll_send`, buffered the ACK and applied the settings; with no stream
+//! open yet, applying the first SETTINGS cannot fail. A GOAWAY the tap reads
+//! (and its error code) also ends a dial's wait and stops the connection
+//! admitting at once (`observe::Hooks`).
 use std::io;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::sync::Notify;
 
+use crate::gvl::Signal;
 use crate::holds::Holds;
+use crate::observe::{Hooks, Reason};
 
 const PREFACE: usize = 24;
 const HEAD: usize = 9;
@@ -72,17 +84,34 @@ pub struct Wire {
     /// when it cannot tell. `disabled` does not touch it: CONNECT and the
     /// client-frame reader leave server frames readable.
     started: AtomicBool,
+    /// The client offered its first SETTINGS ACK: h2 accepted the server's
+    /// preface. The connection is ready from here.
+    acked: AtomicBool,
+    /// The first GOAWAY's error code, stored before `goaway` leaves NONE.
+    goaway_code: AtomicU32,
+    /// The first GOAWAY arrived before the server's SETTINGS: the server
+    /// refused the connection before it started HTTP/2. Stored after
+    /// `goaway`.
+    refused: AtomicBool,
+    /// Notified when `acked` or the first GOAWAY is recorded.
+    changed: Notify,
+    hooks: Arc<Hooks>,
     holds: Arc<Holds>,
 }
 
 impl Wire {
-    pub fn new(holds: Arc<Holds>) -> Arc<Self> {
+    pub fn new(holds: Arc<Holds>, hooks: Arc<Hooks>) -> Arc<Self> {
         Arc::new(Self {
             next: AtomicU64::new(0),
             disabled: AtomicBool::new(false),
             goaway: AtomicU32::new(NONE),
             offered: AtomicU32::new(0),
             started: AtomicBool::new(false),
+            acked: AtomicBool::new(false),
+            goaway_code: AtomicU32::new(0),
+            refused: AtomicBool::new(false),
+            changed: Notify::new(),
+            hooks,
             holds,
         })
     }
@@ -102,11 +131,54 @@ impl Wire {
     }
 
     /// The server's preface arrived, or the reader can no longer tell (see
-    /// `started`). A connection that ends before it never was an HTTP/2
-    /// connection: a TLS 1.3 server rejecting the client's certificate sends
-    /// its alert where its SETTINGS would be.
-    pub fn server_started(&self) -> bool {
+    /// `started`).
+    fn server_started(&self) -> bool {
         self.started.load(Ordering::SeqCst)
+    }
+
+    /// The first GOAWAY's error code, once one arrived.
+    pub fn goaway_code(&self) -> Option<u32> {
+        self.going_away()
+            .then(|| self.goaway_code.load(Ordering::SeqCst))
+    }
+
+    /// Whether the client acknowledged the server's SETTINGS (see `acked`).
+    pub fn acked(&self) -> bool {
+        self.acked.load(Ordering::SeqCst)
+    }
+
+    /// Waits for the readiness verdict: true once the client acknowledged
+    /// the server's SETTINGS, false once the connection ended (`closed`, its
+    /// dispatcher's end) or the server sent a GOAWAY before its SETTINGS. A
+    /// GOAWAY read after the SETTINGS waits on: h2 buffers its ACK before it
+    /// reads the next frame (`proto/connection.rs` `poll2` calls
+    /// `poll_ready` first) and flushes it while it shuts down, so a server
+    /// that started HTTP/2 and drained at once had a ready connection.
+    pub async fn preface(&self, closed: &Signal) -> bool {
+        loop {
+            let changed = self.changed.notified();
+            let mut changed = pin!(changed);
+            changed.as_mut().enable();
+            if self.acked() {
+                return true;
+            }
+            if self.refused.load(Ordering::SeqCst) || closed.fired() {
+                return false;
+            }
+            tokio::select! {
+                _ = changed => {}
+                _ = closed.wait() => {}
+            }
+        }
+    }
+
+    fn record_acked(&self) {
+        if !self.acked.swap(true, Ordering::SeqCst) {
+            // Spec hold point: armed with a zero bound, it counts the
+            // connections whose server preface h2 accepted.
+            self.holds.block("wire:acked");
+            self.changed.notify_waiters();
+        }
     }
 
     fn record_started(&self) {
@@ -117,14 +189,33 @@ impl Wire {
         }
     }
 
-    fn record_goaway(&self, last: u32) -> bool {
+    fn record_goaway(&self, last: u32, code: u32) -> bool {
         let current = self.goaway.load(Ordering::SeqCst);
         // RFC 9113 6.8 forbids raising it; h2 fails the connection.
         if current != NONE && last > current {
             return false;
         }
+        if current == NONE {
+            self.goaway_code.store(code, Ordering::SeqCst);
+        }
         self.goaway.store(last, Ordering::SeqCst);
+        if current == NONE {
+            // After `goaway`: a dial that reads `refused` then finds the
+            // code through `goaway_code`.
+            self.refused.store(!self.server_started(), Ordering::SeqCst);
+            self.changed.notify_waiters();
+            self.hooks.end(Reason::Goaway);
+        }
         true
+    }
+
+    /// A client frame header h2 offered to the socket.
+    fn record_client(&self, kind: u8, flags: u8, stream: u32) {
+        match kind {
+            HEADERS => self.record_headers(stream),
+            SETTINGS if flags & ACK != 0 => self.record_acked(),
+            _ => {}
+        }
     }
 
     fn record_headers(&self, stream: u32) {
@@ -216,8 +307,9 @@ struct Frames {
     have: usize,
     /// Payload bytes of the current frame still to pass.
     remaining: usize,
-    /// The current frame is a GOAWAY: its payload bytes seen so far.
-    goaway: Option<([u8; 4], usize)>,
+    /// The current frame is a GOAWAY: its last stream id and error code,
+    /// and how many of those 8 payload bytes were seen so far.
+    goaway: Option<([u8; 8], usize)>,
     /// The current frame is a non-ACK SETTINGS (server side): it counts as
     /// the server's preface only once its whole payload has passed, as
     /// grpc-go reads the full frame before accepting the preface.
@@ -245,7 +337,7 @@ impl Frames {
             if self.remaining > 0 {
                 let take = self.remaining.min(bytes.len());
                 if let Some((last, seen)) = self.goaway.as_mut() {
-                    let want = 4usize.saturating_sub(*seen).min(take);
+                    let want = 8usize.saturating_sub(*seen).min(take);
                     last[*seen..*seen + want].copy_from_slice(&bytes[..want]);
                     *seen += want;
                 }
@@ -285,7 +377,7 @@ impl Frames {
             self.broken = true;
             return;
         }
-        self.goaway = (kind == GOAWAY).then_some(([0; 4], 0));
+        self.goaway = (kind == GOAWAY).then_some(([0; 8], 0));
         self.remaining = length;
     }
 
@@ -293,34 +385,46 @@ impl Frames {
         if std::mem::take(&mut self.settings) {
             wire.record_started();
         }
-        if let Some((last, _)) = self.goaway.take() {
-            let last = u32::from_be_bytes(last) & 0x7fff_ffff;
-            if !wire.record_goaway(last) {
+        if let Some((payload, _)) = self.goaway.take() {
+            let last = u32::from_be_bytes([payload[0], payload[1], payload[2], payload[3]]);
+            let code = u32::from_be_bytes([payload[4], payload[5], payload[6], payload[7]]);
+            if !wire.record_goaway(last & 0x7fff_ffff, code) {
                 self.broken = true;
             }
         }
     }
 
-    /// Client frames: records the HEADERS frame headers written.
+    /// Client frames: records the HEADERS frame headers and the SETTINGS
+    /// ACK written.
     fn write(&mut self, wire: &Wire, bytes: &[u8]) {
-        self.walk(bytes, |stream| wire.record_headers(stream));
+        self.walk(bytes, |kind, flags, stream| {
+            wire.record_client(kind, flags, stream)
+        });
         if self.broken {
             wire.disable();
         }
     }
 
     /// The highest stream id with a HEADERS frame header in `chunks`, which
-    /// follow what was written, without consuming them.
-    fn scan<'a>(&self, chunks: impl Iterator<Item = &'a [u8]>) -> u32 {
+    /// follow what was written, and whether they hold a SETTINGS ACK,
+    /// without consuming them.
+    fn scan<'a>(&self, chunks: impl Iterator<Item = &'a [u8]>) -> (u32, bool) {
         let mut ahead = self.clone();
         let mut highest = 0;
+        let mut acked = false;
         for chunk in chunks {
-            ahead.walk(chunk, |stream| highest = highest.max(stream));
+            ahead.walk(chunk, |kind, flags, stream| match kind {
+                HEADERS => highest = highest.max(stream),
+                SETTINGS => acked |= flags & ACK != 0,
+                _ => {}
+            });
         }
-        highest
+        (highest, acked)
     }
 
-    fn walk(&mut self, mut bytes: &[u8], mut headers: impl FnMut(u32)) {
+    /// Follows client frames, reporting each frame header's kind, flags and
+    /// stream id.
+    fn walk(&mut self, mut bytes: &[u8], mut header: impl FnMut(u8, u8, u32)) {
         while !self.broken && !bytes.is_empty() {
             if self.preface > 0 {
                 let take = self.preface.min(bytes.len());
@@ -342,15 +446,13 @@ impl Frames {
                 break;
             }
             self.have = 0;
-            let (length, kind, _, stream) = parse(&self.header);
+            let (length, kind, flags, stream) = parse(&self.header);
             if kind > CONTINUATION {
                 // h2 sends no extension frames: the reader lost its place.
                 self.broken = true;
                 break;
             }
-            if kind == HEADERS {
-                headers(stream);
-            }
+            header(kind, flags, stream);
             self.remaining = length;
         }
     }
@@ -404,8 +506,13 @@ impl<T> Tap<T> {
             .map(|buf| &buf[offset..])
             .into_iter()
             .chain(bufs.iter().skip(index + 1).map(|buf| &buf[..]));
-        let ahead = self.write.scan(rest);
+        let (ahead, acked) = self.write.scan(rest);
         self.wire.record_headers(ahead);
+        if acked {
+            // Offered counts, as for HEADERS: a held socket write does not
+            // delay readiness.
+            self.wire.record_acked();
+        }
         if ahead > 0 {
             // Spec hold point: armed with a zero bound, it counts writes that
             // left a HEADERS frame offered but not yet taken.
@@ -481,7 +588,7 @@ mod tests {
     }
 
     fn read(frames: &[Vec<u8>]) -> Arc<Wire> {
-        let wire = Wire::new(Arc::default());
+        let wire = Wire::new(Arc::default(), Hooks::new());
         let mut reader = Frames::new(0);
         for bytes in frames {
             // One byte at a time: headers split across reads still count.
@@ -502,6 +609,56 @@ mod tests {
     fn a_settings_frame_cut_short_is_no_preface() {
         let whole = frame(SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 100]);
         assert!(!read(&[whole[..whole.len() - 1].to_vec()]).server_started());
+    }
+
+    fn written(frames: &[Vec<u8>]) -> Arc<Wire> {
+        let wire = Wire::new(Arc::default(), Hooks::new());
+        let mut writer = Frames::new(PREFACE);
+        writer.write(&wire, &[0; PREFACE]);
+        for bytes in frames {
+            for byte in bytes {
+                writer.write(&wire, std::slice::from_ref(byte));
+            }
+        }
+        wire
+    }
+
+    #[test]
+    fn the_clients_settings_ack_is_the_readiness_verdict_and_its_own_settings_are_not() {
+        let own = frame(SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 100]);
+        assert!(!written(std::slice::from_ref(&own)).acked());
+        assert!(written(&[own, frame(SETTINGS, ACK, 0, &[])]).acked());
+    }
+
+    #[test]
+    fn an_offered_settings_ack_counts_before_the_socket_takes_it() {
+        let wire = Wire::new(Arc::default(), Hooks::new());
+        let mut writer = Frames::new(0);
+        let ack = frame(SETTINGS, ACK, 0, &[]);
+        assert_eq!(writer.scan(std::iter::once(&ack[..])), (0, true));
+        writer.write(&wire, &ack[..4]);
+        assert!(!wire.acked());
+    }
+
+    fn goaway(code: u32) -> Vec<u8> {
+        let mut payload = 5u32.to_be_bytes().to_vec();
+        payload.extend_from_slice(&code.to_be_bytes());
+        frame(GOAWAY, 0, 0, &payload)
+    }
+
+    #[test]
+    fn a_goaway_before_the_servers_settings_refuses_the_connection_with_its_code() {
+        let wire = read(&[goaway(2)]);
+        assert_eq!(wire.goaway_code(), Some(2));
+        assert!(wire.refused.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn a_goaway_after_the_servers_settings_does_not_refuse_it() {
+        let settings = frame(SETTINGS, 0, 0, &[0, 3, 0, 0, 0, 100]);
+        let wire = read(&[settings, goaway(0)]);
+        assert_eq!(wire.goaway_code(), Some(0));
+        assert!(!wire.refused.load(Ordering::SeqCst));
     }
 
     #[test]

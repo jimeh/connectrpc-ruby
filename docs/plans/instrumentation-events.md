@@ -693,6 +693,96 @@ Per-origin state is not reported: `ConnectionEvent` deliberately has no
 address fields. An application that needs one series per origin uses one
 transport per origin, as with Async.
 
+Phase 4 notes (2026-12-10), where the implementation settles or departs from
+this section:
+
+- The `:ready` verdict for HTTP/2 is the first SETTINGS ACK the client offers
+  to the socket. h2 0.4.20's `Connection::poll2` runs `Settings::poll_send`
+  before it reads the next frame, and `poll_send` buffers the ACK only for
+  SETTINGS that `Settings::load` validated and `recv_settings` stored. The
+  dial itself waits for that verdict inside its existing setup timeout, so
+  the preface deadline is measured from dial start.
+- A GOAWAY read before the server's SETTINGS fails the dial (`:closed` for
+  NO_ERROR, `:protocol` for an error code or a GOAWAY h2 rejects). A GOAWAY
+  after the server's SETTINGS does not: the dial waits for the ACK, the
+  connection is `:ready`, then it drains.
+- Because the dial waits for the preface, nothing is pooled before its
+  verdict. "A reap before the preface" in the abandonment row and in the
+  contract's abandonment list cannot happen and has no spec, and the pool
+  path that failed a dial's waiters for a connection ending before the
+  preface (#208) is gone; the dial fails instead, with the same failure.
+- "Even after the dispatcher exits" in the state-and-counts row cannot happen
+  with hyper 1.13.0: after a graceful GOAWAY, hyper's `ClientTask` keeps
+  running while a call's lease holds its request sender. The spec asserts
+  `draining` 1 while the stream is held and `:connection_closed` when it
+  ends. Counting by leases, not by the dispatcher, still covers the case if a
+  later hyper exits earlier.
+- Pool eviction in `claim` records no reason of its own: an unusable pooled
+  connection already has the GOAWAY's or the dispatcher's reason. The idle
+  reaper records `:closed`.
+- `closing` may coalesce into `closed` when teardown is immediate; the last
+  event is always `:state_changed` to `closed` with zero counts. A `close`
+  before first use starts the dispatcher thread, which publishes `closed`. A
+  forked child that closes before it built its own driver, or inherits the
+  parent's pending close, starts a feed-less dispatcher, which publishes the
+  child's reset to `idle`, then `closed`, both with zero counts. A `close`
+  after the transport closed restarts a dispatcher this process started and
+  that was killed before it delivered `closed`: on the process's own driver
+  feed, or feed-less in a child that never built a driver. A process owns
+  its dispatcher from its first start attempt, so a later call or `close`
+  also retries a start that failed (`ThreadError`, or `FiberError` for the
+  empty-storage fiber it starts from). A child never restarts its parent's
+  dispatcher.
+- A forked child's first dispatcher publishes `:state_changed` to `idle`
+  with zero counts, `previous_state` the state stored in the observation the
+  parent holds (its own, or one inherited from an earlier ancestor; nil when
+  none stored one), before it reads the
+  child's queue; a restart in the same process instead republishes the
+  current snapshot. The reset counts as owed until the observer returned, so
+  a dispatcher killed inside that callback has its restart deliver the reset
+  again (at least once), with `idle` as `previous_state`.
+  Fork is told from restart by the driver: one built while `@driver_pid`
+  named another process is a fork.
+- A dispatcher keeps the events it took and has not delivered, and removes
+  each before it calls the observer, so a killed one delivers an event at
+  most once. A restart in the same process delivers the remainder, with the
+  last published state, then republishes the current state as one
+  `:state_changed`, so a final `closed` stays the last event. It skips that
+  republication when the last event already was the same state change with
+  the same counts, such as a reset it just redelivered.
+- The dispatcher thread is created from a blocking fiber with empty storage,
+  so its root fiber, which runs the observer, never sees or retains the first
+  caller's `Fiber[]` values, and a callback's `Fiber.yield` raises
+  `FiberError` (swallowed) instead of ending the thread.
+- An unshared dial opens its attempt before it counts in `pending_calls`;
+  `claim` opens a pool dial's under the origin lock as it creates the dial,
+  before any caller can join it, so a snapshot never shows a pending call on
+  an idle origin.
+- A per-call or unshared dial that returns after forced teardown started
+  (the tracker refuses spawns, before `shutdown` fires) abandons its attempt,
+  even if hyper's handshake finished and h2 offered its SETTINGS ACK. A
+  `:ready` reached during the grace stays a verdict.
+- A per-call HTTP/2 call whose TLS server chose HTTP/1.1 settles the
+  connection `:ready` (HTTP/1.1 is ready at its handshake), then closes it
+  unused, publishing `:connection_closed`; the call fails with the ALPN
+  phrase, as pooled and unshared dials already settle through `park_h1`.
+- With `permit_without_calls: true`, hyper's keepalive also probes a
+  connection waiting for its preface, so a silent peer can end the dial
+  before `connect_timeout`. The dispatcher records hyper's keepalive
+  timeout, so that dial fails `:timeout` (`timed out`), as the preface
+  deadline does.
+- The GOAWAY-before-SETTINGS verdict specs hold the connection's dispatcher
+  task, so only the tap's refusal can end the dial: hyper otherwise ends the
+  connection on such a GOAWAY by itself, which would hide a missing
+  refusal.
+- New spec hold points: `wire:acked` (the verdict is recorded),
+  `dial:unshared` (only unshared dials, before they dial), `dial:deciding`
+  (only pool dials, after a successful dial and before the pooling decision)
+  and `force:refused` (forced teardown, after it refuses spawns and before
+  `shutdown` fires).
+  The test-only reader is the native driver's `observation`
+  (`[state, active, draining, pending_calls, attempts, dropped]`).
+
 ### D8. `HTTP1Transport`
 
 Decided (Q6): yes, as its own phase. `HTTP1Transport.new(origin:, ...,

@@ -122,23 +122,33 @@ RSpec.describe "TLS parity" do
   # request:strand keeps each request away from hyper, as tokio's channel can
   # leave a request sent while the connection's dispatcher was being dropped
   # (#208): never received, never answered. Each attempt's connection then
-  # ends with the server's rejection, and its dispatcher's end tells the call.
-  # A Connect unary call counts that as unsent and retries once.
+  # ends, and its dispatcher's end tells the call. A Connect unary call counts
+  # that as unsent and retries once. Over HTTP/1.1 a TLS 1.3 server's
+  # rejection of the missing client identity ends each connection; over
+  # HTTP/2 that rejection now fails the dial itself (it arrives where the
+  # server's SETTINGS would), so a ready raw peer's connections are failed on
+  # command instead (raw-corrupt: DATA on stream 0, a connection error).
   describe "stranded requests" do
     let(:closed) { ["unavailable", "HTTP transport failed: connection closed"] }
     let(:rejected) { ["unavailable", "HTTP transport failed: TLS error"] }
 
-    after { %w[request:strand retry:unsent dispatcher].each { |point| @native_driver&.release(point) } }
+    after { %w[request:strand retry:unsent].each { |point| @native_driver&.release(point) } }
 
-    def mtls_transport(**)
-      transport = hyper(ca_file: File.join(peer.certs, "ca.pem"), **)
+    def raw_transport(**)
+      transport = hyper(**)
       @native_driver = driver(transport)
       transport
     end
 
-    def outcome(origin, transport, protocol)
-      error_of { client(peer[origin], transport: transport, protocol: protocol).unary(MSG.new, timeout: 5) }
+    def outcome(transport, protocol)
+      error_of { client(peer["raw_goaway"], transport: transport, protocol: protocol).unary(MSG.new, timeout: 5) }
         &.then { |error| [error.code, error.message] }
+    end
+
+    # Fails the open raw connections once `count` requests were stranded.
+    def fail_stranded(count)
+      wait_until("request #{count} stranded") { @native_driver.reached("request:strand") == count }
+      peer.command("raw-corrupt rawgo")
     end
 
     def counts = %w[request:strand retry:unsent].map { |point| @native_driver.reached(point) }
@@ -153,36 +163,24 @@ RSpec.describe "TLS parity" do
       expect(counts).to eq([2, 2])
     end
 
-    it "fails a stranded Connect unary call over per-call HTTP/2 after one retry" do
-      transport = mtls_transport(connections: :per_call)
-      %w[request:strand retry:unsent].each { |point| @native_driver.hold(point, 0) }
-      expect(outcome("connect_mtls", transport, :connect)).to eq(closed).or eq(rejected)
-      expect(counts).to eq([2, 2])
-    end
-
-    # The dispatcher hold keeps each pooled connection admitting until its
-    # request is stranded; otherwise the rejection could end it first and the
-    # pool dial's waiter would fail before sending (below).
-    it "fails a stranded Connect unary call over pooled HTTP/2 after one retry" do
-      transport = mtls_transport
-      @native_driver.hold("request:strand", 0)
-      %w[dispatcher retry:unsent].each { |point| @native_driver.hold(point, 10) }
-      call = Thread.new { outcome("connect_mtls", transport, :connect) }
-      wait_until("the first request stranded") { @native_driver.reached("request:strand") == 1 }
-      @native_driver.release("dispatcher")
-      wait_until("the stranded request counted as unsent") { @native_driver.reached("retry:unsent") == 1 }
-      @native_driver.hold("dispatcher", 10)
-      @native_driver.release("retry:unsent")
-      wait_until("the retry stranded") { @native_driver.reached("request:strand") == 2 }
-      @native_driver.release("dispatcher")
-      expect(call.value).to eq(closed).or eq(rejected)
-      expect(@native_driver.reached("request:strand")).to eq(2)
+    { "per-call" => :per_call, "pooled" => :pooled }.each do |name, connections|
+      it "fails a stranded Connect unary call over #{name} HTTP/2 after one retry" do
+        transport = raw_transport(connections: connections)
+        %w[request:strand retry:unsent].each { |point| @native_driver.hold(point, 0) }
+        call = Thread.new { outcome(transport, :connect) }
+        fail_stranded(1)
+        fail_stranded(2)
+        expect(call.value).to eq(closed)
+        expect(counts).to eq([2, 2])
+      end
     end
 
     it "fails a stranded gRPC call with its connection's failure, without a retry" do
-      transport = mtls_transport(connections: :per_call)
+      transport = raw_transport(connections: :per_call)
       @native_driver.hold("request:strand", 0)
-      expect(outcome("grpc_mtls", transport, :grpc)).to eq(closed).or eq(rejected)
+      call = Thread.new { outcome(transport, :grpc) }
+      fail_stranded(1)
+      expect(call.value).to eq(closed)
       expect(@native_driver.reached("request:strand")).to eq(1)
     end
 
@@ -191,11 +189,10 @@ RSpec.describe "TLS parity" do
     # does, so nothing ever drains the write.
     # A later write fails with that failure (#193).
     it "returns a writer blocked on a stranded stream, then fails a later write and the head" do
-      transport = mtls_transport
+      transport = raw_transport
       @native_driver.hold("request:strand", 0)
-      @native_driver.hold("dispatcher", 10)
       request = ConnectRPC::StreamRequest.new(
-        url: URI("#{peer['grpc_mtls']}/raw.v1.Raw/Upload"), http_method: "POST",
+        url: URI("#{peer['raw_goaway']}/raw.v1.Raw/Upload"), http_method: "POST",
         headers: { "content-type" => ["application/grpc"], "te" => ["trailers"] }, deadline: ConnectRPC::Deadline.new(5)
       )
       wrote = Queue.new
@@ -212,35 +209,30 @@ RSpec.describe "TLS parity" do
       end
       wait_until("the request stranded") { @native_driver.reached("request:strand") == 1 }
       wait_parked(call, "Exchange#write")
-      @native_driver.release("dispatcher")
+      peer.command("raw-corrupt rawgo")
       expect(wrote.pop(timeout: 10)).to eq(:returned)
-      expect(later.pop(timeout: 10)&.then { |error| [error.code, error.message] }).to eq(closed).or eq(rejected)
-      expect(call.value&.then { |error| [error.code, error.message] }).to eq(closed).or eq(rejected)
+      expect(later.pop(timeout: 10)&.then { |error| [error.code, error.message] }).to eq(closed)
+      expect(call.value&.then { |error| [error.code, error.message] }).to eq(closed)
     end
   end
 
-  # The pool dial's connection is pooled, then parks at dial:pooled until the
-  # server's rejection has ended it (its dispatcher closed, so it no longer
-  # admits; its socket drops in h2's own task, which may come first), before
-  # the waiter checks it out. The rejection came where the server's SETTINGS would have
-  # (wire:settings never counts one), so the waiter fails as that connection
-  # did instead of dialing again: a server that ends every connection after
-  # its handshake would otherwise keep a pooled caller dialing until its
-  # deadline (#208). pool_spec.rb covers a connection that closes after the
-  # server's SETTINGS, which redials.
-  it "fails a pool dial's waiter with its connection's failure when that connection closed before checkout" do
+  # A TLS 1.3 server rejects a missing client identity after the client's
+  # handshake, where its SETTINGS would come (wire:settings never counts
+  # one). The dial waits for the server's preface, so the rejection fails
+  # the pool dial itself, before anything is pooled, and its waiter fails
+  # with the connection's failure instead of dialing again: a server that
+  # ends every connection after its handshake would otherwise keep a pooled
+  # caller dialing until its deadline (#208). pool_spec.rb covers a
+  # connection that closes after the server's SETTINGS, which redials.
+  it "fails a pool dial and its waiter with the connection's failure when it ends before the server's preface" do
     transport = hyper(ca_file: File.join(peer.certs, "ca.pem"))
     native_driver = driver(transport)
-    native_driver.hold("dial:pooled", 10)
-    %w[dispatcher:closed dial:started wire:settings].each { |point| native_driver.hold(point, 0) }
-    call = Thread.new { failure(peer["connect_mtls"], transport) }
-    wait_until("the pooled connection closed") { native_driver.reached("dispatcher:closed") == 1 }
-    native_driver.release("dial:pooled")
-    expect(call.value).to eq(["unavailable", "HTTP transport failed: connection closed"])
+    %w[dial:pooled dial:started wire:settings].each { |point| native_driver.hold(point, 0) }
+    expect(failure(peer["connect_mtls"], transport)).to eq(["unavailable", "HTTP transport failed: connection closed"])
       .or eq(["unavailable", "HTTP transport failed: TLS error"])
-    expect(%w[dial:started wire:settings].map { |point| native_driver.reached(point) }).to eq([1, 0])
+    expect(%w[dial:pooled dial:started wire:settings].map { |point| native_driver.reached(point) }).to eq([0, 1, 0])
   ensure
-    %w[dial:pooled dispatcher:closed dial:started wire:settings].each { |point| native_driver&.release(point) }
+    %w[dial:pooled dial:started wire:settings].each { |point| native_driver&.release(point) }
   end
 
   it "accepts a leaf-first chain with an intermediate" do

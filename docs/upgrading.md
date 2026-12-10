@@ -7,6 +7,22 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 ## 0.5.1
 
+### Behavior changes
+
+- connectrpc-hyper's HTTP/2 dial now waits for the server's preface (its
+  SETTINGS frame), as grpc-go does, and `connect_timeout` bounds that wait
+  from dial start. A server that completes the TCP or TLS handshake but never
+  sends SETTINGS now fails the dial, and every call waiting for it, with
+  `unavailable` (`HTTP transport failed: timed out`) at `connect_timeout`,
+  where those calls waited until their own deadlines before. The first call on
+  a new HTTP/2 connection now waits one more round trip before its request
+  goes out; calls on an existing connection do not. With
+  `connections: :per_call`, every call dials its own connection, so every
+  HTTP/2 call pays that round trip. A connection that ends
+  before its preface, such as a TLS 1.3 server rejecting a missing client
+  certificate, fails the dial with that connection's failure as before. See
+  [the preface](../gems/connectrpc-hyper/README.md#the-http2-preface).
+
 ### New options
 
 These are additive; existing code needs no change.
@@ -16,6 +32,15 @@ These are additive; existing code needs no change.
   `ConnectRPC::Metrics::ConnectionObserver` records HTTP/1.1 connections too.
   It defaults to nil, which publishes nothing. See
   [Observing connections](../gems/connectrpc-async/README.md#observing-connections).
+- `ConnectRPC::Hyper::Transport.new` accepts `connection_observer:`, nil or
+  anything that responds to `call`, which receives
+  `ConnectRPC::Hyper::ConnectionEvent` values on a Ruby thread the transport
+  starts with its first call or `close`. Core's
+  `ConnectRPC::Metrics::ConnectionObserver`, and so the Prometheus and Yabeda
+  sinks' `connection_observer(transport:)`, record them unchanged.
+  `Transport#connection_events_dropped` reports events a stalled observer
+  lost. Without the option nothing changes. See
+  [connection observer](../gems/connectrpc-hyper/README.md#connection-observer).
 
 ## 0.5.0
 

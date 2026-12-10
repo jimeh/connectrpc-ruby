@@ -196,6 +196,11 @@ stage and reset its stream.
   pool dial outlives its callers, so it must end on its own, and one still
   running when its transport is garbage collected ends within
   `connect_timeout`.
+  Note (2026-12-10, instrumentation plan phase 4): an HTTP/2 dial now waits
+  for the server's preface, the first SETTINGS ACK the client offers, so
+  `connect_timeout` from dial start bounds the preface too and a peer that
+  accepts and stays silent fails the dial with `timed out`. The tap's ACK is
+  the peer-SETTINGS boundary hyper does not expose.
   The cancellation registration exists before the first native wait, so a
   token cancels DNS, connect, TLS and a wait for the shared dial.
   The wire timeout headers (`grpc-timeout`, `connect-timeout-ms`) are
@@ -460,6 +465,16 @@ stage and reset its stream.
     raises `stream closed`") stale. No spec covers that case, so the pull
     request that moves the lock to 1.13.1 adds one and updates that README
     limitation.
+  - (2026-12-10) On a hyper or h2 update, also reread the preface verdict and
+    connection observer internals the README's "hyper and h2 internals"
+    lists: h2's `Connection::poll2` running `Settings::poll_send` before the
+    next frame read, `poll_send` buffering the ACK only after
+    `Settings::load` and `recv_settings`, and `GoAway::load`'s checks; hyper's
+    `handshake` running h2's connection apart from `ClientTask`, and
+    `KeepAliveTimedOut` with `TimedOut` as its source behind
+    `hyper::Error::is_timeout`. `wire.rs`'s unit tests and
+    `connection_observer_spec.rb`'s verdict specs fail when the verdict
+    breaks; only `observe.rs`'s unit test covers the keepalive close reason.
 - D17 `Keepalive` moves to core as `ConnectRPC::Keepalive` (Since 0.3.0,
   loaded by `require "connectrpc"`), with the same constructor, validation,
   equality and freezing as today's `ConnectRPC::Async::Keepalive`.

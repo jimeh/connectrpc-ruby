@@ -24,9 +24,12 @@ module ConnectRPC
       # proxy: :environment snapshots HTTP_PROXY, HTTPS_PROXY and NO_PROXY now
       # (Go net/http rules, through core's ConnectRPC::Proxy). A String or URI
       # proxies every request; nil connects directly. Only http:// proxies.
-      # rubocop:disable-next Metrics/MethodLength
+      # connection_observer: nil or a callable that receives ConnectionEvent
+      # values on the transport's observer thread (see the README).
+      # rubocop:disable-next Metrics/MethodLength, Metrics/AbcSize
       def initialize(connections: :pooled, idle_timeout: 1800, keepalive: nil, http2: true, connect_timeout: 10,
-                     ca_file: nil, certificate_chain: nil, private_key: nil, proxy: :environment)
+                     ca_file: nil, certificate_chain: nil, private_key: nil, proxy: :environment,
+                     connection_observer: nil)
         raise ArgumentError, "connections must be :pooled or :per_call" unless CONNECTIONS.include?(connections)
         raise ArgumentError, "keepalive must be a Keepalive or nil" unless keepalive.nil? || keepalive.is_a?(Keepalive)
         raise ArgumentError, "http2 must be true or false" unless [true, false].include?(http2)
@@ -38,6 +41,7 @@ module ConnectRPC
         @http2 = http2
         @tls = TLS.inputs(ca_file: ca_file, certificate_chain: certificate_chain, private_key: private_key)
         @proxy = proxy_resolver(proxy)
+        @observer = observer!(connection_observer)
         @lock = Mutex.new
         @state = :open
         # Building the driver imports the TLS identity into the provider, so
@@ -88,7 +92,19 @@ module ConnectRPC
         Thread.handle_interrupt(Object => :never) { close_here(grace.to_f) }
       end
 
+      # Connection events the observer's full queue dropped since this
+      # process built its driver; 0 without an observer.
+      def connection_events_dropped
+        @lock.synchronize { @driver_pid == Process.pid ? @driver.dropped : 0 }
+      end
+
       private
+
+      def observer!(observer)
+        return observer if observer.nil? || observer.respond_to?(:call)
+
+        raise ArgumentError, "connection_observer must respond to call"
+      end
 
       # Core NetHTTP's validation: an explicit proxy must be http://.
       def proxy_resolver(option)
@@ -201,15 +217,22 @@ module ConnectRPC
         @lock.synchronize do
           Thread.handle_interrupt(Object => :never) do
             inherit_fork_state
-            next @close_outcome if @state == :closed
+            if @state == :closed
+              # Restarts a thread killed before it delivered the final state:
+              # only this process's, on its own driver's feed, or feed-less
+              # when this process never built a driver.
+              observe(feed: @driver_pid == Process.pid) if @observation_pid == Process.pid
+              next @close_outcome
+            end
             # A forked child that never built its own driver has nothing to drain.
-            next finish_close(true) unless @driver_pid == Process.pid
+            next close_unused_child unless @driver_pid == Process.pid
 
             if @state == :open
               @close_grace = grace
               @close_pid = Process.pid
               @state = :closing
             end
+            observe
             block_given? ? yield(@driver, @close_grace) : [@driver, @close_grace]
           end
         end
@@ -253,10 +276,22 @@ module ConnectRPC
         @close_outcome = outcome
       end
 
+      # Closes a forked child's transport that never built its own driver.
+      # Its observer still gets the child's own final state: the reset to
+      # `idle`, then `closed`, both with zero counts.
+      def close_unused_child
+        if @observer
+          @forked = true
+          start_observation(nil)
+        end
+        finish_close(true)
+      end
+
       # A child that inherits another process's pending close has no driver
-      # to drain; a transport closed before fork stays closed.
+      # to drain, and publishes its own final state as an unused child does;
+      # a transport closed before fork stays closed.
       def inherit_fork_state
-        finish_close(true) if @state == :closing && @close_pid != Process.pid
+        close_unused_child if @state == :closing && @close_pid != Process.pid
       end
 
       def state
@@ -270,14 +305,53 @@ module ConnectRPC
           raise Error.new(:unavailable, Errors::CLOSED), cause: nil unless state == :open
 
           build_driver unless @driver_pid == Process.pid
+          observe
           @driver
         end
       end
 
+      # Starts the observer thread for this process's driver, or restarts a
+      # dead one, unless it already published the final state. Called under
+      # the lock; the thread references only its Observation. Without
+      # `feed`, the thread publishes only `closed` (after a reset it still
+      # owes), for a process that never built a driver.
+      def observe(feed: true)
+        return unless @observer
+        return if observing?
+
+        start_observation(feed ? @driver.feed : nil)
+      end
+
+      # A live thread, or one that published the final state. While a
+      # child's reset is owed, its observation is still the parent's, whose
+      # finish says nothing about the child.
+      def observing?
+        return true if @observation_thread&.alive?
+
+        !@forked && @observation&.finished? == true
+      end
+
+      # The first thread of a driver built after fork, or of a child closed
+      # without one, resets the child's state; any other replaces a killed
+      # thread of this process. The process owns the observation from its
+      # first attempt, so a later close retries a start that failed, and a
+      # child never restarts its parent's. A failed start (no thread, or no
+      # stack for the fiber it starts from) keeps a child's reset owed.
+      def start_observation(feed)
+        @observation_pid = Process.pid
+        @observation, @observation_thread = Observation.start(feed, @observer, @observation, fork: @forked)
+        @forked = false
+      rescue ThreadError, FiberError
+        nil
+      end
+
+      # A driver that replaces another process's (a forked child's first)
+      # marks the next observation as the child's reset.
       def build_driver
         roots, chain, key = @tls
         @driver = Native::Driver.new(@connections == :pooled, @http2, @idle_timeout&.to_f, @connect_timeout.to_f,
-                                     native_keepalive, roots || [], chain, key, tunnel_limits)
+                                     native_keepalive, roots || [], chain, key, tunnel_limits, !@observer.nil?)
+        @forked = !@driver_pid.nil?
         @driver_pid = Process.pid
       rescue Native::Failure => e
         raise unless e.kind == :tls_config
