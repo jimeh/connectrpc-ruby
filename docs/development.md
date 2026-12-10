@@ -55,6 +55,7 @@ Mise owns setup ordering and verification composition.
 | `mise run syntax` | Parse maintained library, specs, scripts, gemspec, Gemfile, Rakefile. |
 | `mise run test -- spec/connectrpc_spec.rb` | Run focused RSpec examples; accepts `file:line` and RSpec options. |
 | `mise run test` | Run all specs and generate coverage. |
+| `mise run fuzz` | Run only the seeded [property tests](#property-tests); accepts spec paths and RSpec options. |
 | `mise run lint:workflows` | Run actionlint and offline zizmor. |
 | `mise run ci:scope -- BASE HEAD` | Print the CI jobs and lowest-allowed leaves a commit range selects, with each file's class; see [scoped jobs](ci.md#scoped-jobs). In CI it reads the event range instead. |
 | `mise run ci:result` | CI only: decide the aggregate `CI result` check from `NEEDS` and the run's job list. |
@@ -152,6 +153,75 @@ no coverage threshold, upload, external service, or artifact job. A skeleton
 with no branches may report zero total branches; its high line percentage
 proves no protocol behavior. Coverage is regression evidence, not interoperability or production-readiness
 proof. The separate Go peer tests establish the advertised unary subset.
+
+### Property tests
+
+`spec/fuzz_*_spec.rb` holds seeded property tests for the envelope reader and
+for terminal and end-of-input handling, specified in the
+[fuzzing plan](plans/fuzzing.md). Each property compares the code with a model
+in `spec/support/fuzz/` that is not the code under test, over generated
+inputs, chunkings, limits and peer terminals. The runner, generators and
+shrinker live in `spec/support/fuzz.rb`; the specs load it with
+`require_relative` and are tagged `:fuzz`. No gem is involved.
+
+The properties are part of `mise run test`, so `specs` runs them on both Rubies
+with the fixed default seed. Case counts are sized so they add about 7 seconds
+to `mise run test` on either Ruby locally, within the plan's 15-second budget
+per lane. `mise run fuzz` runs
+only the `:fuzz` examples, by default every `spec/fuzz_*_spec.rb`; pass spec
+paths or RSpec options after `--`. Its coverage report covers only those specs.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CONNECTRPC_FUZZ_SEED` | 20261210 | Run seed. Each property derives its own seed from it and the property name, so adding a property leaves the others' cases unchanged. |
+| `CONNECTRPC_FUZZ_CASES` | 1 | Multiplier for every property's generated case count, such as `0.1` or `20`. |
+| `CONNECTRPC_FUZZ_ONLY` | all | Comma-separated property names to run; the others are skipped and listed as skipped in the summary. |
+| `CONNECTRPC_FUZZ_CASE` | none | Run only this generated case index of each selected property, without the corpus. |
+| `CONNECTRPC_FUZZ_REPLAY` | none | Run only the cases in this JSON lines file, such as a failure file, instead of the corpus and generated cases. The run fails when it replays no row, when a row names no property the loaded specs declare, or when a property that ran skipped one of its rows. |
+| `CONNECTRPC_FUZZ_LOG` | none | Append one line per case (property, case label, case digest) to this file. Two runs with the same seed log the same lines per property; RSpec's random example order interleaves properties differently unless `--seed` is also fixed. |
+
+Each run first replays the property's corpus cases, then its generated cases,
+and prints a per-property summary: corpus cases, pending cases, generated
+cases, generated cases discarded because the model could not decide them, and
+properties skipped by `CONNECTRPC_FUZZ_ONLY`. A property also fails when it
+executes fewer than half its planned generated cases, when a corpus row names
+no property its target declares, or when its generator misses its coverage
+floor for the outcome class it targets. A generated failure is minimized over the
+input bytes and then the read chunking, with a 30-second cap; a hang or a read
+budget violation is reported unshrunk. The failure
+message shows the property, seed, case, configuration, original and minimized
+input in hex, the expected and observed outcomes and two replay commands, for
+example:
+
+```sh
+CONNECTRPC_FUZZ_SEED=20261210 CONNECTRPC_FUZZ_ONLY=envelope.fragmentation CONNECTRPC_FUZZ_CASE=33 mise run fuzz -- spec/fuzz_envelope_spec.rb
+CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/failures/envelope/envelope.fragmentation-20261210-33.jsonl CONNECTRPC_FUZZ_ONLY=envelope.fragmentation mise run fuzz -- spec/fuzz_envelope_spec.rb
+```
+
+The failure file under `vendor/fuzz/failures/<target>/` holds the minimized
+and original cases in corpus form, plus their observed outcomes. Each case
+runs in a thread under a 5-second deadline. A case that does not finish writes
+its failure file, is killed and fails without shrinking; if its thread
+survives the kill, the process aborts. A shrink attempt that hangs ends
+shrinking and is kept in the failure file as a separate case. Scripted inputs
+also fail a case that keeps reading after end of input.
+
+The corpus lives in `spec/fixtures/fuzz/<target>.jsonl`, one JSON object per
+line: `property`, `config`, `input` (hex), `chunks` (read caps; empty for one
+read, and the last cap repeats), `outcome`, `note` (what it guards and the
+source of the expectation), `found` and optionally `pending`. To promote a
+failure, copy its minimized line from the failure file, drop `observed`, check
+the `outcome` against the cited source rather than the code, write the `note`
+and keep the case after the fix. Remove a case only when the behaviour it pins
+changes deliberately, and say why in the PR.
+
+A `pending` marker keeps an unfixed finding without failing the run:
+`{"issue": N, "outcome": OBSERVED}`, where `outcome` is the current wrong
+outcome, compared by plain equality, and an optional `"predicate"` names one
+of the property's `predicates`. The case must reproduce `outcome` exactly; passing or failing in
+any other way fails the run, so a fix that leaves the marker behind is
+caught. A generated case counts as pending only when it matches the predicate
+and reproduces the same outcome; any other failure inside the predicate fails.
 
 ### Package isolation
 

@@ -263,6 +263,7 @@ Each capability row names its evidence. These checks answer different questions:
 | Independent Go peers | Cross-implementation behavior for the exercised calls | Coverage of unexercised protocol or configuration axes |
 | Browser checks | Behavior of the pinned official browser client against the fixtures | A text axis in the official conformance runner, or verified browser TLS |
 | Installed typed consumers | Packaging, signature discovery and generated caller contracts | Independent protocol interoperability |
+| [Property tests](development.md#property-tests) | Agreement with an independent model, under the shared invariants, for the seeded generated cases and every corpus case not marked `pending` | Conformance; that the model is right; hard CPU, allocation or RSS bounds; upstream parsers or paths no property drives; anything from a coverage percentage |
 
 The official runner is connectconformance 1.0.6. Its embedded reference is
 distinct from the repository's [connect-go 1.21.1 peer](../interop/go.mod) and
