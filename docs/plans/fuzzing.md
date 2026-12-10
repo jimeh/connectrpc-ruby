@@ -183,12 +183,16 @@ Query, header and status parsing:
   directly: a header whose name is a UTF-8 string with an invalid byte
   (`"x-\xFF"`) makes `downcase` in `Protocol.headers` raise `ArgumentError`, and
   so does an invalid byte in a `content-type` value, through `GRPCWeb.intent?`
-  (`grpc_web.rb:13-15`) or the codec match. On a Connect-only server without
-  instrumentation, `Server#call` answers 500 `internal` and reports the error to
-  `on_error` once the request reaches the normalization at `server.rb:189`,
-  which sits inside the generic rescue (`:201-207`); an unsupported method gets
-  405 and a server without Connect gets 415 before that (`server.rb:176-181`).
-  In every other path the `ArgumentError` escapes:
+  (`grpc_web.rb:13-15`) or the codec match. On a server without
+  instrumentation or a host lifecycle, `Server#call` answers 500 `internal` and
+  reports the error to `on_error` once a Connect request reaches
+  normalization: at `server.rb:189` for POST and `:235` for GET, both inside
+  the generic rescue (`:201-207`). A server without Connect answers 415 and an
+  unsupported method 405 before that (`server.rb:176-181`), and an oversized
+  GET query fails first at `:234` (D2). A gRPC-Web-enabled server reaches the
+  same GET path, because `request_protocol` classifies a Connect GET without
+  touching the headers (`server.rb:65-73`). Once normalization runs on any
+  other path, the `ArgumentError` escapes:
   - the public `request_protocol` (`server.rb:65-73`), reached through
     `start_call` (`:87`, `:108`), the gRPC-Web check in `Server#call` (`:98`)
     and `cors_response` (`lib/connectrpc/grpc_web_cors.rb:71`), and called
@@ -421,13 +425,17 @@ the code with one of:
    the bare-CR divergence D3 item 9 records (`net_http.rb:160-162`,
    `proxy_tunnel.rb:23-25`, `conn.rs:812-826`, `:875-894`): a line ends at
    `\r?\n` and the head at the first `\r?\n\r?\n`, so bare and mixed LF endings
-   are accepted, which RFC 9112 section 2.2 only permits; the version is only
+   are accepted, which
+   [RFC 9112 section 2.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2)
+   permits but does not require; the version is only
    `HTTP/1.0` or `HTTP/1.1`, narrower than the grammar; the status line may end
    at the code with no space after it (`HTTP/1.1 200`), although the grammar
    requires one; the reason may hold any bytes except CR and LF, including
    controls the grammar excludes; and a field line is checked only for a
    `token:` prefix, not against the field-value grammar, so an obs-fold
-   continuation line is rejected rather than unfolded. A shared corpus case pins
+   continuation line is rejected, where
+   [section 5.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-5.2)
+   has a user agent replace it with a space. A shared corpus case pins
    each of these differences.
 
    Where a reader checks incrementally, the first error depends on where the
@@ -671,10 +679,16 @@ or inside a payload.
    - Timeouts: parsed values match the model's from the protocol's unit table
      with the zero widening, not from `TIME_UNITS`. The model computes the exact
      wire duration as a rational (amount times unit), and the parsed Float must
-     be the nearest Float to it within a few ulps, because the parser multiplies
-     two Floats (`grpc.rb:158-159`); for example `1921n` parses to
+     be within a few ulps of that exact value, because the gRPC parser
+     multiplies two Floats and the Connect parser divides by `1000.0`
+     (`grpc.rb:158-159`, `server.rb:442-450`); for example `1921n` parses to
      `1.9210000000000003e-6`, one ulp above `1.921e-6`, and a corpus case pins
-     it. Encoder bounds compare the exact wire duration with the budget's exact
+     it. Both parsers build a `Deadline` on the default monotonic clock, which
+     adds the clock's value and keeps decaying (`deadline.rb:7-19`), so the
+     property stubs that clock at zero through construction and observation,
+     making `remaining` equal the parsed Float; zero timeouts go through
+     `Deadline.expired` (`deadline.rb:21-27`) and are checked with `expired?`.
+     Encoder bounds compare the exact wire duration with the budget's exact
      value (`Float#to_r`), not two Floats. Encoder round trips run under a
      frozen clock at zero (`Deadline` takes a `clock:` and adds the budget to
      its value, `deadline.rb:11-19`, so a large clock value would absorb
@@ -729,14 +743,26 @@ or inside a payload.
    without CONTINUATION, and unknown kinds, fed under random splits through
    `Frames::read` and through the production `Tap` (`wire.rs:475-574`), whose
    inner stream is scripted so that each write returns pending, a partial count
-   or an error independently of the bytes offered: the recorded GOAWAY id and
-   code, `started`, `refused`, `acked`, the highest offered HEADERS stream and
-   `disabled` equal a whole-buffer model. Retry answers (`Mark::unprocessed`,
-   `Mark::unsent`) follow from that record as the model says, and nothing
-   panics. The model takes offered and accepted bytes separately, because
-   `Tap::wrote` commits the accepted prefix and scans the rest for offered
-   HEADERS and a SETTINGS ACK (`wire.rs:485-520`); a planted fault that drops
-   that scan result fails the property.
+   or an error independently of the bytes offered, and reports
+   `is_write_vectored` either way so cases go through both `poll_write` and
+   `poll_write_vectored` (`wire.rs:541-565`); vectored offers are split into
+   random slices, with accepted counts that end inside a later slice and on
+   slice boundaries, and each later write re-offers the bytes not yet accepted,
+   as a real writer does. The record is checked after each write, before a later
+   write accepts the offered bytes: the recorded GOAWAY id and code, `started`,
+   `refused`, `acked`, the highest offered HEADERS stream and `disabled` equal a
+   whole-buffer model. Retry answers (`Mark::unprocessed`, `Mark::unsent`)
+   follow from that record as the model says, and nothing panics. The model
+   takes offered and accepted bytes separately, because `Tap::wrote` commits the
+   accepted prefix and scans the rest for offered HEADERS and a SETTINGS ACK
+   (`wire.rs:485-520`). A planted fault that drops that scan result fails the
+   property, and so does one that miscomputes the accepted prefix's slice split
+   or stops `poll_write_vectored` from calling `wrote`; the corpus pins a
+   partial vectored write whose accepted prefix crosses a slice boundary. h2
+   0.4.20, the locked version, writes through `poll_write_buf`
+   ([framed_write.rs#L146-L156](https://github.com/hyperium/h2/blob/v0.4.20/src/codec/framed_write.rs#L146-L156)),
+   which calls `poll_write_vectored` when the transport reports support
+   ([poll_buf.rs#L133-L139](https://github.com/tokio-rs/tokio/blob/tokio-util-0.7.20/tokio-util/src/util/poll_buf.rs#L133-L139)).
 9. **CONNECT heads.**
    - Each reader is checked against the head model for generated heads (status
      lines, fields, bare `\n` and `\r\n` endings, surplus bytes): the
@@ -1269,5 +1295,11 @@ tolerance for the parser, drove the hyper frame tap through the production
 generic over writes too, added the line terminator and obs-fold rules and
 the bare-CR exception to the shared head language, and scoped the observed
 header-name 500 to requests that reach normalization.
+
+A fourteenth round stubbed the monotonic clock at zero for the timeout
+parsers so their Float is observable, required the frame tap to go through
+vectored writes split across slices, separated the POST and GET
+normalization sites in the header-name facts, and linked the RFC 9112
+terminator and obs-fold rules.
 
 No questions remain open.
