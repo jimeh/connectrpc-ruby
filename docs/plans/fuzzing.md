@@ -154,20 +154,20 @@ Query, header and status parsing:
 
 - `GetQuery#parse` is a byte-level form parser
   (`lib/connectrpc/get_query.rb:21-40`, `:112-147`): known control values are
-  truncated to 16 decoded bytes and field names to 12, with no error, while
-  `message` over `4 * ceil(wire_limit / 3)` fails `resource_exhausted` (`:27`,
-  `:32-34`, `:139-143`). A truncated name cannot alias a key, because every
-  key is at most 11 bytes (`:9`). Unknown values are validated without being
-  retained, and repeats of a known key are `invalid_argument`.
-  URL-safe base64 is canonical-only (`:57-77`). The deadline is checked when
-  the byte offset within a field or value is a multiple of 1,024
-  (`:116`, `:127`). The field scan advances one byte at a time, but value
-  decoding advances three bytes for a percent escape (`:129-135`, `:144`), so
-  escapes placed to straddle each multiple of 1,024 skip every check after the
-  value's first byte. Today the work between checks in value decoding is
-  bounded only by the value's length, which the GET query limit caps (by
-  default about four times the request wire limit plus 1 KiB,
-  `server.rb:47-48`, `:234`).
+  truncated to 16 decoded bytes and field names to 12 without an error, and
+  the bytes past the cap are still decoded and validated. Only `message` over
+  `4 * ceil(wire_limit / 3)` fails `resource_exhausted` (`:27`, `:32-34`,
+  `:139-143`). A truncated name cannot alias a key, because every key is at most
+  11 bytes (`:9`). Unknown values are validated without being retained, and
+  repeats of a known key are `invalid_argument`. URL-safe base64 is
+  canonical-only (`:57-77`). The deadline is checked when the byte offset within
+  a field or value is a multiple of 1,024 (`:116`, `:127`). The field scan
+  advances one byte at a time, but value decoding advances three bytes for a
+  percent escape (`:129-135`, `:144`), so escapes placed to straddle each
+  multiple of 1,024 skip every check after the value's first byte. Today the
+  work between checks in value decoding is bounded only by the value's length,
+  which the GET query limit caps (by default about four times the request wire
+  limit plus 1 KiB, `server.rb:47-48`, `:234`).
 - Header values parsed by core: `connect-timeout-ms` (`server.rb:442-451`),
   `grpc-timeout` (`grpc.rb:151-161`), `grpc-status` (`grpc.rb:49-70`),
   `grpc-message` percent decoding (`grpc.rb:76-78`), with leading zeros in
@@ -697,10 +697,15 @@ or inside a payload.
      rather than the protocol text, which sets no cap: a known control's value
      keeps its first 16 decoded bytes and a field name its first 12, with no
      error, while the bytes past the cap are still decoded and validated, as
-     for unknown values. Parse faults surface in byte order
+     for unknown values. Decoding faults surface in byte order
      (`get_query.rb:24-36`, `:129-143`): fields left to right, and within a
      field the name is decoded, then the repeat check runs, then value bytes
-     are decoded in order, each escape before the cap check for that byte. The
+     are decoded in order, each escape before the cap check for that byte.
+     Deadline checks follow their own schedule, which the model also follows:
+     one before each field (`:25`), then checks while scanning the whole field
+     to its `&` (`:116`), then while decoding the name and then the value
+     (`:127`), and one after the last field (`:38`). An expiry during a field's
+     scan therefore precedes any decoding fault in that field. The
      corpus pins `message=AAAA%GG` (`invalid_argument`) and `message=AAAAA%GG`
      (`resource_exhausted`) under a wire limit of 3, whose `message` cap is 4,
      and a malformed name escape before an over-cap `message`
@@ -1426,5 +1431,9 @@ offset mapping relative to the member's start.
 A twenty-fourth round gave the order of faults inside GET `parse`, said that
 bytes past a control's cap are still validated, and said the FHCRC copy runs
 from the member's start.
+
+A twenty-fifth round separated the GET deadline-check schedule from the byte
+order of decoding faults, since the scan of a whole field checks the deadline
+before its name is decoded.
 
 No questions remain open.
