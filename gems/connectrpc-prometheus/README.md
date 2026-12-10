@@ -226,10 +226,11 @@ histogram; average messages per stream is `msg_*_total / handled_total`.
   client counts any head its transport returns, including a host's own
   rejection. A call that never commits or receives a head, such as one whose
   transport raises or whose deadline expires first, records nothing, so the
-  count is not a superset of `handled_total` either. A server head is local
-  acceptance, not delivery. A client's Connect unary offset includes the body
-  download, and client streams read the head lazily: on the first `receive` or
-  `headers`, or when core recovers a remote error after a send failure. See
+  counted calls are not a superset of the handled calls either. A server head
+  is local acceptance, not delivery. A client's Connect unary offset includes
+  the body download, and client streams read the head lazily: on the first
+  `receive` or `headers`, or while core tries to recover a remote error after a
+  send failure, whether or not one arrives. See
   [RPC lifecycle observation](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/design.md#rpc-lifecycle-observation)
   for every fire point.
 - Durations use `[0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10]`
