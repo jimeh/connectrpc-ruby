@@ -72,7 +72,7 @@ These are additive; existing code needs no change.
   fires, so Connect unary spans have no request end offset, and a nested
   Sentry server span has no start offset when core publishes the response head
   after `processing_finished`, as on Rack, Rails and Testing for a buffered
-  gRPC-Web handler that raises before its head is published. Under an
+  gRPC-Web call that fails after preflight. Under an
   OpenTelemetry span attribute count limit the offsets are dropped before any
   other attribute. See
   [OTel processing and delivery](../gems/connectrpc-otel/README.md#processing-and-delivery)
