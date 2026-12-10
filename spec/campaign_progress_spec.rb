@@ -1,0 +1,141 @@
+# frozen_string_literal: true
+
+require "json"
+require "tmpdir"
+require_relative "support/fuzz"
+
+# The progress records Fuzz::Runner writes for the campaign supervisor
+# (docs/plans/fuzzing.md D4), driven with a probe property whose run block the
+# examples control. The name keeps the campaign's fuzz_*_spec.rb pattern from
+# loading it.
+RSpec.describe Fuzz::Runner do
+  let(:property_name) { "probe.records" }
+  let(:ok) { { "end" => "ok" } }
+
+  around do |example|
+    Dir.mktmpdir("connectrpc-fuzz-progress-") do |directory|
+      @directory = directory
+      example.run
+    ensure
+      @release&.close
+    end
+  end
+
+  before do
+    stub_const("Fuzz::CASE_DEADLINE", 0.3)
+    allow(Fuzz).to receive_messages(progress_path: File.join(@directory, "progress.jsonl"),
+                                    failures_root: File.join(@directory, "failures"), run_seed: 7, scale: 1.0,
+                                    only: nil, case_index: nil, replay_path: nil, log_path: nil,
+                                    registry: { "probe" => ["probe.records"] })
+    allow(Fuzz::Summary).to receive_messages(counts: {}, outcomes: Hash.new { |hash, key| hash[key] = Hash.new(0) },
+                                             skipped: [], ran: [])
+    allow(Fuzz).to receive(:corpus).with("probe").and_return(corpus)
+    @release = Queue.new
+    @finishes = []
+    allow(Fuzz::Progress).to receive(:finish).and_wrap_original do |original, *arguments|
+      @finishes << [arguments, failure_entries]
+      original.call(*arguments)
+    end
+  end
+
+  let(:corpus) { [] }
+  let(:marker) { { "issue" => 1, "predicate" => "bad", "outcome" => { "end" => "bad" } } }
+
+  # A probe whose run block returns ok for "ok" and {"end" => input} for any
+  # other input, and blocks until the example ends for an input in hang.
+  def probe(inputs:, hang: [], predicates: {})
+    release = @release
+    ok = self.ok
+    generate = ->(rng) { Fuzz::Case.new(config: {}, input: inputs[rng.rand(inputs.size)].b, chunks: []) }
+    run = lambda do |kase|
+      release.pop if hang.include?(kase.input)
+      kase.input == "ok" ? { "end" => "ok" } : { "end" => kase.input }
+    end
+    Fuzz::Property.new(name: "probe.records", target: "probe", cases: 3, generate: generate, model: ->(_) { ok },
+                       run: run, invariant: nil, predicates: predicates, coverage: nil, file: "spec/probe_spec.rb")
+  end
+
+  def corpus_entry(input, line, outcome: ok, pending: nil)
+    { "property" => property_name, "config" => {}, "input" => input.unpack1("H*"), "chunks" => [], "outcome" => outcome,
+      "line" => "probe.jsonl:#{line}", "pending" => pending }.compact
+  end
+
+  def records = File.readlines(File.join(@directory, "progress.jsonl")).map { |line| JSON.parse(line) }
+
+  # The notes of the failure file's entries, or nil before it exists.
+  def failure_entries
+    file = Dir.glob(File.join(@directory, "failures/probe/*.jsonl")).first
+    file && File.readlines(file).map { |line| JSON.parse(line).fetch("note")[/\A[a-z ]+/].strip }
+  end
+
+  def run(property) = described_class.new(property).run
+
+  def failing(property) = expect { run(property) }.to raise_error(RSpec::Expectations::ExpectationNotMetError)
+
+  def outcomes = records.select { |record| record["event"] == "finish" }.map { |record| record["outcome"] }
+
+  it "writes a start and a finish record per case, with the property, seed and case" do
+    run(probe(inputs: ["ok"]))
+    expect(records).to eq([0, 1, 2].flat_map do |index|
+      [{ "event" => "start", "property" => property_name, "seed" => 7, "case" => index },
+       { "event" => "finish", "property" => property_name, "seed" => 7, "case" => index, "outcome" => "pass" }]
+    end)
+  end
+
+  it "finishes a failing case before shrinking, and numbers each shrink attempt from 1 in its own pair" do
+    failing(probe(inputs: ["abcd"]))
+    case_records = records.reject { |record| record.key?("attempt") }
+    expect(case_records.map { |record| record.values_at("event", "case", "outcome") })
+      .to eq([["start", 0, nil], ["finish", 0, "fail"]])
+    expect(records.index(case_records.last)).to eq(1)
+    attempts = records.drop(2)
+    expect(attempts.map { |record| record["attempt"] }.each_slice(2).to_a)
+      .to eq((1..(attempts.size / 2)).map { |number| [number, number] })
+    expect(attempts.map { |record| record["event"] }.uniq.size).to eq(2)
+  end
+
+  it "keeps a hung case open until its failure file exists, then finishes it as a hang" do
+    failing(probe(inputs: %w[stuck], hang: %w[stuck]))
+    hang = @finishes.find { |(arguments, _)| arguments.last == "hang" }
+    expect(hang).not_to be_nil
+    expect(hang.last).to eq(["original"])
+    expect(records.last).to include("event" => "finish", "outcome" => "hang")
+    expect(records.count { |record| record["event"] == "start" }).to eq(records.count { |r| r["event"] == "finish" })
+  end
+
+  it "writes the failure file with the hung shrink attempt before that attempt's hang finish" do
+    failing(probe(inputs: ["abcd"], hang: %w[ab cd]))
+    hang = @finishes.find { |(arguments, _)| arguments.last == "hang" }
+    expect(hang).not_to be_nil
+    expect(hang.first[2]).to eq(1)
+    expect(hang.last).to eq(["minimized", "original", "shrink attempt"])
+    expect(records.last).to include("event" => "finish", "attempt" => 1, "outcome" => "hang")
+  end
+
+  context "with a corpus case that matches the model but not its pinned outcome" do
+    let(:corpus) { [corpus_entry("ok", 1, outcome: { "end" => "pinned" })] }
+
+    it "finishes it as a failure" do
+      failing(probe(inputs: ["ok"]))
+      expect(outcomes).to eq(["fail"])
+    end
+  end
+
+  context "with a pending corpus case and generated variants that reproduce its outcome" do
+    let(:corpus) { [corpus_entry("bad", 1, pending: marker)] }
+
+    it "finishes each as pending" do
+      run(probe(inputs: ["bad"], predicates: { "bad" => ->(kase) { kase.input == "bad" } }))
+      expect(outcomes).to eq(%w[pending] * 4)
+    end
+  end
+
+  context "with a pending corpus case that fails differently" do
+    let(:corpus) { [corpus_entry("other", 1, pending: marker)] }
+
+    it "finishes it as a failure" do
+      failing(probe(inputs: ["ok"], predicates: { "bad" => ->(_) { false } }))
+      expect(outcomes).to eq(["fail"])
+    end
+  end
+end

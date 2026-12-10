@@ -174,9 +174,11 @@ module Fuzz
 
   # Start and finish records around every case and shrink attempt, for the
   # campaign supervisor (scripts/fuzz_campaign.rb), which ends a case that
-  # started without finishing within its stall deadline. Written only when
-  # CONNECTRPC_FUZZ_PROGRESS names a file; each record is one unbuffered
-  # append, so a killed or aborted worker leaves every earlier record.
+  # started without finishing within its stall deadline. A finish record's
+  # outcome is the case's final disposition: pass, fail, pending, discarded,
+  # hang or error. Written only when CONNECTRPC_FUZZ_PROGRESS names a file;
+  # each record is one unbuffered append, so a killed or aborted worker leaves
+  # every earlier record.
   module Progress
     module_function
 
@@ -342,46 +344,71 @@ module Fuzz
 
     def run_corpus(entry)
       label = entry.fetch("line")
-      kase, expected, status, detail = tracked(label) do
+      tracked(label) do |record|
         kase = build(entry)
         Fuzz.log(@name, "corpus #{label}", kase)
         expected = @property.model.call(kase)
         fail_property("corpus case #{label} is undecidable for the model", kase) if expected == :undecidable
-        [kase, expected, *execute(kase, expected)]
-      end
-      hang!(kase, detail, label) if status == :hang
-      Summary.record(@name, corpus: 1)
-      return check_pending(entry, kase, expected, status, detail) if entry["pending"]
-      return fail_case(kase, expected, detail, label) if status == :fail
-      return if Fuzz.match?(entry.fetch("outcome"), detail)
+        status, detail = execute(kase, expected)
+        hang!(kase, detail, label, record) if status == :hang
+        Summary.record(@name, corpus: 1)
+        next record.finish(check_pending(entry, kase, expected, status, detail)) if entry["pending"]
+        next fail_case(kase, expected, detail, label) if status == :fail
+        next record.finish("pass") if Fuzz.match?(entry.fetch("outcome"), detail)
 
-      fail_case(kase, entry["outcome"],
-                Failure.new("corpus", "observed outcome differs from the corpus outcome", observed: detail), label)
+        fail_case(kase, entry["outcome"],
+                  Failure.new("corpus", "observed outcome differs from the corpus outcome", observed: detail), label)
+      end
     end
 
     # A pending case passes only while it reproduces its pinned outcome.
     # Pinned outcomes compare by plain equality: a marker pins one exact
-    # outcome, never a set of alternatives.
+    # outcome, never a set of alternatives. Returns the case's disposition.
     def check_pending(entry, kase, expected, status, detail)
       pending = entry["pending"]
       marker = "pending case #{entry['line']} (issue #{pending['issue']})"
       fail_property("#{marker} now matches the model; remove its marker", kase) if status == :pass
-      return Summary.record(@name, pending: 1) if pending.fetch("outcome") == detail.observed
+      if pending.fetch("outcome") == detail.observed
+        Summary.record(@name, pending: 1)
+        return "pending"
+      end
 
       text = "#{marker} failed differently from its pinned outcome: #{detail.message}"
       fail_case(kase, expected, Failure.new("pending", text, observed: detail.observed), entry["line"])
     end
 
+    # A failing case finishes its record before it is shrunk, so no shrink
+    # attempt's records nest inside it.
     def run_generated(index)
-      kase, expected, status, detail = tracked(index) { generated(index) }
-      return Summary.record(@name, discarded: 1) if status == :discarded
-
-      hang!(kase, detail, index) if status == :hang
-      return count_outcome(Summary.outcome_class(detail)) if status == :pass
-      return count_pending if pending_variant?(kase, detail)
-
+      kase, expected, failure = tracked(index) { |record| run_generated_case(index, record) }
       # D4: a hang, including a progress-budget violation, is not shrunk.
-      fail_case(kase, expected, detail, index, shrink: detail.kind != "progress")
+      fail_case(kase, expected, failure, index, shrink: failure.kind != "progress") if failure
+    end
+
+    # Runs generated case index and finishes its record with the case's
+    # disposition. Returns [kase, expected, failure] for a failure.
+    def run_generated_case(index, record)
+      kase, expected, status, detail = generated(index)
+      hang!(kase, detail, index, record) if status == :hang
+      outcome = disposition(kase, status, detail)
+      record.finish(outcome)
+      [kase, expected, detail] if outcome == "fail"
+    end
+
+    def disposition(kase, status, detail)
+      case status
+      when :discarded
+        Summary.record(@name, discarded: 1)
+        "discarded"
+      when :pass
+        count_outcome(Summary.outcome_class(detail))
+        "pass"
+      else
+        return "fail" unless pending_variant?(kase, detail)
+
+        count_pending
+        "pending"
+      end
     end
 
     # Generates, models and executes one case; returns [kase, expected,
@@ -437,18 +464,40 @@ module Fuzz
                     "below #{(fraction * 100).round}%", nil)
     end
 
-    # Runs the block between a case's start and finish records. The block
-    # returns [kase, expected, status, detail]; the finish record carries the
-    # status and is written before the caller acts on a hang, so it precedes
-    # any kill or abort. A block that raises still finishes its case.
+    # One case's or shrink attempt's progress records: the start record on
+    # creation, then exactly one finish record with the case's disposition.
+    class Tracked
+      def initialize(property, label, attempt)
+        @fields = [property, label, attempt]
+        Progress.start(*@fields)
+      end
+
+      def finish(outcome)
+        return if @finished
+
+        @finished = true
+        Progress.finish(*@fields, outcome)
+      end
+
+      # Leaves a hung shrink attempt open after its block returns; the caller
+      # finishes it once the failure file is written.
+      def defer = tap { @deferred = true }
+      def deferred? = @deferred
+    end
+
+    # Runs the block between a case's start and finish records and returns
+    # its value. The block finishes the record with the case's disposition; a
+    # hang finishes it after the failure file and before the stuck thread is
+    # joined (D4). A property failure the block raises finishes it as fail,
+    # after any failure file, and any other exception as error.
     def tracked(label, attempt: nil)
-      Progress.start(@name, label, attempt)
-      outcome = "error"
-      result = yield
-      outcome = result[2].to_s
-      result
+      record = Tracked.new(@name, label, attempt)
+      yield record
+    rescue RSpec::Expectations::ExpectationNotMetError
+      record&.finish("fail")
+      raise
     ensure
-      Progress.finish(@name, label, attempt, outcome)
+      record&.finish("error") unless record&.deferred?
     end
 
     # Runs one case in a worker thread joined under the per-case deadline.
@@ -504,24 +553,29 @@ module Fuzz
       hung = hang_result(shrinker.hung, "no completion within #{CASE_DEADLINE}s; not minimized")
       path = write_failure(label, [entry(minimized, "minimized", label), entry(original, "original", label),
                                    entry(hung, "shrink attempt", label)])
+      @hung_attempt.finish("hang")
       stop(shrinker.worker, path)
       raise_failure(message(original, minimized, label, path,
                             "a shrink attempt hung and ended shrinking; the failure file holds it as a separate case"))
+    ensure
+      @hung_attempt&.finish("hang")
     end
 
     # Returns [Failure, nil] for a candidate that fails the same way, nil for
-    # one that does not, and [nil, thread] for one that hangs.
+    # one that does not, and [nil, thread] for one that hangs, whose record
+    # stays open until fail_case writes the failure file.
     def attempt(candidate, label)
       @attempts += 1
-      _, _, status, detail = tracked(label, attempt: @attempts) do
+      tracked(label, attempt: @attempts) do |record|
         expected = @property.model.call(candidate)
-        next [nil, nil, :discarded] if expected == :undecidable
-
-        [candidate, expected, *execute(candidate, expected)]
+        status, detail = expected == :undecidable ? [:discarded] : execute(candidate, expected)
+        if status == :hang
+          @hung_attempt = record.defer
+          next [nil, detail]
+        end
+        record.finish(status.to_s)
+        [detail, nil] if status == :fail
       end
-      return [nil, detail] if status == :hang
-
-      [detail, nil] if status == :fail
     end
 
     def report(original, minimized, label)
@@ -535,11 +589,12 @@ module Fuzz
       Result.new(kase, @property.model.call(kase), Failure.new("hang", text, observed: { "hang" => CASE_DEADLINE }))
     end
 
-    def hang!(kase, worker, label)
+    def hang!(kase, worker, label, record)
       progress = (worker[:fuzz_inputs] || []).map(&:progress)
       backtrace = Array(worker.backtrace).first(12)
       hung = hang_result(kase, "no completion within #{CASE_DEADLINE}s; not minimized")
       path = write_failure(label, [entry(hung, "original", label)])
+      record.finish("hang")
       stop(worker, path)
       raise_failure(message(hung, nil, label, path,
                             "last reads: #{progress.join('; ')}\n  thread backtrace:\n    #{backtrace.join("\n    ")}"))
