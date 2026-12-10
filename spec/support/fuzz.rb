@@ -580,7 +580,8 @@ module Fuzz
     # Writes a hang's failure file (the block), then its finish record, then
     # stops the stuck thread (D4). The thread is stopped even when a write
     # raises: the record then finishes as an error if it can, and the first
-    # error propagates. Returns the failure file's path.
+    # error propagates, unless the thread survives its kill and the run
+    # aborts. Returns the failure file's path.
     def closing_hang(worker, record)
       path = yield
       record.finish("hang")

@@ -62,6 +62,15 @@ module FuzzCampaign
       raise ArgumentError, "#{name} must be a number greater than #{floor.to_i}#{reason}, not #{env[name].inspect}"
     end
 
+    # Whether the supervisor kills the worker at now, with the case open
+    # since opened: the run deadline wins over a stall due at the same moment.
+    # Returns the status and, for a stall, the stalled case.
+    def verdict(open, opened, deadline, now)
+      return ["deadline"] if now >= deadline
+
+      ["stalled", open] if open && now - opened >= stall
+    end
+
     # Integral values print as integers, so a recorded 40.0 reads as 40.
     def fields = to_h.transform_values { |value| value.is_a?(Float) && value == value.floor ? value.to_i : value }
 
@@ -353,8 +362,9 @@ module FuzzCampaign
     # returns the status and, for a stall, the case that stalled. Each wait
     # ends by the run deadline. An exit counts, passed or failed, only when a
     # wait that ended before the deadline observed it; otherwise the deadline
-    # wins, also when it passes while the records are read. A due deadline
-    # kills before the records are read, so reading cannot delay the kill.
+    # wins, also when it passes while the records are read. A deadline already
+    # due when a wait ends kills before the records are read; one that passes
+    # during a read kills once that read returns.
     def watch(waiter, progress, deadline)
       opened = nil
       loop do
@@ -363,15 +373,14 @@ module FuzzCampaign
         return [exit_status(waiter)] if exited
 
         opened = self.class.monotonic if progress.poll.positive?
-        return stop(waiter, "deadline") if expired?(deadline)
-        return stop(waiter, "stalled", progress.open) if stalled?(progress, opened)
+        verdict = @settings.verdict(progress.open, opened, deadline, self.class.monotonic)
+        return stop(waiter, *verdict) if verdict
       end
     end
 
     def wait(waiter, deadline) = waiter.join((deadline - self.class.monotonic).clamp(0, POLL))
     def expired?(deadline) = self.class.monotonic >= deadline
     def exit_status(waiter) = waiter.value.success? ? "passed" : "failed"
-    def stalled?(progress, opened) = progress.open && self.class.monotonic - opened >= @settings.stall
 
     # Kills the worker and waits for it, so the records read afterwards name
     # the case running at the kill. The warning waits for the report, since
