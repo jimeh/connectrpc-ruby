@@ -152,10 +152,13 @@ Compression:
 
 Query, header and status parsing:
 
-- `GetQuery#parse` is a byte-level form parser: known controls are capped at 16
-  decoded bytes, `message` at `4 * ceil(wire_limit / 3)`, unknown values are
-  validated without being retained, and repeats of a known key are
-  `invalid_argument` (`lib/connectrpc/get_query.rb:21-40`, `:112-147`).
+- `GetQuery#parse` is a byte-level form parser
+  (`lib/connectrpc/get_query.rb:21-40`, `:112-147`): known control values are
+  truncated to 16 decoded bytes and field names to 12, with no error, while
+  `message` over `4 * ceil(wire_limit / 3)` fails `resource_exhausted` (`:27`,
+  `:32-34`, `:139-143`). A truncated name cannot alias a key, because every
+  key is at most 11 bytes (`:9`). Unknown values are validated without being
+  retained, and repeats of a known key are `invalid_argument`.
   URL-safe base64 is canonical-only (`:57-77`). The deadline is checked when
   the byte offset within a field or value is a multiple of 1,024
   (`:116`, `:127`). The field scan advances one byte at a time, but value
@@ -660,10 +663,11 @@ or inside a payload.
      because it precedes any output. A match goes to the reference as a copy
      with the flag cleared and the two CRC bytes removed, so output and limit
      decisions follow the rules below, and the next member starts in the
-     original input two bytes after the offset the reference reports in the
-     copy. The corpus pins a member of each kind, where the decoder returns the
-     payload for a correct header CRC and raises `Malformed` for a corrupt one,
-     and an FHCRC member followed by a plain member. The reference reads
+     original input at the member's start plus the copy-relative offset the
+     reference reports plus two. The corpus pins a member of each kind, where
+     the decoder returns the payload for a correct header CRC and raises
+     `Malformed` for a corrupt one, and an FHCRC member followed by a plain
+     member. The reference reads
      each member in bounded pieces under the same output limit, and members are
      decided in order: a member with no fault decodes, output past the limit is
      `resource_exhausted`, and a reader error is malformed. A member that both
@@ -689,7 +693,10 @@ or inside a payload.
      fields are absent from them; whether the parser buffers an unknown value
      before dropping it is not observed, so it is not claimed. Repeated known
      keys, malformed escapes and noncanonical base64 fail `invalid_argument`.
-     Caps apply to decoded bytes.
+     Caps apply to decoded bytes, and the model follows the code's truncation
+     rather than the protocol text, which sets no cap: a known control's value
+     keeps its first 16 decoded bytes and a field name its first 12, with no
+     error.
    - Payload: canonical padded and unpadded URL-safe base64, generated from
      known bytes, decodes to those bytes, and a plain `message` returns its
      bytes when they are valid UTF-8. Through the server, the GET query limit
@@ -1399,8 +1406,13 @@ A twenty-first round had the gzip harness decide FHCRC members itself, by
 checking the header CRC and handing a matching member to the reference with the
 flag and CRC bytes removed, because the reference rejects every FHCRC member.
 
-A twenty-second round made that check per member, mapped the reference's
-next-member offset back to the original input, and added an FHCRC member
-followed by a plain one to the corpus.
+A twenty-second round made that check per member, treated a header that ends
+before its CRC as malformed, mapped the reference's next-member offset back to
+the original input, added an FHCRC member followed by a plain one to the
+corpus, and stopped crediting existing specs with controls D3 adds.
+
+A twenty-third round stated that known GET controls and field names are
+truncated without an error, so the model follows the code, and made the FHCRC
+offset mapping relative to the member's start.
 
 No questions remain open.
