@@ -498,9 +498,10 @@ events would be the first events this adapter emits, against its README's
 fixed attribute model (Q4).
 
 Sentry: the same two keys as span data, set while the span is open. A nested
-server span finishes at `processing_finished`, so on Rack, Rails and Testing
-a buffered gRPC-Web or streaming handler error, whose head comes after that
-notification, records no start offset; the README states that.
+server span finishes at `processing_finished`, so it records no start offset
+for a head published after that notification: on Rack, Rails and Testing, a
+buffered gRPC-Web handler that raises before its head is published. The
+README states that.
 
 ### D7. hyper connection observations
 

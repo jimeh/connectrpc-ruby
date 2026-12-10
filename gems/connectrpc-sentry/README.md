@@ -124,9 +124,9 @@ Documented limits:
 - A nested server span ends at `processing_finished`, so it records no
   `connectrpc.response.start_offset` when core publishes the response head
   after that notification, as on Rack, Rails and Testing for a buffered
-  gRPC-Web or streaming handler error before its first response message. A
-  head published before `processing_finished`, such as a rejection's or one
-  sent with a message, keeps the offset. Owned transactions and client spans
+  gRPC-Web handler that raises before its head is published. A head published
+  before `processing_finished`, such as a rejection's or one a handler sent
+  with `send_headers` or a message, keeps the offset. Owned transactions and client spans
   stay open until terminal completion and record it.
 - Spans nested under a promoted child stay in the original parent's recorder
   and are orphaned or dropped.
