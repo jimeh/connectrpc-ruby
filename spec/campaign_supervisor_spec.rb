@@ -1,0 +1,573 @@
+# frozen_string_literal: true
+
+require "json"
+require "rbconfig"
+require "shellwords"
+require "stringio"
+require "tmpdir"
+require_relative "../scripts/fuzz_campaign"
+require_relative "support/fuzz"
+
+# scripts/fuzz_campaign.rb against scripted workers: each worker appends the
+# records the real campaign helper and runner write, then exits, hangs or
+# stops itself, so most supervisor outcomes are reached in about a second.
+# Four examples run the real worker: on selections that run no property, and
+# on probe properties that fail or abort.
+RSpec.describe FuzzCampaign::Supervisor do
+  around do |example|
+    Dir.mktmpdir("connectrpc-fuzz-campaign-") do |directory|
+      @directory = File.join(directory, "report")
+      example.run
+    end
+  end
+
+  # Runs a worker whose Ruby source is body, after worker_helpers. Yields the
+  # supervisor before the run. Returns the status, the supervisor's record and
+  # the summary.
+  def supervise(body, deadline: 20, stall: 20, filtered: false, command: nil)
+    settings = FuzzCampaign::Settings.new(seed: 42, cases: 3.0, deadline: deadline, stall: stall)
+    command ||= [RbConfig.ruby, "-rjson", "-e", "#{worker_helpers}\n#{body}"]
+    supervisor = described_class.new(directory: @directory, settings: settings, command: command, filtered: filtered)
+    allow(supervisor).to receive(:warn)
+    yield supervisor if block_given?
+    status = supervisor.run
+    [status, records.last, File.read(supervisor.summary_path)]
+  end
+
+  # The records the campaign helper (campaign.jsonl) and the runner
+  # (progress.jsonl) write.
+  def worker_helpers = <<~RUBY
+    def record(type, **fields)
+      File.open(File.join(ENV.fetch("CONNECTRPC_FUZZ_REPORT"), "campaign.jsonl"), "a") do |file|
+        file.puts(JSON.generate({ type: type, **fields }))
+      end
+    end
+
+    def progress(event, name, index, **fields)
+      File.open(ENV.fetch("CONNECTRPC_FUZZ_PROGRESS"), "a") do |file|
+        file.puts(JSON.generate({ event: event, property: name, seed: Integer(ENV.fetch("CONNECTRPC_FUZZ_SEED")),
+                                  case: index, **fields }))
+      end
+    end
+
+    FILES = { "envelope.skip" => "spec/fuzz_envelope_spec.rb", "envelope.direction" => "spec/fuzz_envelope_spec.rb",
+              "terminal.grpc_client" => "spec/fuzz_terminal_spec.rb" }.freeze
+
+    def environment(properties: ["envelope.skip"], replay: nil)
+      record("environment", ruby: "ruby", zlib: "1", seed: 42, cases: 3, properties: properties,
+                            files: FILES.slice(*properties), replay: replay)
+      record("coverage", stage: "start", loaded: false)
+    end
+
+    # A property record; without executed cases, every count is zero.
+    def property(name, status: "passed", executed: true)
+      progress("start", name, 0)
+      progress("finish", name, 0, outcome: "pass")
+      counts = executed ? { corpus: 4, generated: 3, targeted: 1 } : { corpus: 0, generated: 0, targeted: 0 }
+      record("property", property: name, file: FILES[name], status: status, elapsed: 0.1, floor: 0.15,
+                         pending: 0, discarded: 0, **counts, outcomes: executed ? { "eof" => 3 } : {})
+    end
+
+    def clean_suite(finished: true, loaded: false, declared: ["envelope.skip"], ran: declared, **property)
+      environment(properties: declared)
+      ran.each { |name| property(name, **property) }
+      record("coverage", stage: "end", loaded: loaded)
+      record("finished") if finished
+    end
+  RUBY
+
+  def records = File.readlines(File.join(@directory, "campaign.jsonl")).map { |line| JSON.parse(line) }
+
+  it "passes a worker that exits cleanly with the coverage helper unloaded, and passes its settings" do
+    status, run, summary = supervise(<<~RUBY)
+      clean_suite
+      abort "settings" unless ENV.values_at("CONNECTRPC_FUZZ_SEED", "CONNECTRPC_FUZZ_CASES") == %w[42 3]
+      abort "failures" unless ENV.fetch("CONNECTRPC_FUZZ_FAILURES") == File.join(ENV.fetch("CONNECTRPC_FUZZ_REPORT"), "failures")
+    RUBY
+    expect(status).to eq("passed")
+    expect(run).to include("type" => "supervisor", "status" => "passed", "exit_status" => 0, "seed" => 42,
+                           "cases" => 3, "deadline" => 20, "stall" => 20)
+    expect(summary).to include("Result: **passed** (exit 0)",
+                               "CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_CASES=3 mise run fuzz:campaign",
+                               "| envelope.skip | passed | 4 | 0 | 3 | 0 | 33.3% (15%) | 0.1 | eof 3 |")
+  end
+
+  it "fails a clean exit when the coverage helper loaded or the suite never recorded its end" do
+    expect(supervise("clean_suite(loaded: true)").first).to eq("failed")
+    expect(supervise("clean_suite(finished: false)").first).to eq("failed")
+    status, run, = supervise("clean_suite\nexit 1")
+    expect([status, run["exit_status"]]).to eq(["failed", 1])
+  end
+
+  it "fails a clean exit that ran no property, or not every declared property in an unfiltered run" do
+    status, run, summary = supervise("clean_suite(ran: [])")
+    expect([status, run["problems"]]).to eq(["failed", ["no property ran"]])
+    expect(summary).to include("Result: **failed**", "- no property ran")
+
+    status, run, summary = supervise('clean_suite(declared: ["envelope.skip", "envelope.direction"], ' \
+                                     'ran: ["envelope.skip"])')
+    expect([status, run["problems"]]).to eq(["failed", ["declared properties that did not run: envelope.direction"]])
+    expect(summary).to include("- declared properties that did not run: envelope.direction")
+
+    expect(supervise('clean_suite(declared: ["envelope.skip", "envelope.direction"], ran: ["envelope.skip"])',
+                     filtered: true).first).to eq("passed")
+  end
+
+  it "does not count a property record without executed cases as a property that ran" do
+    status, run, = supervise("clean_suite(executed: false)")
+    expect([status, run["problems"]]).to eq(["failed", ["no property ran"]])
+    status, run, = supervise("clean_suite(executed: false)", filtered: true)
+    expect([status, run["problems"]]).to eq(["failed", ["no property ran"]])
+
+    status, run, = supervise(<<~RUBY)
+      environment(properties: ["envelope.skip", "envelope.direction"])
+      property("envelope.skip")
+      property("envelope.direction", executed: false)
+      record("coverage", stage: "end", loaded: false)
+      record("finished")
+    RUBY
+    expect([status, run["problems"]]).to eq(["failed", ["declared properties that did not run: envelope.direction"]])
+  end
+
+  it "fails a worker that exits 0 with a failed or aborted property record" do
+    %w[failed aborted].each do |property_status|
+      status, run, summary = supervise("clean_suite(status: #{property_status.inspect})")
+      expect([status, run["exit_status"], run["problems"]])
+        .to eq(["failed", 0, ["property envelope.skip #{property_status}"]])
+      expect(summary).to include("- property envelope.skip #{property_status}")
+    end
+  end
+
+  context "with the real worker" do
+    # The supervisor forwards the worker's RSpec output, whose expected
+    # errors would otherwise read as failures in this suite's output.
+    around do |example|
+      original = $stdout
+      $stdout = StringIO.new
+      example.run
+    ensure
+      $stdout = original
+    end
+
+    def real_worker(*arguments)
+      [RbConfig.ruby, "-S", "bundle", "_4.0.23_", "exec", "rspec", "--options", FuzzCampaign::OPTIONS, *arguments]
+    end
+
+    it "fails an RSpec selection that matches no property" do
+      status, run, summary = supervise(nil, filtered: true,
+                                            command: real_worker("--example", "no property has this name"))
+      expect([status, run["exit_status"], run["problems"]]).to eq(["failed", 0, ["no property ran"]])
+      expect(summary).to include("- no property ran")
+    end
+
+    # A spec file beside the report that declares one probe property whose
+    # generator, model and run block are body's.
+    def probe_spec(name, body)
+      path = File.join(File.dirname(@directory), "fuzz_probe_spec.rb")
+      File.write(path, <<~RUBY)
+        RSpec.describe "Campaign probe", :fuzz do
+          extend Fuzz::DSL
+          property #{name.inspect}, target: "probe", cases: 1, #{body}
+        end
+      RUBY
+      path
+    end
+
+    it "fails a worker that exits 0 after a property failed" do
+      file = probe_spec("probe.fails", 'generate: ->(_) { Fuzz::Case.new(config: {}, input: "x", chunks: []) },
+                                         model: ->(_) { { "end" => "ok" } }, run: ->(_) { { "end" => "other" } }')
+      status, run, summary = supervise(nil, filtered: true, command: real_worker("--failure-exit-code", "0", file))
+      expect([status, run["exit_status"], run["problems"]]).to eq(["failed", 0, ["property probe.fails failed"]])
+      expect(summary).to include("| probe.fails | failed |")
+    end
+
+    it "records a property whose example ends by SystemExit as aborted" do
+      file = probe_spec("probe.aborts", 'generate: ->(_) { abort("probe aborts") }, model: ->(_) { {} },
+                                          run: ->(_) { {} }')
+      status, run, = supervise(nil, filtered: true, command: real_worker(file))
+      property = records.find { |record| record["type"] == "property" }
+      expect([status, run["exit_status"], property["status"]]).to eq(["failed", 1, "aborted"])
+      expect(run["problems"]).to include("property probe.aborts aborted")
+    end
+
+    it "fails a CONNECTRPC_FUZZ_ONLY that names no declared property before any case runs" do
+      original = ENV.fetch("CONNECTRPC_FUZZ_ONLY", nil)
+      ENV["CONNECTRPC_FUZZ_ONLY"] = "envelope.nope"
+      status, run, summary = supervise(nil, command: real_worker)
+      expect([status, run["exit_status"]]).to eq(["failed", 1])
+      expect(summary).to include("CONNECTRPC_FUZZ_ONLY names no declared property: envelope.nope")
+      expect(File.exist?(File.join(@directory, "progress.jsonl"))).to be(false)
+    ensure
+      ENV["CONNECTRPC_FUZZ_ONLY"] = original
+    end
+  end
+
+  it "kills a stopped worker's process group, before warning, and names the case that started without finishing" do
+    calls = []
+    status, run, summary = supervise(<<~RUBY, stall: 0.5) do |supervisor|
+      environment(properties: ["envelope.direction"])
+      progress("start", "envelope.direction", 6)
+      progress("finish", "envelope.direction", 6, outcome: "pass")
+      progress("start", "envelope.direction", 7)
+      File.write(File.join(ENV.fetch("CONNECTRPC_FUZZ_REPORT"), "child.pid"), spawn("sleep", "600").to_s)
+      Process.kill("STOP", Process.pid)
+    RUBY
+      allow(supervisor).to receive(:kill).and_wrap_original do |kill, pid|
+        calls << :kill
+        kill.call(pid)
+      end
+      allow(supervisor).to receive(:warn) { calls << [:warn, File.exist?(supervisor.summary_path)] }
+    end
+    expect(status).to eq("stalled")
+    expect(calls.first).to eq(:kill)
+    expect(calls.grep(Array)).to eq([[:warn, true]])
+    expect(run).to include("signal" => 9, "case" => { "property" => "envelope.direction", "case" => 7, "seed" => 42 })
+    expect(summary).to include("Case `7` of `envelope.direction` stalled and was killed. Seed 42.",
+                               "CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_ONLY=envelope.direction " \
+                               "CONNECTRPC_FUZZ_CASE=7 mise run fuzz -- spec/fuzz_envelope_spec.rb`")
+    expect(gone?(Integer(File.read(File.join(@directory, "child.pid"))))).to be(true)
+  end
+
+  # The kill wrapper writes records as a worker would between the stall
+  # decision and the kill, so the race is deterministic.
+  it "names the case open at the stall decision even when records change before the kill" do
+    [[%w[finish 7], %w[start 8]], [%w[finish 7]]].each do |late|
+      status, run, = supervise(<<~RUBY, stall: 0.5) do |supervisor|
+        progress("start", "envelope.direction", 7)
+        Process.kill("STOP", Process.pid)
+      RUBY
+        written = false
+        allow(supervisor).to receive(:kill).and_wrap_original do |kill, pid|
+          late.each { |(event, index)| append_progress(event, Integer(index)) } unless written
+          written = true
+          kill.call(pid)
+        end
+      end
+      expect([status, run.dig("case", "case")]).to eq(["stalled", 7])
+    end
+  end
+
+  it "names a stalled shrink attempt by its attempt number" do
+    status, run, summary = supervise(<<~RUBY, stall: 0.5)
+      progress("start", "envelope.direction", 7, attempt: 3)
+      sleep
+    RUBY
+    expect(status).to eq("stalled")
+    expect(run.fetch("case")).to include("case" => 7, "attempt" => 3)
+    expect(summary).to include("Case `7` (shrink attempt 3) of `envelope.direction` stalled")
+  end
+
+  it "names the case a worker was running when it died on its own" do
+    status, run, summary = supervise(<<~RUBY)
+      environment(properties: ["envelope.direction"])
+      progress("start", "envelope.direction", 9)
+      exit!(3)
+    RUBY
+    expect([status, run["exit_status"], run.dig("case", "case")]).to eq(["failed", 3, 9])
+    expect(summary).to include("Case `9` of `envelope.direction` was running when the worker crashed (exit 3).",
+                               "CONNECTRPC_FUZZ_CASE=9 mise run fuzz -- spec/fuzz_envelope_spec.rb`")
+  end
+
+  # In the deadline examples elapsed time is the behaviour under test: the run
+  # deadline is a wall-clock bound on a real child process, so each worker has
+  # about 2 seconds to write its records first.
+  it "ends the run at its deadline and marks the running case incomplete, not stalled" do
+    status, run, summary = supervise(<<~RUBY, deadline: 2, stall: 20)
+      environment(properties: ["terminal.grpc_client"], replay: "vendor/fuzz/rows.jsonl")
+      progress("start", "terminal.grpc_client", "rows.jsonl:4")
+      sleep
+    RUBY
+    expect(status).to eq("deadline")
+    expect(run).to include("signal" => 9, "case" => include("case" => "rows.jsonl:4"))
+    expect(run).not_to include("phase")
+    expect(summary).to include("`terminal.grpc_client` was incomplete when the run deadline expired",
+                               "Replay its corpus case with `CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/rows.jsonl " \
+                               "CONNECTRPC_FUZZ_ONLY=terminal.grpc_client mise run fuzz -- spec/fuzz_terminal_spec.rb`")
+  end
+
+  it "reports a deadline in setup or between cases without a case" do
+    status, run, summary = supervise("sleep", deadline: 2)
+    expect([status, run["phase"], run.key?("case")]).to eq(["deadline", "setup", false])
+    expect(summary).to include("The run deadline expired in setup, before any case started; no case was running.")
+
+    _, run, summary = supervise(<<~RUBY, deadline: 2)
+      progress("start", "envelope.skip", 0)
+      progress("finish", "envelope.skip", 0, outcome: "fail")
+      sleep
+    RUBY
+    expect([run["phase"], run.key?("case")]).to eq(["cases", false])
+    expect(summary).to include("expired between cases; no case was running")
+  end
+
+  # The poll interval is stubbed past the worker's exit, so only a wait
+  # bounded by the run deadline reports it.
+  it "does not pass a worker that exits successfully after the run deadline" do
+    stub_const("FuzzCampaign::POLL", 10)
+    status, run, = supervise("clean_suite\nsleep 3", deadline: 1)
+    expect([status, run["elapsed"]]).to match(["deadline", be < 3])
+  end
+
+  context "with a run clock the example moves past the deadline" do
+    before do
+      offset = 0
+      real = FuzzCampaign::Supervisor.method(:monotonic)
+      allow(FuzzCampaign::Supervisor).to receive(:monotonic) { real.call + offset }
+      @expire = -> { offset += 3600 }
+      allow(Process).to receive(:detach).and_wrap_original do |detach, pid|
+        @waiter = detach.call(pid)
+      end
+    end
+
+    def expect_incomplete(code, status, run, summary)
+      expect([status, run["exit_status"], run.dig("case", "case")]).to eq(["deadline", code, 5])
+      expect(summary).to include("Case `5` of `envelope.direction` was incomplete when the run deadline expired")
+    end
+
+    it "counts neither a zero nor a non-zero exit that a wait observed only after the deadline" do
+      [0, 3].each do |code|
+        status, run, summary = supervise(<<~RUBY) do
+          environment(properties: ["envelope.direction"])
+          progress("start", "envelope.direction", 5)
+          exit!(#{code})
+        RUBY
+          allow(Process).to receive(:detach).and_wrap_original do |detach, pid|
+            detach.call(pid).tap do |waiter|
+              allow(waiter).to receive(:join).and_wrap_original do |join, *arguments|
+                join.call(*arguments).tap { |exited| @expire.call if exited }
+              end
+            end
+          end
+        end
+        expect_incomplete(code, status, run, summary)
+      end
+    end
+
+    # The wrapped wait moves the clock past the deadline once the worker has
+    # written its start record; reading the records then must wait for the
+    # kill.
+    it "kills a live worker at a due deadline before reading its records" do
+      polls = []
+      expired = false
+      status, run, = supervise(<<~RUBY) do
+        environment(properties: ["envelope.direction"])
+        progress("start", "envelope.direction", 5)
+        sleep
+      RUBY
+        progress_path = File.join(@directory, "progress.jsonl")
+        allow(Process).to receive(:detach).and_wrap_original do |detach, pid|
+          @waiter = detach.call(pid).tap do |waiter|
+            allow(waiter).to receive(:join).and_wrap_original do |join, *arguments|
+              join.call(*arguments).tap do
+                next if expired || !File.size?(progress_path)
+
+                expired = true
+                @expire.call
+              end
+            end
+          end
+        end
+        allow(FuzzCampaign::Progress).to receive(:new).and_wrap_original do |new, *arguments|
+          new.call(*arguments).tap do |progress|
+            allow(progress).to receive(:poll).and_wrap_original do |poll|
+              poll.call.tap { polls << [expired, @waiter.alive?] }
+            end
+          end
+        end
+      end
+      expect([status, run.dig("case", "case")]).to eq(["deadline", 5])
+      expect(polls.select(&:first)).to eq([[true, false]])
+    end
+
+    # The worker exits on a signal the wrapped poll sends once it has read
+    # the start record, after moving the clock past the deadline, and the
+    # poll returns only once the worker is reaped.
+    it "ends the run at the deadline when it passes while the records are read and the worker exits" do
+      [0, 3].each do |code|
+        released = false
+        status, run, summary = supervise(<<~RUBY) do
+          trap("USR1") { exit!(#{code}) }
+          environment(properties: ["envelope.direction"])
+          progress("start", "envelope.direction", 5)
+          sleep
+        RUBY
+          allow(FuzzCampaign::Progress).to receive(:new).and_wrap_original do |new, *arguments|
+            new.call(*arguments).tap do |progress|
+              allow(progress).to receive(:poll).and_wrap_original do |poll|
+                poll.call.tap do |started|
+                  next if released || started.zero?
+
+                  released = true
+                  @expire.call
+                  Process.kill("USR1", @waiter.pid)
+                  expect(@waiter.join(5)).not_to be_nil
+                end
+              end
+            end
+          end
+        end
+        expect_incomplete(code, status, run, summary)
+      end
+    end
+  end
+
+  it "renders an interrupted case's replay paths as single shell words" do
+    FileUtils.mkdir_p(@directory)
+    FuzzCampaign::Records.append(@directory, type: "environment", replay: "vendor/fuzz/my rows.jsonl",
+                                             files: { "terminal.grpc_client" => "spec/fuzz terminal_spec.rb" })
+    FuzzCampaign::Records.append(@directory, type: "supervisor", status: "deadline", signal: 9, elapsed: 1, seed: 42,
+                                             case: { property: "terminal.grpc_client", case: "rows.jsonl:4", seed: 42 })
+    summary = File.read(FuzzCampaign::Summary.new(@directory).write)
+    command = summary[/Replay its corpus case with `([^`]+)`/, 1]
+    expect(Shellwords.split(command)).to eq(["CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/my rows.jsonl",
+                                             "CONNECTRPC_FUZZ_ONLY=terminal.grpc_client", "mise", "run", "fuzz",
+                                             "--", "spec/fuzz terminal_spec.rb"])
+  end
+
+  it "fences an interrupted case's replay command so a backtick in a path cannot end it" do
+    FileUtils.mkdir_p(@directory)
+    FuzzCampaign::Records.append(@directory, type: "environment", replay: "vendor/fuzz/my`rows.jsonl",
+                                             files: { "terminal.grpc_client" => "spec/fuzz_terminal_spec.rb" })
+    FuzzCampaign::Records.append(@directory, type: "supervisor", status: "deadline", signal: 9, elapsed: 1, seed: 42,
+                                             case: { property: "terminal.grpc_client", case: "rows.jsonl:4", seed: 42 })
+    summary = File.read(FuzzCampaign::Summary.new(@directory).write)
+    fence, command = summary.match(/Replay its corpus case with (`+) ?(.+?) ?\1\./).captures
+    expect(command.scan(/`+/).map(&:size).max).to be < fence.size
+    expect(Shellwords.split(command).first).to eq("CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/my`rows.jsonl")
+  end
+
+  context "with a console that fails" do
+    # Runs the supervisor with $stdout or $stderr replaced by console, in a
+    # thread joined under a bound, and returns the status, the supervisor's
+    # record and the summary, the class name of an error the run raised, or
+    # nil on timeout. The thread does not report its error: reporting it to a
+    # broken $stderr would never return.
+    def supervise_with_console(console, body:, stream: :stdout, **, &)
+      original = { stdout: $stdout, stderr: $stderr }
+      stream == :stdout ? $stdout = console : $stderr = console
+      runner = Thread.new do
+        Thread.current.report_on_exception = false
+        supervise(body, **, &)
+      rescue StandardError => e
+        [e.class.name]
+      end
+      runner.join(15)&.value
+    ensure
+      $stdout, $stderr = original.values_at(:stdout, :stderr)
+    end
+
+    # A pipe whose reader is closed, one whose buffer is full and never
+    # read, and a console whose encoding cannot take the output.
+    def consoles
+      closed_reader, closed = IO.pipe
+      closed_reader.close
+      full_reader, full = IO.pipe
+      loop { full.write_nonblock("x" * 65_536) }
+    rescue IO::WaitWritable
+      @pipes = [closed, full_reader, full]
+      { "closed" => closed, "full" => full, "unencodable" => unencodable }
+    end
+
+    def unencodable
+      Object.new.tap do |console|
+        def console.write(*) = raise(Encoding::UndefinedConversionError, "unencodable console")
+        def console.flush = nil
+      end
+    end
+
+    after { @pipes&.each(&:close) }
+
+    it "keeps logging and reports when stdout is closed or never drains, without stalling the worker" do
+      consoles.each do |kind, console|
+        result = supervise_with_console(console, body: "clean_suite\n$stdout.write('x' * 524_288)")
+        expect([kind, result&.first, result&.dig(1, "elapsed")]).to match([kind, "passed", be < 10])
+        expect(File.size(File.join(@directory, "output.log"))).to eq(524_288)
+      end
+    end
+
+    it "writes the report on a stall kill when stderr is closed or full" do
+      consoles.each do |kind, console|
+        result = supervise_with_console(console, stream: :stderr, stall: 0.5, body: <<~RUBY) do |supervisor|
+          progress("start", "envelope.direction", 7)
+          sleep
+        RUBY
+          allow(supervisor).to receive(:warn).and_call_original
+        end
+        expect([kind, result&.first, result&.dig(1, "case", "case")]).to eq([kind, "stalled", 7])
+        expect(result.last).to include("Case `7` of `envelope.direction` stalled and was killed.")
+      end
+    end
+
+    it "makes main exit non-zero on an invalid setting when stderr is full" do
+      original = $stderr
+      $stderr = consoles.fetch("full")
+      runner = Thread.new do
+        Thread.current.report_on_exception = false
+        FuzzCampaign.main([], { "CONNECTRPC_FUZZ_STALL" => "7" })
+      rescue SystemExit => e
+        e.status
+      end
+      expect(runner.join(10)&.value).to eq(1)
+    ensure
+      $stderr = original
+      runner&.kill
+    end
+
+    it "makes main exit with the campaign status when stdout is closed" do
+      supervisor = instance_double(described_class, run: "passed", summary_path: "summary.md")
+      allow(described_class).to receive(:new).and_return(supervisor)
+      original = $stdout
+      $stdout = consoles.fetch("closed")
+      expect { FuzzCampaign.main([], { "CONNECTRPC_FUZZ_SEED" => "1" }) }
+        .to raise_error(SystemExit) { |error| expect(error.status).to eq(0) }
+    ensure
+      $stdout = original
+    end
+  end
+
+  def append_progress(event, index)
+    record = { event: event, property: "envelope.direction", seed: 42, case: index }
+    record[:outcome] = "pass" if event == "finish"
+    File.write(File.join(@directory, "progress.jsonl"), "#{JSON.generate(record)}\n", mode: "a")
+  end
+
+  # Polls until the process is reaped or a zombie, for at most 5 seconds.
+  def gone?(pid)
+    limit = FuzzCampaign::Supervisor.monotonic + 5
+    until dead?(pid)
+      return false if FuzzCampaign::Supervisor.monotonic > limit
+
+      Thread.pass
+    end
+    true
+  end
+
+  def dead?(pid)
+    return File.read("/proc/#{pid}/stat")[/\) (\S)/, 1] == "Z" if File.directory?("/proc/self")
+
+    Process.kill(0, pid)
+    false
+  rescue Errno::ENOENT, Errno::ESRCH
+    true
+  end
+end
+
+RSpec.describe FuzzCampaign::Settings do
+  it "ties the stall floor to the in-process case deadline and kill bound" do
+    expect(FuzzCampaign::CASE_BOUND).to eq(Fuzz::CASE_DEADLINE + Fuzz::KILL_BOUND)
+  end
+
+  it "rejects a stall deadline at or below that floor and a nonpositive case count or run deadline" do
+    expect(described_class.from("CONNECTRPC_FUZZ_SEED" => "1", "CONNECTRPC_FUZZ_STALL" => "7.5").stall).to eq(7.5)
+    { "CONNECTRPC_FUZZ_STALL" => "7", "CONNECTRPC_FUZZ_CASES" => "0", "CONNECTRPC_FUZZ_DEADLINE" => "-1" }
+      .each do |name, value|
+        expect { described_class.from(name => value) }.to raise_error(ArgumentError, /#{name}/)
+      end
+  end
+
+  it "makes main exit non-zero without starting a worker" do
+    expect(Process).not_to receive(:spawn)
+    expect { FuzzCampaign.main([], { "CONNECTRPC_FUZZ_CASES" => "0" }) }
+      .to raise_error(SystemExit) { |error| expect(error.status).not_to eq(0) }
+      .and output(/CONNECTRPC_FUZZ_CASES/).to_stderr
+  end
+end

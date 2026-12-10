@@ -65,6 +65,14 @@ description = "Run the core property specs (:fuzz) alone with the fixed seed (ac
 depends = ["setup"]
 run = "mise exec -- bundle _4.0.23_ exec ruby scripts/fuzz.rb"
 
+# Non-gating, run nightly by .github/workflows/fuzz.yml. scripts/fuzz_campaign.rb
+# supervises the core :fuzz specs with a recorded seed, a run deadline and a
+# stall deadline; reports go to vendor/fuzz/campaign/<ruby>/. See docs/development.md.
+[tasks."fuzz:campaign"]
+description = "Run the core property-test campaign with a random recorded seed and a large case count (accepts RSpec options; see docs/development.md)"
+depends = ["setup"]
+run = "mise exec -- ruby scripts/fuzz_campaign.rb"
+
 [tasks.build]
 description = "Build the core gem into pkg/"
 depends = ["setup"]

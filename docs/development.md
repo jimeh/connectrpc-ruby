@@ -56,6 +56,7 @@ Mise owns setup ordering and verification composition.
 | `mise run test -- spec/connectrpc_spec.rb` | Run focused RSpec examples; accepts `file:line` and RSpec options. |
 | `mise run test` | Run all specs and generate coverage. |
 | `mise run fuzz` | Run only the seeded [property tests](#property-tests); accepts spec paths and RSpec options. |
+| `mise run fuzz:campaign` | Run the non-gating [fuzz campaign](#fuzz-campaign): every property test with a random recorded seed and 100 times the case count, supervised, without coverage. |
 | `mise run lint:workflows` | Run actionlint and offline zizmor. |
 | `mise run ci:scope -- BASE HEAD` | Print the CI jobs and lowest-allowed leaves a commit range selects, with each file's class; see [scoped jobs](ci.md#scoped-jobs). In CI it reads the event range instead. |
 | `mise run ci:result` | CI only: decide the aggregate `CI result` check from `NEEDS` and the run's job list. |
@@ -198,7 +199,8 @@ CONNECTRPC_FUZZ_SEED=20261210 CONNECTRPC_FUZZ_ONLY=envelope.fragmentation CONNEC
 CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/failures/envelope/envelope.fragmentation-20261210-33.jsonl CONNECTRPC_FUZZ_ONLY=envelope.fragmentation mise run fuzz -- spec/fuzz_envelope_spec.rb
 ```
 
-The failure file under `vendor/fuzz/failures/<target>/` holds the minimized
+The failure file under `vendor/fuzz/failures/<target>/` (the report's
+`failures/<target>/` in a [campaign](#fuzz-campaign)) holds the minimized
 and original cases in corpus form, plus their observed outcomes. Each case
 runs in a thread under a 5-second deadline. A case that does not finish writes
 its failure file, is killed and fails without shrinking; if its thread
@@ -222,6 +224,121 @@ of the property's `predicates`. The case must reproduce `outcome` exactly; passi
 any other way fails the run, so a fix that leaves the marker behind is
 caught. A generated case counts as pending only when it matches the predicate
 and reproduces the same outcome; any other failure inside the predicate fails.
+
+### Fuzz campaign
+
+`mise run fuzz:campaign` runs every `spec/fuzz_*_spec.rb` property with a
+random seed and a much larger case count. It is non-gating and belongs to no
+`test` or `verify` task; [`fuzz.yml`](../.github/workflows/fuzz.yml) runs it
+nightly (see [CI](ci.md#fuzz-campaign)). Extra task arguments go to RSpec, and
+the `CONNECTRPC_FUZZ_*` variables above apply, for example
+`CONNECTRPC_FUZZ_ONLY=envelope.direction mise run fuzz:campaign`.
+
+[`scripts/fuzz_campaign.rb`](../scripts/fuzz_campaign.rb) is the supervisor. It
+starts RSpec in its own process group with
+`spec/support/fuzz/campaign.rspec`, which replaces `.rspec`: its pattern
+matches only the fuzz spec files and it loads
+`spec/support/fuzz/campaign.rb` instead of `spec_helper`, so SimpleCov never
+starts and the campaign is not coverage evidence. The helper checks at the
+start and at the end that neither `spec_helper` nor SimpleCov is loaded, and
+the run fails if either is, or if the suite never records its end.
+
+A worker that exits 0 must also have run a property. Before any case runs, the
+helper records the declared properties, their spec files and the run's
+filters, and it fails at once when `CONNECTRPC_FUZZ_ONLY` names a property no
+spec declares. A property counts as run only when it executed a case, so a
+hook that skips every example does not pass. The run then fails when no
+property ran and, when it has no RSpec arguments and no
+`CONNECTRPC_FUZZ_ONLY`, `_CASE` or `_REPLAY`, when a declared property did not
+run. A property recorded as `failed` or `aborted` fails the run whatever the
+worker's exit status, for example under `--failure-exit-code 0`. The summary
+lists these problems. A property whose example ends with an exception RSpec
+does not rescue, such as the `SystemExit` from a case thread that survived its
+kill, is recorded as `aborted`.
+
+The runner appends a start record before every case and shrink attempt and a
+finish record after it, whatever the outcome, to the report's
+`progress.jsonl`; the start comes before the case is generated. The finish
+record carries the case's final disposition: `pass`, `fail`, `pending`,
+`discarded`, `hang` or `error`. A failing case finishes before it is shrunk,
+and each shrink attempt has its own pair with its attempt number. A hung case
+or shrink attempt stays open until its failure file is written, then finishes
+as `hang` before its thread is joined. If the failure file or the finish record
+of a hung case or shrink attempt cannot be written, the thread is still
+stopped, the record finishes as `error` if it can, and the first write error
+propagates; a thread that survives its kill still aborts the run. When a case
+has started without finishing within the stall deadline, which must exceed
+the in-process 5-second case deadline plus its 2-second kill bound, the
+supervisor kills the process group, for example a worker stuck in native code
+or stopped with `SIGSTOP`. At the run deadline it kills the group whatever the
+worker is doing, before reading further records; a read already under way
+when the deadline passes finishes first. An exit counts, passed or failed,
+only when the supervisor observed it before the deadline; any later exit
+reports the deadline.
+The report then names the case, with its seed, case index and replay command:
+as stalled (the case open when the supervisor decided to kill), as incomplete
+(the case open when the deadline's kill landed), or, when the worker exited
+non-zero on its own with a case open, for example after a segfault or the OOM
+killer, as running when the worker crashed. A deadline in setup or between
+cases names no case. A forced kill keeps the case's identity and seed, not a
+backtrace or a minimized input. Failures, hangs, crashes, a stall and either
+deadline exit non-zero.
+
+The replay command for an interrupted case passes the property's spec file,
+with paths shell-escaped.
+For a generated case it sets the seed, `CONNECTRPC_FUZZ_ONLY` and
+`CONNECTRPC_FUZZ_CASE`; for a corpus case it sets `CONNECTRPC_FUZZ_ONLY` and,
+when the run read a `CONNECTRPC_FUZZ_REPLAY` file, that file.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CONNECTRPC_FUZZ_SEED` | random | Run seed; always recorded |
+| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 390,000 generated cases per run |
+| `CONNECTRPC_FUZZ_DEADLINE` | 1200 | Run deadline in seconds |
+| `CONNECTRPC_FUZZ_STALL` | 30 | Seconds a started case may run without finishing; must exceed 7 |
+
+The supervisor rejects a case multiplier or run deadline that is not a positive
+number, and a stall deadline of 7 seconds or less, then exits non-zero without
+starting a worker.
+
+On a local Linux x86-64 machine, clean default runs took 241 seconds on Ruby
+3.4.12 and 231 seconds on Ruby 4.0.9, about a fifth of the run deadline;
+`envelope.fragmentation` alone takes a quarter of that. The margin covers
+slower CI runners and the 30-second shrink cap of each failing property.
+
+The report goes to `vendor/fuzz/campaign/<Ruby>/` and the next run on that
+Ruby replaces it, so copy it aside first to keep it:
+
+- `campaign.jsonl`: the environment (Ruby, zlib, seed, case multiplier,
+  filters, declared properties and their spec files), the coverage checks, one
+  record per property with its status, its corpus, pending, generated,
+  discarded and targeted counts, its coverage floor, elapsed time and a
+  histogram of how its passing generated cases ended, and the supervisor's
+  record with the result, exit status or signal, elapsed time, settings, any
+  problems and any interrupted case;
+- `progress.jsonl`: the start and finish records;
+- `failures/<target>/`: failure files, in the corpus format above;
+- `output.log`: the RSpec output, which the supervisor also prints. A closed,
+  slow or unencodable console loses output only on the console, never in the
+  log or by blocking the worker, and the supervisor prints a kill's warning
+  after the report is written;
+- `summary.md`: the result, the reproduce command, any problems, the
+  interrupted case and a table of the properties, rendered from the JSON lines
+  also after a kill.
+
+Reproduce a run with its seed and multiplier, such as
+`CONNECTRPC_FUZZ_SEED=651542448 CONNECTRPC_FUZZ_CASES=100 mise run fuzz:campaign`,
+or replay one case with the command the summary or failure message prints.
+`spec/campaign_supervisor_spec.rb` drives the supervisor with scripted workers
+through a pass, a stopped worker, a stalled shrink attempt, a crash, records
+that change between a stall decision and the kill, exits after the deadline,
+deadlines during a case, in setup and between cases, a closed or full
+console, runs missing properties or with failed, aborted or caseless property
+records, replay escaping and the settings checks. It runs the real worker on
+two selections that run no property and on probe properties that fail under
+`--failure-exit-code 0` or abort. `spec/campaign_progress_spec.rb` drives
+`Fuzz::Runner` with a probe property and checks the progress records, their
+dispositions and the order of a hang's writes, finish and stop.
 
 ### Package isolation
 

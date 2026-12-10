@@ -239,11 +239,35 @@ failing scheduled run also opens or updates a
 [development](development.md#lifecycle-campaign). GitHub disables this scheduled
 workflow after 60 days without repository activity.
 
+## Fuzz campaign
+
+[`fuzz.yml`](../.github/workflows/fuzz.yml) runs nightly at 03:13 UTC and on
+manual dispatch only, so it never gates a pull request or `main`. Its matrix
+runs `mise run fuzz:campaign`, the core property tests only, on Ruby 3.4.12 and
+4.0.9, with `fail-fast: false`, the lane's `CI_EXPECTED_RUBY_VERSION` and a
+30-minute job timeout. Each lane uses a random seed, which the report records,
+100 times the gating case count and a 1,200-second run deadline, which leaves
+about ten minutes for setup and the upload. It uses the `Specs` job's pinned
+actions, environment and bundle cache, because the campaign runs on the root
+bundle.
+
+Whatever the outcome, every lane appends the campaign's `summary.md` to the job
+summary and uploads `vendor/fuzz/campaign/<Ruby>/` (the JSON lines, progress
+records, failure files, RSpec output and summary) as the `fuzz-ruby-<Ruby>`
+artifact for 14 days. A red run is an investigation signal: download its
+artifact, then replay the failure file or the interrupted case locally with the
+command the summary prints, or rerun the whole campaign with the recorded seed.
+A failing scheduled run also opens or updates a
+[scheduled run alert](#scheduled-run-alerts) issue. A new workflow can be
+dispatched only once it is on the default branch; after that, a dispatch can
+target another branch. See [development](development.md#fuzz-campaign). GitHub
+disables this scheduled workflow after 60 days without repository activity.
+
 ## Scheduled run alerts
 
 [`scheduled-alerts.yml`](../.github/workflows/scheduled-alerts.yml) watches the
-scheduled runs of CI, the lifecycle campaign and the pins-lifted canary, the
-only workflows with a `schedule` trigger. It runs on every completion of those
+scheduled runs of CI, the lifecycle campaign, the fuzz campaign and the
+pins-lifted canary, the only workflows with a `schedule` trigger. It runs on every completion of those
 workflows on a branch named `main`, but its `Scheduled run alert` job runs only
 for `schedule` events, so push, dispatch and pull request completions show up as
 skipped alert runs. A pull request run reaches the workflow only from a branch
@@ -252,8 +276,8 @@ named `main`, such as a fork's. The job calls `mise run ci:alert`
 REST API.
 
 Each workflow has at most one open alert issue, labelled `ci-alert`, with a
-fixed title: `Scheduled CI run failing`, `Scheduled lifecycle campaign failing`
-or `Scheduled pins-lifted canary failing`. The script keys titles by workflow
+fixed title: `Scheduled CI run failing`, `Scheduled lifecycle campaign failing`,
+`Scheduled fuzz campaign failing` or `Scheduled pins-lifted canary failing`. The script keys titles by workflow
 path, so renaming a workflow keeps its issue. A duplicate that a race opens is
 closed by a later completion, as described below.
 
@@ -299,7 +323,8 @@ completion of that workflow corrects both: it keeps the oldest open issue and
 closes each newer one as a duplicate of it, even when it has nothing else to
 write, and a success closes the issue.
 
-The lifecycle campaign and the canary, like CI, put the event name in their
+The lifecycle campaign, the fuzz campaign and the canary, like CI, put the
+event name in their
 concurrency group, so a manual dispatch on `main` does not cancel a running
 scheduled run. Cancelling a scheduled run by hand still counts as a failing
 outcome and opens or updates the issue until the next successful scheduled

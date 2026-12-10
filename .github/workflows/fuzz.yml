@@ -1,0 +1,90 @@
+name: Fuzz campaign
+
+# Non-gating: never runs on pull requests or pushes. Runs the core property
+# tests (mise run fuzz:campaign) with a random recorded seed and a large case
+# count on both Ruby lanes, under a supervisor that ends a stalled case and
+# stops at its run deadline, and keeps the report whatever the outcome. See
+# docs/ci.md.
+on:
+  schedule:
+    - cron: "13 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # Keep a manual dispatch on main from cancelling a scheduled run.
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  MISE_ENV: ci
+  MISE_LOCKED: "1"
+  BUNDLE_IGNORE_CONFIG: "true"
+  BUNDLE_PATH: ${{ github.workspace }}/vendor/bundle
+  BUNDLE_DISABLE_SHARED_GEMS: "true"
+  BUNDLE_VERSION: "4.0.23"
+  # 100 times the gating case count, about 390,000 cases per lane (see
+  # docs/development.md#fuzz-campaign for the measured run time). The run
+  # deadline leaves room for setup and the report upload inside the 30-minute
+  # job timeout.
+  CONNECTRPC_FUZZ_CASES: "100"
+  CONNECTRPC_FUZZ_DEADLINE: "1200"
+
+jobs:
+  fuzz:
+    name: Fuzz campaign / Ruby ${{ matrix.ruby }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.4.12", "4.0.9"]
+    env:
+      CI_EXPECTED_RUBY_VERSION: ${{ matrix.ruby }}
+      FUZZ_RUBY: ${{ matrix.ruby }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler: "4.0.23"
+          bundler-cache: true
+          cache-version: bundler-4.0.23-v1
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+        with:
+          version: "2026.10.19"
+          add_shims_to_path: false
+          env: false
+          export_path: false
+          install: false
+          cache: false
+      - name: Run the fuzz campaign
+        run: mise run fuzz:campaign
+      - name: Write the job summary
+        if: always()
+        run: |
+          summary="vendor/fuzz/campaign/$FUZZ_RUBY/summary.md"
+          if [ -f "$summary" ]; then
+            cat "$summary" >> "$GITHUB_STEP_SUMMARY"
+          else
+            echo "The fuzz campaign wrote no summary." >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Upload the campaign report
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-ruby-${{ matrix.ruby }}
+          path: vendor/fuzz/campaign/${{ matrix.ruby }}/
+          if-no-files-found: warn
+          retention-days: 14
+      - name: Check workspace stayed clean
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            git status --short --untracked-files=all
+            exit 1
+          fi

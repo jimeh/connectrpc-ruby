@@ -18,6 +18,7 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
   WATCHED = {
     ".github/workflows/ci.yml" => "Scheduled CI run failing",
     ".github/workflows/soak.yml" => "Scheduled lifecycle campaign failing",
+    ".github/workflows/fuzz.yml" => "Scheduled fuzz campaign failing",
     ".github/workflows/canary.yml" => "Scheduled pins-lifted canary failing"
   }.freeze
   FAILING = %w[failure timed_out startup_failure cancelled].freeze

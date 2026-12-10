@@ -3,6 +3,7 @@
 require "digest"
 require "fileutils"
 require "json"
+require "shellwords"
 require "stringio"
 require "zlib"
 require "connectrpc"
@@ -63,6 +64,8 @@ module Fuzz
   def case_index = ENV["CONNECTRPC_FUZZ_CASE"]&.then { |value| Integer(value, 10) }
   def replay_path = ENV.fetch("CONNECTRPC_FUZZ_REPLAY", nil)
   def log_path = ENV.fetch("CONNECTRPC_FUZZ_LOG", nil)
+  def progress_path = ENV.fetch("CONNECTRPC_FUZZ_PROGRESS", nil)
+  def failures_root = ENV.fetch("CONNECTRPC_FUZZ_FAILURES") { File.join(ROOT, "vendor/fuzz/failures") }
   def selected?(name) = only.nil? || only.include?(name)
 
   # Derived from the run seed and the property name alone, so adding a
@@ -170,13 +173,57 @@ module Fuzz
     File.open(path, "a") { |file| file.puts([property, label, kase&.digest || "discarded"].join("\t")) }
   end
 
+  # Start and finish records around every case and shrink attempt, for the
+  # campaign supervisor (scripts/fuzz_campaign.rb), which ends a case that
+  # started without finishing within its stall deadline. A finish record's
+  # outcome is the case's final disposition: pass, fail, pending, discarded,
+  # hang or error. Written only when CONNECTRPC_FUZZ_PROGRESS names a file;
+  # each record is one unbuffered append, so a killed or aborted worker leaves
+  # every earlier record.
+  module Progress
+    module_function
+
+    def start(property, label, attempt) = write("start", property, label, attempt)
+    def finish(property, label, attempt, outcome) = write("finish", property, label, attempt, outcome)
+
+    def write(event, property, label, attempt, outcome = nil)
+      path = Fuzz.progress_path
+      return unless path
+
+      record = { "event" => event, "property" => property, "seed" => Fuzz.run_seed, "case" => label }
+      record["attempt"] = attempt if attempt
+      record["outcome"] = outcome if outcome
+      File.write(path, "#{JSON.generate(record)}\n", mode: "a")
+    end
+  end
+
   # Per-run counts per property, printed once the RSpec run ends.
   module Summary
     module_function
 
     def counts = @counts ||= {}
+    def outcomes = @outcomes ||= Hash.new { |hash, name| hash[name] = Hash.new(0) }
     def skipped = @skipped ||= []
     def ran = @ran ||= []
+
+    # The outcome class a histogram counts: how a passing case ended (its end
+    # or result, by error code), "crash" or "other". A skip-path case ends
+    # twice, as "full/skip".
+    def outcome_class(observed)
+      return "other" unless observed.is_a?(Hash)
+      return "crash" if observed.key?("crash")
+      return observed.values_at("full", "skip").map { |path| outcome_class(path) }.join("/") if observed.key?("skip")
+
+      ending(observed.fetch("end") { observed["result"] })
+    end
+
+    def ending(value)
+      case value
+      when String then value
+      when Array then value.first.to_s
+      else "other"
+      end
+    end
 
     def record(name, **values)
       entry = counts[name] ||= Hash.new(0)
@@ -233,7 +280,7 @@ module Fuzz
                                 invariant: invariant, predicates: predicates, coverage: coverage, file: file)
       # The caller metadata gives the example its declaration line, so a
       # file:line selection picks one property.
-      it "property #{name}", caller: caller do
+      it "property #{name}", caller: caller, fuzz_property: name, fuzz_file: file, fuzz_floor: coverage&.first do
         unless Fuzz.selected?(name)
           Fuzz::Summary.skip(name)
           skip "not selected by CONNECTRPC_FUZZ_ONLY"
@@ -252,7 +299,7 @@ module Fuzz
       @markers = Fuzz.corpus(property.target).select do |entry|
         entry["property"] == @name && entry.dig("pending", "predicate")
       end
-      @hits = @generated = 0
+      @hits = @generated = @attempts = 0
     end
 
     def run
@@ -297,56 +344,100 @@ module Fuzz
     end
 
     def run_corpus(entry)
-      kase = build(entry)
       label = entry.fetch("line")
-      Fuzz.log(@name, "corpus #{label}", kase)
-      expected = @property.model.call(kase)
-      fail_property("corpus case #{label} is undecidable for the model", kase) if expected == :undecidable
-      status, detail = execute(kase, expected)
-      hang!(kase, detail, label) if status == :hang
-      Summary.record(@name, corpus: 1)
-      return check_pending(entry, kase, expected, status, detail) if entry["pending"]
-      return fail_case(kase, expected, detail, label) if status == :fail
-      return if Fuzz.match?(entry.fetch("outcome"), detail)
+      tracked(label) do |record|
+        kase = build(entry)
+        Fuzz.log(@name, "corpus #{label}", kase)
+        expected = @property.model.call(kase)
+        fail_property("corpus case #{label} is undecidable for the model", kase) if expected == :undecidable
+        status, detail = execute(kase, expected)
+        hang!(kase, detail, label, record) if status == :hang
+        Summary.record(@name, corpus: 1)
+        next record.finish(check_pending(entry, kase, expected, status, detail)) if entry["pending"]
+        next fail_case(kase, expected, detail, label) if status == :fail
+        next record.finish("pass") if Fuzz.match?(entry.fetch("outcome"), detail)
 
-      fail_case(kase, entry["outcome"],
-                Failure.new("corpus", "observed outcome differs from the corpus outcome", observed: detail), label)
+        fail_case(kase, entry["outcome"],
+                  Failure.new("corpus", "observed outcome differs from the corpus outcome", observed: detail), label)
+      end
     end
 
     # A pending case passes only while it reproduces its pinned outcome.
     # Pinned outcomes compare by plain equality: a marker pins one exact
-    # outcome, never a set of alternatives.
+    # outcome, never a set of alternatives. Returns the case's disposition.
     def check_pending(entry, kase, expected, status, detail)
       pending = entry["pending"]
       marker = "pending case #{entry['line']} (issue #{pending['issue']})"
       fail_property("#{marker} now matches the model; remove its marker", kase) if status == :pass
-      return Summary.record(@name, pending: 1) if pending.fetch("outcome") == detail.observed
+      if pending.fetch("outcome") == detail.observed
+        Summary.record(@name, pending: 1)
+        return "pending"
+      end
 
       text = "#{marker} failed differently from its pinned outcome: #{detail.message}"
       fail_case(kase, expected, Failure.new("pending", text, observed: detail.observed), entry["line"])
     end
 
+    # A failing case finishes its record before it is shrunk, so no shrink
+    # attempt's records nest inside it.
     def run_generated(index)
+      kase, expected, failure = tracked(index) { |record| run_generated_case(index, record) }
+      # D4: a hang, including a progress-budget violation, is not shrunk.
+      fail_case(kase, expected, failure, index, shrink: failure.kind != "progress") if failure
+    end
+
+    # Runs generated case index and finishes its record with the case's
+    # disposition. Returns [kase, expected, failure] for a failure.
+    def run_generated_case(index, record)
+      kase, expected, status, detail = generated(index)
+      hang!(kase, detail, index, record) if status == :hang
+      outcome = disposition(kase, status, detail)
+      record.finish(outcome)
+      [kase, expected, detail] if outcome == "fail"
+    end
+
+    def disposition(kase, status, detail)
+      case status
+      when :discarded
+        Summary.record(@name, discarded: 1)
+        "discarded"
+      when :pass
+        count_outcome(Summary.outcome_class(detail))
+        "pass"
+      else
+        return "fail" unless pending_variant?(kase, detail)
+
+        count_pending
+        "pending"
+      end
+    end
+
+    # Generates, models and executes one case; returns [kase, expected,
+    # status, detail], with status :discarded when the generator or the model
+    # gives up.
+    def generated(index)
       kase = @property.generate.call(Fuzz.case_random(@name, index))
       expected = kase ? @property.model.call(kase) : :undecidable
       kase = nil if expected == :undecidable
       Fuzz.log(@name, index, kase)
-      return Summary.record(@name, discarded: 1) unless kase
+      return [nil, nil, :discarded] unless kase
 
       count_generated(expected)
-      status, detail = execute(kase, expected)
-      hang!(kase, detail, index) if status == :hang
-      return if status == :pass
-      return Summary.record(@name, pending: 1) if pending_variant?(kase, detail)
+      [kase, expected, *execute(kase, expected)]
+    end
 
-      # D4: a hang, including a progress-budget violation, is not shrunk.
-      fail_case(kase, expected, detail, index, shrink: detail.kind != "progress")
+    def count_outcome(name) = Summary.outcomes[@name][name] += 1
+
+    def count_pending
+      count_outcome("pending")
+      Summary.record(@name, pending: 1)
     end
 
     def count_generated(expected)
       @generated += 1
-      @hits += 1 if @property.coverage&.last&.call(expected)
-      Summary.record(@name, generated: 1)
+      hit = @property.coverage&.last&.call(expected) ? 1 : 0
+      @hits += hit
+      Summary.record(@name, generated: 1, targeted: hit)
     end
 
     # A generated case inside a pending marker's predicate counts as pending
@@ -372,6 +463,43 @@ module Fuzz
 
       fail_property("generator reached the targeted outcome class in #{@hits} of #{@generated} cases, " \
                     "below #{(fraction * 100).round}%", nil)
+    end
+
+    # One case's or shrink attempt's progress records: the start record on
+    # creation, then exactly one finish record with the case's disposition.
+    class Tracked
+      def initialize(property, label, attempt)
+        @fields = [property, label, attempt]
+        Progress.start(*@fields)
+      end
+
+      def finish(outcome)
+        return if @finished
+
+        @finished = true
+        Progress.finish(*@fields, outcome)
+      end
+
+      # Leaves a hung shrink attempt open after its block returns; the caller
+      # finishes it once the failure file is written.
+      def defer = tap { @deferred = true }
+      def deferred? = @deferred
+      def finished? = @finished
+    end
+
+    # Runs the block between a case's start and finish records and returns
+    # its value. The block finishes the record with the case's disposition; a
+    # hang finishes it after the failure file and before the stuck thread is
+    # joined (D4). A property failure the block raises finishes it as fail,
+    # after any failure file, and any other exception as error.
+    def tracked(label, attempt: nil)
+      record = Tracked.new(@name, label, attempt)
+      yield record
+    rescue RSpec::Expectations::ExpectationNotMetError
+      record&.finish("fail")
+      raise
+    ensure
+      record&.finish("error") unless record&.deferred?
     end
 
     # Runs one case in a worker thread joined under the per-case deadline.
@@ -419,29 +547,73 @@ module Fuzz
       original = Result.new(kase, expected, failure)
       return report(original, original, label) unless shrink
 
-      shrinker = Shrinker.new(kase, failure.kind) { |candidate| attempt(candidate) }
+      shrinker = Shrinker.new(kase, failure.kind) { |candidate| attempt(candidate, label) }
       best, best_failure = shrinker.run(failure)
       minimized = Result.new(best, @property.model.call(best), best_failure)
       return report(original, minimized, label) unless shrinker.hung
 
-      hung = hang_result(shrinker.hung, "no completion within #{CASE_DEADLINE}s; not minimized")
-      path = write_failure(label, [entry(minimized, "minimized", label), entry(original, "original", label),
-                                   entry(hung, "shrink attempt", label)])
-      stop(shrinker.worker, path)
+      report_hung_attempt(original, minimized, shrinker, label)
+    ensure
+      abandon_hung_attempt(shrinker&.worker) if @hung_attempt && !@hung_attempt.finished?
+    end
+
+    # Writes the failure file with the hung shrink attempt as a separate
+    # case, then finishes the attempt as a hang and stops its thread.
+    def report_hung_attempt(original, minimized, shrinker, label)
+      path = closing_hang(shrinker.worker, @hung_attempt) do
+        hung = hang_result(shrinker.hung, "no completion within #{CASE_DEADLINE}s; not minimized")
+        write_failure(label, [entry(minimized, "minimized", label), entry(original, "original", label),
+                              entry(hung, "shrink attempt", label)])
+      end
       raise_failure(message(original, minimized, label, path,
                             "a shrink attempt hung and ended shrinking; the failure file holds it as a separate case"))
     end
 
+    # An exception before the failure file was written leaves no hang to
+    # report: the attempt finishes as an error, its thread is still stopped,
+    # and the exception propagates.
+    def abandon_hung_attempt(worker)
+      finish_error(@hung_attempt)
+      stop(worker, nil)
+    end
+
+    # Writes a hang's failure file (the block), then its finish record, then
+    # stops the stuck thread (D4). The thread is stopped even when a write
+    # raises: the record then finishes as an error if it can, and the first
+    # error propagates, unless the thread survives its kill and the run
+    # aborts. Returns the failure file's path.
+    def closing_hang(worker, record)
+      path = yield
+      record.finish("hang")
+      path
+    ensure
+      finish_error(record)
+      stop(worker, path)
+    end
+
+    # Finishes a record that is still open as an error; a progress write that
+    # fails here must not replace the error already propagating.
+    def finish_error(record)
+      record.finish("error")
+    rescue IOError, SystemCallError
+      nil
+    end
+
     # Returns [Failure, nil] for a candidate that fails the same way, nil for
-    # one that does not, and [nil, thread] for one that hangs.
-    def attempt(candidate)
-      expected = @property.model.call(candidate)
-      return if expected == :undecidable
-
-      status, detail = execute(candidate, expected)
-      return [nil, detail] if status == :hang
-
-      [detail, nil] if status == :fail
+    # one that does not, and [nil, thread] for one that hangs, whose record
+    # stays open until fail_case writes the failure file.
+    def attempt(candidate, label)
+      @attempts += 1
+      tracked(label, attempt: @attempts) do |record|
+        expected = @property.model.call(candidate)
+        status, detail = expected == :undecidable ? [:discarded] : execute(candidate, expected)
+        if status == :hang
+          @hung_attempt = record.defer
+          next [nil, detail]
+        end
+        record.finish(status.to_s)
+        [detail, nil] if status == :fail
+      end
     end
 
     def report(original, minimized, label)
@@ -455,12 +627,14 @@ module Fuzz
       Result.new(kase, @property.model.call(kase), Failure.new("hang", text, observed: { "hang" => CASE_DEADLINE }))
     end
 
-    def hang!(kase, worker, label)
+    def hang!(kase, worker, label, record)
       progress = (worker[:fuzz_inputs] || []).map(&:progress)
       backtrace = Array(worker.backtrace).first(12)
-      hung = hang_result(kase, "no completion within #{CASE_DEADLINE}s; not minimized")
-      path = write_failure(label, [entry(hung, "original", label)])
-      stop(worker, path)
+      hung = nil
+      path = closing_hang(worker, record) do
+        hung = hang_result(kase, "no completion within #{CASE_DEADLINE}s; not minimized")
+        write_failure(label, [entry(hung, "original", label)])
+      end
       raise_failure(message(hung, nil, label, path,
                             "last reads: #{progress.join('; ')}\n  thread backtrace:\n    #{backtrace.join("\n    ")}"))
     end
@@ -471,7 +645,7 @@ module Fuzz
       worker.kill
       return if worker.join(KILL_BOUND)
 
-      abort("Fuzz: #{@name} case thread did not stop after kill; failure file #{path}")
+      abort("Fuzz: #{@name} case thread did not stop after kill; failure file #{path || 'not written'}")
     end
 
     def entry(result, role, label)
@@ -481,7 +655,7 @@ module Fuzz
     end
 
     def write_failure(label, entries)
-      directory = File.join(ROOT, "vendor/fuzz/failures", @property.target)
+      directory = File.join(Fuzz.failures_root, @property.target)
       FileUtils.mkdir_p(directory)
       path = File.join(directory, "#{@name}-#{Fuzz.run_seed}-#{label}.jsonl".gsub(/[^A-Za-z0-9._-]/, "_"))
       File.write(path, entries.map { |line| "#{JSON.generate(line)}\n" }.join)
@@ -511,11 +685,12 @@ module Fuzz
     end
 
     def replay(label, path)
-      only = "CONNECTRPC_FUZZ_ONLY=#{@name}"
+      only = "CONNECTRPC_FUZZ_ONLY=#{@name.shellescape}"
+      file = @property.file.shellescape
       rerun = only
       rerun = "CONNECTRPC_FUZZ_SEED=#{Fuzz.run_seed} #{only} CONNECTRPC_FUZZ_CASE=#{label}" if label.is_a?(Integer)
-      ["  replay: #{rerun} mise run fuzz -- #{@property.file}",
-       "  replay file: CONNECTRPC_FUZZ_REPLAY=#{path} #{only} mise run fuzz -- #{@property.file}"]
+      ["  replay: #{rerun} mise run fuzz -- #{file}",
+       "  replay file: CONNECTRPC_FUZZ_REPLAY=#{path.shellescape} #{only} mise run fuzz -- #{file}"]
     end
 
     def fail_property(text, kase)
