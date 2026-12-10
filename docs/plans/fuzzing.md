@@ -417,7 +417,10 @@ the code with one of:
    breaking ties in the reader's documented check order: for envelopes, flags,
    then length against the wire bound, then the payload (`framing.rb:90-111`);
    for Web input, the read's size against `amount`, the encoded bound, quartet
-   decoding, then the decoded bound (`grpc_web_io.rb:27-42`). The reader asks
+   decoding, then the decoded bound (`grpc_web_io.rb:27-42`); for a Connect
+   client-streaming response, the frame checks on a second data frame (flags,
+   bounds, inflate), then its count check, then binding decode
+   (`session_messages.rb:124-129`, `:152-170`). The reader asks
    its input for the smaller of `amount` and the encoded room left plus one, but
    checks the returned size against `amount`, so a return above the actual
    request but within `amount` reaches the encoded bound instead. The model
@@ -489,8 +492,11 @@ or inside a payload.
      request but no more than is still needed is accepted, as today.
 2. **Terminal and end of input.** Generated response streams (data
    envelopes, terminals with and without errors, trailing bytes, truncation
-   anywhere) run through a client session over a scripted exchange. The model
-   sorts each into one of three outcomes:
+   anywhere) run through the public client calls for each method kind over a
+   scripted exchange, so each kind takes its real receive path: gRPC unary and
+   client streaming drain surplus messages with `skip_data: true`
+   (`lib/connectrpc/streaming/client_execution.rb:98-123`). The model sorts
+   each into one of three outcomes:
    - valid OK completion: an OK terminal, then EOF, with exactly one response
      for unary and client streaming and any number including zero for server
      streaming and bidi; only this outcome succeeds;
@@ -498,10 +504,14 @@ or inside a payload.
      trailers including a trailers-only response, then EOF; the call fails with
      the peer's error. gRPC counts surplus responses and leaves cardinality to
      the terminal, where a non-OK status wins
-     (`session_completion.rb:98-102`, `spec/grpc_spec.rb:176`). Connect checks
-     a client-streaming call's count as each response is decoded, so a second
-     response fails `unimplemented` before a later error terminal is read
-     (`session_messages.rb:152-170`); the model applies that check first;
+     (`session_completion.rb:98-102`, `spec/grpc_spec.rb:176`); a surplus
+     frame holding malformed gzip before non-OK trailers is a control where
+     the remote status wins (`spec/grpc_spec.rb:163-166`). Connect checks a
+     client-streaming call's count once a second data frame has passed its
+     frame checks, so a well-formed second response fails `unimplemented`
+     before a later error terminal is read, while a malformed or truncated
+     second frame fails with its framing error (D2 order), which the corpus
+     pins;
    - malformed: anything else, which fails with the model's first error.
 
    The server side checks `request_complete?` and the Web tail check the same
@@ -565,6 +575,14 @@ or inside a payload.
      `+` for space and field order, parsed controls equal the model's.
      Repeated known keys, malformed escapes and noncanonical base64 fail
      `invalid_argument`. Caps apply to decoded bytes.
+   - Payload: canonical padded and unpadded URL-safe base64, generated from
+     known bytes, decodes to those bytes, and a plain `message` returns its
+     bytes when they are valid UTF-8. The raw query limit, the `message` cap
+     and the decoded wire limit are varied independently, each at, below and
+     above its bound. The decoded size is checked before decoding
+     (`get_query.rb:65`), so an input both over the wire limit and
+     noncanonical in its last quartet fails `resource_exhausted`, not
+     `invalid_argument`.
    - Deadline cadence: with a deadline stub that counts checks and expires
      after N, parsing fails `deadline_exceeded`, and the property records the
      bytes scanned between consecutive checks. It asserts the intended bound of
@@ -581,7 +599,9 @@ or inside a payload.
      model's code; it never raises another exception.
    - Timeouts: parsed values equal the model's from the protocol's unit table
      with the zero widening, not from `TIME_UNITS`. Encoder round trips run
-     under a frozen clock (`Deadline` takes a `clock:`), so the tolerance
+     under a frozen clock at zero (`Deadline` takes a `clock:` and adds the
+     budget to its value, `deadline.rb:11-19`, so a large clock value would
+     absorb nanosecond budgets), so the tolerance
      measures only encoding, over Float budgets the format can represent:
      `GRPCProtocol.timeout` and `Deadline#timeout_ms` produce values within one
      unit of the budget and no less than the budget minus 1 ns, a tolerance for
@@ -677,24 +697,34 @@ Every case of every property also checks:
   the thread and joins it under a second bound; if it has still not stopped,
   the run aborts. Each Rust case runs on a spawned thread whose result the
   test awaits with `recv_timeout`; on expiry the test writes the case's
-  failure file and panics with its seed and index, and the test process ends
-  with the stuck thread. Neither can act when the worker holds the process,
-  for example a Ruby thread stuck in native code with the GVL.
+  failure file and seed and exits the process with a non-zero status. It does
+  not panic, because the test harness catches a panicking test and runs the
+  next one in the same process, beside the stuck thread
+  ([rustc test harness](https://doc.rust-lang.org/rustc/tests/index.html)).
+  Hang failures are not shrunk, since every attempt would wait out the
+  deadline; the failure file holds the original case. Neither mechanism can
+  act when the worker holds the process, for example a Ruby thread stuck in
+  native code with the GVL.
 - **Per-case deadline, out of process.** The campaign runs each lane under a
   supervisor process, as `scripts/soak.rb` does for the lifecycle campaign
   (`scripts/soak.rb:74-85`). Each lane runs its cases serially: RSpec in one
   process, and the Rust lane with `cargo test -- --test-threads=1`, because
-  `hyper:check`'s default runner is parallel
-  (`gems/connectrpc-hyper/scripts/check.rb:12`). The worker appends a start
-  record before each case and a finish record after it, with the property,
-  seed and index, to a progress file in the report directory. When a started
-  case has no finish record within the per-case deadline, or the run deadline
-  passes, the supervisor kills the worker's process group and writes the
-  report naming the started case without a finish record, which replays from
-  its seed. A forced kill
-  keeps the case's identity and seed, not a backtrace or a minimized input. In
-  the gating tier, a stall the in-process deadline cannot reach ends at the CI
-  job timeout.
+  `hyper:check` runs `cargo test --locked --lib`
+  (`gems/connectrpc-hyper/scripts/check.rb:12`), whose harness uses all
+  available parallelism by default
+  ([`--test-threads`](https://doc.rust-lang.org/rustc/tests/index.html#--test-threads-num_threads)).
+  The worker appends a start record before each case and a finish record
+  after it, whatever the outcome, with the property, seed and index, to a
+  progress file in the report directory; shrink attempts write their own
+  pairs. The supervisor's per-case deadline exceeds the in-process deadline
+  plus its join bound, so a case the worker can report on is never killed
+  first. When a started case has no finish record within that deadline, the
+  supervisor kills the worker's process group and writes the report naming
+  that case, which replays from its seed. When the run deadline passes with
+  no unmatched start, during setup or between cases, the report records a
+  run-level timeout without a case. A forced kill keeps the case's identity
+  and seed, not a backtrace or a minimized input. In the gating tier, a stall
+  the in-process deadline cannot reach ends at the CI job timeout.
 - Expiry only ever produces a failure, and no case waits on a fixed sleep.
 - **Bounded consumption and retention.** Before a bound rejection, the code has
   consumed no more input than the model says it needs to decide, and, where a
@@ -793,7 +823,7 @@ few properties.
   runs only from the checkout (`gems/connectrpc-hyper/scripts/check.rb:12`);
   the canary copies the whole checkout and runs only RSpec
   (`gems/connectrpc-hyper/scripts/canary.rb:3-7`, `:45`), and `hyper:cross`
-  only builds, without test code. The Rust tests parse that fixed shape with a
+  only builds (`gems/connectrpc-hyper/scripts/cross.rb:3-10`). The Rust tests parse that fixed shape with a
   small hand-written reader, with no JSON crate.
 - **Promotion.** A fix PR adds the minimized case to the corpus with a reviewed
   expected outcome, so it replays first on every run of that target and stays
@@ -929,17 +959,17 @@ independent, and their order follows D1's rank.
 | 2 | Campaign: `fuzz:campaign` and its helper, `fuzz.yml` with the core lane, alerts, `docs/ci.md` | core, workflows | `lint:workflows`, `scheduled_alert_spec.rb`, a local `mise run fuzz:campaign` with a planted failure before merge; the first dispatched run after merge |
 | 3 | gRPC-Web input and output (rank 3) and gzip decode (rank 4) | core | Planted faults; corpus seeded with the existing fixed cases that still apply |
 | 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name case fails before its fix; the value-side and GET cadence cases fail before their fixes or land as `pending`; `rbs:check` |
-| 5 | hyper frame tap (rank 8): Rust properties, shrinker and failure files, `frame_tap.jsonl`, `hyper:fuzz`, the serial `hyper:fuzz:campaign` lane in `fuzz.yml` | `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; lane evidence as in D8 |
+| 5 | hyper frame tap (rank 8): Rust properties, shrinker and failure files, `frame_tap.jsonl`, `hyper:fuzz`, the serial `hyper:fuzz:campaign` lane in `fuzz.yml` | core (the shared fixture), `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; every CI job selected, since `spec/fixtures/fuzz/**` selects them all; lane evidence as in D8 |
 | 6 | CONNECT heads (rank 9): shared case file, NetHTTP, Async and hyper properties with a `Socket` driver for `read_head`, `async:fuzz`, the `async:fuzz:campaign` lane | core, `connectrpc-async`, `connectrpc-hyper`, workflows | Each reader's spec reads the shared file; `hyper:package` still builds; lane evidence as in D8 |
 
 ## Verification map
 
 | Concern | Evidence |
 | --- | --- |
-| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
+| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
 | A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero timeouts in every unit, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases with their generated variants pinned. |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
-| Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
+| Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
 | Determinism | Two runs with the same seed produce identical case logs; a new property leaves the others' cases unchanged. |
 | Replay | The printed replay command reproduces a planted failure; the failure file loads as a corpus case with its configuration; a `pending` case that starts passing, or fails differently, fails the run. |
 | Runner pickup | RSpec output names each property and the run summary shows the D7 counts; `mise run fuzz` runs only the `:fuzz` examples. |
@@ -1004,5 +1034,11 @@ the gzip reference's next-member offset and cumulative limit, data-frame
 checks on Web output, the zero-timeout widening in every unit with a frozen
 clock, campaign failure files inside the report, and moved hyper's corpus to
 `spec/fixtures/fuzz/`, which its tests read from the checkout.
+
+A fifth round put Connect's count check after the second frame's framing
+checks, drove terminals through the public client paths so gRPC drains
+surplus as it does in use, made a timed-out Rust case exit its process,
+ordered the campaign deadlines and finish records, added GET payload and
+independent-limit properties, and fixed the timeout clock at zero.
 
 No questions remain open.
