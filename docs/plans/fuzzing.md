@@ -111,9 +111,9 @@ gRPC-Web input and output:
   (`:67`, `:77-80`). Valid text reaches the encoded bound before the decoded one
   only with many separately padded groups, since a one-byte group encodes to
   four bytes.
-- The server writes the Web response terminal as a `0x80` frame of
-  `key: value\r\n` lines, replaced by a minimal `grpc-status` terminal when
-  `GRPCProtocol.terminal` rejects its encoded status details or its field block
+- The server writes the Web response terminal as a `0x80` frame of `key:
+  value\r\n` lines, replaced by a minimal `grpc-status` terminal when
+  `GRPCProtocol.terminal` rejects its binary status details or its field block
   (D3 item 3). The Web line check (`grpc_web.rb:96-101`) cannot fire once those
   checks pass, so it is not a planted fault. When even the minimal status cannot
   fit, the call raises `resource_exhausted` and the output is aborted
@@ -192,9 +192,10 @@ Query, header and status parsing:
   oversized GET query fails first at `:234` (D2). A gRPC-Web-enabled server
   reaches the same GET path, because `request_protocol` classifies a Connect GET
   without touching the headers (`server.rb:65-73`); for any other request it
-  normalizes in `cors_response` and `request_protocol` first
-  (`server.rb:96-98`), so the name raises there before any 415 or 405. Once
-  normalization runs on any other path, the `ArgumentError` escapes:
+  normalizes first, in `cors_response` when a CORS policy covers the path and
+  otherwise in the explicit `request_protocol` call (`server.rb:96-98`,
+  `grpc_web_cors.rb:67-75`), so the name raises there before any 415 or 405.
+  Once normalization runs on any other path, the `ArgumentError` escapes:
   - the public `request_protocol` (`server.rb:65-73`), reached through
     `start_call` (`:87`, `:108`), the gRPC-Web check in `Server#call` (`:98`)
     and `cors_response` (`lib/connectrpc/grpc_web_cors.rb:71`), and called
@@ -366,7 +367,7 @@ the failure. Rank decides phase order.
 | 1 | Envelope reader | `Streaming::Framing` and its gRPC and Web subclasses | Wrong frames or a hang when a prefix or payload splits across reads; payload read before the wire bound is checked; decoded bound skipped after inflate; wrong error code or direction; input over-read | Specs use whole or one-byte reads; peers choose their own segmentation |
 | 2 | Terminal and end of input | `Session` receive, `accept_terminal`, `verify_tail`, `request_complete?`, gRPC trailers, Web tail check | Success before a valid terminal or EOF; a second terminal, data after a terminal or a missing terminal accepted; wrong response count | Fixed examples of each malformation, never combined or truncated at random points |
 | 3 | gRPC-Web input and output | `GRPCWeb::Input`, `GRPCWeb.terminal`, `GRPCWeb::Output` | Wrong bytes when quartets and padding split across reads; encoded and decoded bounds checked on the wrong side of decoding; partial quartet or short Content-Length accepted; a response terminal that is missing, misplaced, mis-sized or over its limit | No conformance text axis; fixed size lists only |
-| 4 | Gzip decode | `Compression.decode` and its three callers | Member boundary or trailing-data errors; output retained past the limit; a native error that escapes as an unexpected exception; caller mapping in the wrong direction | Fixed corrupt inputs and single-byte CRC and ISIZE mutations of one valid member (`spec/gzip_spec.rb:166-183`); none randomized or combined across members |
+| 4 | Gzip decode | `Compression.decode` and its three callers | Member boundary or trailing-data errors; output retained past the limit; a native error that escapes as an unexpected exception; caller mapping in the wrong direction | Fixed corrupt inputs, including single-byte CRC and ISIZE flips and a corrupt member after a valid one (`spec/gzip_spec.rb:166-183`); no randomized mutations |
 | 5 | GET query | `GetQuery.parse`, `.payload`, `.decode_base64` | Wrong control values under percent-encoding variants; caps applied to encoded instead of decoded bytes; unknown values retained; long gaps between deadline checks | Fixed query list |
 | 6 | Header, status and timeout fields | The header parsers listed above, `Protocol.headers`, `Protocol.metadata`, `Server#request_protocol`, `cors_response` and the server entry points (`call`, `call_stream`, `call_grpc`, `call_grpc_web`) | An exception other than the documented `Error` (see the observed header-name case); wrong code or direction; Accept work beyond its caps | Each parser has a few fixed values |
 | 7 | JSON terminals and error bodies | `Streaming.parse_terminal`, `Protocol.parse_error`, `wire_error_fields` | Exceptions other than the mapped ones on deep, wrong-typed or invalid-encoding JSON; local diagnostics leaking into public messages | Fixed shapes copied from connect-go's tolerated set |
@@ -391,9 +392,8 @@ Falcon's Upgrade body framing is covered by its fixed specs and needs no
 property: the choice is between two upstream framings, not a parser.
 
 Excluded: upstream parsers (HTTP/1.1, HTTP/2, HPACK, protobuf, JSON), which
-their own projects test and fuzz, and handler or binding behaviour. A property
-may still feed upstream parsers malformed input to check how our code maps
-their errors.
+their own projects own, and handler or binding behaviour. A property may still
+feed upstream parsers malformed input to check how our code maps their errors.
 
 Alternative: rank by line count or coverage gaps. Rejected: coverage does not
 show read-boundary state or error direction, which are the main risks here.
@@ -474,16 +474,16 @@ the code with one of:
    uninstrumented Connect server reaches directly. Today a server with
    instrumentation or a host lifecycle normalizes headers in `Server#call` first
    (`server.rb:114`), and a gRPC-Web-enabled server does so for non-GET requests
-   in `cors_response` and `request_protocol` (`server.rb:96-98`), ahead of the
-   405 and 415 checks (`server.rb:176-181`); there an invalidly encoded name
-   precedes every other fault. The model takes that name's position from D9's
-   fix. The Web reader asks its input for the smaller of `amount` and the
-   encoded room left plus one, but checks the returned size against `amount`, so
-   a return above the actual request but within `amount` reaches the encoded
-   bound instead. The model still computes from whole fields, not from the
-   reader's state. For any case with more than one fault, this model is
-   authoritative, and the single-fault properties in D3 apply only to cases with
-   one fault.
+   in `cors_response` when a CORS policy covers the path, or else in the
+   explicit `request_protocol` call (`server.rb:96-98`), ahead of the 405 and
+   415 checks (`server.rb:176-181`); there an invalidly encoded name precedes
+   every other fault. The model takes that name's position from D9's fix. The
+   Web reader asks its input for the smaller of `amount` and the encoded room
+   left plus one, but checks the returned size against `amount`, so a return
+   above the actual request but within `amount` reaches the encoded bound
+   instead. The model still computes from whole fields, not from the reader's
+   state. For any case with more than one fault, this model is authoritative,
+   and the single-fault properties in D3 apply only to cases with one fault.
 2. **A reference encoder.** Inputs are built from known values: messages are
    framed by a spec encoder, gzip members come from `Zlib::GzipWriter`, base64
    from `Array#pack`, queries from a form encoder with randomized escaping. The
@@ -602,23 +602,26 @@ or inside a payload.
      `amount` fails "Encoded request exceeds byte limit" (`:34-36`).
    - Output: generated handlers (messages, errors, trailers near and over the
      status limits) run through the server's Web path with a recording output,
-     so the server, not the harness, decides the order of writes. An
-     independent Web response decoder in spec support reads the recorded bytes
-     in binary and text. Its data frames must equal the messages the handler
-     emitted, in order, with their lengths and bytes. A completed response then
-     has exactly one `0x80` terminal, last, with a correct length and the
-     expected `grpc-status` and fields. The model decides replacement the way
-     `GRPCProtocol.terminal` does, before Web serialization: encoded status
-     details are checked against the status limit, then the field block,
-     counting each field's name and value plus 32 bytes, against the smaller
-     of the status wire limit and the gRPC field limit
-     (`lib/connectrpc/grpc.rb:37-46`, `:122-143`). Over either, the terminal
-     is the minimal replacement. The Web line size check that follows
-     (`grpc_web.rb:96-101`) cannot fire once both pass, so the property does
-     not plant a fault there. When even the minimal status cannot fit, the
-     expected outcome is a `resource_exhausted` raise with the output aborted
-     and no terminal written. The corpus keeps the status wire limits 44 and
-     43 as the boundary (`spec/grpc_web_spec.rb:532-539`).
+     so the server, not the harness, decides the order of writes. An independent
+     Web response decoder in spec support reads the recorded bytes in binary and
+     text. Its data frames must equal the messages the handler emitted, in
+     order, with their lengths and bytes. A completed response then has exactly
+     one `0x80` terminal, last, with a correct length and the expected
+     `grpc-status` and fields. The model decides replacement the way
+     `GRPCProtocol.terminal` does, before Web serialization: the binary status
+     details from `codec.encode_status` are checked against the status limit
+     (`grpc.rb:126-127`), then the field block, which counts their base64
+     spelling, counting each field's name and value plus 32 bytes, against the
+     smaller of the status wire limit and the gRPC field limit
+     (`lib/connectrpc/grpc.rb:37-46`, `:122-143`). Over either, the terminal is
+     the minimal replacement. The Web line size check that follows
+     (`grpc_web.rb:96-101`) cannot fire once both pass, so the property does not
+     plant a fault there. When even the minimal status cannot fit, the expected
+     outcome is a `resource_exhausted` raise with the output aborted and no
+     terminal written. The corpus keeps the status wire limits 44 and 43 as the
+     boundary (`spec/grpc_web_spec.rb:532-539`), and adds a case whose binary
+     details fit the status limit while their base64 spelling exceeds it and the
+     field block still fits, which keeps the details.
 4. **Gzip decode.**
    - Concatenated members of generated messages decode to their concatenation.
    - Policy against the bounded reference: empty input decodes to empty output
@@ -1312,5 +1315,11 @@ A fifteenth round found nothing medium or higher; it scoped the header-name
 `grpc-timeout` and rejected `connect-timeout-ms: 0` outcomes, kept the clock
 stub off the per-case deadline, and credited the existing fixed gzip
 mutations.
+
+A sixteenth round stated that the status limit counts the binary status
+details while the field block counts their base64 spelling, with a boundary
+case, described CORS and the explicit `request_protocol` call as alternative
+normalization routes, corrected the gzip evidence cell, and dropped an
+unsourced upstream fuzzing claim.
 
 No questions remain open.
