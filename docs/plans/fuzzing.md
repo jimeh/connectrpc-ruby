@@ -422,18 +422,26 @@ the code with one of:
    decoding, then the decoded bound (`grpc_web_io.rb:27-42`); for a Connect
    client-streaming response, the frame checks on a second data frame (flags,
    bounds, inflate), then its count check, then binding decode
-   (`session_messages.rb:124-129`, `:152-170`); for a Connect GET, the query
-   size check, then deadline setup (a syntactically invalid timeout is deferred,
-   while an invalidly encoded one raises `ArgumentError` there and ends as a 500
-   today), then `parse` faults, then the codec 415, then the body check (an
-   invalid `content-length` is `invalid_argument`, a non-empty body is 415),
-   then the `compression` control (`unimplemented`) and the `connect` version
-   control (`invalid_argument`), then the missing message, the deferred timeout
-   error, a deadline check and the unknown method (`server.rb:233-262`,
-   `:278-299`, `:430-439`; precedence pinned by `spec/get_spec.rb:149-162`), and
-   last the payload (`server.rb:264`): for base64, its alphabet, group shape,
-   decoded size and finally its canonical unused bits (`get_query.rb:57-71`);
-   for a plain message, UTF-8 validity and then size (`get_query.rb:47-52`). The
+   (`session_messages.rb:124-129`, `:152-170`); for a final gRPC status, the
+   field block, then `grpc-status` cardinality, then a missing status (the HTTP
+   fallback), then `grpc-message` cardinality, then status details, and only
+   then the code and decoded message (`grpc.rb:80-99`); for a Connect GET, the
+   query size check, then header normalization (`server.rb:235`, where an
+   invalidly encoded name is the header-name finding), then deadline setup (a
+   syntactically invalid timeout is deferred, while an invalidly encoded one
+   raises `ArgumentError` there and ends as a 500 today), then `parse` faults,
+   then the codec 415, then the body check: a deadline check, then
+   `content-length` (a well-encoded invalid value is `invalid_argument`, while
+   invalid UTF-8 raises in the pattern match and is the `content-length`
+   value-side finding), then a one-byte read, another deadline check, and a
+   non-empty body as 415 (`server.rb:278-286`, `protocol.rb:167-174`), then the
+   `compression` control (`unimplemented`) and the `connect` version control
+   (`invalid_argument`), then the missing message, the deferred timeout error, a
+   deadline check and the unknown method (`server.rb:233-262`, `:278-299`,
+   `:430-439`; precedence pinned by `spec/get_spec.rb:149-162`), and last the
+   payload (`server.rb:264`): for base64, its alphabet, group shape, decoded
+   size and finally its canonical unused bits (`get_query.rb:57-71`); for a
+   plain message, UTF-8 validity and then size (`get_query.rb:47-52`). The
    reader asks its input for the smaller of `amount` and the encoded room left
    plus one, but checks the returned size against `amount`, so a return above
    the actual request but within `amount` reaches the encoded bound instead. The
@@ -656,21 +664,30 @@ or inside a payload.
      (`server.rb:61-73`). The CORS path answers an allowed preflight with 204
      and its CORS fields when it owns the response, or keeps a supplied
      response's status and body and adds the CORS fields
-     (`grpc_web_cors.rb:82-88`, `spec/grpc_web_spec.rb:395-400`); it answers a
-     disallowed origin or an oversized or invalid preflight with 403, and passes
-     other requests on, decorated when the origin is allowed
-     (`grpc_web_cors.rb:67-101`, `:121-142`). Both preflight paths have a
-     control case. The dispatching entry points give a negotiation failure its
-     bare HTTP status, such as 406 for a malformed or unacceptable Web `accept`
-     (`grpc_web_server.rb:71-83`), and give each malformed field value the
-     documented RPC code for that field, not a generic `internal`. An ordinary
-     metadata field whose name or a value is outside Connect's metadata contract
-     never rejects the request: the whole field is omitted from the handler's
-     request metadata, and adjacent valid fields are kept
-     (`protocol.rb:146-161`). This covers servers with and without
-     instrumentation or a host-supplied lifecycle, with gRPC-Web enabled, and
-     both Connect GET and POST. The public outcome is the same with and without
-     instrumentation.
+     (`grpc_web_cors.rb:82-88`, `spec/grpc_web_spec.rb:395-400`). A supplied
+     response whose own `access-control-*` fields conflict raises `internal`
+     "Conflicting application CORS policy" (`grpc_web_cors.rb:112-116`); that
+     response comes from the host, so the controls use compatible fields and the
+     no-escape rule covers request headers only. It answers a disallowed origin
+     or an oversized or invalid preflight with 403, and passes other requests
+     on, decorated when the origin is allowed (`grpc_web_cors.rb:67-101`,
+     `:121-142`). Both preflight paths have a control case. The dispatching
+     entry points give a negotiation failure its bare HTTP status, such as 406
+     for a malformed or unacceptable Web `accept` (`grpc_web_server.rb:71-83`),
+     and give each malformed field value the documented RPC code for that field,
+     not a generic `internal`. For a request that passes admission, an ordinary
+     metadata field whose well-encoded name or a value is outside Connect's
+     metadata contract does not reject the request: the whole field is omitted
+     from the handler's request metadata, and adjacent valid fields are kept
+     (`protocol.rb:146-161`). Admission comes first: gRPC and gRPC-Web count
+     every field, including ones later omitted, against the field block
+     (`grpc_server.rb:71`, `grpc_web_server.rb:115`), so a control enlarges an
+     invalid field past that limit and expects `resource_exhausted` with no
+     handler call. A name with invalid encoding is the header-name finding, and
+     the property asserts the single outcome D9's fix sets for it. This covers
+     servers with and without instrumentation or a host-supplied lifecycle, with
+     gRPC-Web enabled, and both Connect GET and POST. The public outcome is the
+     same with and without instrumentation.
 7. **JSON terminals and error bodies.** For generated JSON (valid shapes,
    wrong types, deep nesting, invalid encodings) and arbitrary bytes: the
    result is the model's error or the mapped `internal` or HTTP fallback, and no
@@ -721,11 +738,17 @@ Every case of every property also checks:
   documented failure type, such as `ProxyFailure` or `Failure`) may leave the
   code under test. Any other exception fails the property as a crash, except for
   a `pending` finding (D7). Its corpus case passes only on the exact pinned
-  exception; a different exception, a hang or the corrected outcome still fails.
-  Generated cases inside the finding's declared scope (the property, entry point
-  and field) may raise that same exception class and are counted as pending, not
-  failed; outside that scope, and for any other exception, the crash rule
-  applies unchanged.
+  outcome; a different exception, a hang or the corrected outcome still fails. A
+  generated case counts as pending, not failed, only when it matches the
+  marker's declared input predicate (the property, entry point, field and input
+  class, such as invalid UTF-8 in that field) and reproduces the pinned outcome
+  exactly: for an exception, its class, message and raising library frame; for a
+  wrong response, its public code and message or HTTP status. A different
+  failure inside the predicate, including another exception of the same class,
+  fails, and outside the predicate every rule applies unchanged. This applies
+  the same way to the D3 assertions a value-side finding breaks, such as item
+  6's documented code. The GET cadence finding instead uses D3 item 5's pinned
+  variant.
 - **Safe public errors, trusted diagnostics.** For errors the library generates
   locally, the public message comes from the target's fixed set and never
   contains input bytes. For a valid remote error (a Connect error body or
@@ -770,12 +793,13 @@ Every case of every property also checks:
   worker writes the best case found so far, with the original failure's outcome,
   adds the timed-out attempt's input and configuration to the failure file as a
   separate, unshrunk hang case, writes the attempt's finish record with a hang
-  outcome when a progress file is configured, then fails the property with it
-  (Ruby) or exits (Rust). A Ruby run aborts instead only when the attempt's
-  thread does not stop. Shrinking also has a total time cap, after which the
-  best case so far is written and reported in the same way. Neither mechanism
-  can act when the worker holds the process, for example a Ruby thread stuck in
-  native code with the GVL.
+  outcome when a progress file is configured, then fails the property with the
+  best case (Ruby) or exits (Rust). All three writes happen before the Ruby
+  worker joins the attempt's thread, so a Ruby run that then aborts, because
+  that thread does not stop, has already written them. Shrinking also has a
+  total time cap, after which the best case so far is written and reported in
+  the same way. Neither mechanism can act when the worker holds the process, for
+  example a Ruby thread stuck in native code with the GVL.
 - **Per-case deadline, out of process.** The campaign runs each lane under a
   supervisor process, as `scripts/soak.rb` does for the lifecycle campaign
   (`scripts/soak.rb:74-85`). Each lane runs its cases serially: RSpec in one
@@ -784,21 +808,21 @@ Every case of every property also checks:
   (`gems/connectrpc-hyper/scripts/check.rb:12`), whose harness uses all
   available parallelism by default
   ([`--test-threads`](https://doc.rust-lang.org/rustc/tests/index.html#--test-threads-num_threads)).
-  When a progress file is configured, which only the campaign does, the
-  worker appends a start record before each case and a finish record after
-  it, whatever the outcome, with the property, seed and index, to that file
-  in the report directory; shrink attempts write their own
-  pairs. The supervisor's per-case deadline exceeds the in-process deadline
-  plus its join bound, so a case the worker can still report on is not
-  killed by that deadline. When a started case has no finish record within
-  it, the supervisor kills the worker's process group and writes the report
-  naming that case, which replays from its seed. The run deadline is a hard
-  cap: when it passes, the supervisor kills the worker whatever it is doing,
-  and the report records a run-level timeout, naming the case in progress as
-  incomplete (not failed) if there is one, or no case if the run was in
-  setup or between cases. A forced kill keeps the case's identity
-  and seed, not a backtrace or a minimized input. In the gating tier, a stall
-  the in-process deadline cannot reach ends at the CI job timeout.
+  When a progress file is configured, which only the campaign does, the worker
+  appends a start record before each case and a finish record after it, whatever
+  the outcome, with the property, seed and index, to that file in the report
+  directory; shrink attempts write their own pairs, which also carry the attempt
+  number. The supervisor's per-case deadline exceeds the in-process deadline
+  plus its join bound, so a case the worker can still report on is not killed by
+  that deadline. When a started case has no finish record within it, the
+  supervisor kills the worker's process group and writes the report naming that
+  case, which replays from its seed. The run deadline is a hard cap: when it
+  passes, the supervisor kills the worker whatever it is doing, and the report
+  records a run-level timeout, naming the case in progress as incomplete (not
+  failed) if there is one, or no case if the run was in setup or between cases.
+  A forced kill keeps the case's identity and seed, not a backtrace or a
+  minimized input. In the gating tier, a stall the in-process deadline cannot
+  reach ends at the CI job timeout.
 - Expiry only ever produces a failure, and no case waits on a fixed sleep.
 - **Bounded consumption and retention.** Before a bound rejection, the code has
   consumed no more input than the model says it needs to decide, and, where a
@@ -890,9 +914,8 @@ few properties.
     wrong outcome. The case must reproduce exactly that outcome. Any other
     outcome fails the run: a new crash, hang or different error, and also the
     correct outcome, so a fix that lands without removing the marker shows up. A
-    marker may also declare a scope (property, entry point and field) for
-    generated cases that reach the same finding (D4); the run summary counts
-    them.
+    marker may also declare an input predicate and pinned outcome for generated
+    cases that reach the same finding (D4); the run summary counts them.
 
   CONNECT heads use the same fields in `spec/fixtures/fuzz/connect_head.jsonl`,
   and the frame tap uses `spec/fixtures/fuzz/frame_tap.jsonl`. hyper's Rust
@@ -996,10 +1019,12 @@ inside its rescue; the fix decides whether that outcome should become a 400
 like other malformed metadata.
 
 The value-side cases in Verified facts (`content-type`, `accept`,
-`grpc-timeout`, `content-length`, and `connect-timeout-ms` on GET) go through
-the ordinary rule above. Phase 4 starts by recording each one's outcome at
-every entry point D3 item 6 drives, then fixes it with the header-name fix
-when the documented code is clear, or lands it as `pending` with an issue.
+`grpc-timeout`, `content-length`, and `connect-timeout-ms` on GET), and invalid
+UTF-8 in a preflight's `access-control-request-headers`, which raises
+`ArgumentError` from its comma split (`grpc_web_cors.rb:128-130`), go through
+the ordinary rule above. Phase 4 starts by recording each one's outcome at every
+entry point D3 item 6 drives, then fixes it with the header-name fix when the
+documented code is clear, or lands it as `pending` with an issue.
 
 The GET deadline gap (D3 item 5) is phase 4's second finding: phase 4 either
 makes value decoding check by scanned bytes, or files an issue and keeps the
@@ -1050,14 +1075,14 @@ independent, and their order follows D1's rank.
 | Concern | Evidence |
 | --- | --- |
 | A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
-| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero timeouts in every unit, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases whose declared scope covers their generated variants (D4). |
+| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero timeouts in every unit, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases: value-side ones with an input predicate and pinned outcome that cover their generated variants (D4), and the cadence one with its pinned variant (D3 item 5). |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
 | Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
 | Determinism | Two runs with the same seed produce identical case logs; a new property leaves the others' cases unchanged. |
-| Replay | The printed replay command reproduces a planted failure; the failure file loads as a corpus case with its configuration; a `pending` case that starts passing, or fails differently, fails the run. |
+| Replay | The printed replay command reproduces a planted failure; the failure file loads as a corpus case with its configuration; a `pending` case that starts passing, or fails differently, fails the run; a planted different failure of the same exception class inside a pending predicate fails the run. |
 | Runner pickup | RSpec output names each property and the run summary shows the D7 counts; `mise run fuzz` runs only the `:fuzz` examples. |
 | CI selection | `mise run ci:scope -- origin/main HEAD` on each phase branch shows the expected jobs; `spec/ci_scope_spec.rb` stays green without changes. |
-| Campaign | Phase 2's local campaign runs, one with a planted failure, one with a planted hang and one whose run deadline expires during an active case, exit non-zero and write their reports, the last naming the case as incomplete; a run whose deadline expires in setup reports a run-level timeout without a case; after merge, the first dispatched run uploads its report. Phases 5 and 6 repeat this for their lanes. |
+| Campaign | Phase 2's local campaign runs, one with a planted failure, one with a planted hang and one whose run deadline expires during an active case, exit non-zero and write their reports, the last naming the case as incomplete; a run whose deadline expires in setup reports a run-level timeout without a case; a planted shrink attempt that times out writes the best case, the separate hang case and the attempt's finish record; after merge, the first dispatched run uploads its report. Each phase that adds a lane or adds targets to one (phases 2 to 6) also shows a clean local run at the configured case count finishing within the run deadline, with its per-property totals and elapsed time; phases 5 and 6 repeat the failure runs for their lanes. |
 | Packages | Phases 5 and 6 run `hyper:check`, `hyper:msrv`, `hyper:package` and `async:test`; nothing reaches a runtime dependency. |
 | This plan | `mise run check`; links and anchors resolve. |
 
@@ -1146,5 +1171,12 @@ stated that invalid ordinary metadata is omitted field by field, gave
 `pending` findings a declared scope for their generated variants, qualified
 the non-numeric final status by the absence of status details, and kept a
 timed-out shrink attempt as its own hang case.
+
+A ninth round matched `pending` generated variants by input predicate and
+exact outcome, including wrong responses, left the invalid-encoding header
+name to D9's fix, scoped metadata omission to requests that pass the field
+block, added header normalization, body-read deadline checks and the gRPC
+status order to the check-order model, qualified supplied CORS responses,
+and required a clean campaign run at the configured count for every lane.
 
 No questions remain open.
