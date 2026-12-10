@@ -503,11 +503,24 @@ core's `_ConnectionEvent`, so `ConnectionObserver` works unchanged.
 
 This plan settles the contract: what each event and count means, how events
 reach Ruby, and what phase 4 must prove. Where the native hooks go is phase
-4's design, reviewed with its code. hyper keeps none of the needed facts
-today (see Verified facts), and three plan reviews showed that hook
-placement depends on hyper and h2 internals that only the implementation and
-its hold-point specs can settle, as `docs/plans/hyper.md` already does for
+4's design, reviewed with its code. hyper already keeps per-lease accounting,
+a GOAWAY flag, a dispatcher-close signal and a pool dial outcome (see
+Verified facts), but no validated preface verdict, no per-attempt record and
+no transport-wide snapshot. Four plan reviews showed that hook placement
+depends on hyper and h2 internals that only the implementation and its
+hold-point specs can settle, as `docs/plans/hyper.md` already does for
 GOAWAY retries.
+
+Transport change: phase 4 bounds the server's preface by `connect_timeout`.
+Today the timeout ends at the client handshake and hyper exposes no
+peer-SETTINGS boundary (`pool.rs:601-634`, `src/conn.rs:490-492`), so a peer
+that completes the handshake and never sends SETTINGS leaves its callers
+waiting until their own deadlines. As grpc-go's connect deadline covers the
+preface read
+([http2_client.go#L253-L275](https://github.com/grpc/grpc-go/blob/v1.85.0/internal/transport/http2_client.go#L253-L275)),
+a connection whose preface has not arrived by `connect_timeout` from dial
+start is closed and its dial fails with `:timeout`, failing its waiters as a
+failed dial does. `docs/upgrading.md` records it.
 
 Contract:
 
@@ -515,49 +528,64 @@ Contract:
   shared pooled dial, an unshared H2 retry, a per-call connection, and
   HTTP/1.1 connections, including those a default transport uses after ALPN
   chose HTTP/1.1. Counts are defined by connection, not by constructor mode.
-- `ready`: an H2 connection is ready only after the server's preface has been
-  read and validated, as grpc-go's client waits for its framer to read the
-  server's SETTINGS
+- Attempts: each started dial is one attempt, from dial start until its
+  verdict or its abandonment. An attempt has exactly one of those ends, even
+  when its future is dropped mid-flight, and the transport's `close` or drop
+  settles any still open.
+- Verdict `:ready`: an H2 connection is ready only after h2 has read and
+  validated the server's SETTINGS, as grpc-go's client waits for its framer
+  to read them
   ([http2_client.go#L1708-L1739](https://github.com/grpc/grpc-go/blob/v1.85.0/internal/transport/http2_client.go#L1708-L1739)).
-  The wire tap's `started` flag is a conservative retry signal that is also
-  set when the tap gives up (`wire.rs:272-277`), so it is not this verdict. An
+  The wire tap's `started` flag is not that verdict: it is a conservative
+  retry signal, set when the tap identifies a SETTINGS-shaped frame before h2
+  validates it, and also when the tap gives up (`wire.rs:272-285`). An
   HTTP/1.1 connection is ready when its handshake returns. A connection the
   pool installed at handshake (`pool.rs:985-1001`) is not ready before then.
-- `:attempt_finished`: at most one per started dial, with the duration from
-  dial start to the verdict on Rust's monotonic clock, so
+- Verdict failure: a remote end before `:ready` (a dial error, EOF, a TLS
+  alert, a GOAWAY, invalid SETTINGS, or hyper retiring a connection it cannot
+  use) or the preface deadline above. It publishes `:attempt_finished` with
+  `:refused`, `:timeout`, `:tls`, `:protocol`, `:closed` or `:other`, and
+  makes it the origin's last verdict.
+- Every verdict publishes `:attempt_finished` with the duration from dial
+  start to the verdict on Rust's monotonic clock, so
   `client_connection_attempt_seconds` records it
-  (`connection_observer.rb:112-116`). `:ready` at the verdict above. A remote
-  end before the verdict is a failure (`:refused`, `:timeout`, `:tls`,
-  `:protocol`, `:closed` or `:other`): a dial error, EOF, a TLS alert, a
-  GOAWAY, or hyper retiring a connection it cannot use. A local end before
-  the verdict is an abandonment: a cancelled or expired call, transport
-  `close`, an unused pool dial, or a reaped connection. An abandonment never
-  counts as the origin's failure, and it is reported as Async reports an
-  abandoned attempt (`gems/connectrpc-async/lib/connectrpc/async/connection_manager.rb:411-418`),
-  so `attempts_total` means the same for both transports. Every started dial
-  ends in a verdict or an abandonment, including one dropped mid-flight.
-- State: an origin is `ready` if it has a ready connection, else
-  `connecting` if a dial for it runs, else `transient_failure` if its last
-  verdict failed, else `idle`; it leaves `transient_failure` when its next
-  dial starts. The transport aggregates its origins by grpc-go's rule (ready,
-  else connecting, else idle, else transient failure). With no origins it is
+  (`connection_observer.rb:112-116`).
+- Abandonment: a local end before the verdict: a call that owns its dial
+  (per-call or unshared) cancelled or expired, the transport's `close` or
+  drop, an unused pool dial, or a reaped connection. An abandonment publishes
+  no `:attempt_finished`, records no duration and never becomes the origin's
+  last verdict; it changes only state and counts, as Async publishes nothing
+  for an abandoned attempt
+  (`gems/connectrpc-async/lib/connectrpc/async/connection_manager.rb:411-418`).
+  A pool waiter that leaves does not end the shared dial (`pool.rs:15-17`).
+- Origin state: `ready` if it has a connection counted in `active`, else
+  `connecting` if it has an attempt without a verdict or abandonment, else
+  `transient_failure` if its last verdict failed, else `idle`. It leaves
+  `transient_failure` when its next attempt starts. The Async H2 manager instead returns to `idle` once its backoff
+  window ends (`connection_manager.rb:211-218`); the hyper README states the
+  difference.
+- Transport state: its origins aggregated by grpc-go's rule (ready, else
+  connecting, else idle, else transient failure). With no origins it is
   `idle`, where grpc-go reports transient failure: a new transport has not
-  failed, and `ConnectionObserver` starts at `idle`. `closing` and `closed`
-  come only from `Transport#close` or the driver's drop.
-- `active` counts ready connections that are not draining: an admitting H2
+  failed, and `ConnectionObserver` starts at `idle`. `close` publishes
+  `closing` at once, with counts that stay live through the grace, and
+  `closed` with zero counts once teardown publishes its outcome. A dropped
+  driver publishes `closed` directly.
+- `active` counts ready connections that admit calls: an admitting H2
   connection, an unshared H2 retry connection, a per-call connection, and an
   HTTP/1.1 connection leased or parked. For connections that serve one call
   at a time this is the meaning of a saturated H2 connection: open and not
   draining. The hyper README defines it.
 - `draining` counts ready connections that stopped admitting (a GOAWAY,
-  retirement or eviction) until their last stream ends. The dispatcher can
-  exit while h2 still serves a stream (`src/conn.rs:278-284`), so a
-  connection stays counted until its last lease ends, not until its
+  retirement or eviction) until their last stream ends. h2 can still answer
+  streams it already holds after the dispatcher stops (`src/conn.rs:292-295`),
+  so a connection stays counted until its last lease ends, not until its
   dispatcher exits. A connection that never became ready is never counted.
-- `:connection_closed`: once per ready connection, when it leaves the
-  counts, with the first recorded reason in Async's outcomes (`:goaway`,
-  `:closed`, and the keepalive and drain timeouts where hyper has them;
-  `gems/connectrpc-async/README.md:1219-1224`).
+- `:connection_closed`: once per ready connection when it leaves the counts,
+  except a connection `close` closes, for which Async also publishes none
+  (`gems/connectrpc-async/README.md:1220-1226`). Its outcome is the first
+  recorded reason in Async's outcomes: `:goaway`, `:closed`, and the
+  keepalive timeout where hyper has one.
 - `pending_calls` counts callers waiting for any dial, shared or their own,
   and drops when a waiter leaves.
 - `:admission_rejected` is never published: hyper has no admission budgets.
@@ -570,52 +598,69 @@ Contract:
 
 Delivery:
 
-- Rust appends discrete events (`:attempt_finished`, `:connection_closed`)
-  to a bounded FIFO and updates a snapshot of the aggregate state and counts,
-  both under one transport-wide lock and without calling Ruby.
-- A Ruby dispatcher thread, started only when an observer is given, waits
-  with the call-wait machinery whose unblocking function returns on a Ruby
-  interrupt (`gvl.rs:190-192`), never the teardown wait. With the GVL it
-  drains the FIFO in order, then compares the snapshot with what it last
-  published: a changed state publishes `:state_changed` (its
-  `previous_state` is the last published state), otherwise changed counts
-  publish `:counts_changed`. Every event carries the snapshot's counts at the
-  moment the dispatcher publishes it, as Async's events carry the counts at
-  publication. It repeats until the FIFO is empty and the snapshot is
-  published, so the last event always carries the current state and counts,
-  even when traffic stops.
+- Rust appends verdict and close events to a bounded FIFO and updates a
+  snapshot of the aggregate state and counts, both under one transport-wide
+  lock and without calling Ruby. The dispatcher copies what it publishes and
+  releases the lock before it calls the observer.
+- A Ruby dispatcher thread starts with the first call or dial of a transport
+  given an observer, so construction still starts no thread or socket
+  (`gems/connectrpc-hyper/README.md:73-74`). It waits with the call-wait
+  machinery whose unblocking function returns on a Ruby interrupt
+  (`gvl.rs:190-192`), never the teardown wait. With the GVL it drains the
+  FIFO in order, then publishes the snapshot: `:state_changed` when the
+  state differs from the state of the last `:state_changed` it published
+  (its `previous_state` is that state), otherwise `:counts_changed` when the
+  counts differ from the last event's. Discrete events carry the snapshot's
+  counts at the moment they are published, as Async's events do, and never
+  stand in for a state change, because `ConnectionObserver` moves its state
+  gauge only on `:state_changed` (`connection_observer.rb:67-81`). It repeats
+  until the FIFO is empty and the snapshot is published, so the last event
+  always carries the current state and counts, even when traffic stops.
 - A full FIFO drops the new discrete event and increments a drop count that
   the transport exposes. Attempt and close samples can therefore be lost
-  under a stalled observer, and intermediate state transitions coalesce, so
-  the transition counter can miss samples. The published state and counts
-  still reach the transport's; an observer's gauges follow when its recorder
-  succeeds, because `ConnectionObserver` does not retry a failed recording
-  (`connection_observer.rb:67-81`), as with Async.
+  under a stalled observer. State transitions coalesce whenever the
+  dispatcher lags, so the transition counter can miss samples. The published
+  state and counts still reach the transport's; an observer's gauges follow
+  when its recorder succeeds, because `ConnectionObserver` does not retry a
+  failed recording, as with Async.
 - The dispatcher holds the shared queue and the observer, never the driver or
-  the transport, so the transport can still be garbage collected. When the
-  driver closes or is dropped, Rust settles every outstanding attempt, moves
-  the snapshot to `closed` with zero counts, marks the queue closed and fires
-  its signal; the dispatcher publishes that final snapshot and exits. A
-  forked child gets a new dispatcher with its new driver (the PID check
-  already replaces the driver). Observer `StandardError`s are swallowed, as
-  Async does.
+  the transport, so a transport whose observer does not reference it can
+  still be garbage collected. An observer that references its transport
+  keeps both alive until `close`; the README says so. When the driver closes
+  or is dropped, Rust settles every open attempt, moves the snapshot to
+  `closed` with zero counts, marks the queue closed and fires its signal; the
+  dispatcher publishes that final snapshot and exits.
+- A dispatcher thread that is killed is restarted by the transport's next
+  call or `close`, and republishes the current snapshot first, as a
+  `ThreadedTransport` replaces a dead owner.
+- Fork: a forked child's new driver gets a new queue and snapshot owned by
+  the child's PID, never reads the inherited queue, and its dispatcher
+  publishes the child's initial `idle`, zero-count snapshot as its first
+  event, so gauges inherited from the parent do not persist in the child.
+  Observer `StandardError`s are swallowed, as Async does.
 
 Phase 4 obligations: place the hooks against the pinned hyper and h2, list
-them in the hyper README beside the GOAWAY internals it already tracks, and
-prove the contract with the hyper rows of the verification map, synchronised
-on the existing hold points (`wire:settings`, `dispatcher:closed` and the
-dial holds) rather than sleeps.
+them in the hyper README beside the GOAWAY internals it already tracks, add a
+test-only reader of the snapshot and drop count, and prove the contract with
+the hyper rows of the verification map, synchronised on the existing hold
+points (`wire:settings`, `connect:handshaken`, `dispatcher:closed` and the
+dial holds) rather than sleeps. Expected values in those specs come from the
+peer and call lifecycle the spec drives, not from the transport's own
+snapshot. Anything a phase 4 review finds beyond this contract is settled
+there.
 
-Alternatives: settle the hook map in this plan (three review rounds each
-found new hook-level faults that depend on code this plan does not change);
-derive state and counts from the pool's contents (a GOAWAY or a server close
-leaves a dead connection pooled until the next checkout, per-call and
-unshared connections are never pooled, and a waiter that leaves changes
-nothing, so the gauges would stay stale); drain the events on the next call's
-thread (no thread, but the same staleness while idle); a blocking or
-unbounded queue (ties transport progress or memory to a slow observer); or a
-pull API that sinks poll at scrape time (needs a sink change and breaks
-"`ConnectionObserver` works unchanged"). All rejected.
+Alternatives: settle the hook map in this plan (four review rounds each found
+new hook-level faults that depend on code this plan does not change); report
+a silent preface truthfully as `connecting` until the peer or caller gives up
+(no transport change, but a dead peer never shows as a failure, unlike
+grpc-go); derive state and counts from the pool's contents (a GOAWAY or a
+server close leaves a dead connection pooled until the next checkout,
+per-call and unshared connections are never pooled, and a waiter that leaves
+changes nothing, so the gauges would stay stale); drain the events on the
+next call's thread (no thread, but the same staleness while idle); a
+blocking or unbounded queue (ties transport progress or memory to a slow
+observer); or a pull API that sinks poll at scrape time (needs a sink change
+and breaks "`ConnectionObserver` works unchanged"). All rejected.
 
 Per-origin state is not reported: `ConnectionEvent` deliberately has no
 address fields. An application that needs one series per origin uses one
@@ -627,12 +672,12 @@ Decided (Q6): yes, as its own phase. `HTTP1Transport.new(origin:, ...,
 connection_observer: nil)` publishes the same `ConnectionEvent` type as the
 H2 transports, from its reactor:
 
-- `:attempt_finished` per dial.
+- `:attempt_finished` per dial verdict, with D7's abandonment rule.
 - `:admission_rejected` when a call finds `max_requests` calls open
   (`http1_transport.rb:138-143`), as the H2 manager does for a full count. A
   call after `close` is not an admission rejection.
-- `active` counts open connections that are not retiring, leased or idle, the
-  D7 meaning for connections that serve one call at a time; `draining` counts
+- `active` counts open connections outside retirement, whether leased or
+  idle, the D7 meaning for connections that serve one call at a time; `draining` counts
   connections retiring toward the cap until their task joins; `pending_calls`
   counts callers waiting for a lease or a dial; `pending_bytes` is 0, since the
   transport reserves no request bytes.
@@ -677,8 +722,10 @@ elsewhere.
   local acceptance for both events.
 - `docs/upgrading.md`: under the newest unreleased heading when each phase
   lands, one entry per phase: the new callbacks (no action needed); the new
-  histograms (new series on scrape); the new observer keywords. No breaking
-  change and no `!` commit.
+  histograms (new series on scrape); the new observer keywords; and hyper's
+  preface deadline (a peer that completes the handshake but never sends
+  SETTINGS now fails its dial at `connect_timeout` instead of holding callers
+  until their own deadlines). No breaking change and no `!` commit.
 - Package READMEs: metrics, OTel and Sentry for D6; hyper and Async for D7 and
   D8.
 
@@ -701,7 +748,7 @@ events.
 | 1 | Core lifecycle events: D1-D5 and D10 for core, with the host and transport specs in each owning package | None |
 | 2 | Metrics sink: `connectrpc/metrics` histograms, Prometheus and Yabeda | 1 |
 | 3 | OTel and Sentry sinks | 1 |
-| 4 | hyper connection observer (D7) | None |
+| 4 | hyper connection observer and preface deadline (D7) | None |
 | 5 | `HTTP1Transport` connection observer (D8) | None |
 
 Phases 2 and 3 may ship in either order; phases 4 and 5 are independent of
@@ -734,8 +781,11 @@ each transport's head and close behaviour.
 | Isolation: a raising and a missing callback leave the RPC and other subscribers unchanged | Core spec, plus `otel:verify` unchanged |
 | Metrics: names, labels, buckets, unchanged existing series, a rejection counted in the new histogram | Prometheus exposition golden spec, Yabeda testing-adapter spec |
 | OTel and Sentry attributes, and the Rack nested-span limit | `otel:test`, `sentry:test` with the real SDKs |
-| hyper observer: refused, ready, attempt durations recorded for a success and a failure, preface failure in pooled and per-call modes (one failed `:attempt_finished`, and the state never `ready`), a malformed frame before SETTINGS (no `:ready`), local ends before the verdict (a per-call dial cancelled and one whose deadline expires mid-dial, a call cancelled after the handshake but before SETTINGS, an unused pool dial, a reap before the preface: each an abandonment, the origin never `transient_failure`, nothing left pending), a live stream that outlasts its dispatcher after GOAWAY (still `draining` until it ends), a GOAWAY and a server close on an idle pooled connection with no later call (state and counts change without traffic), idle close, `close`, garbage collection of the transport, aggregate state over two origins including a failed origin recovering, an unshared retry connection, `per_call` and `http2: false` counts, HTTP/1.1 fallback under the default configuration, a waiter leaving a shared dial, fork | `hyper:test` against the Go peer, with `ConnectionObserver` and a fake recorder; each outcome awaited with a bounded poll of the observed condition |
-| hyper convergence: hold the observer on a latch the spec controls, overflow the FIFO, stop all traffic, release it, then assert the recorder's final state and counts match the transport's and the drop count is positive; interrupt and kill the dispatcher thread and assert the transport still works and closes | `hyper:test` on both supported Ruby versions |
+| hyper verdicts: refused; ready, with a valid preface held back at `wire:settings` showing `connecting`, zero `active` and no `:attempt_finished` until it is released; durations for a success and a failure that each include a hold placed between the handshake and the preface; a GOAWAY with a nonzero stream id and one shorter than 8 bytes before SETTINGS (the tap's give-up branch), and a complete but invalid first SETTINGS frame (each a failed verdict, never `ready`); a peer that completes TLS and never sends SETTINGS (`:timeout` at `connect_timeout`, waiters failed); preface failure in pooled and per-call modes | `hyper:test` against the Go peer and scripted local peers, with `ConnectionObserver` and a fake recorder; each outcome awaited with a bounded poll of the observed condition |
+| hyper abandonment: after an observed dial start, a per-call dial cancelled and one whose deadline expires mid-dial, a per-call call cancelled after the handshake but before SETTINGS, an unused pool dial, a reap before the preface, and `close` and garbage collection while a pool dial is held at its dial hold: each publishes zero `:attempt_finished`, leaves `connecting`, never reaches `transient_failure` and leaves zero `pending_calls`; a shared dial still reaches its verdict after one waiter leaves | The same |
+| hyper state and counts: a GOAWAY and a server close on an idle pooled connection with no later call (state and counts change without traffic); a GOAWAY while the last stream is held (`active` 0, `draining` 1, state not `ready`, then `:connection_closed` when the stream ends, even after the dispatcher exits); idle close; `close` with a call in flight (`closing` with live counts through the grace, then `closed` with zero counts and no `:connection_closed` for connections `close` closed); aggregate state over two origins including a failed origin recovering; an unshared retry connection; `per_call` and `http2: false` counts; HTTP/1.1 fallback under the default configuration; a successful dial with no later traffic leaves the recorder `ready` | The same |
+| hyper lifecycle: construction starts no thread; garbage collection of a transport whose observer does not reference it ends the dispatcher; an observer that references it keeps it until `close`; a killed dispatcher restarts on the next call and republishes; fork from a parent that published `ready` with one active connection: the child publishes `idle` and zero counts without traffic, replays no parent event, and the parent's connection stays usable | The same |
+| hyper convergence: hold the observer on a latch the spec controls while traffic continues (proving the lock is released before the observer runs), overflow the FIFO, stop all traffic in a state the spec knows from the peer and call lifecycle, release the latch, then assert the recorder shows that state and those counts and the drop count is positive | `hyper:test` on both supported Ruby versions |
 | `HTTP1Transport` observer: dial outcomes, leased and idle counts, retirement, `:admission_rejected` at `max_requests` | `async:test` over H1 TCP and TLS |
 | Contract | `rbs:check`, `rbs:package`, each package's `verify`, `mise run verify`, `rack:verify` |
 
@@ -774,5 +824,13 @@ changing any of them:
   lease, durations from dial start, and a snapshot published last so gauges
   converge after overflow and without traffic. An empty transport reports
   `idle`, where grpc-go's rule gives transient failure.
+- After a fourth review round, Jim chose on 2026-12-10 to apply its findings
+  as one final D7 correction and to have phase 4 bound the server's preface
+  by `connect_timeout` (grpc-go parity), reported as a `:timeout` verdict.
+  D7 now defines origin readiness by `active`, `connecting` by open attempts,
+  abandonment as publishing no attempt event, close as `closing` with live
+  counts and no `:connection_closed` for the connections it closes, a fresh
+  publication in a forked child, and a dispatcher that starts lazily and
+  restarts after being killed. Later D7 concerns go to phase 4's review.
 - D8 publishes `:admission_rejected` at the `max_requests` cap, because
   `HTTP1Transport` does reject calls there.
