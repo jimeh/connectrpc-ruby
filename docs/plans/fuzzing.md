@@ -204,9 +204,10 @@ Query, header and status parsing:
 
   Invalid bytes in other parsed header values give mixed outcomes, observed
   the same way on a gRPC-Web server and by the round-3 plan reviewers:
-  - `accept` raises `ArgumentError` out of `Server#call` through
-    `GRPCWeb.accept_entry` (`grpc_web.rb:45`), which `call_grpc_web` re-raises
-    (`grpc_web_server.rb:56-64`);
+  - `accept` with a UTF-8-tagged invalid value raises `ArgumentError` out of
+    `Server#call` from the comma split in `GRPCWeb.representation`
+    (`grpc_web.rb:29`), which `call_grpc_web` re-raises
+    (`grpc_web_server.rb:56-64`); a binary-tagged value does not raise there;
   - `grpc-timeout` and `content-length` give `internal` "Internal error" with
     the `ArgumentError` sent to `on_error`, instead of `internal` "Invalid
     grpc-timeout" (`grpc.rb:154-155`) and `invalid_argument` "Invalid
@@ -433,21 +434,30 @@ the code with one of:
    then the codec 415, then the body check: a deadline check, then
    `content-length` (a well-encoded invalid value is `invalid_argument`, while
    invalid UTF-8 raises in the pattern match and is the `content-length`
-   value-side finding), then a one-byte read, another deadline check, and a
-   non-empty body as 415 (`server.rb:278-286`, `protocol.rb:167-174`), then the
-   `compression` control (`unimplemented`) and the `connect` version control
-   (`invalid_argument`), then the missing message, the deferred timeout error, a
-   deadline check and the unknown method (`server.rb:233-262`, `:278-299`,
-   `:430-439`; precedence pinned by `spec/get_spec.rb:149-162`), and last the
-   payload (`server.rb:264`): for base64, its alphabet, group shape, decoded
-   size and finally its canonical unused bits (`get_query.rb:57-71`); for a
-   plain message, UTF-8 validity and then size (`get_query.rb:47-52`). The
-   reader asks its input for the smaller of `amount` and the encoded room left
-   plus one, but checks the returned size against `amount`, so a return above
-   the actual request but within `amount` reaches the encoded bound instead. The
-   model still computes from whole fields, not from the reader's state. For any
-   case with more than one fault, this model is authoritative, and the
-   single-fault properties in D3 apply only to cases with one fault.
+   value-side finding), then a positive length as 415 with no body read
+   (`server.rb:281`, `spec/get_spec.rb:188`), and otherwise a one-byte read,
+   another deadline check, and a non-empty body as 415 (`server.rb:278-286`,
+   `protocol.rb:167-174`), then the `compression` control (`unimplemented`) and
+   the `connect` version control (`invalid_argument`), then the missing message,
+   the deferred timeout error, a deadline check and the unknown method
+   (`server.rb:233-262`, `:278-299`, `:430-439`; precedence pinned by
+   `spec/get_spec.rb:149-162`), and last the payload (`server.rb:264`): for
+   base64, its alphabet, group shape, decoded size and finally its canonical
+   unused bits (`get_query.rb:57-71`); for a plain message, UTF-8 validity and
+   then size (`get_query.rb:47-52`). That GET order is `process_get`'s, which an
+   uninstrumented Connect server reaches directly. Today a server with
+   instrumentation or a host lifecycle normalizes headers in `Server#call` first
+   (`server.rb:114`), and a gRPC-Web-enabled server does so for non-GET requests
+   in `cors_response` and `request_protocol` (`server.rb:96-98`), ahead of the
+   405 and 415 checks (`server.rb:176-181`); there an invalidly encoded name
+   precedes every other fault. The model takes that name's position from D9's
+   fix. The Web reader asks its input for the smaller of `amount` and the
+   encoded room left plus one, but checks the returned size against `amount`, so
+   a return above the actual request but within `amount` reaches the encoded
+   bound instead. The model still computes from whole fields, not from the
+   reader's state. For any case with more than one fault, this model is
+   authoritative, and the single-fault properties in D3 apply only to cases with
+   one fault.
 2. **A reference encoder.** Inputs are built from known values: messages are
    framed by a spec encoder, gzip members come from `Zlib::GzipWriter`, base64
    from `Array#pack`, queries from a form encoder with randomized escaping. The
@@ -684,10 +694,11 @@ or inside a payload.
      (`grpc_server.rb:71`, `grpc_web_server.rb:115`), so a control enlarges an
      invalid field past that limit and expects `resource_exhausted` with no
      handler call. A name with invalid encoding is the header-name finding, and
-     the property asserts the single outcome D9's fix sets for it. This covers
-     servers with and without instrumentation or a host-supplied lifecycle, with
-     gRPC-Web enabled, and both Connect GET and POST. The public outcome is the
-     same with and without instrumentation.
+     the property asserts the single outcome D9's fix sets for it, including the
+     configuration controls D9 lists. This covers servers with and without
+     instrumentation or a host-supplied lifecycle, with gRPC-Web enabled, and
+     both Connect GET and POST. The public outcome is the same with and without
+     instrumentation.
 7. **JSON terminals and error bodies.** For generated JSON (valid shapes,
    wrong types, deep nesting, invalid encodings) and arbitrary bytes: the
    result is the model's error or the mapped `internal` or HTTP fallback, and no
@@ -743,12 +754,14 @@ Every case of every property also checks:
   marker's declared input predicate (the property, entry point, field and input
   class, such as invalid UTF-8 in that field) and reproduces the pinned outcome
   exactly: for an exception, its class, message and raising library frame; for a
-  wrong response, its public code and message or HTTP status. A different
-  failure inside the predicate, including another exception of the same class,
-  fails, and outside the predicate every rule applies unchanged. This applies
-  the same way to the D3 assertions a value-side finding breaks, such as item
-  6's documented code. The GET cadence finding instead uses D3 item 5's pinned
-  variant.
+  wrong response, its public code and message or HTTP status, and, when the
+  response comes from the generic rescue (`server.rb:201-207`), the cause
+  reported to `on_error` by class, message and raising library frame. A
+  different failure inside the predicate, including another exception of the
+  same class, fails, and outside the predicate every rule applies unchanged.
+  This applies the same way to the D3 assertions a value-side finding breaks,
+  such as item 6's documented code. The GET cadence finding instead uses D3 item
+  5's pinned variant.
 - **Safe public errors, trusted diagnostics.** For errors the library generates
   locally, the public message comes from the target's fixed set and never
   contains input bytes. For a valid remote error (a Connect error body or
@@ -988,11 +1001,13 @@ Phase 2 adds the workflow with the core lane only. Phase 5 adds a
 `hyper:fuzz:campaign` lane (the Rust properties with a larger case count from
 the environment, writing `vendor/hyper/fuzz/campaign/`), and phase 6 an
 `async:fuzz:campaign` lane that runs the Async package's setup and bundle and
-writes `vendor/async/fuzz/campaign/<Ruby>/`. Both run under the same
-supervisor. Each phase that adds a lane meets the verification map's
-Campaign row for that lane: a planted failure, a planted hang, a run deadline
-expiring during an active case and one expiring in setup each exit non-zero
-with the expected report.
+writes `vendor/async/fuzz/campaign/<Ruby>/`. Both run under the same supervisor.
+Each phase that adds a lane meets the verification map's Campaign row for that
+lane: a planted failure, a planted hang, a timed-out shrink attempt, a run
+deadline expiring during an active case and one expiring in setup each exit
+non-zero with the expected report, and a clean run at the configured count
+finishes within the deadline. Phases 3 and 4, which add targets to the core
+lane, show the clean run.
 
 Alternatives: no campaign (gating tier only), which explores only the fixed
 seeds; or a weekly schedule, which halves the cost and the exploration.
@@ -1007,16 +1022,22 @@ otherwise it becomes an issue, and the case lands in the corpus with `pending`
 set to the issue number. A fix that changes a documented wire default or public
 error follows `docs/support.md`'s contract rules like any other change.
 
-The observed header-name case is phase 4's first corpus entry, and phase 4
-fixes it, as settled. The fix covers every path Verified facts lists as
-escaping: `request_protocol` (reached through `start_call`, the gRPC-Web
-branch of `Server#call`, `cors_response` and the Async host), the
+The observed header-name case is phase 4's first corpus entry, and phase 4 fixes
+it, as settled. The fix covers every path Verified facts lists as escaping:
+`request_protocol` (reached through `start_call`, the gRPC-Web branch of
+`Server#call`, `cors_response` and the Async host), the
 `record_request_metadata` normalization, `call_stream`, `call_grpc`,
-`call_grpc_web` and `cors_response`. No server entry point may raise on a
-header map, and the public outcome must not depend on instrumentation or on
-whether gRPC-Web is enabled. `process_call` already turns the error into a 500
-inside its rescue; the fix decides whether that outcome should become a 400
-like other malformed metadata.
+`call_grpc_web` and `cors_response`. No server entry point may raise on a header
+map, and the public outcome must not depend on instrumentation or on whether
+gRPC-Web is enabled. `process_call` already turns the error into a 500 inside
+its rescue; the fix decides whether that outcome should become a 400 like other
+malformed metadata, or whether normalization becomes total and the field is
+omitted like other out-of-contract metadata. Whichever it chooses, the outcome
+holds one position in the check order on every server configuration, so a
+rejection on the lifecycle and gRPC-Web paths (`server.rb:96-98`, `:114`) moves
+to where the plain path reaches it. The corpus pins an invalid name combined
+with an oversized GET query, and with an unsupported method's 405, on a plain,
+an instrumented and a gRPC-Web-enabled server.
 
 The value-side cases in Verified facts (`content-type`, `accept`,
 `grpc-timeout`, `content-length`, and `connect-timeout-ms` on GET), and invalid
@@ -1057,16 +1078,17 @@ Phase 1 adds a row for property tests to the evidence table in
 
 ## Phases
 
-Each phase is one PR. Phases 2 to 6 depend on phase 1. Phases 5 and 6 also
-depend on phase 2 for their campaign lanes. Otherwise the phases are
-independent, and their order follows D1's rank.
+Each phase is one PR. Phases 2 to 6 depend on phase 1. Phases 3 to 6 also depend
+on phase 2, because their evidence includes campaign runs and phases 5 and 6 add
+campaign lanes. Otherwise the phases are independent, and their order follows
+D1's rank.
 
 | Phase | Scope | Packages | Evidence |
 | --- | --- | --- | --- |
 | 1 | `spec/support/fuzz.rb` (generators, shrinker, seeds, per-case deadline, failure files), corpus layout, `mise run fuzz`; envelope reader (rank 1) and terminal and end of input (rank 2); development and support docs | core | Properties fail first on planted faults (verification map); measured gating time |
 | 2 | Campaign: `fuzz:campaign` and its helper, `fuzz.yml` with the core lane, alerts, `docs/ci.md` | core, workflows | `lint:workflows`, `scheduled_alert_spec.rb`, local `mise run fuzz:campaign` runs covering the verification map's Campaign row (planted failure, planted hang, active-case and setup deadlines) before merge; the first dispatched run after merge |
-| 3 | gRPC-Web input and output (rank 3) and gzip decode (rank 4) | core | Planted faults; corpus seeded with the existing fixed cases that still apply |
-| 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name case fails before its fix; the value-side and GET cadence cases fail before their fixes or land as `pending`; `rbs:check` |
+| 3 | gRPC-Web input and output (rank 3) and gzip decode (rank 4) | core | Planted faults; corpus seeded with the existing fixed cases that still apply; a clean `fuzz:campaign` run at the configured count (Campaign row) |
+| 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name case fails before its fix; the value-side and GET cadence cases fail before their fixes or land as `pending`; `rbs:check`; a clean `fuzz:campaign` run at the configured count (Campaign row) |
 | 5 | hyper frame tap (rank 8): Rust properties, shrinker and failure files, `frame_tap.jsonl`, `hyper:fuzz`, the serial `hyper:fuzz:campaign` lane in `fuzz.yml` | core (the shared fixture), `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; every CI job selected, since `spec/fixtures/fuzz/**` selects them all; lane evidence as in D8 |
 | 6 | CONNECT heads (rank 9): shared case file, NetHTTP, Async and hyper properties with a `Socket` driver for `read_head`, `async:fuzz`, the `async:fuzz:campaign` lane | core, `connectrpc-async`, `connectrpc-hyper`, workflows | Each reader's spec reads the shared file; `hyper:package` still builds; lane evidence as in D8 |
 
@@ -1082,7 +1104,7 @@ independent, and their order follows D1's rank.
 | Replay | The printed replay command reproduces a planted failure; the failure file loads as a corpus case with its configuration; a `pending` case that starts passing, or fails differently, fails the run; a planted different failure of the same exception class inside a pending predicate fails the run. |
 | Runner pickup | RSpec output names each property and the run summary shows the D7 counts; `mise run fuzz` runs only the `:fuzz` examples. |
 | CI selection | `mise run ci:scope -- origin/main HEAD` on each phase branch shows the expected jobs; `spec/ci_scope_spec.rb` stays green without changes. |
-| Campaign | Phase 2's local campaign runs, one with a planted failure, one with a planted hang and one whose run deadline expires during an active case, exit non-zero and write their reports, the last naming the case as incomplete; a run whose deadline expires in setup reports a run-level timeout without a case; a planted shrink attempt that times out writes the best case, the separate hang case and the attempt's finish record; after merge, the first dispatched run uploads its report. Each phase that adds a lane or adds targets to one (phases 2 to 6) also shows a clean local run at the configured case count finishing within the run deadline, with its per-property totals and elapsed time; phases 5 and 6 repeat the failure runs for their lanes. |
+| Campaign | Phase 2's local campaign runs, one with a planted failure, one with a planted hang and one whose run deadline expires during an active case, exit non-zero and write their reports, the last naming the case as incomplete; a run whose deadline expires in setup reports a run-level timeout without a case; a planted shrink attempt that times out writes the best case, the separate hang case and the attempt's finish record; after merge, the first dispatched run uploads its report. Each phase that adds a lane or adds targets to one (phases 2 to 6) also shows a clean local run at the configured case count finishing within the run deadline, with its per-property totals and elapsed time; phases 5 and 6 repeat the failure runs, including the timed-out shrink attempt, for their lanes. |
 | Packages | Phases 5 and 6 run `hyper:check`, `hyper:msrv`, `hyper:package` and `async:test`; nothing reaches a runtime dependency. |
 | This plan | `mise run check`; links and anchors resolve. |
 
@@ -1178,5 +1200,12 @@ name to D9's fix, scoped metadata omission to requests that pass the field
 block, added header normalization, body-read deadline checks and the gRPC
 status order to the check-order model, qualified supplied CORS responses,
 and required a clean campaign run at the configured count for every lane.
+
+A tenth round scoped the GET order to `process_get` and recorded where the
+instrumented and gRPC-Web paths normalize headers first, required D9's fix
+to give the invalid name one position on every configuration, added the
+positive `content-length` shortcut, pinned the `on_error` cause for pending
+generic `internal` responses, made phases 3 and 4 depend on phase 2, and
+corrected the Web `accept` raising frame.
 
 No questions remain open.
