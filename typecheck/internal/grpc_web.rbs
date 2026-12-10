@@ -102,7 +102,7 @@ module ConnectRPC
     def execute_grpc_web: (GRPCWeb::ServerState, _StreamingInput, GRPCWeb::Output, GRPCWeb::representation, Array[grpc_web_cardinality]) -> void
     def web_context: (GRPCWeb::ServerState, ?declaration?, ?headers: headers) -> Context
     def publish_web_head: (GRPCWeb::ServerState) -> void
-    def publish_web_snapshot: (GRPCWeb::ServerState, Metadata) -> nil
+    def publish_web_snapshot: (GRPCWeb::ServerState, Metadata) -> Integer
     def web_head: (GRPCWeb::ServerState, headers) -> StreamHead
     def render_grpc_web_terminal: (GRPCWeb::ServerState, GRPCWeb::Output) -> void
     def check_web_head: (GRPCWeb::ServerState, Context) -> void

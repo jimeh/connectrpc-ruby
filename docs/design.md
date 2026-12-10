@@ -691,14 +691,17 @@ or exception text. Core alone fires both events. Each fires at most once per
 call, through a latch set before notifying, and the handle checks for its
 terminal finish before each observer's delivery, so no delivery starts after
 `finished`. A callback already running in another fiber when the handle
-finishes can still return after `finished`.
+finishes can still return after `finished`. An observer that yields inside
+`response_started` can let another fiber of the same call send a message, so a
+later observer can see that `message_sent` first.
 
 A server fires `response_started` once, when core commits a response head
 locally. A head published through a host publisher (Connect streams, gRPC and
-gRPC-Web, streamed or buffered) fires after the publisher returns. A returned
-Connect unary response fires where core finishes building it: a success just
-before its `message_sent`, and an error or a rejection core renders (such as
-415, 405, an unknown method or a timeout error) before `processing_finished`.
+gRPC-Web, streamed or buffered) fires after the publisher returns and core
+marks the head published. A returned Connect unary response fires where core
+finishes building it: a success just before its `message_sent`, and an error or
+a rejection core renders (such as 415, 405, an unknown method or a timeout
+error) before `processing_finished`.
 The 505, 415 and 405 rejections `call_stream` and `call_grpc` return before
 processing starts fire on the handle the host passed, and a gRPC-Web preflight
 rejection fires with the status of the response actually returned. As with `message_sent`,
@@ -735,9 +738,10 @@ through `write` and `finish`. The close core makes itself when the response
 ended first, a close that raises and a call abandoned before its close fire
 nothing. On a server, it fires when the handler's session reads a clean end of
 input, from `receive` or from `request_complete?` for single-request methods,
-and for gRPC-Web when the check after its one message reads end of input. A
-handler that never reads to the end fires nothing. Connect unary fires
-`request_ended` on neither role.
+and for gRPC-Web when the check after its one message reads end of input; a
+clean end core reads itself before rejecting an empty request (gRPC-Web, or a
+single-request stream with no message) fires too. A handler that never reads to
+the end fires nothing. Connect unary fires `request_ended` on neither role.
 
 Per role, `response_started` precedes the first `message_sent` on a server and
 the first `message_received` on a client; `request_ended` follows the last

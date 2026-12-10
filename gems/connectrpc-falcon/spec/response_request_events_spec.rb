@@ -6,6 +6,7 @@ require "generation/streaming_connect"
 $LOAD_PATH.delete(generated)
 require_relative "../../connectrpc-async/spec/support/threaded_stream_helpers"
 require_relative "../../connectrpc-async/spec/support/response_request_examples"
+require_relative "support/http1_wire"
 
 # response_started and request_ended on Falcon over prior-knowledge h2c and
 # over HTTP/1.1 with the Async HTTP1Transport, recorded by one subscriber that
@@ -86,6 +87,63 @@ RSpec.describe "Response start and request end on Falcon" do
         expect_traces(server: LifecycleRecorder::UNARY_SERVER, client: LifecycleRecorder::UNARY_CLIENT)
       ensure
         held << true
+      end
+    end
+
+    def request_head(rpc, framing)
+      field = framing == :chunked ? "Transfer-Encoding: chunked" : "Content-Length: 0"
+      "POST #{mixed(rpc).path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/connect+proto\r\n" \
+        "#{field}\r\n\r\n"
+    end
+
+    # The Application answers the bidi 505 itself, before any core entry point.
+    it "starts nothing for the bidi 505 the host answers before core" do
+      reactor do
+        falcon(server: target) do |_host, origin|
+          peer = ConnectH1Wire.new(origin)
+          peer.write(request_head(:CHAT, :fixed))
+          status, fields = peer.head
+          expect([status, fields["connection"]]).to eq([505, ["close"]])
+          expect(peer.body).to eq("")
+          # The host's handle starts and finishes with the 505, with nothing between.
+          expect_traces(server: [[:start], [:finished]])
+          completion = recorder.completion(:server)
+          expect([completion.decision, completion.delivery, completion.http_status])
+            .to eq([:processed, :completed, 505])
+        ensure
+          peer&.close
+        end
+      end
+    end
+
+    # Closing the connection inside a chunked upload truncates its framing, so
+    # the input raises rather than reporting EOF.
+    it "ends no server request when the client closes mid-upload, whose input raises" do
+      reads = Thread::Queue.new
+      reading = lambda do |reader, _|
+        reads << reader.receive.name
+        begin
+          reads << [:returned, reader.receive]
+        rescue StandardError => e
+          reads << [:raised, e]
+          raise
+        end
+        item("unreachable")
+      end
+      reactor do
+        falcon(server: target(collect: reading)) do |_host, origin|
+          peer = ConnectH1Wire.new(origin)
+          bytes = envelope(item("a"))
+          peer.write("#{request_head(:COLLECT, :chunked)}#{bytes.bytesize.to_s(16)}\r\n#{bytes}\r\n")
+          expect(reads.pop(timeout: 5)).to eq("a")
+          peer.close
+          outcome, value = reads.pop(timeout: 5)
+          expect(outcome).to eq(:raised), "the second read returned #{value.inspect} instead of raising"
+          # Core still renders the error terminal, whose head the host accepts locally.
+          expect_traces(server: [[:start], [:received], [:response_started, 200], [:processing], [:finished]])
+        ensure
+          peer&.close
+        end
       end
     end
   end

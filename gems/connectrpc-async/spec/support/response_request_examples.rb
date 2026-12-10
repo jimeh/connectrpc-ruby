@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 require "protocol/http/body/writable"
-require_relative "lifecycle_recorder"
+require_relative "../../../../spec/support/lifecycle_recorder"
 
 # Servers, clients and raw h2c requests for the response start and request end
 # examples. Requires generation/streaming_connect on the load path and

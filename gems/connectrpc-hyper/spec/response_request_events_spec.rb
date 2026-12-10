@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-require_relative "support/lifecycle_recorder"
+require_relative "../../../spec/support/lifecycle_recorder"
 
 # Client response_started and request_ended over hyper, against grpc-go,
 # connect-go and the programmable raw HTTP/2 peer.
@@ -27,6 +27,17 @@ RSpec.describe "Response start and request end over hyper", :interop do
   end
 
   def head(status = 200) = [:response_started, status]
+
+  # The raw peer's default and limit scenarios answer and end the stream as
+  # soon as they read the request HEADERS, so hyper can see the stream end
+  # before it accepts the request message; core then forgives the failed send.
+  # Either whole trace is valid: with or without that one message_sent.
+  def expect_early_answer(trace)
+    recorder.await(:client)
+    expect(recorder.trace(:client)).to eq(trace).or eq(trace - [[:sent]])
+    expect(recorder.offsets_valid?).to be(true)
+    expect(recorder.errors).to be_empty
+  end
 
   # Each shape's success trace. Connect unary never ends its request; the
   # peer's server stream answers three messages.
@@ -104,7 +115,7 @@ RSpec.describe "Response start and request end over hyper", :interop do
         .call(HyperHelpers::RAW_UNARY, MSG.new, metadata: { "x-scenario" => "unknown" }, timeout: 5)
     end
     expect(error.code).to eq("unimplemented")
-    expect_client([[:start], [:sent], [:request_ended], head(404), [:processing], [:finished]])
+    expect_early_answer([[:start], [:sent], [:request_ended], head(404), [:processing], [:finished]])
   end
 
   it "starts nothing for a gRPC head hyper rejects for its fields" do
@@ -113,7 +124,7 @@ RSpec.describe "Response start and request end over hyper", :interop do
         .call(HyperHelpers::RAW_UNARY, MSG.new, metadata: { "x-scenario" => "limit:head:65537:first" }, timeout: 5)
     end
     expect([error.code, error.message]).to eq(["resource_exhausted", "gRPC field block exceeds byte limit"])
-    expect_client([[:start], [:sent], [:request_ended], [:processing], [:finished]])
+    expect_early_answer([[:start], [:sent], [:request_ended], [:processing], [:finished]])
   end
 
   %i[grpc connect].each do |protocol|

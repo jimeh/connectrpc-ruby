@@ -107,15 +107,15 @@ module ConnectRPC
       StreamingContext.new(publish: ->(snapshot) { publish_grpc_snapshot(state, snapshot) }, **options)
     end
 
+    # Returns the published head's status; the caller starts the response.
     def publish_grpc_snapshot(state, metadata)
       head = grpc_head(metadata, state.encoding)
       state.publish.call(head)
       state.published = true
-      state.lifecycle&.response_started(head.status)
-      nil
+      head.status
     end
 
-    def publish_grpc_head(state)
+    def publish_grpc_head(state) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
       return if state.published
 
       context = state.context #: Context
@@ -124,7 +124,8 @@ module ConnectRPC
       elsif !state.head_attempted
         state.head_attempted = true
         context.response_metadata.freeze
-        publish_grpc_snapshot(state, context.response_metadata)
+        status = publish_grpc_snapshot(state, context.response_metadata)
+        state.lifecycle&.response_started(status)
       end
       raise(state.error || Error.new(:internal, "gRPC headers were not published")) unless state.published
     end

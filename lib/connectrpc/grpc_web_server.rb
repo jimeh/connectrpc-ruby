@@ -177,11 +177,13 @@ module ConnectRPC
       elsif !state.head_attempted
         state.head_attempted = true
         context.response_metadata.freeze
-        publish_web_snapshot(state, context.response_metadata)
+        status = publish_web_snapshot(state, context.response_metadata)
+        state.lifecycle&.response_started(status)
       end
       raise(state.error || Error.new(:internal, "gRPC-Web headers were not published")) unless state.published
     end
 
+    # Returns the published head's status; the caller starts the response.
     def publish_web_snapshot(state, metadata)
       head = begin
         web_head(state, metadata.to_h)
@@ -193,8 +195,7 @@ module ConnectRPC
       end
       state.publish.call(head)
       state.published = true
-      state.lifecycle&.response_started(head.status)
-      nil
+      head.status
     end
 
     def web_head(state, fields)

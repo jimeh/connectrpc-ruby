@@ -86,7 +86,7 @@ module ConnectRPC
     def process_grpc: (String, headers, input: _StreamingInput, output: _GRPCOutput, publish: _PublishGRPCHead | ^(GRPCHead) -> void, lifecycle: Instrumentation::Handle?, cancellation: _Cancellation?) -> void
     def execute_grpc_handler: (GRPCProtocol::ServerState, String, _StreamingInput, _GRPCOutput) -> void
     def grpc_context: (GRPCProtocol::ServerState, ?declaration?, ?headers: headers) -> Context
-    def publish_grpc_snapshot: (GRPCProtocol::ServerState, Metadata) -> nil
+    def publish_grpc_snapshot: (GRPCProtocol::ServerState, Metadata) -> Integer
     def publish_grpc_head: (GRPCProtocol::ServerState) -> void
     def grpc_head: (Metadata, encoding) -> GRPCHead
     def grpc_terminal_fields: (GRPCProtocol::ServerState, Context) -> [headers, Error?, headers]

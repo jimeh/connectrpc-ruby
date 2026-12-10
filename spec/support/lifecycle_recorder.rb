@@ -1,10 +1,10 @@
 # frozen_string_literal: true
 
 # Records every lifecycle callback of each call for the response start and
-# request end examples on real hosts and transports. The Falcon bundle loads
-# this file too. Callbacks run on hosts' and transports' own threads, tasks
-# and fibers, so the log is guarded and each finished call is queued for a
-# bounded wait.
+# request end examples on real hosts and transports; the core, Rack, Rails,
+# testing, Async, Falcon and hyper specs share it. Callbacks run on hosts' and
+# transports' own threads, tasks and fibers, so the log is guarded and each
+# finished call is queued for a bounded wait.
 class LifecycleRecorder
   NAMES = { message_received: :received, message_sent: :sent, processing_finished: :processing }.freeze
   OFFSETS = %i[response_started request_ended].freeze

@@ -304,13 +304,57 @@ RSpec.describe "Response start and request end lifecycle callbacks" do
       call_stream(rpc, ->(*) { raise ConnectRPC::Error.new(:not_found, "missing") }, "")
       expect(trace(:server)).to eq([[:start], [:processing], [:response_started, 200], [:finished]])
     end
+
+    # The call runs in its own fiber; the first observer suspends it inside
+    # response_started, and the test's fiber then sends through the same call.
+    it "marks the head published before an observer that yields lets another fiber send" do
+      rpc = declaration(ConnectRPC::ServerStreamMethod)
+      yielding = Object.new
+      yielding.define_singleton_method(:start) do |_|
+        Object.new.tap { |observer| observer.define_singleton_method(:response_started) { |_| Fiber.yield } }
+      end
+      writers = []
+      written = +"".b
+      sink = output
+      sink.define_singleton_method(:write) { |bytes, **| written << bytes }
+      handler = lambda do |request, writer, _|
+        writers << writer
+        writer.send_headers
+        writer.send_message("#{request}!")
+      end
+      target = server(rpc, handler, instrumentation: instrumentation(yielding, recorder(events)))
+      call = Fiber.new do
+        target.call_stream(path: rpc.path, http_method: "POST",
+                           headers: { "content-type" => ["application/connect+proto"] },
+                           input: input(frame("hi")), output: sink, publish: ->(_) {}, http2: true)
+      end
+      call.resume
+      expect(trace(:server)).to eq([[:start], [:received, 2], [:request_ended]])
+      expect { writers.first.send_message("other") }.not_to raise_error
+      call.resume
+      expect(call.alive?).to be(false)
+      expect(written).to start_with(frame("other") + frame("hi!"))
+      # The suspended observer delayed the later one's response start past the other fiber's send.
+      expect(trace(:server)).to eq([[:start], [:received, 2], [:request_ended], [:sent, 5], [:response_started, 200],
+                                    [:sent, 3], [:processing], [:finished]])
+      expect(errors).to be_empty
+    end
+
+    it "starts nothing when the host publisher raises" do
+      rpc = declaration(ConnectRPC::ServerStreamMethod)
+      expect do
+        call_stream(rpc, ->(request, writer, _) { writer.send_message(request) }, frame("hi"),
+                    publish: ->(_) { raise IOError, "reset" })
+      end.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("internal") }
+      expect(trace(:server)).to eq([[:start], [:received, 2], [:request_ended], [:processing], [:finished]])
+    end
   end
 
   describe "gRPC server" do
-    def call_grpc(rpc, handler, body)
+    def call_grpc(rpc, handler, body, publish: ->(_) {})
       server(rpc, handler, protocol: :grpc).call_grpc(path: rpc.path, http_method: "POST",
                                                       headers: { "content-type" => ["application/grpc"] },
-                                                      input: input(body), output: output, publish: ->(_) {},
+                                                      input: input(body), output: output, publish: publish,
                                                       http2: true)
     end
 
@@ -330,13 +374,23 @@ RSpec.describe "Response start and request end lifecycle callbacks" do
       expect(trace(:server)).to eq([[:start], [:received, 1], [:response_started, 200], [:sent, 1],
                                     [:received, 2], [:sent, 2], [:request_ended], [:processing], [:finished]])
     end
+
+    { "unary" => ConnectRPC::Method, "server-streaming" => ConnectRPC::ServerStreamMethod }.each do |shape, kind|
+      it "starts nothing for a #{shape} call when the host publisher raises" do
+        handler = kind == ConnectRPC::Method ? ->(message, _) { message } : ->(message, writer, _) { writer.send_message(message) }
+        expect do
+          call_grpc(declaration(kind), handler, frame("hi"), publish: ->(_) { raise IOError, "reset" })
+        end.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("internal") }
+        expect(trace(:server)).to eq([[:start], [:received, 2], [:request_ended], [:processing], [:finished]])
+      end
+    end
   end
 
   describe "gRPC-Web server" do
-    def call_web(rpc, handler, publish: ->(_) {}, **)
+    def call_web(rpc, handler, publish: ->(_) {}, body: frame("hi"), **)
       server(rpc, handler, protocol: :grpc_web, **)
         .call_grpc_web(path: rpc.path, http_method: "POST", headers: { "content-type" => ["application/grpc-web"] },
-                       input: input(frame("hi")), output: output, publish: publish,
+                       input: input(body), output: output, publish: publish,
                        capabilities: %i[unary server_stream])
     end
 
@@ -381,6 +435,33 @@ RSpec.describe "Response start and request end lifecycle callbacks" do
       expect(trace(:server)).to eq([[:start], [:received, 2], [:request_ended], [:processing], [:finished]])
     end
 
+    it "starts nothing when the host publisher raises for the fallback of a head core rejected" do
+      attempts = []
+      reset = lambda do |head|
+        attempts << head.status
+        raise IOError, "reset"
+      end
+      expect do
+        call_web(declaration(ConnectRPC::ServerStreamMethod), lambda { |_, writer, context|
+          context.response_metadata["x-large"] = ["x" * 70_000]
+          writer.send_message("reply")
+        }, publish: reset)
+      end.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("resource_exhausted") }
+      expect(attempts).to eq([200])
+      expect(trace(:server)).to eq([[:start], [:received, 2], [:request_ended], [:processing], [:finished]])
+    end
+
+    # The tail check reads the surplus message's first byte, so the request never ends cleanly.
+    it "ends no request whose tail check finds a second message" do
+      rpc = declaration
+      response = server(rpc, ->(message, _) { message }, protocol: :grpc_web)
+                 .call(path: rpc.path, http_method: "POST", headers: { "content-type" => ["application/grpc-web"] },
+                       input: StringIO.new(frame("hi") + frame("again")))
+      expect(response.status).to eq(200)
+      expect(response.body).to include("grpc-status: 12\r\ngrpc-message: Expected exactly one request\r\n")
+      expect(trace(:server)).to eq([[:start], [:received, 2], [:processing], [:response_started, 200], [:finished]])
+    end
+
     it "starts a preflight rejection with the status of the returned response" do
       rpc = declaration
       cors = ConnectRPC::GRPCWebCORS.new(origins: ["https://app.example"])
@@ -402,6 +483,32 @@ RSpec.describe "Response start and request end lifecycle callbacks" do
       expect(response.status).to eq(204)
       expect(response.headers["access-control-allow-origin"]).to eq(["https://app.example"])
       expect(events).to be_empty
+    end
+  end
+
+  # Without a handle, a unary head is still published before its reply.
+  describe "without instrumentation" do
+    it "still publishes a gRPC unary head" do
+      rpc = declaration
+      heads = []
+      target = server(rpc, instrumentation: nil, protocol: :grpc)
+      expect do
+        target.call_grpc(path: rpc.path, http_method: "POST", headers: { "content-type" => ["application/grpc"] },
+                         input: input(frame("hi")), output: output, publish: ->(head) { heads << head.status },
+                         http2: true)
+      end.not_to raise_error
+      expect(heads).to eq([200])
+    end
+
+    it "still publishes a buffered gRPC-Web unary head" do
+      rpc = declaration
+      target = server(rpc, instrumentation: nil, protocol: :grpc_web)
+      response = nil
+      expect do
+        response = target.call(path: rpc.path, http_method: "POST", input: StringIO.new(frame("hi")),
+                               headers: { "content-type" => ["application/grpc-web"] })
+      end.not_to raise_error
+      expect([response.status, response.body]).to match([200, start_with(frame("hi"))])
     end
   end
 
