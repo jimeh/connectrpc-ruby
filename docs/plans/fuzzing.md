@@ -652,17 +652,24 @@ or inside a payload.
      ([zlib.c#L2786-L2791](https://github.com/ruby/zlib/blob/v3.2.3/ext/zlib/zlib.c#L2786-L2791)),
      which [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952.html) section 2.3.1
      defines as FHCRC
-     and the decoder accepts, so an FHCRC member with a correct header CRC is
-     expected to decode. The reference reads each member in bounded pieces
-     under the same output limit, and members are decided in order: a member
-     with no fault decodes, output past the limit is `resource_exhausted`, and
-     a reader error is malformed. A member that both crosses the limit and
-     fails validation, by a bad trailer or by corruption, may fail either way,
-     because zlib can detect the error before Ruby delivers the crossing output
-     callback; the corpus pins both sides of that boundary (a three-byte member
-     under a two-byte limit is `resource_exhausted` with a valid trailer and
-     `Malformed` with a corrupt CRC). Otherwise the decoder fails exactly when
-     the reference rejects, and on success returns the same bytes.
+     and the decoder accepts, so the reference cannot decide FHCRC members by
+     itself. The harness first checks the stored 16-bit header CRC against the
+     low 16 bits of the CRC-32 of the header bytes before it, as section 2.3.1
+     defines. A mismatch is malformed, because it precedes any output. A match
+     goes to the reference with the flag cleared and the two CRC bytes
+     removed, so output and limit decisions follow the rules below. The corpus
+     pins one member of each kind: the decoder returns the payload for a correct
+     header CRC and raises `Malformed` for a corrupt one. The reference reads
+     each member in bounded pieces under the same output limit, and members are
+     decided in order: a member with no fault decodes, output past the limit is
+     `resource_exhausted`, and a reader error is malformed. A member that both
+     crosses the limit and fails validation, by a bad trailer or by corruption,
+     may fail either way, because zlib can detect the error before Ruby delivers
+     the crossing output callback; the corpus pins both sides of that boundary
+     (a three-byte member under a two-byte limit is `resource_exhausted` with a
+     valid trailer and `Malformed` with a corrupt CRC). Otherwise the decoder
+     fails exactly when the reference rejects, and on success returns the same
+     bytes.
    - Retention: the property records each native output callback as
      `spec/gzip_spec.rb:361-380` does, and asserts that inflation stops at the
      first callback whose output crosses the limit. That is the observable form
@@ -706,18 +713,18 @@ or inside a payload.
      limits. It returns a value or raises the documented `Error` with the
      model's code; it never raises another exception.
    - Web `accept` caps: the property calls `GRPCWeb.representation` directly
-     (a private constant, reached with `const_get`), passes `accept` values
-     whose `split` is counted, and counts calls to the per-entry parser
-     (`GRPCWeb.accept_entry`), because the response is the same 406 whichever
-     guard rejects (`grpc_web.rb:24-36`). Counts are per call: an accepted
-     request through a server entry point negotiates twice, in the preflight
-     and again for the response (`grpc_web_server.rb:48`, `:81`), while a
-     rejected one stops at the first. Total `accept` bytes over 8 KiB, summed
-     across values, are rejected with no split, and exactly 8 KiB is split;
-     more than 32 raw elements are rejected with no entry parsed, while 32
-     valid entries parse each once. Raw elements are the comma-split pieces
-     of each value, blanks and trailing empties included, and an entirely
-     empty value counts as one element without a split, because
+     (a private constant, reached with `const_get`; `grpc_web.rb:123`), passes
+     `accept` values whose `split` is counted, and counts calls to the per-entry
+     parser (`GRPCWeb.accept_entry`), because the response is the same 406
+     whichever guard rejects (`grpc_web.rb:24-36`). Counts are per call: an
+     accepted request through a server entry point negotiates twice, in the
+     preflight and again for the response (`grpc_web_server.rb:81`, `:48`),
+     while one rejected by `accept` stops at the first. Total `accept` bytes
+     over 8 KiB, summed across values, are rejected with no split, and exactly
+     8 KiB is split; more than 32 raw elements are rejected with no entry
+     parsed, while 32 valid entries parse each once. Raw elements are the
+     comma-split pieces of each value, blanks and trailing empties included, and
+     an entirely empty value counts as one element without a split, because
      `"".split(",", -1)` returns none (`grpc_web.rb:29`); the corpus seeds 32
      and 33 empty values from `spec/grpc_web_spec.rb:75-82`.
      Corpus cases pin two 4,100-byte values (rejected, no split) and 31 valid
@@ -1383,5 +1390,9 @@ A twentieth round made the `accept` cap property call
 `GRPCWeb.representation` directly, with counts per negotiation because an
 accepted server request negotiates twice, and stated that an empty value
 counts as one element without a split.
+
+A twenty-first round had the gzip harness decide FHCRC members itself, by
+checking the header CRC and handing a matching member to the reference with the
+flag and CRC bytes removed, because the reference rejects every FHCRC member.
 
 No questions remain open.
