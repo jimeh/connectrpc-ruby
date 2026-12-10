@@ -1,0 +1,101 @@
+# frozen_string_literal: true
+
+# Records every lifecycle callback of each call for the response start and
+# request end examples. It mirrors connectrpc-async's spec support, which this
+# bundle does not load. Callbacks run on transports' own threads, so the log
+# is guarded and each finished call is queued for a bounded wait.
+class LifecycleRecorder
+  NAMES = { message_received: :received, message_sent: :sent, processing_finished: :processing }.freeze
+  OFFSETS = %i[response_started request_ended].freeze
+
+  attr_reader :errors
+
+  def initialize
+    @lock = Mutex.new
+    @calls = []
+    @finished = Thread::Queue.new
+    @errors = Thread::Queue.new
+  end
+
+  def instrumentation = ConnectRPC::Instrumentation.new(subscribers: [self], on_error: ->(error) { @errors << error })
+
+  def start(call)
+    entry = { role: call.role, log: [[:start]] }
+    @lock.synchronize { @calls << entry }
+    observer(entry)
+  end
+
+  # Blocks, under a bounded deadline, until `count` calls of `role` have
+  # finished. Thread::Queue waits yield to the fiber scheduler in a reactor.
+  def await(role, count = 1, timeout: 10)
+    expires = Process.clock_gettime(Process::CLOCK_MONOTONIC) + timeout
+    while finished(role) < count
+      remaining = expires - Process.clock_gettime(Process::CLOCK_MONOTONIC)
+      raise "Timed out waiting for #{count} finished #{role} call(s); log: #{logs.inspect}" unless remaining.positive?
+
+      @finished.pop(timeout: remaining)
+    end
+  end
+
+  # One call's callbacks in order: each response start as its HTTP status,
+  # other callbacks by name.
+  def trace(role, index = 0)
+    entry = entries(role).fetch(index) { raise "No #{role} call #{index}; log: #{logs.inspect}" }
+    @lock.synchronize do
+      entry[:log].map { |name, record| name == :response_started ? [name, record.http_status] : [name] }
+    end
+  end
+
+  # A trace with each run of repeated sends collapsed into one entry, for
+  # uploads that write until a write fails.
+  def squeezed(role, index = 0) = trace(role, index).chunk_while { |a, b| a == b && a == [:sent] }.map(&:first)
+
+  def calls(role) = entries(role).size
+  def completion(role, index = 0) = entries(role).fetch(index)[:completion]
+
+  # Every new record's offset is a Float from the handle's start, no later
+  # than its call's completion.
+  def offsets_valid?
+    @lock.synchronize do
+      @calls.all? do |entry|
+        duration = entry[:completion]&.duration
+        entry[:log].all? { |name, record| !OFFSETS.include?(name) || offset?(record, duration) }
+      end
+    end
+  end
+
+  def logs = @lock.synchronize { @calls.map { |entry| [entry[:role], entry[:log].map(&:first)] } }
+  def empty? = @lock.synchronize { @calls.empty? }
+
+  def record(entry, name, value = nil)
+    @lock.synchronize { entry[:log] << [name, value] }
+  end
+
+  def finish(entry, completion)
+    @lock.synchronize do
+      entry[:completion] = completion
+      entry[:log] << [:finished]
+    end
+    @finished << entry[:role]
+  end
+
+  private
+
+  def offset?(record, duration)
+    record.offset.is_a?(Float) && record.offset >= 0 && (duration.nil? || record.offset <= duration)
+  end
+
+  def entries(role) = @lock.synchronize { @calls.select { |entry| entry[:role] == role } }
+  def finished(role) = @lock.synchronize { @calls.count { |entry| entry[:role] == role && entry[:completion] } }
+
+  def observer(entry)
+    recorder = self
+    Object.new.tap do |observer|
+      OFFSETS.each do |name|
+        observer.define_singleton_method(name) { |record| recorder.record(entry, name, record) }
+      end
+      NAMES.each { |callback, name| observer.define_singleton_method(callback) { |*| recorder.record(entry, name) } }
+      observer.define_singleton_method(:finished) { |completion| recorder.finish(entry, completion) }
+    end
+  end
+end
