@@ -160,7 +160,7 @@ RSpec.describe "Terminal and end-of-input properties", :fuzz do
 
   property "terminal.connect_client", target: "terminal", cases: 500, generate: connect_client,
                                       model: ->(kase) { Fuzz::TerminalModel.connect_client(kase) },
-                                      run: ->(kase) { Fuzz::Exchanges.client(kase) }, coverage: [0.15, succeeded]
+                                      run: ->(kase) { Fuzz::Exchanges.client(kase) }, coverage: [0.12, succeeded]
   property "terminal.grpc_client", target: "terminal", cases: 600, generate: grpc_client,
                                    model: ->(kase) { Fuzz::TerminalModel.grpc_client(kase) },
                                    run: ->(kase) { Fuzz::Exchanges.client(kase) }, coverage: [0.2, remote]

@@ -8,7 +8,7 @@ on:
   # default-branch ref without credentials, never the triggering run's head,
   # and reads that run only by id through the REST API.
   workflow_run: # zizmor: ignore[dangerous-triggers]
-    workflows: [CI, Lifecycle campaign, Pins-lifted canary]
+    workflows: [CI, Fuzz campaign, Lifecycle campaign, Pins-lifted canary]
     # Scheduled runs use the default branch. This skips most pull request runs;
     # one from a branch named main, such as a fork's, reaches the job's if.
     branches: [main]
