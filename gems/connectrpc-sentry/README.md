@@ -122,10 +122,10 @@ Documented limits:
   recorded nowhere, because Sentry's middleware has already sent its
   transaction.
 - A nested server span ends at `processing_finished`, so on Rack, Rails and
-  Testing a buffered gRPC-Web or streaming handler error, whose response head
-  comes after that notification, records no
-  `connectrpc.response.start_offset`. Owned transactions and client spans stay
-  open until terminal completion and record it.
+  Testing a buffered gRPC-Web or streaming call that fails, such as with a
+  handler error, records no `connectrpc.response.start_offset`: core reports
+  the failure before it publishes the response head. Owned transactions and
+  client spans stay open until terminal completion and record it.
 - Spans nested under a promoted child stay in the original parent's recorder
   and are orphaned or dropped.
 - A parent finished concurrently on another thread between the check and its
@@ -181,8 +181,9 @@ The two offsets are seconds from the start of core's lifecycle, which begins
 just after the span starts, to the response head and to the end of the request
 stream, with the meaning `connectrpc-otel`'s attributes of the same names have
 ([processing and delivery](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-otel/README.md#processing-and-delivery)).
-Each is set when core fires its callback while the span is open; Connect unary
-has no request end on either role. A nested server span ends at
+Each is set when core fires its callback while the span is open, so a span the
+application finished itself takes none; Connect unary has no request end on
+either role. A nested server span ends at
 `processing_finished`, so it records only the offsets that come before it; see
 the [documented limits](#lifetime-model).
 

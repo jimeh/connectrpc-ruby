@@ -92,6 +92,23 @@ RSpec.describe "Response start and request end offsets" do
     end
   end
 
+  it "records no offset on an RPC span the application already finished" do
+    instrumentation = bus(ConnectRPC::Sentry::Subscriber.new, recorder)
+    caller = start_caller
+    handler = lambda do |message, _|
+      scope_span.finish
+      message
+    end
+    typed = in_process(echo_server(instrumentation: instrumentation, echo: handler), instrumentation: instrumentation)
+    expect(typed.echo(MESSAGE.new(name: "finished")).message.name).to eq("finished")
+    caller.finish
+    # Core fired the server's start after the handler returned.
+    expect(recorded_offsets.fetch(:server).keys).to eq([:start])
+    nested = caller_spans.find { |span| span[:op] == "rpc.server" }
+    expect(nested[:data]).to include("rpc.status_code" => "OK")
+    expect(nested[:data]).not_to have_key(start_key)
+  end
+
   describe "on buffered gRPC-Web over Rack" do
     def web_app(instrumentation, middleware:)
       app = ConnectRPC::Rack.new(server: echo_server(instrumentation: instrumentation, protocol: :grpc_web,

@@ -74,13 +74,17 @@ RSpec.describe "Response start and request end offsets" do
     end
   end
 
-  it "records a start offset and no request end offset for Connect unary on either role" do
-    _provider, exporter, bus = tracing(subscribers: [recorder])
+  def unary_call(bus)
     core = ConnectRPC::Client.new(base_url: "https://example.invalid", instrumentation: bus,
                                   binding: ConnectRPC::Bindings::GoogleProtobuf.new,
                                   transport: ConnectRPC::Testing::Transport.new(server: server(instrumentation: bus)))
     expect(AsyncHelpers::ECHO::Client.new(client: core).echo(AsyncHelpers::MESSAGE.new(name: "unary"))
              .message.name).to eq("unary")
+  end
+
+  it "records a start offset and no request end offset for Connect unary on either role" do
+    _provider, exporter, bus = tracing(subscribers: [recorder])
+    unary_call(bus)
     offsets = recorded_offsets
     expect(offsets.transform_values(&:keys)).to eq(server: [:start], client: [:start])
     spans = by_kind(exporter)
@@ -89,5 +93,20 @@ RSpec.describe "Response start and request end offsets" do
       expect(span.attributes[start_key]).to eq(offsets.fetch(kind).fetch(:start))
       expect(span.attributes).not_to have_key(end_key)
     end
+  end
+
+  # The SDK keeps the first attributes set up to its count limit.
+  it "drops the offsets before any other attribute when a span attribute count limit is reached" do
+    _provider, uncapped, bus = tracing
+    unary_call(bus)
+    expected = by_kind(uncapped).fetch(:server).attributes.except(start_key, end_key)
+    exporter = OpenTelemetry::SDK::Trace::Export::InMemorySpanExporter.new
+    provider = OpenTelemetry::SDK::Trace::TracerProvider.new(
+      span_limits: OpenTelemetry::SDK::Trace::SpanLimits.new(attribute_count_limit: expected.size)
+    )
+    provider.add_span_processor(OpenTelemetry::SDK::Trace::Export::SimpleSpanProcessor.new(exporter))
+    subscriber = ConnectRPC::OTel::Subscriber.new(tracer_provider: provider)
+    unary_call(ConnectRPC::Instrumentation.new(subscribers: [subscriber]))
+    expect(by_kind(exporter).fetch(:server).attributes.keys).to match_array(expected.keys)
   end
 end

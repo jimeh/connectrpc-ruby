@@ -137,8 +137,8 @@ module ConnectRPC
         def processing_finished(outcome) = record(outcome)
 
         # Offsets are seconds since the lifecycle started, just after this span did.
-        def response_started(start) = @span.set_attribute("connectrpc.response.start_offset", start.offset)
-        def request_ended(ended) = @span.set_attribute("connectrpc.request.end_offset", ended.offset)
+        def response_started(start) = (@response_start = start.offset)
+        def request_ended(ended) = (@request_end = ended.offset)
 
         def finished(completion) # rubocop:disable Metrics/MethodLength, Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
           # An earlier observer's fatal exit can skip processing_finished.
@@ -160,11 +160,19 @@ module ConnectRPC
           elsif completion.decision != :processed
             fail_span(completion.decision.to_s)
           end
+          record_offsets
         ensure
           @span.finish
         end
 
         private
+
+        # Written last: an SDK attribute count limit keeps the first attributes
+        # set, so it drops the offsets before any terminal attribute.
+        def record_offsets
+          @span.set_attribute("connectrpc.response.start_offset", @response_start) if @response_start
+          @span.set_attribute("connectrpc.request.end_offset", @request_end) if @request_end
+        end
 
         # Outcome facts are recorded once, by whichever callback arrives first.
         def record(outcome) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength

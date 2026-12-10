@@ -1475,6 +1475,7 @@
     "ConnectRPC::OTel::Subscriber::Observer#processing_error": {"kind":"method","visibility":"private","parameters":"outcome","classification":"internal"},
     "ConnectRPC::OTel::Subscriber::Observer#processing_finished": {"kind":"method","visibility":"public","parameters":"outcome","classification":"internal"},
     "ConnectRPC::OTel::Subscriber::Observer#record": {"kind":"method","visibility":"private","parameters":"outcome","classification":"internal"},
+    "ConnectRPC::OTel::Subscriber::Observer#record_offsets": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::OTel::Subscriber::Observer#request_ended": {"kind":"method","visibility":"public","parameters":"ended","classification":"internal"},
     "ConnectRPC::OTel::Subscriber::Observer#response_started": {"kind":"method","visibility":"public","parameters":"start","classification":"internal"},
     "ConnectRPC::OTel::Subscriber::Observer#status_code": {"kind":"method","visibility":"private","parameters":"code","classification":"internal"},
