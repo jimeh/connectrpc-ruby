@@ -660,15 +660,15 @@ or inside a payload.
      reference, the harness checks the stored 16-bit header CRC against the
      low 16 bits of the CRC-32 of the header bytes before it, as section 2.3.1
      defines. A header that ends before its CRC, or a mismatch, is malformed,
-     because it precedes any output. A match goes to the reference as a copy
-     with the flag cleared and the two CRC bytes removed, so output and limit
-     decisions follow the rules below, and the next member starts in the
-     original input at the member's start plus the copy-relative offset the
-     reference reports plus two. The corpus pins a member of each kind, where
-     the decoder returns the payload for a correct header CRC and raises
-     `Malformed` for a corrupt one, and an FHCRC member followed by a plain
-     member. The reference reads
-     each member in bounded pieces under the same output limit, and members are
+     because it precedes any output. A match goes to the reference as a copy of
+     the input from the member's start to the end of the input, with the flag
+     cleared and the two CRC bytes removed, so output and limit decisions follow
+     the rules below, and the next member starts in the original input at the
+     member's start plus the copy-relative offset the reference reports plus
+     two. The corpus pins a member of each kind, where the decoder returns the
+     payload for a correct header CRC and raises `Malformed` for a corrupt one,
+     and an FHCRC member followed by a plain member. The reference reads each
+     member in bounded pieces under the same output limit, and members are
      decided in order: a member with no fault decodes, output past the limit is
      `resource_exhausted`, and a reader error is malformed. A member that both
      crosses the limit and fails validation, by a bad trailer or by corruption,
@@ -696,7 +696,15 @@ or inside a payload.
      Caps apply to decoded bytes, and the model follows the code's truncation
      rather than the protocol text, which sets no cap: a known control's value
      keeps its first 16 decoded bytes and a field name its first 12, with no
-     error.
+     error, while the bytes past the cap are still decoded and validated, as
+     for unknown values. Parse faults surface in byte order
+     (`get_query.rb:24-36`, `:129-143`): fields left to right, and within a
+     field the name is decoded, then the repeat check runs, then value bytes
+     are decoded in order, each escape before the cap check for that byte. The
+     corpus pins `message=AAAA%GG` (`invalid_argument`) and `message=AAAAA%GG`
+     (`resource_exhausted`) under a wire limit of 3, whose `message` cap is 4,
+     and a malformed name escape before an over-cap `message`
+     (`invalid_argument`).
    - Payload: canonical padded and unpadded URL-safe base64, generated from
      known bytes, decodes to those bytes, and a plain `message` returns its
      bytes when they are valid UTF-8. Through the server, the GET query limit
@@ -1414,5 +1422,9 @@ corpus, and stopped crediting existing specs with controls D3 adds.
 A twenty-third round stated that known GET controls and field names are
 truncated without an error, so the model follows the code, and made the FHCRC
 offset mapping relative to the member's start.
+
+A twenty-fourth round gave the order of faults inside GET `parse`, said that
+bytes past a control's cap are still validated, and said the FHCRC copy runs
+from the member's start.
 
 No questions remain open.
