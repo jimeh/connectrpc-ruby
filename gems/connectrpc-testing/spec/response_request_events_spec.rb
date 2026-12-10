@@ -49,6 +49,7 @@ RSpec.describe "Testing transport response start and request end" do
     expect(recorder.calls(role)).to eq(1)
     expect(recorder.trace(role)).to eq(trace)
     expect(recorder.offsets_valid?).to be(true)
+    expect(recorder.errors).to be_empty
   end
 
   describe "Connect unary" do

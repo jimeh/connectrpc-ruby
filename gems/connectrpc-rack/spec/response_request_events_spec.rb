@@ -51,6 +51,7 @@ RSpec.describe "Rack server response start and request end over rackup/WEBrick" 
     expect(recorder.calls(:server)).to eq(1)
     expect(recorder.trace(:server)).to eq(trace)
     expect(recorder.offsets_valid?).to be(true)
+    expect(recorder.errors).to be_empty
   end
 
   describe "Connect unary" do

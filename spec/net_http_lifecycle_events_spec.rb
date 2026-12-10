@@ -36,6 +36,7 @@ RSpec.describe "NetHTTP client response start and request end over a real Rack h
     expect(recorder.calls(:client)).to eq(1)
     expect(recorder.trace(:client)).to eq(trace)
     expect(recorder.offsets_valid?).to be(true)
+    expect(recorder.errors).to be_empty
   end
 
   { "POST" => false, "GET" => true }.each do |verb, use_get|
