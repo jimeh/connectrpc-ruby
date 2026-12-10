@@ -500,8 +500,8 @@ fixed attribute model (Q4).
 Sentry: the same two keys as span data, set while the span is open. A nested
 server span finishes at `processing_finished`, so it records no start offset
 for a head published after that notification: on Rack, Rails and Testing, a
-buffered gRPC-Web call that fails before it sends its response message. The
-README states that.
+buffered gRPC-Web call that fails before core publishes its head, which error
+rendering then publishes. The README states that.
 
 ### D7. hyper connection observations
 
