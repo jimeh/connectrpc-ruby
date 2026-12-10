@@ -831,6 +831,63 @@ RSpec.describe FuzzCampaign::Hyper do
                     env: { "CONNECTRPC_FUZZ_REPLAY" => replay })).to eq([0, ""])
     end
 
+    it "exits by the signal that ended cargo" do
+      bin = File.join(File.dirname(@directory), "bin")
+      FileUtils.mkdir_p(bin)
+      File.write(File.join(bin, "cargo"), "#!#{RbConfig.ruby}\nProcess.kill(\"INT\", Process.pid)\nsleep\n")
+      File.chmod(0o755, File.join(bin, "cargo"))
+      _, status = Open3.capture2e({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, RbConfig.ruby,
+                                  File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"))
+      expect(status.termsig).to eq(Signal.list.fetch("INT"))
+    end
+
+    # A signal sent to the launcher alone, as mise forwards TERM to its task,
+    # must reach cargo rather than leave it running without its report
+    # directory.
+    %w[TERM HUP QUIT].each do |signal|
+      it "forwards #{signal} to cargo and exits by it" do
+        base = File.dirname(@directory)
+        bin = File.join(base, "bin")
+        started = File.join(base, "cargo.pid")
+        received = File.join(base, "cargo.signal")
+        FileUtils.mkdir_p(bin)
+        File.write(File.join(bin, "cargo"), <<~RUBY)
+          #!#{RbConfig.ruby}
+          Signal.trap(#{signal.inspect}) do
+            File.write(#{received.inspect}, #{signal.inspect})
+            Signal.trap(#{signal.inspect}, "SYSTEM_DEFAULT")
+            Process.kill(#{signal.inspect}, Process.pid)
+          end
+          File.write(#{started.inspect}, Process.pid.to_s)
+          sleep
+        RUBY
+        File.chmod(0o755, File.join(bin, "cargo"))
+        launcher = Process.spawn({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, RbConfig.ruby,
+                                 File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"),
+                                 out: File::NULL, err: File::NULL, pgroup: true)
+        begin
+          deadline = Fuzz.now + 10
+          sleep(0.01) until File.size?(started) || Fuzz.now > deadline
+          expect(File.size?(started)).to be_truthy, "cargo never started"
+          Process.kill(signal, launcher)
+          _, status = Process.wait2(launcher)
+          expect([status.termsig, File.exist?(received) && File.read(received)])
+            .to eq([Signal.list.fetch(signal), signal])
+        ensure
+          begin
+            Process.kill("KILL", -launcher)
+          rescue Errno::ESRCH
+            nil
+          end
+          begin
+            Process.wait(launcher)
+          rescue Errno::ECHILD
+            nil
+          end
+        end
+      end
+    end
+
     it "fails an exit 0 that planned other than each property's base case count" do
       status, errors = launch("clean_run(cases: 2.0, base: 3, planned: 3, generated: 3)",
                               env: { "CONNECTRPC_FUZZ_CASES" => "2" })

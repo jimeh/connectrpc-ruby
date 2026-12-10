@@ -54,12 +54,22 @@ if ARGV.first == "--binary"
   exit_as(status)
 end
 
-# Ctrl-C reaches cargo directly; this process waits for it to end and then
-# exits by the same signal.
+# Ctrl-C reaches cargo directly, through the terminal's process group. TERM,
+# HUP and QUIT sent to this process alone, as mise forwards TERM to its task,
+# are passed on to cargo. Either way this process waits for cargo to end, so
+# the report directory outlives it, and then exits by the same signal.
+FORWARDED = %w[TERM HUP QUIT].freeze
 Signal.trap("INT") { nil }
 status, problems = Dir.mktmpdir("connectrpc-hyper-fuzz-") do |report|
   pid = Process.spawn(environment.merge("CONNECTRPC_FUZZ_REPORT" => report),
                       "cargo", "test", "--locked", "--lib", "fuzz_", "--", "--nocapture", *ARGV, chdir: package)
+  FORWARDED.each do |signal|
+    Signal.trap(signal) do
+      Process.kill(signal, pid)
+    rescue Errno::ESRCH
+      nil
+    end
+  end
   _, status = Process.wait2(pid)
   next [status, []] unless status.success?
 
