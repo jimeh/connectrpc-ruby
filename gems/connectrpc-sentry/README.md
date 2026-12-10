@@ -125,12 +125,12 @@ Documented limits:
   `connectrpc.response.start_offset` when core publishes the response head
   after that notification. On Rack, Rails and Testing that happens when a
   buffered gRPC-Web call fails before core publishes its head, as with a
-  handler error or an unsupported request encoding, and error rendering
-  publishes it. A head published before `processing_finished` keeps the
-  offset, such as a preflight rejection's or one core publishes as it starts
-  sending the response message, even if the call fails afterwards. Owned
-  transactions and client spans stay open until terminal completion and
-  record it.
+  handler error or an unsupported request encoding. Any head that error
+  rendering then publishes comes after the notification. A head published
+  before `processing_finished` keeps the offset, such as a preflight
+  rejection's or one core publishes as it starts sending the response
+  message, even if the call fails afterwards. Owned transactions and client
+  spans stay open until terminal completion and record it.
 - Spans nested under a promoted child stay in the original parent's recorder
   and are orphaned or dropped.
 - A parent finished concurrently on another thread between the check and its
