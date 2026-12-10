@@ -6,6 +6,11 @@ mod body;
 mod call;
 mod conn;
 mod failure;
+// The property-test harness lives in src/fuzz/ (and its properties beside
+// their subjects, as src/wire/fuzz.rs), outside the gemspec's src/*.rs glob,
+// so the source gem ships no test-only code.
+#[cfg(test)]
+mod fuzz;
 mod gvl;
 mod holds;
 mod observe;

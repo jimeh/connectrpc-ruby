@@ -251,11 +251,19 @@ about ten minutes for setup and the upload. It uses the `Specs` job's pinned
 actions, environment and bundle cache, because the campaign runs on the root
 bundle.
 
+Its `hyper` job runs `mise run hyper:fuzz:campaign`, connectrpc-hyper's Rust
+property tests, on Ruby 3.4.12 only, because they do not depend on the Ruby
+version. It installs libclang and a C compiler and uses the environment and
+bundle of `ci.yml`'s `hyper` job, with the same runtime guard. It runs
+300 times the gating case count under the same 1,200-second run deadline and
+30-minute job timeout. See [development](development.md#hyper-fuzz-campaign).
+
 Whatever the outcome, every lane appends the campaign's `summary.md` to the job
 summary and uploads `vendor/fuzz/campaign/<Ruby>/` (the JSON lines, progress
 records, failure files, RSpec output and summary) as the `fuzz-ruby-<Ruby>`
-artifact for 14 days. A red run is an investigation signal: download its
-artifact, then replay the failure file or the interrupted case locally with the
+artifact for 14 days. The `hyper` job uploads `vendor/hyper/fuzz/campaign/`,
+which adds the build log, as the `fuzz-hyper` artifact. A red run is an
+investigation signal: download its artifact, then replay the failure file or the interrupted case locally with the
 command the summary prints, or rerun the whole campaign with the recorded seed.
 A failing scheduled run also opens or updates a
 [scheduled run alert](#scheduled-run-alerts) issue. A new workflow can be

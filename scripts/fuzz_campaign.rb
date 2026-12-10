@@ -20,6 +20,10 @@ require "time"
 # or, unfiltered, a declared property that did not. Console output never
 # blocks the worker or the report. Arguments go to RSpec.
 #   ruby scripts/fuzz_campaign.rb [RSPEC ARGS...]
+#
+# With --lane hyper it runs connectrpc-hyper's Rust properties instead; see
+# scripts/fuzz_campaign_hyper.rb.
+#   ruby scripts/fuzz_campaign.rb --lane hyper [TEST BINARY ARGS...]
 module FuzzCampaign
   ROOT = File.expand_path("..", __dir__)
   OPTIONS = "spec/support/fuzz/campaign.rspec"
@@ -46,10 +50,10 @@ module FuzzCampaign
     # Reads the settings from the environment and rejects values that would
     # run no generated case, end the run at once or kill cases the worker can
     # still report on. Settings.new takes any values.
-    def self.from(env)
+    def self.from(env, cases = CASES)
       seed = env.fetch("CONNECTRPC_FUZZ_SEED") { Random.new_seed % 1_000_000_000 }.to_s
       new(seed: Integer(seed, 10, exception: false) || raise(ArgumentError, "CONNECTRPC_FUZZ_SEED must be an integer"),
-          cases: above(env, "CONNECTRPC_FUZZ_CASES", CASES, 0),
+          cases: above(env, "CONNECTRPC_FUZZ_CASES", cases, 0),
           deadline: above(env, "CONNECTRPC_FUZZ_DEADLINE", DEADLINE, 0),
           stall: above(env, "CONNECTRPC_FUZZ_STALL", STALL, CASE_BOUND,
                        " (the worker's case deadline plus its kill bound)"))
@@ -203,6 +207,24 @@ module FuzzCampaign
     end
   end
 
+  # A campaign lane: what its worker is, what its report names and what a
+  # clean exit requires. scripts/fuzz_campaign_hyper.rb adds the hyper lane.
+  module Lanes
+    # RSpec over spec/fuzz_*_spec.rb, checked by the campaign helper's
+    # records (Records.problems). Its command is the one the supervisor gets.
+    class Core
+      def prepare(_directory, command) = [command, nil]
+      def title = "Fuzz campaign on Ruby #{RUBY_VERSION}"
+      def reproduce_task = "fuzz:campaign"
+      def replay_task = "fuzz"
+      def replay_hint = "mise run fuzz -- <spec file>"
+      def runtime(env) = ("Ruby: #{env['ruby']}; zlib #{env['zlib']}. " unless env.empty?)
+      def problems(records, filtered:, **) = Records.problems(records, filtered: filtered)
+    end
+
+    CORE = Core.new.freeze
+  end
+
   # What a console write can raise: a closed console, or one whose encoding
   # cannot take the output.
   CONSOLE_ERRORS = [IOError, SystemCallError, EncodingError].freeze
@@ -280,17 +302,19 @@ module FuzzCampaign
 
   # Runs one worker under the deadlines and writes the report.
   class Supervisor
-    Outcome = Struct.new(:status, :process, :elapsed, :case, :phase, :problems, keyword_init: true)
+    Outcome = Struct.new(:status, :process, :elapsed, :case, :phase, :problems, :open, keyword_init: true)
 
     def self.monotonic = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
     # filtered says whether RSpec arguments narrow the run, which excuses
-    # declared properties that did not run.
-    def initialize(directory:, settings:, command:, filtered: false)
+    # declared properties that did not run. The lane prepares the worker's
+    # command before the run deadline starts.
+    def initialize(directory:, settings:, command:, filtered: false, lane: Lanes::CORE)
       @directory = directory
       @settings = settings
       @command = command
       @filtered = filtered
+      @lane = lane
     end
 
     # Returns "passed", "failed", "stalled" or "deadline". A kill's warning
@@ -299,10 +323,10 @@ module FuzzCampaign
       FileUtils.rm_rf(@directory)
       FileUtils.mkdir_p(File.join(@directory, "failures"))
       @notice = nil
-      outcome = supervise
+      outcome = supervise(*@lane.prepare(@directory, @command))
       check(outcome)
       Records.append(@directory, record(outcome))
-      Summary.new(@directory).write
+      Summary.new(@directory, @lane).write
       outcome.status
     ensure
       FuzzCampaign.console { warn(@notice) } if @notice
@@ -314,16 +338,19 @@ module FuzzCampaign
 
     # A worker that exited on its own fails on any problem its records show.
     def check(outcome)
-      return unless %w[passed failed].include?(outcome.status)
+      return unless outcome.process && %w[passed failed].include?(outcome.status)
 
-      outcome.problems = Records.problems(Records.read(@directory), filtered: @filtered)
+      outcome.problems = @lane.problems(Records.read(@directory), filtered: @filtered, open: outcome.open)
       outcome.status = "failed" unless outcome.problems.empty?
     end
 
-    def supervise
+    # A lane that could not prepare its worker fails without starting one.
+    def supervise(command, problem)
+      return Outcome.new(status: "failed", elapsed: 0, problems: [problem]) if problem
+
       progress = Progress.new(File.join(@directory, "progress.jsonl"))
       started = self.class.monotonic
-      pid, tee = spawn_worker
+      pid, tee = spawn_worker(command)
       waiter = Process.detach(pid)
       status, stalled = watch(waiter, progress, started + @settings.deadline)
       outcome(status, stalled, waiter, progress, started)
@@ -346,13 +373,13 @@ module FuzzCampaign
              else progress.open unless process.success?
              end
       Outcome.new(status: status, process: process, elapsed: self.class.monotonic - started, case: kase,
-                  phase: progress.started ? "cases" : "setup")
+                  phase: progress.started ? "cases" : "setup", open: progress.open)
     end
 
-    def spawn_worker
+    def spawn_worker(command)
       reader, writer = IO.pipe
-      pid = Process.spawn(@settings.environment(@directory), *@command, pgroup: true, in: File::NULL,
-                                                                        out: writer, err: writer, chdir: ROOT)
+      pid = Process.spawn(@settings.environment(@directory), *command, pgroup: true, in: File::NULL,
+                                                                       out: writer, err: writer, chdir: ROOT)
       [pid, Tee.new(reader, File.join(@directory, "output.log"))]
     ensure
       writer&.close
@@ -408,7 +435,7 @@ module FuzzCampaign
 
     def record(outcome)
       process = outcome.process
-      { type: "supervisor", status: outcome.status, exit_status: process.exitstatus, signal: process.termsig,
+      { type: "supervisor", status: outcome.status, exit_status: process&.exitstatus, signal: process&.termsig,
         elapsed: outcome.elapsed.round(3), **@settings.fields, **details(outcome) }
     end
 
@@ -426,8 +453,9 @@ module FuzzCampaign
   class Summary
     PHASES = { "setup" => "in setup, before any case started", "cases" => "between cases" }.freeze
 
-    def initialize(directory)
+    def initialize(directory, lane = Lanes::CORE)
       @directory = directory
+      @lane = lane
       @records = Records.read(directory)
     end
 
@@ -442,17 +470,21 @@ module FuzzCampaign
     def of(type) = @records.select { |record| record["type"] == type }
     def last(type) = of(type).last || {}
 
-    def ending(run) = run["signal"] ? "signal #{run['signal']}" : "exit #{run['exit_status']}"
+    def ending(run)
+      return "signal #{run['signal']}" if run["signal"]
+
+      run["exit_status"] ? "exit #{run['exit_status']}" : "no worker started"
+    end
 
     def header
       run = last("supervisor")
       env = last("environment")
-      "# Fuzz campaign on Ruby #{RUBY_VERSION}\n\n" \
+      "# #{@lane.title}\n\n" \
         "Result: **#{run['status']}** (#{ending(run)}) after #{run['elapsed']} s. Seed #{run['seed']}, " \
         "case multiplier #{run['cases']}, run deadline #{run['deadline']} s, stall deadline #{run['stall']} s. " \
-        "#{"Ruby: #{env['ruby']}; zlib #{env['zlib']}. " unless env.empty?}" \
+        "#{@lane.runtime(env)}" \
         "Reproduce with `CONNECTRPC_FUZZ_SEED=#{run['seed']} CONNECTRPC_FUZZ_CASES=#{run['cases']} " \
-        "mise run fuzz:campaign`."
+        "mise run #{@lane.reproduce_task}`."
     end
 
     # Why a worker that exited on its own failed although no property did.
@@ -487,16 +519,17 @@ module FuzzCampaign
     def replay(open)
       env = last("environment")
       only = "CONNECTRPC_FUZZ_ONLY=#{shell(open['property'])}"
-      target = spec_target(env, open["property"])
+      task = replay_task(env, open["property"])
       if open["case"].is_a?(Integer)
         command = "CONNECTRPC_FUZZ_SEED=#{shell(open['seed'])} #{only} CONNECTRPC_FUZZ_CASE=#{open['case']}"
-        return "Replay with #{code("#{command} mise run fuzz#{target}")}."
+        return "Replay with #{code("#{command} #{task}")}."
       end
 
       source = "CONNECTRPC_FUZZ_REPLAY=#{shell(env['replay'])} " if env["replay"]
-      "Replay its corpus case with #{code("#{source}#{only} mise run fuzz#{target}")}."
+      "Replay its corpus case with #{code("#{source}#{only} #{task}")}."
     end
 
+    def replay_task(env, property) = "mise run #{@lane.replay_task}#{spec_target(env, property)}"
     def spec_target(env, property) = env.dig("files", property)&.then { |file| " -- #{shell(file)}" }
     def shell(value) = Shellwords.escape(value.to_s)
 
@@ -538,33 +571,39 @@ module FuzzCampaign
 
       lines = files.map { |file| "- #{code(file.delete_prefix("#{ROOT}/"))}" }
       "## Failure files\n\n#{lines.join("\n")}\n\n" \
-        "Replay one with `CONNECTRPC_FUZZ_REPLAY=<file> CONNECTRPC_FUZZ_ONLY=<property> mise run fuzz -- <spec file>`."
+        "Replay one with `CONNECTRPC_FUZZ_REPLAY=<file> CONNECTRPC_FUZZ_ONLY=<property> #{@lane.replay_hint}`."
     end
   end
 
   module_function
 
   # stdout is synchronous so that a full console only ever blocks a bounded
-  # write, never the flush at exit.
+  # write, never the flush at exit. --lane hyper selects the hyper lane.
   def main(arguments, env = ENV)
     $stdout.sync = true
+    return Hyper.main(arguments.drop(2), env) if arguments.first(2) == %w[--lane hyper]
+
     settings = read_settings(env)
     directory = File.join(ROOT, "vendor/fuzz/campaign", RUBY_VERSION)
     command = [RbConfig.ruby, "-S", "bundle", "_4.0.23_", "exec", "rspec", "--options", OPTIONS, *arguments]
-    supervisor = Supervisor.new(directory: directory, settings: settings, command: command,
-                                filtered: !arguments.empty?)
+    finish(Supervisor.new(directory: directory, settings: settings, command: command, filtered: !arguments.empty?))
+  end
+
+  def finish(supervisor)
     status = supervisor.run
     console { puts "Fuzz campaign #{status}; report #{supervisor.summary_path}" }
     exit(status == "passed" ? 0 : 1)
   end
 
   # An invalid setting ends the run before a worker starts.
-  def read_settings(env)
-    Settings.from(env)
+  def read_settings(env, cases: CASES)
+    Settings.from(env, cases)
   rescue ArgumentError => e
     console { warn("Fuzz campaign: #{e.message}") }
     exit(1)
   end
 end
+
+require_relative "fuzz_campaign_hyper"
 
 FuzzCampaign.main(ARGV) if $PROGRAM_NAME == __FILE__

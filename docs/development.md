@@ -950,6 +950,8 @@ compiler's include directory. Tasks:
 | `mise run hyper:interop` | The grpc-go/connect-go interop matrix (`--tag interop`). |
 | `mise run hyper:package` | Build the source gem, fetch its locked crates into `vendor/hyper/cargo`, install it offline (`CARGO_NET_OFFLINE=true`) into a fresh GEM_HOME and run `scripts/smoke.rb`. |
 | `mise run hyper:verify` | All of the above. |
+| `mise run hyper:fuzz` | Only the Rust [property tests](#hyper-property-tests), which `hyper:check` also runs, printing each property's counts; arguments go to the test binary. |
+| `mise run hyper:fuzz:campaign` | Non-gating: the [hyper fuzz campaign](#hyper-fuzz-campaign). |
 | `mise run hyper:msrv` | Build the extension with Rust 1.85.0, the declared `rust-version`. |
 | `mise run hyper:cross -- <platform>` | Cross-build one platform gem (or `ruby` for the source gem) into `vendor/hyper/cross/<platform>/`; `PLATFORM=<platform>` also works. `HYPER_CROSS_TWICE=1` rebuilds from empty caches at the same paths and fails unless the SHA256 match. |
 | `mise run hyper:smoke:source -- vendor/hyper/cross/ruby [EVIDENCE.json]` | Install the built source gem into a fresh GEM_HOME, compiling with Rust 1.98.0 and fetching its locked crates, then smoke it. |
@@ -994,6 +996,114 @@ the checkout, runs the smoke calls and optionally records release evidence; CI
 uses it on each platform. The source
 gem needs Rust 1.85+, libclang and a C compiler on the installing host. See the
 [package guide](../gems/connectrpc-hyper/README.md) and [the plan](plans/hyper.md).
+
+### Hyper property tests
+
+The `fuzz_*` tests in `gems/connectrpc-hyper/ext/connectrpc_hyper/src/` are
+the Rust counterpart of the core [property tests](#property-tests), specified
+in phase 5 of the [fuzzing plan](plans/fuzzing.md). They cover the HTTP/2
+frame tap in `wire.rs` with two properties in `src/wire/fuzz.rs`:
+
+- `frame_tap.read` feeds generated server frames, damaged frames and read
+  splits to `Frames::read` and to the tap's `poll_read`. A scripted socket
+  checks each poll's result, the bytes delivered into a caller buffer that
+  already holds data, and the number of polls.
+- `frame_tap.write` first reads an optional server SETTINGS and GOAWAY
+  through the tap, then drives the client's stream through scripted writes:
+  offers, partial accepts, `Pending`, errors and vectored slices. After every
+  write it checks the tap's record and the `unprocessed` and `unsent` stream
+  lists.
+
+The model follows RFC 9113 sections 4.1 and 6.8 and the rules that
+`wire.rs`'s comments state, and never calls `Frames`. The harness in
+`src/fuzz/` mirrors `spec/support/fuzz.rb`. It uses the same
+`CONNECTRPC_FUZZ_*` variables, seed derivation, corpus format, `pending`
+markers, coverage floors and 30-second ddmin shrinking (over the input bytes,
+then the split list). Both directories sit outside the gemspec's `src/*.rs`
+glob, so the source gem ships no test code. The corpus is
+`spec/fixtures/fuzz/frame_tap.jsonl`. Its `chunks` are read caps for the read
+property, where `0` is a `Pending` poll and the last cap repeats. For the
+write property, each `chunks` entry is one write `[offer, result, slices...]`,
+where `result` is the accepted byte count, `-1` for `Pending` or `-2` for an
+error, and the slices split the offer for `poll_write_vectored`. A corpus
+row's `outcome` is the tap's final record. A failure compares traces
+step by step, so a `pending` marker's `outcome` is the failure's `observed`
+value, the first step that differs from the model, as the failure file
+records it.
+
+`hyper:check` runs the properties inside `cargo test --lib` with the fixed
+seed, 1,000 generated cases each. `mise run hyper:fuzz` runs only them
+(`cargo test --locked --lib fuzz_ -- --nocapture` on `hyper:check`'s target
+directory) and prints a line per property with its corpus, pending, generated
+and discarded counts. Test binary arguments follow `--`, for example
+`mise run hyper:fuzz -- fuzz_frame_tap_write`. A relative
+`CONNECTRPC_FUZZ_REPLAY` is taken from the repository root. The run fails when
+`CONNECTRPC_FUZZ_ONLY` names no declared property or a replay runs no row.
+libtest runs the two properties on parallel threads, so a
+`CONNECTRPC_FUZZ_LOG` file interleaves them unless `--test-threads=1` is
+passed. Each property's lines are the same for the same seed.
+
+A failure prints the property, seed, case, configuration, original and
+minimized input, expected and observed step, and two replay commands:
+
+```sh
+CONNECTRPC_FUZZ_SEED=20261210 CONNECTRPC_FUZZ_ONLY=frame_tap.write CONNECTRPC_FUZZ_CASE=6 mise run hyper:fuzz
+CONNECTRPC_FUZZ_REPLAY=vendor/hyper/fuzz/failures/frame_tap/frame_tap.write-20261210-6.jsonl CONNECTRPC_FUZZ_ONLY=frame_tap.write mise run hyper:fuzz
+```
+
+Failure files go to `vendor/hyper/fuzz/failures/frame_tap/`, or to the
+report's `failures/frame_tap/` in a campaign. A panic in `wire.rs` is a crash
+of the tap, and any other panic is the harness's; the failure kind names the
+role and the panic's file and line. Each case runs on its own thread under a
+5-second deadline. libtest cannot stop a stuck thread, so a case that misses
+its deadline writes its failure file and its `hang` finish record, prints the
+case and its replay commands on stderr and exits the test process with status
+1, before any later case starts. A hung shrink attempt ends the process the
+same way. The failure file keeps the attempt as a separate case, and a second
+`-hang` file holds it alone, with its own replay command.
+
+### Hyper fuzz campaign
+
+`mise run hyper:fuzz:campaign` is the hyper lane of the
+[fuzz campaign](#fuzz-campaign), run by the same supervisor with
+`--lane hyper` ([`scripts/fuzz_campaign_hyper.rb`](../scripts/fuzz_campaign_hyper.rb)).
+It is non-gating; [`fuzz.yml`](../.github/workflows/fuzz.yml) runs it nightly.
+Before the run deadline starts, it builds the test binary with
+`cargo test --locked --lib --no-run` on `hyper:check`'s target directory and
+logs the build to `build.log`. A failed build fails the run without starting a
+worker, and the summary names the log. The worker is that binary, run
+serially (`--test-threads=1`) in its own process group through
+`gems/connectrpc-hyper/scripts/fuzz.rb`, which appends a `finished` record
+once the binary exits 0. Extra task arguments go to the test binary, and the
+`CONNECTRPC_FUZZ_*` variables apply. The case multiplier defaults to 300, or
+600,000 generated cases.
+
+The stall and run deadlines, progress records, interrupted-case naming and
+report work as in the core lane. The report goes to
+`vendor/hyper/fuzz/campaign/`, with `build.log` beside the core lane's files.
+Without RSpec hooks or a coverage helper, a worker that exits 0 passes only
+when:
+
+- its environment record matches the run's seed, case multiplier and
+  `CONNECTRPC_FUZZ_ONLY`, `_CASE` and `_REPLAY`;
+- the launcher recorded the end, and no case is left open;
+- each selected property has exactly one `passed` record. The selected
+  properties are those `CONNECTRPC_FUZZ_ONLY` names, or every declared
+  property, or, with test binary arguments, the properties that ran;
+- every planned generated case ran, generated or discarded, and at least half
+  were executed. For a replay, the property ran every row of the file that
+  names it, and the replay ran at least one row.
+
+On a local Linux x86-64 machine, a clean default run took 224 seconds, about
+a fifth of the run deadline, as in the core lane. A cold build of the test
+binary took 64 seconds before that, outside the run deadline. The progress
+file of such a run is about 100 MB. Reproduce a run with its seed and multiplier, such as
+`CONNECTRPC_FUZZ_SEED=651542448 CONNECTRPC_FUZZ_CASES=300 mise run hyper:fuzz:campaign`.
+`spec/campaign_supervisor_spec.rb` drives the hyper lane with scripted test
+binaries through the real launcher: a pass, a missing environment record, a
+selection mismatch, a missing or repeated property, a short run, a run that
+discarded every case, a case left open on exit 0, replays that skip rows or
+run none, a failed binary, a stall and a failed build.
 
 ## Optional Sentry development
 

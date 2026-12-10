@@ -571,3 +571,163 @@ RSpec.describe FuzzCampaign::Settings do
       .and output(/CONNECTRPC_FUZZ_CASES/).to_stderr
   end
 end
+
+# The hyper lane against scripted test binaries run through the real launcher,
+# gems/connectrpc-hyper/scripts/fuzz.rb, which appends the `finished` record
+# only after the binary exits 0. Each binary appends the records the Rust
+# harness (ext/connectrpc_hyper/src/fuzz/mod.rs) writes.
+RSpec.describe FuzzCampaign::Hyper do
+  around do |example|
+    Dir.mktmpdir("connectrpc-fuzz-hyper-") do |directory|
+      @directory = File.join(directory, "report")
+      @binary = File.join(directory, "fuzz-binary")
+      example.run
+    end
+  end
+
+  # Runs a scripted binary whose Ruby source is body, after binary_helpers,
+  # or a build that returns problem. Returns the status, the supervisor's
+  # record and the summary.
+  def supervise(body, selection: {}, stall: 20, filtered: false, problem: nil)
+    File.write(@binary, "#!#{RbConfig.ruby}\nrequire \"json\"\n#{binary_helpers}\n#{body}\n")
+    File.chmod(0o755, @binary)
+    build = ->(_directory) { problem ? [nil, problem] : [@binary, nil] }
+    selection = { "seed" => 42, "cases" => 3.0, "only" => nil, "case" => nil, "replay" => nil }.merge(selection)
+    lane = described_class::Lane.new(selection, [], build: build)
+    settings = FuzzCampaign::Settings.new(seed: 42, cases: 3.0, deadline: 20, stall: stall)
+    supervisor = FuzzCampaign::Supervisor.new(directory: @directory, settings: settings, command: nil,
+                                              filtered: filtered, lane: lane)
+    allow(supervisor).to receive(:warn)
+    status = supervisor.run
+    [status, records.last, File.read(supervisor.summary_path)]
+  end
+
+  def binary_helpers = <<~RUBY
+    def record(type, **fields)
+      File.open(File.join(ENV.fetch("CONNECTRPC_FUZZ_REPORT"), "campaign.jsonl"), "a") do |file|
+        file.puts(JSON.generate({ type: type, **fields }))
+      end
+    end
+
+    def progress(event, name, index, **fields)
+      File.open(ENV.fetch("CONNECTRPC_FUZZ_PROGRESS"), "a") do |file|
+        file.puts(JSON.generate({ event: event, property: name, seed: 42, case: index, **fields }))
+      end
+    end
+
+    PROPERTIES = ["frame_tap.read", "frame_tap.write"].freeze
+
+    def environment(seed: 42, only: nil, replay: nil)
+      record("environment", lane: "hyper", seed: seed, cases: 3.0, only: only, case: nil, replay: replay,
+                            properties: PROPERTIES, replay_task: "hyper:fuzz")
+    end
+
+    def property(name, status: "passed", planned: 3, generated: 3, discarded: 0, corpus: 2)
+      progress("start", name, 0)
+      progress("finish", name, 0, outcome: "pass")
+      record("property", property: name, file: "ext/connectrpc_hyper/src/wire/fuzz.rs", status: status,
+                         elapsed: 0.1, floor: 0.25, corpus: corpus, pending: 0, generated: generated,
+                         discarded: discarded, targeted: generated, planned: planned,
+                         outcomes: { "started" => generated })
+    end
+
+    def clean_run(ran: PROPERTIES, only: nil, **fields)
+      environment(only: only)
+      ran.each { |name| property(name, **fields) }
+    end
+  RUBY
+
+  def records = File.readlines(File.join(@directory, "campaign.jsonl")).map { |line| JSON.parse(line) }
+
+  it "passes a clean run once the launcher records the binary's end, and runs the binary serially" do
+    status, run, summary = supervise(<<~RUBY)
+      abort "arguments" unless ARGV == ["fuzz_", "--test-threads=1", "--nocapture"]
+      clean_run
+    RUBY
+    expect(status).to eq("passed")
+    expect(records.map { |record| record["type"] }.last(2)).to eq(%w[finished supervisor])
+    expect(run).to include("status" => "passed", "exit_status" => 0)
+    expect(summary).to start_with("# Hyper fuzz campaign\n\nResult: **passed** (exit 0)")
+    expect(summary).to include("CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_CASES=3 mise run hyper:fuzz:campaign`.",
+                               "| frame_tap.read | passed | 2 | 0 | 3 | 0 | 100.0% (25%) | 0.1 | started 3 |")
+  end
+
+  it "fails a clean exit without the environment record, or one that ran with another selection" do
+    status, run, = supervise('property("frame_tap.read")')
+    expect([status, run["problems"]]).to eq(["failed", ["the worker never recorded its environment"]])
+
+    status, run, = supervise("environment(seed: 41)\nPROPERTIES.each { |name| property(name) }")
+    expect([status, run["problems"]]).to eq(["failed", ["the worker ran with seed 41, not 42"]])
+  end
+
+  it "fails a clean exit that skipped a selected property or recorded one twice" do
+    status, run, = supervise('clean_run(ran: ["frame_tap.read"])')
+    expect([status, run["problems"]]).to eq(["failed", ["declared property frame_tap.write did not run"]])
+    expect(supervise('clean_run(ran: ["frame_tap.read"], only: ["frame_tap.read"])',
+                     selection: { "only" => ["frame_tap.read"] }).first).to eq("passed")
+    expect(supervise('clean_run(ran: ["frame_tap.read"])', filtered: true).first).to eq("passed")
+
+    status, run, = supervise('clean_run(ran: ["frame_tap.read", "frame_tap.read", "frame_tap.write"])')
+    expect([status, run["problems"]]).to eq(["failed", ["property frame_tap.read recorded 2 results"]])
+  end
+
+  it "fails a short run and a run whose generated cases were all discarded" do
+    status, run, summary = supervise("clean_run(generated: 2)")
+    expect([status, run["problems"]]).to eq(["failed", ["property frame_tap.read ran 2 of 3 planned generated cases",
+                                                        "property frame_tap.write ran 2 of 3 planned generated cases"]])
+    expect(summary).to include("- property frame_tap.read ran 2 of 3 planned generated cases")
+
+    status, run, = supervise("clean_run(generated: 0, discarded: 3)")
+    expect([status, run["problems"]]).to eq(["failed", %w[frame_tap.read frame_tap.write].map do |name|
+      "property #{name} executed 0 of 3 planned generated cases; the rest were discarded"
+    end])
+  end
+
+  it "fails an exit 0 that left a case open" do
+    status, run, summary = supervise("clean_run\nprogress(\"start\", \"frame_tap.write\", 2)")
+    expect([status, run["exit_status"], run["problems"]])
+      .to eq(["failed", 0, ["case 2 of frame_tap.write started without finishing"]])
+    expect(summary).to include("- case 2 of frame_tap.write started without finishing")
+  end
+
+  it "fails a replay that skipped rows or ran none" do
+    replay = File.join(File.dirname(@directory), "replay.jsonl")
+    File.write(replay, "#{JSON.generate(property: 'frame_tap.read')}\n" * 2)
+    selection = { "replay" => replay, "only" => ["frame_tap.read"] }
+    body = "environment(only: [\"frame_tap.read\"], replay: #{replay.inspect})\n" \
+           "property(\"frame_tap.read\", planned: 0, generated: 0, corpus: %d)"
+    expect(supervise(format(body, 2), selection: selection).first).to eq("passed")
+
+    status, run, = supervise(format(body, 1), selection: selection)
+    expect([status, run["problems"]]).to eq(["failed", ["property frame_tap.read replayed 1 of 2 rows in #{replay}"]])
+
+    File.write(replay, "")
+    status, run, = supervise(format(body, 0), selection: selection)
+    expect([status, run["problems"]]).to eq(["failed", ["the replay ran no row"]])
+  end
+
+  it "records no end when the binary fails, and names a stalled case with the hyper replay command" do
+    status, run, = supervise("clean_run\nexit 3")
+    expect([status, run["exit_status"]]).to eq(["failed", 3])
+    expect(records.map { |record| record["type"] }).not_to include("finished")
+
+    status, run, summary = supervise(<<~RUBY, stall: 0.5)
+      environment
+      progress("start", "frame_tap.read", 5)
+      Process.kill("STOP", Process.pid)
+    RUBY
+    expect([status, run.dig("case", "case")]).to eq(["stalled", 5])
+    expect(summary).to include("Case `5` of `frame_tap.read` stalled and was killed. Seed 42. Replay with " \
+                               "`CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_ONLY=frame_tap.read " \
+                               "CONNECTRPC_FUZZ_CASE=5 mise run hyper:fuzz`.")
+  end
+
+  it "fails without starting a worker when the test binary does not build" do
+    expect(Process).not_to receive(:spawn)
+    status, run, summary = supervise("", problem: "the test binary did not build (exit 101); see build.log")
+    expect([status, run["exit_status"], run["problems"]])
+      .to eq(["failed", nil, ["the test binary did not build (exit 101); see build.log"]])
+    expect(summary).to include("Result: **failed** (no worker started)",
+                               "- the test binary did not build (exit 101); see build.log")
+  end
+end
