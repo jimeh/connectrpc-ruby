@@ -1,7 +1,8 @@
 //! Connection setup: resolution (getaddrinfo on tokio's blocking pool), TCP
 //! with Go-style dual-stack fallback, an optional proxy CONNECT tunnel,
-//! rustls, then a hyper HTTP/2 or HTTP/1.1 handshake. Failures are classified
-//! by type and errno, never by text.
+//! rustls, then a hyper HTTP/2 or HTTP/1.1 handshake and, for HTTP/2, the
+//! server's preface. Failures are classified by type and errno, never by
+//! text.
 use std::future::Future;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
@@ -21,6 +22,7 @@ use crate::body::CallBody;
 use crate::failure::{Failure, TlsFault};
 use crate::gvl::Signal;
 use crate::holds::Holds;
+use crate::observe::{Attempt, Hooks};
 use crate::runtime::{Task, TrackedExec, Tracker};
 use crate::wire::{Tap, Wire};
 use proxy::{Mode, Route};
@@ -299,6 +301,9 @@ pub enum Handshake {
 struct Dispatcher {
     connection: Option<Pin<Box<dyn Future<Output = ()> + Send>>>,
     closed: Arc<Signal>,
+    /// Ends the connection's observed record before `closed` fires, with the
+    /// reason the connection future's failure gave.
+    hooks: Arc<Hooks>,
     holds: Arc<Holds>,
     /// An HTTP/2 connection's stream record, for the `dispatch:returned`
     /// hold point.
@@ -337,6 +342,7 @@ impl Drop for Dispatcher {
         // Explicitly first: `closed` must not fire while hyper still holds
         // requests it has yet to answer.
         drop(self.connection.take());
+        self.hooks.end(self.hooks.end_reason());
         self.closed.fire();
         // Spec hold point: armed with a zero bound, it counts the fired
         // signals.
@@ -349,6 +355,29 @@ pub struct Connected {
     pub local_port: u16,
     /// Never filled on a cleartext connection.
     pub fault: Arc<TlsFault>,
+    /// The connection's link to its observed record (`observe`).
+    pub hooks: Arc<Hooks>,
+    /// The dial's open attempt, for its counting point; None without an
+    /// observer. `DriverCore::dial` fills it.
+    pub attempt: Option<Attempt>,
+}
+
+/// Aborts the dispatcher of a connection the dial gives up on, so its socket
+/// closes at once, unless the connection is handed out.
+struct Unready(Option<Task>);
+
+impl Unready {
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Unready {
+    fn drop(&mut self) {
+        if let Some(task) = self.0.take() {
+            task.abort();
+        }
+    }
 }
 
 async fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, Failure> {
@@ -488,9 +517,13 @@ fn tls_failure(error: &io::Error) -> Failure {
     }
 }
 
-/// Connects and completes the handshake hyper performs (for HTTP/2, the
-/// preface is written; hyper exposes no peer-SETTINGS boundary). `deadline`
-/// ends the setup budget that TCP attempts share; the caller enforces it.
+/// Connects and completes the handshake hyper performs. For HTTP/2 it then
+/// waits for the server's preface, as grpc-go's `newHTTP2Client` does: the
+/// connection is ready once h2 acknowledged the server's SETTINGS (see
+/// `Wire::preface`), and one that ends before that fails the dial. hyper
+/// exposes no peer-SETTINGS boundary, so the wire tap provides it.
+/// `deadline` ends the setup budget that TCP attempts share; the caller
+/// enforces it, and its `connect_timeout` bounds the preface wait too.
 pub async fn connect(
     settings: &Settings,
     tls: Option<Arc<rustls::ClientConfig>>,
@@ -539,8 +572,9 @@ pub async fn connect(
         None => (Box::new(socket), settings.http2, Arc::default()),
     };
     let exec = TrackedExec(tracker.clone());
+    let hooks = Hooks::new();
     if h2 {
-        let wire = Wire::new(holds.clone());
+        let wire = Wire::new(holds.clone(), hooks.clone());
         let io = TokioIo::new(Tap::new(io, wire.clone()));
         let mut builder = http2::Builder::new(exec);
         builder
@@ -560,7 +594,19 @@ pub async fn connect(
             .map_err(|e| Failure::from_hyper(&e))?;
         registering(holds);
         let closed = Signal::new();
-        spawn_dispatcher(tracker, holds, connection, &closed, Some(wire.clone()));
+        let dispatcher = Unready(Some(spawn_dispatcher(
+            tracker,
+            holds,
+            connection,
+            &closed,
+            &hooks,
+            &fault,
+            Some(wire.clone()),
+        )));
+        if !wire.preface(&closed).await {
+            return Err(preface_failure(&hooks, &wire, &fault));
+        }
+        dispatcher.disarm();
         Ok(Connected {
             handshake: Handshake::H2 {
                 sender,
@@ -569,6 +615,8 @@ pub async fn connect(
             },
             local_port,
             fault,
+            hooks,
+            attempt: None,
         })
     } else {
         let io = TokioIo::new(io);
@@ -581,7 +629,7 @@ pub async fn connect(
             .map_err(|e| Failure::from_hyper(&e))?;
         registering(holds);
         let closed = Signal::new();
-        let task = spawn_dispatcher(tracker, holds, connection, &closed, None);
+        let task = spawn_dispatcher(tracker, holds, connection, &closed, &hooks, &fault, None);
         Ok(Connected {
             handshake: Handshake::H1 {
                 sender,
@@ -590,24 +638,51 @@ pub async fn connect(
             },
             local_port,
             fault,
+            hooks,
+            attempt: None,
         })
     }
 }
 
+/// Why an HTTP/2 connection ended before the server's preface: the
+/// connection future's failure (a TLS alert, or h2 rejecting the server's
+/// SETTINGS or GOAWAY), else the server's GOAWAY, else a closed connection.
+fn preface_failure(hooks: &Hooks, wire: &Wire, fault: &TlsFault) -> Failure {
+    if let Some(failure) = hooks.failure() {
+        return failure.clone();
+    }
+    match wire.goaway_code() {
+        Some(code) if code != 0 => Failure::go_away(code),
+        _ => fault.resolve(Failure::closed()),
+    }
+}
+
 /// Runs hyper's connection future as a tracked task that fires `closed` once
-/// the future is gone, however the task ends.
-fn spawn_dispatcher<E>(
+/// the future is gone, however the task ends. The future's failure goes to
+/// `hooks`: hyper 1.13.0's HTTP/2 `ClientTask` fails with
+/// `crate::error::TimedOut` as its source when keepalive timed out
+/// (`proto/h2/ping.rs` `KeepAliveTimedOut`, checked first in
+/// `ClientTask::poll_dispatch`), which `hyper::Error::is_timeout` reports.
+#[allow(clippy::too_many_arguments)]
+fn spawn_dispatcher(
     tracker: &Arc<Tracker>,
     holds: &Arc<Holds>,
-    connection: impl Future<Output = Result<(), E>> + Send + 'static,
+    connection: impl Future<Output = Result<(), hyper::Error>> + Send + 'static,
     closed: &Arc<Signal>,
+    hooks: &Arc<Hooks>,
+    fault: &Arc<TlsFault>,
     wire: Option<Arc<Wire>>,
 ) -> Task {
+    let recorded = (hooks.clone(), fault.clone());
     let dispatcher = Dispatcher {
         connection: Some(Box::pin(async move {
-            let _ = connection.await;
+            if let Err(error) = connection.await {
+                let (hooks, fault) = recorded;
+                hooks.failed(fault.failure(&error), error.is_timeout());
+            }
         })),
         closed: closed.clone(),
+        hooks: hooks.clone(),
         holds: holds.clone(),
         wire,
     };

@@ -559,17 +559,22 @@ sentry-opentelemetry.
 
 ## Hyper types
 
-The hyper package declares `Transport` and `VERSION`. Its constructor types
-every option, including `keepalive: Keepalive?` from core, and its methods
-return core's `TransportResponse`, `_StreamExchange` and `_GRPCStreamExchange`,
-so the package adds no SPI of its own. The native extension, exchange, error
-translation and TLS validation are private constants classified internal in the
-source inventory. API callers construct both connection modes and use every
-entry point against core's client. `rbs:package` compiles the source gem offline
+The hyper package declares `Transport`, `VERSION` and, since 0.5.1, the
+`ConnectionEvent` data class with its state, outcome and event type aliases.
+Its constructor types every option, including `keepalive: Keepalive?` from core
+and a `connection_observer:` that responds to `call`, and its methods return
+core's `TransportResponse`, `_StreamExchange` and `_GRPCStreamExchange`, so the
+package adds no SPI of its own. `ConnectionEvent` matches core's structural
+`Metrics::_ConnectionEvent`, so core's `Metrics::ConnectionObserver` is a valid
+observer. The native extension, exchange, observer thread, error translation
+and TLS validation are private constants classified internal in the source
+inventory. API callers construct both connection modes, read every event field
+from an observer and use every entry point against core's client. `rbs:package` compiles the source gem offline
 from the pre-fetched locked crates, discovers its signatures outside the
 checkout, locks it through `rbs collection`, and the installed runtime makes
 real h2c calls from a plain thread to the installed Async Host in both
-composition orders.
+composition orders, with an observer that must see the ready dial and the final
+`closed` state.
 
 ## HTTP/1 client types
 

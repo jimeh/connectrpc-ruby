@@ -126,7 +126,10 @@ hyper and h2 internals `wire.rs` documents; `retry_spec.rb`'s stream-id and
 waiting-HEADERS specs fail when an update breaks them. The HTTP/2 write wait
 relies on hyper's request-body pipe never dropping the body under a live
 sender without ending the response, which specs cannot fully cover; D16 in the
-plan lists what a hyper or h2 update rereads. `hyper:cross` builds one
+plan lists what a hyper or h2 update rereads. The HTTP/2 preface verdict (the
+client's SETTINGS ACK) and connection observer hooks rely on h2/hyper
+internals the README lists; `connection_observer_spec.rb`'s verdict specs fail
+when an update breaks the verdict. `hyper:cross` builds one
 platform gem with rb-sys-dock in a disposable copy (digest-pinned images,
 `HYPER_CROSS_TWICE=1` for the reproducibility check).
 `.github/workflows/hyper-gems.yml` builds and smokes all nine archives for CI

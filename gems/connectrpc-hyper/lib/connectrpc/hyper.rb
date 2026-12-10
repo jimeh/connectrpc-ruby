@@ -22,6 +22,7 @@ end
 require_relative "hyper/errors"
 require_relative "hyper/tls"
 require_relative "hyper/exchange"
+require_relative "hyper/observation"
 require_relative "hyper/transport"
 
-ConnectRPC::Hyper.send(:private_constant, :Native, :Errors, :TLS, :Exchange)
+ConnectRPC::Hyper.send(:private_constant, :Native, :Errors, :TLS, :Exchange, :Observation)

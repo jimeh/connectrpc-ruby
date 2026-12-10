@@ -23,7 +23,7 @@ Gem::Specification.new do |spec|
   spec.files = %w[LICENSE README.md THIRD_PARTY_NOTICES.md Cargo.toml Cargo.lock
                   ext/connectrpc_hyper/Cargo.toml ext/connectrpc_hyper/extconf.rb
                   lib/connectrpc/hyper.rb lib/connectrpc/hyper/errors.rb lib/connectrpc/hyper/exchange.rb
-                  lib/connectrpc/hyper/tls.rb lib/connectrpc/hyper/transport.rb
+                  lib/connectrpc/hyper/observation.rb lib/connectrpc/hyper/tls.rb lib/connectrpc/hyper/transport.rb
                   lib/connectrpc/hyper/version.rb] +
                Dir.glob("ext/connectrpc_hyper/src/*.rs", base: __dir__) +
                Dir.glob("sig/**/*.{rbs,yaml}", base: __dir__)

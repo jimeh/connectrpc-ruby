@@ -157,6 +157,7 @@ raise "Installed NetHTTP peer not retired" unless peer.join(2)
 peer.value
 listener.close
 
+hyper_events = Thread::Queue.new
 Async do |task| # rubocop:disable Metrics/BlockLength
   entered = Async::Queue.new
   release = Async::Queue.new
@@ -195,7 +196,7 @@ Async do |task| # rubocop:disable Metrics/BlockLength
 
   # The compiled hyper extension blocks its calling thread, so it calls the
   # native host from another thread while this reactor joins it and serves.
-  hyper = ConnectRPC::Hyper::Transport.new
+  hyper = ConnectRPC::Hyper::Transport.new(connection_observer: ->(event) { hyper_events << event })
   hyper_client = ConnectRPC::Client.new(base_url: origin, binding: InstalledBinding.new, transport: hyper)
   replies = Thread.new { Array.new(2) { hyper_client.call(method, "hyper").message } }.value
   raise "Installed hyper h2c calls failed" unless replies == %w[hyper hyper]
@@ -207,8 +208,21 @@ ensure
   host&.close(grace: 0)
   raise "Installed Host wait after close" unless host&.wait.nil?
 end.wait
+# The observer thread publishes the final closed state after teardown.
+hyper_seen = []
+until hyper_seen.last&.state == :closed
+  event = hyper_events.pop(timeout: 5)
+  raise "Installed hyper observer stopped after #{hyper_seen.map(&:type)}" unless event
+
+  hyper_seen << event
+end
+raise "Installed hyper observer missed the dial" unless
+  hyper_seen.any? { |seen| seen.type == :attempt_finished && seen.outcome == :ready }
+raise "Installed hyper observer final counts" unless hyper_seen.last.active.zero?
+
 puts "Installed NetHTTP and native HTTP/2 cancellation: real request progress, " \
-     "foreign-thread source, socket/reset cleanup and pool reuse; hyper h2c calls from a thread"
+     "foreign-thread source, socket/reset cleanup and pool reuse; hyper h2c calls from a thread and their " \
+     "connection events"
 
 records = [ConnectRPC::Response.new, ConnectRPC::Response.new(message: "reply", metadata: ConnectRPC::Metadata.new,
                                                               trailers: ConnectRPC::Metadata.new),

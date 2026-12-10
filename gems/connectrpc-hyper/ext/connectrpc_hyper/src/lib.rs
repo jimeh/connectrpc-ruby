@@ -8,6 +8,7 @@ mod conn;
 mod failure;
 mod gvl;
 mod holds;
+mod observe;
 mod pool;
 mod runtime;
 mod tls;
@@ -15,6 +16,7 @@ mod unary;
 mod wire;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
@@ -28,6 +30,7 @@ use crate::call::CallState;
 use crate::conn::{Origin, Settings, proxy};
 use crate::failure::Failure;
 use crate::gvl::{Signal, Waits, drive, wait_signal};
+use crate::observe::Observer;
 use crate::pool::{Config, DriverCore, RequestSpec, TimeoutHeader};
 use crate::runtime::{ForkGuard, Tracker};
 use crate::tls::TlsInputs;
@@ -247,6 +250,7 @@ impl Driver {
         chain: Option<RArray>,
         key: Option<RString>,
         tunnel: (f64, usize),
+        observe: bool,
     ) -> Result<Self, Error> {
         let ders = |list: RArray| -> Result<Vec<Vec<u8>>, Error> {
             (0..list.len())
@@ -278,9 +282,47 @@ impl Driver {
         };
         // The tracker binds the runtime lazily: building a driver starts no
         // thread and opens no socket.
+        let observer = observe.then(Observer::new);
         Ok(Self {
-            core: ForkGuard::new(DriverCore::new(config, Tracker::new())),
+            core: ForkGuard::new(DriverCore::new(config, Tracker::new(), observer)),
         })
+    }
+
+    /// The connection observer's feed, or nil without an observer. Each feed
+    /// tracks what it took itself.
+    fn feed(ruby: &Ruby, rb_self: &Self) -> Result<Option<Feed>, Error> {
+        let core = rb_self.owned(ruby)?;
+        Ok(core.observer.as_ref().map(|observer| Feed {
+            observer: ForkGuard::new(observer.clone()),
+            seen: AtomicU64::new(0),
+            never: ForkGuard::new(Signal::new()),
+        }))
+    }
+
+    /// Connection events the observer's full queue dropped.
+    fn dropped(&self) -> u64 {
+        match self.core.observer.as_ref() {
+            Some(observer) if !self.core.inherited() => observer.dropped(),
+            _ => 0,
+        }
+    }
+
+    /// For specs: [state, active, draining, pending calls, open attempts,
+    /// dropped events], or nil without an observer.
+    fn observation(ruby: &Ruby, rb_self: &Self) -> Result<Option<RArray>, Error> {
+        let core = rb_self.owned(ruby)?;
+        let Some(observer) = core.observer.as_ref() else {
+            return Ok(None);
+        };
+        let (snapshot, attempts, dropped) = observer.inspect();
+        Ok(Some(ruby.ary_new_from_values(&[
+            ruby.to_symbol(snapshot.state).as_value(),
+            ruby.into_value(snapshot.active),
+            ruby.into_value(snapshot.draining),
+            ruby.into_value(snapshot.pending_calls),
+            ruby.into_value(attempts),
+            ruby.into_value(dropped),
+        ])))
     }
 
     fn owned(&self, ruby: &Ruby) -> Result<&Arc<DriverCore>, Error> {
@@ -447,6 +489,89 @@ impl Driver {
             self.core.tracker.len(),
             self.core.idle_h1(),
         )
+    }
+}
+
+impl Drop for Driver {
+    /// A collected transport publishes its final `closed` now, even while a
+    /// pool dial task still holds the driver core.
+    fn drop(&mut self) {
+        if self.core.inherited() {
+            return;
+        }
+        if let Some(observer) = &self.core.observer {
+            observer.close();
+        }
+    }
+}
+
+/// Ruby's side of a connection observer: batches of what changed. It holds
+/// only the observer state, never the driver, so the dispatcher thread that
+/// reads it keeps no transport alive.
+#[magnus::wrap(class = "ConnectRPC::Hyper::Native::Feed", free_immediately, size)]
+struct Feed {
+    observer: ForkGuard<Arc<Observer>>,
+    /// The observer version this feed last took.
+    seen: AtomicU64,
+    /// The `shutdown` of a wait nothing but an interrupt or a change ends.
+    never: ForkGuard<Arc<Signal>>,
+}
+
+impl Feed {
+    /// With `wait`, blocks (interruptibly, without the GVL) until something
+    /// changed since this feed's last take or the observer closed. Returns
+    /// [[[type, outcome, duration or nil], ...], [state, active, draining,
+    /// pending calls], final]. Ruby values are built after the observer's
+    /// lock is released.
+    fn take(ruby: &Ruby, rb_self: &Self, wait: bool) -> Result<RArray, Error> {
+        if rb_self.observer.inherited() {
+            return Err(Error::new(
+                ruby.exception_runtime_error(),
+                "feed inherited across fork",
+            ));
+        }
+        if wait {
+            let seen = rb_self.seen.load(Ordering::SeqCst);
+            let observer: Arc<Observer> = Arc::clone(&rb_self.observer);
+            let waits = Waits {
+                cancel: None,
+                abort: None,
+                shutdown: &rb_self.never,
+                deadline: None,
+            };
+            settle(
+                ruby,
+                drive(ruby, &waits, async move {
+                    observer.changed(seen).await;
+                    Ok(())
+                }),
+            )?;
+        }
+        let batch = rb_self.observer.take();
+        rb_self.seen.store(batch.version, Ordering::SeqCst);
+        let events = ruby.ary_new_capa(batch.events.len());
+        for event in &batch.events {
+            let duration = match event.duration {
+                Some(duration) => ruby.into_value(duration),
+                None => ruby.qnil().as_value(),
+            };
+            events.push(ruby.ary_new_from_values(&[
+                ruby.to_symbol(event.kind).as_value(),
+                ruby.to_symbol(event.outcome).as_value(),
+                duration,
+            ]))?;
+        }
+        let snapshot = ruby.ary_new_from_values(&[
+            ruby.to_symbol(batch.snapshot.state).as_value(),
+            ruby.into_value(batch.snapshot.active),
+            ruby.into_value(batch.snapshot.draining),
+            ruby.into_value(batch.snapshot.pending_calls),
+        ]);
+        Ok(ruby.ary_new_from_values(&[
+            events.as_value(),
+            snapshot.as_value(),
+            ruby.into_value(batch.last),
+        ]))
     }
 }
 
@@ -660,7 +785,7 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     cancel.define_method("fired?", method!(Cancel::is_fired, 0))?;
 
     let driver: RClass = native.define_class("Driver", ruby.class_object())?;
-    driver.define_singleton_method("new", function!(Driver::new, 9))?;
+    driver.define_singleton_method("new", function!(Driver::new, 10))?;
     driver.define_method("unary", method!(Driver::unary, 9))?;
     driver.define_method("open", method!(Driver::open, 8))?;
     driver.define_method("close", method!(Driver::close, 1))?;
@@ -670,6 +795,12 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     driver.define_method("hold", method!(Driver::hold, 2))?;
     driver.define_method("release", method!(Driver::release, 1))?;
     driver.define_method("reached", method!(Driver::reached, 1))?;
+    driver.define_method("feed", method!(Driver::feed, 0))?;
+    driver.define_method("dropped", method!(Driver::dropped, 0))?;
+    driver.define_method("observation", method!(Driver::observation, 0))?;
+
+    let feed: RClass = native.define_class("Feed", ruby.class_object())?;
+    feed.define_method("take", method!(Feed::take, 1))?;
 
     let call: RClass = native.define_class("Call", ruby.class_object())?;
     call.define_method("head", method!(Call::head, 1))?;

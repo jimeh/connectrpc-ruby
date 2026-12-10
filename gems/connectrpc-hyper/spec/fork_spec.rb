@@ -140,7 +140,7 @@ RSpec.describe "Fork", :fork do
       native = ConnectRPC::Hyper.const_get(:Native)
       cancel = native::Cancel.new
       call = lambda do
-        driver = native::Driver.new(true, true, nil, 5.0, nil, [], nil, nil, [60.0, 1024])
+        driver = native::Driver.new(true, true, nil, 5.0, nil, [], nil, nil, [60.0, 1024], false)
         status, = driver.unary("POST", #{url.dump}, [["content-type", "application/proto"]], "".b, 1024, nil, 5.0,
                                cancel, nil)
         driver.close(0.0)

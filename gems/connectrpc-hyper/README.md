@@ -81,7 +81,8 @@ URLs.
 | `idle_timeout:` | `1800` | Seconds before a pooled connection with no calls in flight closes; nil keeps it. |
 | `keepalive:` | `nil` | A `ConnectRPC::Keepalive`; see [keepalive](#keepalive). |
 | `http2:` | `true` | `false` sends Connect over HTTP/1.1 only. |
-| `connect_timeout:` | `10` | Seconds for DNS, TCP, proxy `CONNECT`, TLS and the HTTP/2 handshake. Must be finite, as connectrpc-async requires, so every dial ends on its own. Each address of a host gets a share; see [connections](#connections-and-server-restarts). |
+| `connect_timeout:` | `10` | Seconds from dial start for DNS, TCP, proxy `CONNECT`, TLS and, over HTTP/2, the server's preface (its SETTINGS frame). Must be finite, as connectrpc-async requires, so every dial ends on its own. Each address of a host gets a share; see [connections](#connections-and-server-restarts). |
+| `connection_observer:` | `nil` | Since 0.5.1. Something that responds to `call`; see [connection observer](#connection-observer). |
 | `ca_file:` | `nil` | PEM file appended to the trusted roots. |
 | `certificate_chain:` | `nil` | Client certificate chain, an Array of PEM strings, leaf first. |
 | `private_key:` | `nil` | Client key as a PEM string; required with `certificate_chain:`. |
@@ -104,7 +105,7 @@ with HTTP/2 and `[:server_stream, :client_stream]` with `http2: false`.
   with pooled HTTP/2, every call shape and native gRPC.
 - connectrpc-async's `Transport` and `ThreadedTransport` suit applications
   already on Async, or ones that need its connection policy (backoff,
-  `wait_for_ready`, admission budgets) and connection observers.
+  `wait_for_ready`, admission budgets).
 - connectrpc-async's `PerCallTransport` makes calls from inside an Async
   reactor. A hyper call there blocks the reactor thread, unless Ruby 4.0 and
   async's opt-in worker pool offload it; see
@@ -116,16 +117,18 @@ One HTTP/2 connection per origin and transport admits new calls. When there
 is none, the transport starts one dial for the origin, owned by the transport
 rather than by any call, and every caller that finds no connection waits for
 that dial. As in a grpc-go channel, its outcome is the same for every waiter:
-the new connection, or the failure. A pooled connection that ends before the
-server's HTTP/2 preface (its SETTINGS frame) fails the dial's waiters with
-that connection's failure instead of dialing again, as grpc-go treats a
-transport that never received the server preface as a failed connection
-attempt. So a server that ends every connection right after its handshake,
-such as a TLS 1.3 server rejecting a missing client certificate, cannot keep
-a caller dialing until its deadline. A connection that closes or drains
-after the preface, such as one that received a graceful GOAWAY, was working:
-its waiters dial again, as grpc-go re-picks a transport, and so do the
-waiters of a connection the idle timeout closed. A waiter's own deadline,
+the new connection, or the failure. An HTTP/2 dial ends only once the
+server's preface (its SETTINGS frame) has arrived and h2 has accepted it (see
+[the preface](#the-http2-preface)), so the pool only holds connections past
+the preface. A connection that ends before then fails the dial and its
+waiters with that connection's failure, as grpc-go treats a transport that
+never received the server preface as a failed connection attempt. So a
+server that ends every connection right after its handshake, such as a
+TLS 1.3 server rejecting a missing client certificate, cannot keep a caller
+dialing until its deadline. A pooled connection that later closes or drains,
+such as one that received a graceful GOAWAY, was working: a caller that finds
+it unusable dials again, as grpc-go re-picks a transport, and so does a
+caller that finds the connection the idle timeout closed. A waiter's own deadline,
 cancellation or interrupt ends only its wait. A call with a short deadline
 fails `deadline_exceeded` while the dial carries on and pools its connection
 for later calls. A second HTTP/2 connection never replaces a usable pooled
@@ -151,8 +154,9 @@ grpc-go channel:
   call fails the same way. grpc-go also retries a call whose headers its
   writer had not yet attempted; hyper does not report that, so this
   transport does not.
-- A peer that goes silent without closing the socket is only detected by
-  [keepalive](#keepalive) or the call deadline.
+- A peer that never sends its preface fails the dial at `connect_timeout`.
+  A peer that goes silent later without closing the socket is only detected
+  by [keepalive](#keepalive) or the call deadline.
 - Reconnection is lazy. There is no `wait_for_ready`, no background reconnect
   and no backoff: a call that cannot connect fails at once with the connect
   phrase, and the next call dials again. connectrpc-async's connection policy
@@ -233,6 +237,30 @@ call's deadline. A call whose deadline ends during setup still fails
 `deadline_exceeded`. A shared dial still running when its transport is
 garbage collected ends within `connect_timeout`.
 
+### The HTTP/2 preface
+
+An HTTP/2 dial waits for the server's preface, as grpc-go's
+`newHTTP2Client` does: it ends once h2 has read and validated the server's
+SETTINGS frame and offered its acknowledgement to the socket. The first call
+on a new HTTP/2 connection therefore waits one more round trip before its
+HEADERS go out. Calls on a pooled connection do not wait. The wait shares the
+setup budget, which is measured from dial start and never restarted at the
+handshake. A connection whose preface has not arrived when the budget ends
+fails the dial with `HTTP transport failed: timed out`, and fails every
+caller waiting for it, as grpc-go's connect deadline covers the preface read.
+A connection that ends before its preface fails the dial with its own
+failure: a TLS alert, the connection closing, a GOAWAY that arrives before
+the server's SETTINGS, or h2 rejecting invalid SETTINGS. A GOAWAY after the
+server's SETTINGS does not fail the dial; the connection is ready, then
+drains as above. An HTTP/1.1 connection is ready when its handshake returns.
+
+A configured keepalive with `permit_without_calls: true` also probes a
+connection that waits for its preface, so a silent peer can end that wait
+after `time` plus `timeout`, before `connect_timeout`; the dial then fails
+with `HTTP transport failed: connection closed`. Without
+`permit_without_calls`, keepalive does not probe a connection with no calls,
+so `connect_timeout` ends the wait.
+
 ## Keepalive
 
 ```ruby
@@ -257,6 +285,152 @@ next call reconnects. hyper's clock differs from grpc-go's:
 
 A server's keepalive enforcement (grpc-go's `MinTime`, 5 minutes by default)
 can close connections that ping more often; choose `time` to match the server.
+
+## Connection observer
+
+```ruby
+require "connectrpc/prometheus" # the connectrpc-prometheus gem
+
+metrics = ConnectRPC::Prometheus::Metrics.new
+transport = ConnectRPC::Hyper::Transport.new(
+  connection_observer: metrics.connection_observer(transport: "hyper")
+)
+transport.connection_events_dropped # => 0
+```
+
+`connection_observer:` (Since 0.5.1) takes anything that responds to `call`
+and receives frozen `ConnectRPC::Hyper::ConnectionEvent` values: `type`,
+`state`, `previous_state`, `outcome`, `duration`, `active`, `draining` and
+`pending_calls`. They satisfy core's connection event interface, so
+`ConnectRPC::Metrics::ConnectionObserver` and the Prometheus and Yabeda sinks
+record them unchanged. Events carry counts and classifications only, never
+addresses, certificates, URLs or exception text. The event is Async's
+`ConnectionEvent` without `pending_bytes`, since hyper reserves no request
+bytes, and `:admission_rejected` is never published, since hyper has no
+admission budgets. Without an observer the transport keeps no observation
+state.
+
+Every connection the transport dials counts, whatever the path: the shared
+pool dial, a retry's own HTTP/2 dial, a per-call connection and HTTP/1.1
+connections, including those a default transport uses after ALPN chose
+HTTP/1.1.
+
+- `:attempt_finished` reports a dial's verdict and its `duration` in seconds
+  from dial start, on a monotonic clock. `:ready` means the
+  [preface](#the-http2-preface) arrived over HTTP/2, or the handshake
+  returned over HTTP/1.1. A failure is `:refused`, `:timeout` (including the
+  preface deadline), `:tls`, `:protocol` (h2 rejected the server's frames, or
+  a GOAWAY with an error code), `:closed` (the connection ended, or a
+  NO_ERROR GOAWAY) or `:other` (name resolution, unreachable hosts, proxy
+  failures and ALPN). A dial that ends locally before its verdict publishes
+  nothing: a call that owns its dial cancelled or past its deadline, `close`,
+  garbage collection, or a pool dial whose connection the pool does not use
+  because another usable one is already pooled. A pool waiter that leaves
+  does not end the shared dial.
+- `active` counts ready connections that admit calls: a pooled HTTP/2
+  connection, a retry's own HTTP/2 connection and a per-call connection while
+  they serve calls, and an HTTP/1.1 connection, leased or parked idle. A
+  connection that serves one call at a time is active while open, as a
+  saturated HTTP/2 connection is.
+- `draining` counts ready connections that stopped admitting (a GOAWAY, the
+  connection ending, pool eviction or the idle timeout) until their last call
+  ends. A connection that never became ready is never counted.
+- `:connection_closed` reports a counted connection leaving the counts, once,
+  with the first reason recorded: `:goaway`, `:keepalive_timeout` or
+  `:closed`. Connections that `close` closes publish none, as with Async.
+- `pending_calls` counts callers waiting for a dial, the shared one or their
+  own, and drops when a waiter leaves.
+
+An origin is `ready` with an active connection, else `connecting` with a dial
+in flight, else `transient_failure` if its last verdict failed, else `idle`.
+The transport aggregates its origins in grpc-go's order (ready, connecting,
+idle, transient failure) and is `idle` with no origins, since a new transport
+has not failed. An origin leaves `transient_failure` when its next dial
+starts. hyper has no backoff, so this differs from connectrpc-async's HTTP/2
+transports, which leave it when their backoff window ends. A transport per
+origin gives one series per origin, as with Async.
+
+Events reach the observer on one Ruby thread per process, named
+`connectrpc-hyper observer`, which the transport's first call or `close`
+starts; construction starts no thread. Native code records each change
+without calling Ruby, and the thread publishes the recorded events in order,
+each with the last published state and the current counts, then
+`:state_changed` (with `previous_state`) when the state moved, or
+`:counts_changed` when only the counts did. So the last event always carries
+the current state and counts, also when traffic stops. The observer runs
+outside every transport lock, and a slow observer never delays calls.
+`StandardError`s it raises are swallowed.
+
+At most 256 `:attempt_finished` and `:connection_closed` events wait for the
+thread. A full queue drops new ones, and `connection_events_dropped` counts
+them for the current process (0 without an observer). State changes and
+counts coalesce while the observer lags, so the transition counter can miss
+samples, but the final state and counts always arrive.
+
+`close` publishes `closing` at once, with counts that stay live through the
+grace, then `closed` with zero counts once teardown ends, settling any dial
+still open. When teardown is immediate the two can coalesce into one
+`:state_changed` to `closed`; the last event is always that one. A `close`
+before the first call still starts the thread and publishes `closed`. A
+thread that is killed restarts on the next call or `close` and first
+republishes the current state as `:state_changed`.
+
+A forked child keeps the parent's events: its gauges show the parent's
+values until its first call or `close`, which starts its own thread. That
+thread first publishes `:state_changed` to the child's own state, `idle`
+with zero counts, with the parent's last published state as
+`previous_state`, and never replays the parent's queue. A child that closes
+before it used the transport publishes nothing.
+
+The thread references only the observer and the native queue, never the
+transport, so a transport whose observer does not reference it is still
+garbage collected: its connections close, `closed` is published and the
+thread exits. An observer that references its transport keeps both alive
+until `close`.
+
+## hyper and h2 internals
+
+hyper and h2 expose neither stream ids, a GOAWAY's last stream id nor the
+moment a server's preface arrives, so the transport reads the HTTP/2 frame
+headers between hyper and the socket (`ext/connectrpc_hyper/src/wire.rs`)
+and relies on these internals of hyper 1.13.0 and h2 0.4.20. A hyper or h2
+update rereads each of them in the new release's source.
+
+GOAWAY retries:
+
+- hyper's `ClientTask::poll_dispatch` (`proto/h2/client.rs`) pops requests in
+  order, calls a body's `size_hint` once and then, in the same poll, h2's
+  `send_request`, so the order of `size_hint` calls gives each request's
+  stream id.
+- h2's `FramedWrite` encodes frames into one buffer and offers all of it on
+  each write, so a HEADERS frame is offered to the socket before it can be
+  written.
+- `retry_spec.rb`'s stream-id and waiting-HEADERS specs fail when an update
+  breaks either.
+
+Preface and connection observer:
+
+- h2's `Connection::poll2` (`proto/connection.rs`) runs `poll_ready`, and
+  with it `Settings::poll_send` (`proto/settings.rs`), before it reads the
+  next frame. `poll_send` buffers the client's SETTINGS ACK only for SETTINGS
+  that `Settings::load` (`frame/settings.rs`) validated and `recv_settings`
+  stored, and applies them in the same call. The first SETTINGS ACK the
+  client offers is therefore the readiness verdict.
+- h2's `GoAway::load` (`frame/go_away.rs`) rejects a GOAWAY on a nonzero
+  stream or shorter than 8 bytes as a protocol error. The frame reader
+  records any GOAWAY itself, so one before the server's SETTINGS fails the
+  dial either way.
+- hyper's `handshake` (`proto/h2/client.rs`) runs h2's connection as its own
+  task, apart from the `ClientTask` future the transport drives, and h2
+  still answers the streams it holds after that future ends. A connection
+  therefore stays counted until its last call ends, not until the future
+  ends.
+- hyper's keepalive fails `ClientTask` with `KeepAliveTimedOut`
+  (`proto/h2/ping.rs`), whose source is hyper's `TimedOut`, checked first in
+  `ClientTask::poll_dispatch` when h2's connection is gone, so
+  `hyper::Error::is_timeout` marks a `:keepalive_timeout` close.
+- `connection_observer_spec.rb`'s verdict specs (a preface held back, invalid
+  SETTINGS and a GOAWAY before SETTINGS) fail when the verdict breaks.
 
 ## Interrupts, deadlines and cancellation
 
@@ -436,7 +610,7 @@ failure as `cause`:
 | `HTTP transport failed: name resolution failed` | DNS |
 | `HTTP transport failed: connection refused` | TCP refused |
 | `HTTP transport failed: host unreachable` / `connection failed` | Other connect errors |
-| `HTTP transport failed: timed out` | `connect_timeout`, or a streaming write's wait timing out before the call's deadline. A response wait's own `timeout` raises it with no `cause` |
+| `HTTP transport failed: timed out` | `connect_timeout`, the HTTP/2 preface included, or a streaming write's wait timing out before the call's deadline. A response wait's own `timeout` raises it with no `cause` |
 | `HTTP transport failed: TLS verification failed` / `TLS error` | Certificate or handshake failure, or a TLS rejection the server sends after the handshake (such as for a missing client certificate) when the connection that fails the call has read it. A connection whose write fails first reports `connection closed`, as grpc-go reports a write error. A call retried after its first connection read the rejection reports its retry connection's failure |
 | `HTTP transport failed: ALPN negotiation failed` | Streaming call on an HTTP/1.1 TLS connection |
 | `HTTP transport failed: connection closed` | The connection closed, retired or received GOAWAY |

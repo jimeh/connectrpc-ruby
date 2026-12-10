@@ -2,13 +2,36 @@ module ConnectRPC
   module Hyper
     VERSION: String
 
+    type connection_state = :idle | :connecting | :ready | :transient_failure | :closing | :closed
+    # Attempt outcomes, then connection_closed reasons (:closed is shared).
+    type connection_outcome = :ready | :refused | :timeout | :tls | :protocol | :closed | :other | :keepalive_timeout | :goaway
+    type connection_event_type = :state_changed | :attempt_finished | :connection_closed | :counts_changed
+
+    # Since 0.5.1. Frozen observation values, delivered on the transport's
+    # observer thread. Async's ConnectionEvent without pending_bytes.
+    class ConnectionEvent
+      attr_reader type: connection_event_type
+      attr_reader state: connection_state
+      attr_reader previous_state: connection_state?
+      attr_reader outcome: connection_outcome?
+      attr_reader duration: Float?
+      attr_reader active: Integer
+      attr_reader draining: Integer
+      attr_reader pending_calls: Integer
+    end
+    interface _ConnectionObserver
+      def call: (ConnectionEvent) -> void
+    end
+
     # Since 0.3.0. A reactor-free client transport for core's unary,
     # streaming and native gRPC SPIs. Construction validates options and
     # starts no thread or socket. `proxy:` takes :environment (the default,
     # snapshotted at construction), an http:// proxy String or URI, or nil
-    # for direct connections.
+    # for direct connections. `connection_observer:` (since 0.5.1) receives
+    # ConnectionEvent values on one observer thread per process, started by
+    # the first call or close.
     class Transport
-      def initialize: (?connections: :pooled | :per_call, ?idle_timeout: Numeric?, ?keepalive: Keepalive?, ?http2: bool, ?connect_timeout: Numeric, ?ca_file: String?, ?certificate_chain: Array[String]?, ?private_key: String?, ?proxy: :environment | String | URI::Generic | nil) -> void
+      def initialize: (?connections: :pooled | :per_call, ?idle_timeout: Numeric?, ?keepalive: Keepalive?, ?http2: bool, ?connect_timeout: Numeric, ?ca_file: String?, ?certificate_chain: Array[String]?, ?private_key: String?, ?proxy: :environment | String | URI::Generic | nil, ?connection_observer: (_ConnectionObserver | ^(ConnectionEvent) -> void)?) -> void
       def inspect: () -> String
       def call: (TransportRequest) -> TransportResponse
       def streaming_capabilities: () -> Array[streaming_cardinality]
@@ -18,6 +41,9 @@ module ConnectRPC
       # True when every in-flight call drained within grace; false after
       # forced teardown. Later calls fail with the closed phrase.
       def close: (?grace: Numeric) -> bool
+      # Since 0.5.1. Events the observer's full queue dropped since this
+      # process built its driver; 0 without an observer.
+      def connection_events_dropped: () -> Integer
     end
   end
 end

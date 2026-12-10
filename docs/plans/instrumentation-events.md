@@ -693,6 +693,51 @@ Per-origin state is not reported: `ConnectionEvent` deliberately has no
 address fields. An application that needs one series per origin uses one
 transport per origin, as with Async.
 
+Phase 4 notes (2026-12-10), where the implementation settles or departs from
+this section:
+
+- The `:ready` verdict for HTTP/2 is the first SETTINGS ACK the client offers
+  to the socket. h2 0.4.20's `Connection::poll2` runs `Settings::poll_send`
+  before it reads the next frame, and `poll_send` buffers the ACK only for
+  SETTINGS that `Settings::load` validated and `recv_settings` stored. The
+  dial itself waits for that verdict inside its existing setup timeout, so
+  the preface deadline is measured from dial start.
+- A GOAWAY read before the server's SETTINGS fails the dial (`:closed` for
+  NO_ERROR, `:protocol` for an error code or a GOAWAY h2 rejects). A GOAWAY
+  after the server's SETTINGS does not: the dial waits for the ACK, the
+  connection is `:ready`, then it drains.
+- Because the dial waits for the preface, nothing is pooled before its
+  verdict. "A reap before the preface" in the abandonment row and in the
+  contract's abandonment list cannot happen and has no spec, and the pool
+  path that failed a dial's waiters for a connection ending before the
+  preface (#208) is gone; the dial fails instead, with the same failure.
+- "Even after the dispatcher exits" in the state-and-counts row cannot happen
+  with hyper 1.13.0: after a graceful GOAWAY, hyper's `ClientTask` keeps
+  running while a call's lease holds its request sender. The spec asserts
+  `draining` 1 while the stream is held and `:connection_closed` when it
+  ends. Counting by leases, not by the dispatcher, still covers the case if a
+  later hyper exits earlier.
+- Pool eviction in `claim` records no reason of its own: an unusable pooled
+  connection already has the GOAWAY's or the dispatcher's reason. The idle
+  reaper records `:closed`.
+- `closing` may coalesce into `closed` when teardown is immediate; the last
+  event is always `:state_changed` to `closed` with zero counts. A `close`
+  before first use starts the dispatcher thread, which publishes `closed`. A
+  forked child that closes before it built its own driver publishes nothing,
+  so its inherited gauges keep the parent's values.
+- A caller opens its dial's attempt before it counts in `pending_calls`, a
+  pool dial's before its task spawns, so a snapshot never shows a pending
+  call on an idle origin.
+- With `permit_without_calls: true`, hyper's keepalive also probes a
+  connection waiting for its preface, so a silent peer can end the dial
+  before `connect_timeout`. hyper's keepalive error carries no I/O or h2
+  cause, so that dial fails `:closed` rather than `:timeout`.
+- New spec hold points: `wire:acked` (the verdict is recorded),
+  `dial:unshared` (only unshared dials, before they dial) and `dial:deciding`
+  (only pool dials, after a successful dial and before the pooling decision).
+  The test-only reader is the native driver's `observation`
+  (`[state, active, draining, pending_calls, attempts, dropped]`).
+
 ### D8. `HTTP1Transport`
 
 Decided (Q6): yes, as its own phase. `HTTP1Transport.new(origin:, ...,

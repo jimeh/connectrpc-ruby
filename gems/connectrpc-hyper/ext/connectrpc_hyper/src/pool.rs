@@ -7,11 +7,12 @@
 //! Pool dials, as grpc-go's channel dials: an origin has at most one shared
 //! HTTP/2 dial at a time, a task the driver owns. Its outcome is decided only
 //! by the dial and by `close`, never by a caller, and every caller that waited
-//! for it gets the same outcome: a pooled connection to check out (a waiter
-//! that finds it ended before the server's HTTP/2 preface, and nothing else
-//! usable, fails as that connection would have), HTTP/1.1 (the clean
-//! connection is parked idle; each waiter then uses a usable pooled or idle
-//! connection, else dials its own), or the failure. A caller decides to use
+//! for it gets the same outcome: a pooled connection to check out (the dial
+//! waited for the server's HTTP/2 preface, so a connection that ends before
+//! it fails the dial; one that ends later was a working connection, and its
+//! waiters claim again, as grpc-go re-picks), HTTP/1.1 (the clean connection
+//! is parked idle; each waiter then uses a usable pooled or idle connection,
+//! else dials its own), or the failure. A caller decides to use
 //! a connection, or else to join or start the dial, under one lock. It waits
 //! under its own deadline, cancellation and interrupts, and leaving changes
 //! nothing about the dial, whose per-address budget splits `connect_timeout`
@@ -36,6 +37,12 @@
 //! grace, but a connection dialed after admission closed is never pooled.
 //! Teardown runs as a runtime task, so it ends however closers are
 //! interrupted, and every closer gets its published outcome.
+//!
+//! Observation (`observe`, only with a connection observer): every dial is
+//! an attempt; a connection enters the counts at its counting point, where
+//! the pool or a call first uses it (`pool_h2` pooling it, `park_h1` parking
+//! it, `fresh_lease` leasing it), and a dialed connection the pool does not
+//! use abandons its attempt. Callers waiting for a dial are pending.
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
@@ -50,6 +57,7 @@ use crate::conn::{self, Connected, Handshake, Origin, Settings};
 use crate::failure::{Failure, TlsFault};
 use crate::gvl::Signal;
 use crate::holds::Holds;
+use crate::observe::{Attempt, Hooks, LeaseGuard, Observer, Pending, Reason, Tenure};
 use crate::runtime::{self, Task, Tracker};
 use crate::tls::{TlsInputs, native_roots};
 use crate::wire::{Mark, Wire};
@@ -89,6 +97,8 @@ pub struct DriverCore {
     opened: AtomicUsize,
     next_id: AtomicU64,
     pub holds: Arc<Holds>,
+    /// The connection observer's state, when Ruby gave one.
+    pub observer: Option<Arc<Observer>>,
 }
 
 #[derive(Default)]
@@ -113,9 +123,9 @@ struct Dial {
 
 #[derive(Clone)]
 enum Outcome {
-    /// The pool has a usable HTTP/2 connection: check it out. It names the
-    /// connection this dial pooled, if the pool kept it.
-    Pooled(Option<Dialed>),
+    /// The pool has a usable HTTP/2 connection, past the server's preface:
+    /// check it out.
+    Pooled,
     /// TLS negotiated HTTP/1.1. The connection is parked idle, if it fits;
     /// waiters claim again without sharing a dial.
     Http1,
@@ -195,45 +205,28 @@ impl H2Conn {
     }
 }
 
+/// An HTTP/2 connection offered to the pool.
+struct Pooling {
+    sender: http2::SendRequest<CallBody>,
+    closed: Arc<Signal>,
+    wire: Arc<Wire>,
+    fault: Arc<TlsFault>,
+    hooks: Arc<Hooks>,
+    attempt: Option<Attempt>,
+    local_port: u16,
+}
+
 struct ConnShared {
     id: u64,
     active: AtomicUsize,
     generation: AtomicU64,
     idle: Notify,
     closed: Arc<Signal>,
-    /// The pool evicted it as unusable. hyper may close its sender before
-    /// `closed` fires; this keeps that verdict for `Dialed`, which has none.
-    retired: AtomicBool,
-    /// The idle reaper evicted it: its end is the pool's doing, not a failed
-    /// connection attempt, even before the server's preface arrived.
-    reaped: AtomicBool,
-}
-
-/// A connection the pool kept, without its hyper sender: an outcome a slow
-/// waiter has yet to claim must not keep an evicted connection open (the
-/// idle reaper relies on the pool's sender being the last one).
-#[derive(Clone)]
-struct Dialed {
-    shared: Arc<ConnShared>,
-    wire: Arc<Wire>,
-    fault: Arc<TlsFault>,
-}
-
-impl Dialed {
-    /// The connection's failure when it closed or stopped admitting before
-    /// the server's HTTP/2 preface (its SETTINGS): a failed connection
-    /// attempt, as grpc-go treats a transport that never received the server
-    /// preface. None while it admits or once the server started HTTP/2.
-    fn failure(&self) -> Option<Failure> {
-        // Ended first: a preface read, or an idle eviction made, before the
-        // end is then always seen.
-        let ended = self.shared.retired.load(Ordering::SeqCst)
-            || self.shared.closed.fired()
-            || self.wire.going_away();
-        let failed =
-            ended && !self.shared.reaped.load(Ordering::SeqCst) && !self.wire.server_started();
-        failed.then(|| self.fault.resolve(Failure::closed()))
-    }
+    /// The connection's observed record. Evicting an unusable connection
+    /// leaves its end to whoever made it unusable (the tap's GOAWAY, or the
+    /// dispatcher's end, which keeps hyper's keepalive verdict); the reaper
+    /// ends it itself.
+    hooks: Arc<Hooks>,
 }
 
 struct IdleH1 {
@@ -261,6 +254,9 @@ pub struct H1Conn {
     id: u64,
     pub local_port: u16,
     fault: Arc<TlsFault>,
+    /// Ends the observed record when the connection goes. A field, not a
+    /// `Drop` on `H1Conn`, which `release_h1` moves the sender out of.
+    tenure: Tenure,
 }
 
 impl H1Conn {
@@ -281,10 +277,14 @@ pub enum Lease {
         /// Fires once hyper's dispatcher has ended and been dropped.
         closed: Arc<Signal>,
         _active: Option<Active>,
+        /// The call's lease on the observed record.
+        _observed: Option<LeaseGuard>,
     },
     H1 {
         conn: Option<H1Conn>,
         entry: Option<Arc<OriginEntry>>,
+        /// As for HTTP/2; released when the connection is.
+        observed: Option<LeaseGuard>,
     },
 }
 
@@ -521,7 +521,11 @@ impl RequestSpec {
 }
 
 impl DriverCore {
-    pub fn new(config: Config, tracker: Arc<Tracker>) -> Arc<Self> {
+    pub fn new(
+        config: Config,
+        tracker: Arc<Tracker>,
+        observer: Option<Arc<Observer>>,
+    ) -> Arc<Self> {
         Arc::new(Self {
             config,
             tls_configs: tokio::sync::OnceCell::new(),
@@ -538,6 +542,7 @@ impl DriverCore {
             opened: AtomicUsize::new(0),
             next_id: AtomicU64::new(1),
             holds: Arc::default(),
+            observer,
         })
     }
 
@@ -603,10 +608,16 @@ impl DriverCore {
     /// `connect_timeout` and `deadline`: the call deadline for an unshared
     /// dial, none for a pool dial. The call deadline itself still ends the
     /// call as the caller's expiry.
+    ///
+    /// Observed, the dial is the caller's `attempt`: a failure is its verdict,
+    /// except a setup timeout after the call deadline passed, which is the
+    /// call's expiry and abandons the attempt. A connection carries the
+    /// attempt to its counting point.
     async fn dial(
         self: &Arc<Self>,
         origin: &Origin,
         deadline: Option<Instant>,
+        attempt: Option<Attempt>,
     ) -> Result<Connected, Failure> {
         let limit = self.config.connect_timeout;
         let mut budget = tokio::time::Instant::now() + limit;
@@ -631,9 +642,50 @@ impl DriverCore {
         };
         let connected = tokio::time::timeout(limit, work)
             .await
-            .map_err(|_| Failure::new("connect_timeout", "connection setup timed out"))??;
-        self.opened.fetch_add(1, Ordering::SeqCst);
-        Ok(connected)
+            .map_err(|_| Failure::new("connect_timeout", "connection setup timed out"))
+            .and_then(|connected| connected);
+        match connected {
+            Ok(mut connected) => {
+                self.opened.fetch_add(1, Ordering::SeqCst);
+                connected.attempt = attempt;
+                Ok(connected)
+            }
+            Err(failure) => {
+                let expired = failure.kind == "connect_timeout"
+                    && deadline.is_some_and(|deadline| Instant::now() >= deadline);
+                if let (Some(attempt), false) = (attempt, expired) {
+                    attempt.fail(&failure);
+                }
+                Err(failure)
+            }
+        }
+    }
+
+    /// Opens a connection attempt to `origin`. Callers open it before they
+    /// count themselves pending, so a published snapshot never shows a
+    /// pending caller on an idle origin.
+    fn attempt(&self, origin: &Origin) -> Option<Attempt> {
+        self.observer
+            .as_ref()
+            .map(|observer| observer.attempt(origin))
+    }
+
+    /// Counts a caller waiting for a dial while the guard lives.
+    fn pending(&self) -> Option<Pending> {
+        self.observer.as_ref().map(|observer| observer.pending())
+    }
+
+    /// A call's own dial: per-call mode, or an unshared dial.
+    async fn unshared(
+        self: &Arc<Self>,
+        origin: &Origin,
+        deadline: Option<Instant>,
+    ) -> Result<Connected, Failure> {
+        let attempt = self.attempt(origin);
+        let _pending = self.pending();
+        // Spec hold point: it parks an unshared dial before it starts.
+        self.holds.reach("dial:unshared").await;
+        self.dial(origin, deadline, attempt).await
     }
 
     fn next_id(&self) -> u64 {
@@ -656,34 +708,32 @@ impl DriverCore {
             return Err(Failure::admission());
         }
         if !self.config.pooled {
-            let connected = self.dial(origin, deadline).await?;
+            let connected = self.unshared(origin, deadline).await?;
             return self.fresh_lease(connected, None, require_h2);
         }
         let entry = self.entry(origin);
         // HTTP/1.1 connections cannot be shared, so neither are their dials,
         // nor dials after a pool dial negotiated HTTP/1.1.
         let mut share = self.config.settings.http2;
-        // The connection the pool dial this caller waited for pooled. One that
-        // ended before the server's HTTP/2 preface fails the caller instead
-        // of starting another dial (see `claim`), so a server that rejects
-        // every connection cannot keep it dialing.
-        let mut waited = None;
         loop {
-            let dial = match self.claim(&entry, require_h2, exclude, share, waited.take())? {
+            let (dial, pending) = match self.claim(&entry, require_h2, exclude, share)? {
                 Claim::Lease(lease) => match self.ready(lease).await? {
                     Some(lease) => return Ok(lease),
                     None => continue,
                 },
                 Claim::Dial => {
-                    let connected = self.dial(origin, deadline).await?;
+                    let connected = self.unshared(origin, deadline).await?;
                     return self.fresh_lease(connected, Some(&entry), require_h2);
                 }
                 Claim::Wait { dial, start } => {
+                    let attempt = if start { self.attempt(origin) } else { None };
+                    let pending = self.pending();
                     if start {
                         self.tracker.spawn(self.clone().pool_dial(
                             entry.clone(),
                             origin.clone(),
                             dial.clone(),
+                            attempt,
                         ));
                         // Spec hold point: armed with a zero bound, it counts
                         // the pool dials started.
@@ -693,18 +743,19 @@ impl DriverCore {
                     // callers that will get a pool dial's outcome. A thread
                     // parked in a native wait may not have claimed yet.
                     self.holds.reach("dial:joined").await;
-                    dial
+                    (dial, pending)
                 }
             };
             let outcome = tokio::select! {
                 outcome = dial.wait() => outcome,
                 _ = self.closed.wait() => return Err(Failure::admission()),
             };
+            drop(pending);
             if self.is_closing() {
                 return Err(Failure::admission());
             }
             match outcome {
-                Outcome::Pooled(conn) => waited = conn,
+                Outcome::Pooled => {}
                 // The origin speaks HTTP/1.1; dialing again would not change it.
                 Outcome::Http1 if require_h2 => {
                     return Err(Failure::new("alpn", "HTTP/2 was not negotiated"));
@@ -724,6 +775,7 @@ impl DriverCore {
         entry: Arc<OriginEntry>,
         origin: Origin,
         dial: Arc<Dial>,
+        attempt: Option<Attempt>,
     ) -> impl Future<Output = ()> + Send + 'static {
         let publish = Publish {
             entry,
@@ -732,9 +784,14 @@ impl DriverCore {
         };
         async move {
             let connected = tokio::select! {
-                connected = self.dial(&origin, None) => connected,
+                connected = self.dial(&origin, None, attempt) => connected,
                 _ = self.closed.wait() => return,
             };
+            if connected.is_ok() {
+                // Spec hold point: it parks a pool dial's connection before
+                // the pool decides whether to keep it.
+                self.holds.reach("dial:deciding").await;
+            }
             let outcome = match connected {
                 Err(failure) => Outcome::Failed(failure),
                 Ok(connected) => match connected.handshake {
@@ -744,17 +801,29 @@ impl DriverCore {
                         wire,
                     } => {
                         let id = self.next_id();
-                        let port = connected.local_port;
-                        let fault = connected.fault;
-                        let pooled =
-                            self.pool_h2(&publish.entry, sender, closed, wire, fault, port, id, 0);
-                        if pooled.is_none() && self.is_closing() {
+                        let pooled = self.pool_h2(
+                            &publish.entry,
+                            Pooling {
+                                sender,
+                                closed,
+                                wire,
+                                fault: connected.fault,
+                                hooks: connected.hooks,
+                                attempt: connected.attempt,
+                                local_port: connected.local_port,
+                            },
+                            id,
+                            0,
+                        );
+                        // Not pooled, the connection closes unused and its
+                        // attempt is abandoned.
+                        if pooled.is_err() && self.is_closing() {
                             return;
                         }
                         // Pooled, or an unshared dial pooled a usable
                         // connection first and this one closes unused.
                         self.holds.reach("dial:pooled").await;
-                        Outcome::Pooled(pooled)
+                        Outcome::Pooled
                     }
                     Handshake::H1 {
                         sender,
@@ -768,8 +837,9 @@ impl DriverCore {
                             id: self.next_id(),
                             local_port: connected.local_port,
                             fault: connected.fault,
+                            tenure: Tenure(connected.hooks),
                         };
-                        self.park_h1(publish.entry.clone(), conn);
+                        self.park_h1(publish.entry.clone(), conn, connected.attempt);
                         if self.is_closing() {
                             return;
                         }
@@ -803,24 +873,18 @@ impl DriverCore {
     /// sealed tracker drops the task at once, and its `Publish` takes this
     /// lock.
     ///
-    /// `waited` is the connection the pool dial this caller waited for
-    /// pooled. If it ended before the server's HTTP/2 preface and nothing
-    /// else here is usable, the caller fails as that connection would have
-    /// failed its call, instead of dialing again: grpc-go treats a transport
-    /// that never received the server preface as a failed connection
-    /// attempt, and a server that ends every connection right after its
-    /// handshake (a TLS 1.3 server rejecting a missing client certificate)
-    /// would otherwise keep a caller dialing until its deadline. One that
-    /// drains or closes after the preface was a working connection: as
-    /// grpc-go re-picks, the caller joins or starts another dial, as do
-    /// callers that did not wait for that dial.
+    /// A pooled connection is always past the server's HTTP/2 preface (the
+    /// dial waited for it), so one that ended was a working connection: as
+    /// grpc-go re-picks, a caller that waited for the dial that pooled it
+    /// joins or starts another dial. A server that ends every connection
+    /// right after its handshake (a TLS 1.3 server rejecting a missing client
+    /// certificate) fails the dial itself.
     fn claim(
         self: &Arc<Self>,
         entry: &Arc<OriginEntry>,
         require_h2: bool,
         exclude: Option<u64>,
         share: bool,
-        waited: Option<Dialed>,
     ) -> Result<Claim, Failure> {
         let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(conn) = state.h2.as_ref() {
@@ -845,10 +909,10 @@ impl DriverCore {
                     _active: Some(Active {
                         shared: conn.shared.clone(),
                     }),
+                    _observed: conn.shared.hooks.lease(false),
                 }));
             }
             // Stops admitting; its in-flight streams drain on their own.
-            conn.shared.retired.store(true, Ordering::SeqCst);
             state.h2 = None;
         }
         // Taking a connection out of the idle list drops its timer.
@@ -861,13 +925,12 @@ impl DriverCore {
                 state.idle_h1.push(idle);
                 return Err(Failure::new("alpn", "HTTP/2 was not negotiated"));
             }
+            let observed = idle.conn.tenure.0.lease(false);
             return Ok(Claim::Lease(Lease::H1 {
                 conn: Some(idle.conn),
                 entry: Some(entry.clone()),
+                observed,
             }));
-        }
-        if let Some(failure) = waited.and_then(|conn| conn.failure()) {
-            return Err(failure);
         }
         if !share {
             return Ok(Claim::Dial);
@@ -883,6 +946,7 @@ impl DriverCore {
         Ok(Claim::Wait { dial, start: true })
     }
 
+    /// The lease of a connection this call dialed: its counting point.
     fn fresh_lease(
         self: &Arc<Self>,
         connected: Connected,
@@ -892,6 +956,8 @@ impl DriverCore {
         let id = self.next_id();
         let local_port = connected.local_port;
         let fault = connected.fault;
+        let hooks = connected.hooks;
+        let mut attempt = connected.attempt;
         match connected.handshake {
             // Without an entry (per-call mode) it serves only this call.
             Handshake::H2 {
@@ -899,15 +965,29 @@ impl DriverCore {
                 closed,
                 wire,
             } => {
-                let active = entry
-                    .and_then(|entry| {
-                        let (sender, closed) = (sender.clone(), closed.clone());
-                        let (wire, fault) = (wire.clone(), fault.clone());
-                        self.pool_h2(entry, sender, closed, wire, fault, local_port, id, 1)
-                    })
-                    .map(|conn| Active {
-                        shared: conn.shared,
-                    });
+                let pooled = match entry {
+                    Some(entry) => {
+                        let pooling = Pooling {
+                            sender: sender.clone(),
+                            closed: closed.clone(),
+                            wire: wire.clone(),
+                            fault: fault.clone(),
+                            hooks: hooks.clone(),
+                            attempt: attempt.take(),
+                            local_port,
+                        };
+                        self.pool_h2(entry, pooling, id, 1)
+                            .map_err(|unpooled| attempt = unpooled)
+                            .ok()
+                    }
+                    None => None,
+                };
+                // A connection the pool does not hold serves only this call,
+                // and ends with it.
+                if let Some(attempt) = attempt {
+                    attempt.ready(&hooks);
+                }
+                let observed = hooks.lease(pooled.is_none());
                 Ok(Lease::H2 {
                     sender,
                     local_port,
@@ -915,7 +995,8 @@ impl DriverCore {
                     wire,
                     fault,
                     closed,
-                    _active: active,
+                    _active: pooled.map(|shared| Active { shared }),
+                    _observed: observed,
                 })
             }
             Handshake::H1 {
@@ -930,73 +1011,80 @@ impl DriverCore {
                     id,
                     local_port,
                     fault,
+                    tenure: Tenure(hooks),
                 };
                 if require_h2 {
                     // ALPN chose HTTP/1.1: fail before any request is queued.
                     // The untouched socket stays available to unary calls.
                     if let Some(entry) = entry {
-                        self.park_h1(entry.clone(), conn);
+                        self.park_h1(entry.clone(), conn, attempt);
                     }
                     return Err(Failure::new("alpn", "HTTP/2 was not negotiated"));
                 }
+                if let Some(attempt) = attempt {
+                    attempt.ready(&conn.tenure.0);
+                }
+                let observed = conn.tenure.0.lease(false);
                 Ok(Lease::H1 {
                     conn: Some(conn),
                     entry: entry.cloned(),
+                    observed,
                 })
             }
         }
     }
 
     /// Pools an HTTP/2 connection already held by `active` calls and starts
-    /// its reaper; returns its sender-free record, or None when it was not
-    /// pooled.
+    /// its reaper; returns its shared record, or the connection's attempt
+    /// when it was not pooled. Pooling it is its counting point, under the
+    /// origin's lock, so a caller that finds it pooled finds it counted.
     /// Checked under the lock begin_close clears the pool with: a connection
     /// dialed for a call admitted before close serves only that call, then
     /// closes with it. So does one dialed while a usable connection is pooled
     /// (an unshared dial after an HTTP/1.1 outcome may still get h2 from TLS,
     /// and a retry dials past a connection that still admits): replacing it
     /// would retire a working connection with streams in flight.
-    #[allow(clippy::too_many_arguments)]
     fn pool_h2(
         self: &Arc<Self>,
         entry: &Arc<OriginEntry>,
-        sender: http2::SendRequest<CallBody>,
-        closed: Arc<Signal>,
-        wire: Arc<Wire>,
-        fault: Arc<TlsFault>,
-        local_port: u16,
+        pooling: Pooling,
         id: u64,
         active: usize,
-    ) -> Option<Dialed> {
+    ) -> Result<Arc<ConnShared>, Option<Attempt>> {
+        let Pooling {
+            sender,
+            closed,
+            wire,
+            fault,
+            hooks,
+            attempt,
+            local_port,
+        } = pooling;
         let shared = Arc::new(ConnShared {
             id,
             active: AtomicUsize::new(active),
             generation: AtomicU64::new(1),
             idle: Notify::new(),
             closed,
-            retired: AtomicBool::new(false),
-            reaped: AtomicBool::new(false),
+            hooks,
         });
-        let dialed = Dialed {
-            shared: shared.clone(),
-            wire: wire.clone(),
-            fault: fault.clone(),
-        };
         {
             let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
             let pooled = state.h2.as_ref().is_some_and(|current| current.usable());
             if self.is_closing() || pooled {
-                return None;
+                return Err(attempt);
             }
-            let replaced = state.h2.replace(Arc::new(H2Conn {
+            // A replaced connection is unusable: whatever made it so ends
+            // its record.
+            state.h2 = Some(Arc::new(H2Conn {
                 sender,
                 shared: shared.clone(),
                 local_port,
                 wire,
                 fault,
             }));
-            if let Some(replaced) = replaced {
-                replaced.shared.retired.store(true, Ordering::SeqCst);
+            if let Some(attempt) = attempt {
+                attempt.ready(&shared.hooks);
             }
         }
         if let Some(timeout) = self.config.idle_timeout {
@@ -1008,15 +1096,21 @@ impl DriverCore {
                 self.holds.clone(),
             ));
         }
-        Some(dialed)
+        Ok(shared)
     }
 
     /// Returns an HTTP/1.1 connection once hyper reports it ready for the
     /// next request, within the idle cap. Called only after a clean exchange.
     pub fn release_h1(self: &Arc<Self>, lease: &mut Lease) {
-        if let Lease::H1 { conn, entry } = lease {
+        if let Lease::H1 {
+            conn,
+            entry,
+            observed,
+        } = lease
+        {
+            drop(observed.take());
             match (conn.take(), entry.take()) {
-                (Some(conn), Some(entry)) if !self.is_closing() => self.park_h1(entry, conn),
+                (Some(conn), Some(entry)) if !self.is_closing() => self.park_h1(entry, conn, None),
                 // Per-call or closing: dropping the sender closes it gracefully.
                 (Some(conn), _) => drop(conn.sender),
                 _ => {}
@@ -1029,11 +1123,16 @@ impl DriverCore {
     /// the sender closes it gracefully. Each park starts one idle timer,
     /// which the checkout that takes the connection aborts, so the
     /// connection closes only after a full `idle_timeout` of idleness.
-    fn park_h1(self: &Arc<Self>, entry: Arc<OriginEntry>, conn: H1Conn) {
+    /// Parking a new connection is its counting point (`attempt`); one that
+    /// does not fit closes unused, abandoning its attempt.
+    fn park_h1(self: &Arc<Self>, entry: Arc<OriginEntry>, conn: H1Conn, attempt: Option<Attempt>) {
         let park = self.next_id();
         let mut state = entry.state.lock().unwrap_or_else(|e| e.into_inner());
         if self.is_closing() || state.idle_h1.len() >= MAX_IDLE_H1 {
             return;
+        }
+        if let Some(attempt) = attempt {
+            attempt.ready(&conn.tenure.0);
         }
         let timer = self.config.idle_timeout.map(|timeout| {
             let closed = self.closed.clone();
@@ -1058,8 +1157,12 @@ impl DriverCore {
     }
 
     /// Stops admission: later calls, dial waiters and lazy exchanges fail
-    /// with the closed phrase. Idle connections close now.
+    /// with the closed phrase. Idle connections close now. The observer is
+    /// `closing` first, so the connections it stops close silently.
     pub fn begin_close(&self) {
+        if let Some(observer) = &self.observer {
+            observer.closing();
+        }
         self.closing.store(true, Ordering::SeqCst);
         self.closed.fire();
         let origins = self.origins.lock().unwrap_or_else(|e| e.into_inner());
@@ -1108,6 +1211,9 @@ impl DriverCore {
                 core.force().await;
                 core.outcome
                     .store(if quiet { 2 } else { 1 }, Ordering::SeqCst);
+                if let Some(observer) = &core.observer {
+                    observer.close();
+                }
                 core.torn_down.fire();
             });
         }
@@ -1148,6 +1254,9 @@ impl Drop for DriverCore {
         // No call holds the driver any more; stop its owned tasks.
         self.closed.fire();
         self.tracker.abort_all();
+        if let Some(observer) = &self.observer {
+            observer.close();
+        }
     }
 }
 
@@ -1208,8 +1317,7 @@ async fn reap(
             && shared.generation.load(Ordering::Acquire) == generation
         {
             // Dropping the pool's sender lets hyper close the connection.
-            // Marked first, so a dial waiter yet to claim it redials.
-            shared.reaped.store(true, Ordering::SeqCst);
+            shared.hooks.end(Reason::Closed);
             state.h2 = None;
             return;
         }

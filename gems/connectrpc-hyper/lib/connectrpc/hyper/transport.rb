@@ -24,9 +24,12 @@ module ConnectRPC
       # proxy: :environment snapshots HTTP_PROXY, HTTPS_PROXY and NO_PROXY now
       # (Go net/http rules, through core's ConnectRPC::Proxy). A String or URI
       # proxies every request; nil connects directly. Only http:// proxies.
-      # rubocop:disable-next Metrics/MethodLength
+      # connection_observer: nil or a callable that receives ConnectionEvent
+      # values on the transport's observer thread (see the README).
+      # rubocop:disable-next Metrics/MethodLength, Metrics/AbcSize
       def initialize(connections: :pooled, idle_timeout: 1800, keepalive: nil, http2: true, connect_timeout: 10,
-                     ca_file: nil, certificate_chain: nil, private_key: nil, proxy: :environment)
+                     ca_file: nil, certificate_chain: nil, private_key: nil, proxy: :environment,
+                     connection_observer: nil)
         raise ArgumentError, "connections must be :pooled or :per_call" unless CONNECTIONS.include?(connections)
         raise ArgumentError, "keepalive must be a Keepalive or nil" unless keepalive.nil? || keepalive.is_a?(Keepalive)
         raise ArgumentError, "http2 must be true or false" unless [true, false].include?(http2)
@@ -38,6 +41,7 @@ module ConnectRPC
         @http2 = http2
         @tls = TLS.inputs(ca_file: ca_file, certificate_chain: certificate_chain, private_key: private_key)
         @proxy = proxy_resolver(proxy)
+        @observer = observer!(connection_observer)
         @lock = Mutex.new
         @state = :open
         # Building the driver imports the TLS identity into the provider, so
@@ -88,7 +92,19 @@ module ConnectRPC
         Thread.handle_interrupt(Object => :never) { close_here(grace.to_f) }
       end
 
+      # Connection events the observer's full queue dropped since this
+      # process built its driver; 0 without an observer.
+      def connection_events_dropped
+        @lock.synchronize { @driver_pid == Process.pid ? @driver.dropped : 0 }
+      end
+
       private
+
+      def observer!(observer)
+        return observer if observer.nil? || observer.respond_to?(:call)
+
+        raise ArgumentError, "connection_observer must respond to call"
+      end
 
       # Core NetHTTP's validation: an explicit proxy must be http://.
       def proxy_resolver(option)
@@ -210,6 +226,7 @@ module ConnectRPC
               @close_pid = Process.pid
               @state = :closing
             end
+            observe
             block_given? ? yield(@driver, @close_grace) : [@driver, @close_grace]
           end
         end
@@ -270,14 +287,27 @@ module ConnectRPC
           raise Error.new(:unavailable, Errors::CLOSED), cause: nil unless state == :open
 
           build_driver unless @driver_pid == Process.pid
+          observe
           @driver
         end
+      end
+
+      # Starts the observer thread for this process's driver, or restarts a
+      # dead one, unless it already published the final state. Called under
+      # the lock; the thread references only its Observation.
+      def observe
+        return unless @observer
+        return if @observation_thread&.alive? || @observation&.finished?
+
+        @observation, @observation_thread = Observation.start(@driver.feed, @observer, @observation)
+      rescue ThreadError
+        nil
       end
 
       def build_driver
         roots, chain, key = @tls
         @driver = Native::Driver.new(@connections == :pooled, @http2, @idle_timeout&.to_f, @connect_timeout.to_f,
-                                     native_keepalive, roots || [], chain, key, tunnel_limits)
+                                     native_keepalive, roots || [], chain, key, tunnel_limits, !@observer.nil?)
         @driver_pid = Process.pid
       rescue Native::Failure => e
         raise unless e.kind == :tls_config

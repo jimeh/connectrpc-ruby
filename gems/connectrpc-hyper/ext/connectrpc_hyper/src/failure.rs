@@ -76,6 +76,17 @@ impl Failure {
         Self::new("closed", "connection closed")
     }
 
+    /// A GOAWAY the wire tap read before the connection was ready, as
+    /// `from_hyper` reports one h2 surfaced.
+    pub fn go_away(code: u32) -> Self {
+        Self {
+            kind: "goaway",
+            detail: format!("HTTP/2 goaway {code}"),
+            reset: Some(code),
+            errno: None,
+        }
+    }
+
     /// A write after hyper dropped the request body, when the stream's own
     /// failure is not known: the server ended or reset the stream, or its
     /// connection ended.

@@ -118,6 +118,6 @@ RSpec.describe ConnectRPC::Hyper::Transport do
   end
 
   it "keeps native internals private" do
-    expect(ConnectRPC::Hyper.constants.sort).to eq(%i[Transport VERSION])
+    expect(ConnectRPC::Hyper.constants.sort).to eq(%i[ConnectionEvent Transport VERSION])
   end
 end
