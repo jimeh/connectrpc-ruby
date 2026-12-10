@@ -539,7 +539,7 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
     end
   end
 
-  it "publishes draining for a Connection: close response once its cleanup ends, before removal" do
+  it "publishes draining for a Connection: close connection before its connection_closed" do
     events = []
     with_http1_peer(response: http1_wire(fields: "Connection: close\r\n"),
                     connection_observer: recording(events)) do |transport, origin|
