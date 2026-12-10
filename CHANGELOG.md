@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.5.1](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.0...v0.5.1) (2026-12-10)
+
+
+### Features
+
+* **async:** publish HTTP1Transport connection events ([#285](https://github.com/jimeh/connectrpc-ruby/issues/285)) ([02b9791](https://github.com/jimeh/connectrpc-ruby/commit/02b979155d6c0232eccbc0afe9a60b3fce952753))
+* **core:** add response_started and request_ended lifecycle callbacks ([#286](https://github.com/jimeh/connectrpc-ruby/issues/286)) ([6a29923](https://github.com/jimeh/connectrpc-ruby/commit/6a299232c5ee03aebbfd895db4afd9f8a5adf8e1))
+* **hyper:** add a connection observer and an HTTP/2 preface deadline ([#287](https://github.com/jimeh/connectrpc-ruby/issues/287)) ([c62e5f1](https://github.com/jimeh/connectrpc-ruby/commit/c62e5f169bbd5489e5deddfb694be0d4202fe67b))
+* **metrics:** add response start histograms ([#290](https://github.com/jimeh/connectrpc-ruby/issues/290)) ([e6952ef](https://github.com/jimeh/connectrpc-ruby/commit/e6952ef0f747fd07003955a570093b402d242b8b))
+* **otel:** record response start and request end offsets ([#289](https://github.com/jimeh/connectrpc-ruby/issues/289)) ([83d924b](https://github.com/jimeh/connectrpc-ruby/commit/83d924b6d84b57e4b5fc1051f0bf5d117b4a178a))
+
 ## [0.5.0](https://github.com/jimeh/connectrpc-ruby/compare/v0.4.1...v0.5.0) (2026-12-09)
 
 
