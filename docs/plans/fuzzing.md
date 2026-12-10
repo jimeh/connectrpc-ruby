@@ -112,8 +112,10 @@ gRPC-Web input and output:
   only with many separately padded groups, since a one-byte group encodes to
   four bytes.
 - The server writes the Web response terminal as a `0x80` frame of
-  `key: value\r\n` lines, replaced by a minimal `grpc-status` terminal when it
-  exceeds the status wire limit (`grpc_web.rb:93-104`); when even that cannot
+  `key: value\r\n` lines, replaced by a minimal `grpc-status` terminal when
+  `GRPCProtocol.terminal` rejects its encoded status details or its field block
+  (D3 item 3). The Web line check (`grpc_web.rb:96-101`) cannot fire once those
+  checks pass, so it is not a planted fault. When even the minimal status cannot
   fit, the call raises `resource_exhausted` and the output is aborted
   (`spec/grpc_web_spec.rb:532-539`, `grpc_web_server.rb:100-102`). The server
   owns the order of messages and terminal (`grpc_web_server.rb:105-112`).
@@ -420,10 +422,15 @@ the code with one of:
    decoding, then the decoded bound (`grpc_web_io.rb:27-42`); for a Connect
    client-streaming response, the frame checks on a second data frame (flags,
    bounds, inflate), then its count check, then binding decode
-   (`session_messages.rb:124-129`, `:152-170`); for a GET query, `parse`
-   faults, then the server's GET checks (`server.rb:233-264`), then the
-   payload's base64 alphabet, group shape, decoded size and finally its
-   canonical unused bits (`get_query.rb:57-71`). The reader asks
+   (`session_messages.rb:124-129`, `:152-170`); for a Connect GET, the query
+   size check, then deadline setup (a syntactically invalid timeout is
+   deferred, while an invalidly encoded one raises `ArgumentError` there and
+   ends as a 500 today), then `parse` faults, then the codec and empty-body
+   415s, the missing message, the deferred timeout error and the unknown
+   method (`server.rb:233-262`), and last the payload (`server.rb:264`): for
+   base64, its alphabet, group shape, decoded size and finally its canonical
+   unused bits (`get_query.rb:57-71`); for a plain message, UTF-8 validity
+   and then size (`get_query.rb:47-52`). The reader asks
    its input for the smaller of `amount` and the encoded room left plus one, but
    checks the returned size against `amount`, so a return above the actual
    request but within `amount` reaches the encoded bound instead. The model
@@ -508,20 +515,23 @@ or inside a payload.
    - valid OK completion: an OK terminal, then EOF, with exactly one response
      for unary and client streaming and any number including zero for server
      streaming and bidi; only this outcome succeeds;
-   - valid remote failure: a well-formed error terminal, or non-OK gRPC
-     trailers including a trailers-only response, then EOF; the call fails with
-     the peer's error. gRPC counts surplus responses and leaves cardinality to
-     the terminal, where a non-OK status wins
-     (`session_completion.rb:98-102`, `spec/grpc_spec.rb:176`); a surplus
-     frame holding malformed gzip before non-OK trailers is a control where
-     the remote status wins (`spec/grpc_spec.rb:164`, `:176-183`), and a
-     surplus frame over the wire bound is the counter-control that still
-     fails (`:185-190`). Connect checks a
-     client-streaming call's count once a second data frame has passed its
-     frame checks, so a well-formed second response fails `unimplemented`
-     before a later error terminal is read, while a malformed or truncated
-     second frame fails with its framing error (D2 order), which the corpus
-     pins;
+   - valid remote failure: a well-formed error terminal, or non-OK gRPC trailers
+     including a trailers-only response, then EOF; the call fails with the
+     peer's error. A final `grpc-status` that is present but not a valid number,
+     beside a valid `grpc-message`, is a remote failure with code `unknown` and
+     the decoded peer message (`grpc.rb:84-99`), whereas the same value on a
+     non-end-stream initial head fails locally with `unknown` "Malformed initial
+     grpc-status" (`streaming/strategy.rb:50-52`). gRPC counts surplus responses
+     and leaves cardinality to the terminal, where a non-OK status wins
+     (`session_completion.rb:98-102`, `spec/grpc_spec.rb:176`); a surplus frame
+     holding malformed gzip before non-OK trailers is a control where the remote
+     status wins (`spec/grpc_spec.rb:164`, `:176-183`), and a surplus frame over
+     the wire bound is the counter-control that still fails (`:185-190`).
+     Connect checks a client-streaming call's count once a second data frame has
+     passed its frame checks, so a well-formed second response fails
+     `unimplemented` before a later error terminal is read, while a malformed or
+     truncated second frame fails with its framing error (D2 order), which the
+     corpus pins;
    - malformed: anything else, which fails with the model's first error.
 
    The server side checks `request_complete?` and the Web tail check the same
@@ -553,9 +563,10 @@ or inside a payload.
      details are checked against the status limit, then the field block,
      counting each field's name and value plus 32 bytes, against the smaller
      of the status wire limit and the gRPC field limit
-     (`lib/connectrpc/grpc.rb:37-46`, `:122-143`); only then is the Web line
-     size checked (`grpc_web.rb:93-104`). Over either, the terminal is the
-     minimal replacement. When even the minimal status cannot fit, the
+     (`lib/connectrpc/grpc.rb:37-46`, `:122-143`). Over either, the terminal
+     is the minimal replacement. The Web line size check that follows
+     (`grpc_web.rb:96-101`) cannot fire once both pass, so the property does
+     not plant a fault there. When even the minimal status cannot fit, the
      expected outcome is a `resource_exhausted` raise with the output aborted
      and no terminal written. The corpus keeps the status wire limits 44 and
      43 as the boundary (`spec/grpc_web_spec.rb:532-539`).
@@ -637,9 +648,15 @@ or inside a payload.
      invalid bytes in every value a server parses. Each boundary has its own
      expected outcome: `request_protocol` only classifies, returning a
      protocol from the method and `content-type` and skipping header work for
-     Connect GET (`server.rb:61-73`); the CORS path answers or passes the
-     request on; and the dispatching entry points give each malformed value
-     the documented code for that field, not a generic `internal`. This
+     Connect GET (`server.rb:61-73`). The CORS path answers an allowed
+     preflight with 204 and its CORS fields, answers a disallowed origin or an
+     oversized or invalid preflight with 403, and passes other requests on,
+     decorated when the origin is allowed (`grpc_web_cors.rb:67-101`,
+     `:121-142`). The dispatching entry points give a negotiation failure its
+     bare HTTP status, such as 406 for a malformed or unacceptable Web
+     `accept` (`grpc_web_server.rb:71-83`), and give each malformed field
+     value the documented RPC code for that field, not a generic `internal`;
+     ordinary metadata that is not parsed is passed through, not rejected. This
      covers servers with and without instrumentation or a host-supplied
      lifecycle, with gRPC-Web enabled, and both Connect GET and POST. The
      public outcome is the same with and without instrumentation.
@@ -691,21 +708,25 @@ Every case of every property also checks:
 
 - **No unexpected exception.** Only `ConnectRPC::Error` (or the target's
   documented failure type, such as `ProxyFailure` or `Failure`) may leave the
-  code under test. Any other exception fails the property as a crash.
+  code under test. Any other exception fails the property as a crash, except
+  for a corpus case whose `pending` marker (D7) pins exactly that exception;
+  the exact match passes for that case only, and a different exception, a
+  hang or the corrected outcome still fails.
 - **Safe public errors, trusted diagnostics.** For errors the library generates
   locally, the public message comes from the target's fixed set and never
   contains input bytes. For a valid remote error (a Connect error body or
-  terminal, or `grpc-message`), the public message equals the model's decoded
-  peer message, and no local diagnostic, such as a parse exception's text,
-  reaches it; for gRPC, a decoded rich status message takes precedence over
-  `grpc-message`. When a failure has an internal cause (a JSON, argument, codec
-  or `Zlib` error, or `Compression::Malformed` with its native cause), a target
-  that reports it to `on_error` reports that cause, and a lifecycle that records
-  it records it as the first failure; a later record of the public `Error` is
-  expected and allowed. A failure with no internal cause, such as a truncated
-  envelope, records only the public `Error`. When the deadline wins after a
-  native gzip failure, the model expects the raw `Zlib` error to be reported
-  (Verified facts).
+  terminal, or `grpc-message` beside a final status, including a non-numeric
+  one), the public message equals the model's decoded peer message, and no local
+  diagnostic, such as a parse exception's text, reaches it; for gRPC, a decoded
+  rich status message takes precedence over `grpc-message`. When a failure has
+  an internal cause (a JSON, argument, codec or `Zlib` error, or
+  `Compression::Malformed` with its native cause), a target that reports it to
+  `on_error` reports that cause, and a lifecycle that records it records it as
+  the first failure; a later record of the public `Error` is expected and
+  allowed. A failure with no internal cause, such as a truncated envelope,
+  records only the public `Error`. When the deadline wins after a native gzip
+  failure, the model expects the raw `Zlib` error to be reported (Verified
+  facts).
 - **Bounded progress.** The scripted input counts data reads, end-of-input
   reads (`nil` or empty), bytes and scheduled waits (such as a CONNECT
   socket's `:wait_readable`) separately. Every data read makes progress; data
@@ -730,8 +751,12 @@ Every case of every property also checks:
   stuck thread ([rustc test
   harness](https://doc.rust-lang.org/rustc/tests/index.html)). Hang failures are
   not shrunk, since every attempt would wait out the deadline; the failure file
-  holds the original case. A shrink attempt that hangs is discarded and does not
-  replace the failure being shrunk. Neither mechanism can act when the worker
+  holds the original case. A shrink attempt that times out ends shrinking: the
+  worker writes the best case found so far, with the original failure's
+  outcome, then fails the property with it (Ruby) or exits (Rust). A Ruby run
+  aborts instead only when the attempt's thread does not stop. Shrinking also
+  has a total time cap, after which the best case so far is written and
+  reported in the same way. Neither mechanism can act when the worker
   holds the process, for example a Ruby thread stuck in native code with the
   GVL.
 - **Per-case deadline, out of process.** The campaign runs each lane under a
@@ -742,9 +767,10 @@ Every case of every property also checks:
   (`gems/connectrpc-hyper/scripts/check.rb:12`), whose harness uses all
   available parallelism by default
   ([`--test-threads`](https://doc.rust-lang.org/rustc/tests/index.html#--test-threads-num_threads)).
-  The worker appends a start record before each case and a finish record
-  after it, whatever the outcome, with the property, seed and index, to a
-  progress file in the report directory; shrink attempts write their own
+  When a progress file is configured, which only the campaign does, the
+  worker appends a start record before each case and a finish record after
+  it, whatever the outcome, with the property, seed and index, to that file
+  in the report directory; shrink attempts write their own
   pairs. The supervisor's per-case deadline exceeds the in-process deadline
   plus its join bound, so a case the worker can still report on is not
   killed by that deadline. When a started case has no finish record within
@@ -893,7 +919,9 @@ path rule. Rejected: it would run on the same bundle and Rubies as `specs`,
 duplicating setup for every change that already selects `specs`.
 
 **Campaign tier.** `mise run fuzz:campaign` runs every core `:fuzz` spec with a
-random recorded seed, a large case count and a run deadline. Like the
+random recorded seed, a large case count and a run deadline. The case count
+is sized, and measured in phase 2, so the run finishes within the deadline,
+as the lifecycle campaign pairs `ROUNDS` with `DEADLINE`. Like the
 lifecycle campaign it uses its own RSpec options file and helper, so SimpleCov
 does not start; the campaign is not coverage evidence, and `mise run test`
 keeps SimpleCov's full `lib/**` scope. For that to hold, the campaign's
@@ -918,9 +946,10 @@ Phase 2 adds the workflow with the core lane only. Phase 5 adds a
 the environment, writing `vendor/hyper/fuzz/campaign/`), and phase 6 an
 `async:fuzz:campaign` lane that runs the Async package's setup and bundle and
 writes `vendor/async/fuzz/campaign/<Ruby>/`. Both run under the same
-supervisor. Each phase that adds a lane shows that the lane ran its
-properties and kept its report when a planted failure, and separately a
-planted stall, made it exit non-zero.
+supervisor. Each phase that adds a lane meets the verification map's
+Campaign row for that lane: a planted failure, a planted hang, a run deadline
+expiring during an active case and one expiring in setup each exit non-zero
+with the expected report.
 
 Alternatives: no campaign (gating tier only), which explores only the fixed
 seeds; or a weekly schedule, which halves the cost and the exploration.
@@ -990,7 +1019,7 @@ independent, and their order follows D1's rank.
 | Phase | Scope | Packages | Evidence |
 | --- | --- | --- | --- |
 | 1 | `spec/support/fuzz.rb` (generators, shrinker, seeds, per-case deadline, failure files), corpus layout, `mise run fuzz`; envelope reader (rank 1) and terminal and end of input (rank 2); development and support docs | core | Properties fail first on planted faults (verification map); measured gating time |
-| 2 | Campaign: `fuzz:campaign` and its helper, `fuzz.yml` with the core lane, alerts, `docs/ci.md` | core, workflows | `lint:workflows`, `scheduled_alert_spec.rb`, a local `mise run fuzz:campaign` with a planted failure before merge; the first dispatched run after merge |
+| 2 | Campaign: `fuzz:campaign` and its helper, `fuzz.yml` with the core lane, alerts, `docs/ci.md` | core, workflows | `lint:workflows`, `scheduled_alert_spec.rb`, local `mise run fuzz:campaign` runs covering the verification map's Campaign row (planted failure, planted hang, active-case and setup deadlines) before merge; the first dispatched run after merge |
 | 3 | gRPC-Web input and output (rank 3) and gzip decode (rank 4) | core | Planted faults; corpus seeded with the existing fixed cases that still apply |
 | 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name case fails before its fix; the value-side and GET cadence cases fail before their fixes or land as `pending`; `rbs:check` |
 | 5 | hyper frame tap (rank 8): Rust properties, shrinker and failure files, `frame_tap.jsonl`, `hyper:fuzz`, the serial `hyper:fuzz:campaign` lane in `fuzz.yml` | core (the shared fixture), `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; every CI job selected, since `spec/fixtures/fuzz/**` selects them all; lane evidence as in D8 |
@@ -1082,5 +1111,13 @@ deadline a hard cap that marks an active case incomplete, added GET's check
 order with a grammar-valid control, restricted the campaign's file pattern
 so SimpleCov stays unloaded, and wrote Rust timeout records to uncaptured
 stderr.
+
+A seventh round spelled out the CORS and negotiation outcomes per entry
+point, wrote the full Connect GET order into the check-order model, separated
+a non-numeric final `grpc-status` (a remote failure) from a malformed initial
+one (a local failure), let an exact `pending` match override the crash rule
+for that case only, tied Web status replacement to the gRPC terminal checks,
+made a timed-out shrink attempt end shrinking under a total cap, and sized
+the campaign case count to its deadline.
 
 No questions remain open.
