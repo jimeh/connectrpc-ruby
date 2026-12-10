@@ -234,7 +234,7 @@ are an explicit bridge described [below](#opt-in-framework-compatibility).
 | Owner | Supported API and extension SPI |
 | --- | --- |
 | Core | Method, non-generic Service, Client/Server options and calls, records, Metadata, CancellationSource/Token/Registration, Deadline/Context, Error/ErrorDetail, `Keepalive` (since 0.3.0), explicit NetHTTP (since 0.3.0 with `ca_file:`, `certificate_chain:`, `private_key:` and `proxy:`) and Google binding entry points |
-| Core shared, unary and observation SPI | `_Cancellation`, `_Binding`, `_Transport`, `_Input`, `_Handler`, `_Invoker`, callable clocks/error handlers, `Deadline#monotonic_expiry` (since 0.4.0), `_Subscriber`, six separate optional observer callback capabilities, host lifecycle Handle, `Server#start_call`, and `Server#request_protocol` and `Server#rpc_for` (since 0.4.0) |
+| Core shared, unary and observation SPI | `_Cancellation`, `_Binding`, `_Transport`, `_Input`, `_Handler`, `_Invoker`, callable clocks/error handlers, `Deadline#monotonic_expiry` (since 0.4.0), `_Subscriber`, eight separate optional observer callback capabilities (two since 0.5.1), host lifecycle Handle, `Server#start_call`, and `Server#request_protocol` and `Server#rpc_for` (since 0.4.0) |
 | Core metrics (`connectrpc/metrics`) | `Metrics::Definitions`, `Instrument`, `Subscriber` and `ConnectionObserver` (custom sinks call its `publish_state` once their metrics exist); the `Metrics::_Recorder` sink SPI and the structural `Metrics::_ConnectionEvent` shape |
 | Core streaming and gRPC/Web SPI | `_StreamingTransport`, `_StreamExchange`, streaming input/output, `_GRPCTransport`, `_GRPCStreamExchange`, `_GRPCStatusCodec`, native server publication/output interfaces including `_GRPCWebOutput`; see the protocol-specific sections below |
 | Rack | Middleware constructor/call and shared `_App`, `_Body`, `_CallableBody`, `_Stream`, env and response contracts; the framework adapter `transfer_response` SPI (since 0.4.0); the `connectrpc.cancellation` env key, whose host-supplied value must satisfy `_Cancellation` (since 0.5.0); the `PumaDisconnect` middleware constructor and `call` (since 0.5.0) |
@@ -280,14 +280,16 @@ the request's protocol intent without checking that the Server enables it, and
 `Server#rpc_for(path)`, which returns the declaration for an exact path or nil.
 
 Instrumentation subscribers return an opaque object or nil. They may implement
-any subset of attach, detach, processing_finished, finished, message_received and
-message_sent. The separate `_ObserverAttach`, `_ObserverDetach`,
-`_ObserverProcessingFinished`, `_ObserverFinished`, `_ObserverMessageReceived` and
-`_ObserverMessageSent` interfaces let applications deliberately check a capability;
+any subset of attach, detach, processing_finished, finished, message_received,
+message_sent, response_started and request_ended. The separate `_ObserverAttach`,
+`_ObserverDetach`, `_ObserverProcessingFinished`, `_ObserverFinished`,
+`_ObserverMessageReceived`, `_ObserverMessageSent` and, since 0.5.1,
+`_ObserverResponseStarted` and `_ObserverRequestEnded` interfaces let applications
+deliberately check a capability;
 returning an arbitrary object from `start` does not automatically validate all
 its optional callbacks. Core resolves methods once into private typed callback
-records at one reflection boundary. Call, Outcome and Completion are shallowly
-immutable Data values. In particular, the client Call's carrier remains mutable
+records at one reflection boundary. Call, Outcome, Completion, ResponseStart and
+RequestEnd are shallowly immutable Data values. In particular, the client Call's carrier remains mutable
 for validated propagation injection. Handle exposes `activate`, `finish`,
 `record_failure`, `host_rejected!` and `host_rejected?` for hosting. Construction,
 processing bookkeeping and Instrumentation.start/safely/carrier are internal.

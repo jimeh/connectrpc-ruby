@@ -9,6 +9,11 @@ class APISubscriber
   def start: (ConnectRPC::Instrumentation::Call) -> APISubscriber
   def finished: (ConnectRPC::Instrumentation::Completion) -> void
 end
+class APILifecycleObserver
+  def initialize: () -> void
+  def response_started: (ConnectRPC::Instrumentation::ResponseStart) -> nil
+  def request_ended: (ConnectRPC::Instrumentation::RequestEnd) -> nil
+end
 class APIInvoker
   def initialize: () -> void
   def call: (ConnectRPC::Method[untyped, untyped], untyped, ConnectRPC::Context) -> untyped

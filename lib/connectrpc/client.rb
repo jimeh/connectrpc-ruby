@@ -111,6 +111,8 @@ module ConnectRPC
       lifecycle.request_bytes = outgoing.body.bytesize if lifecycle && outgoing.http_method != "GET"
       transport = @transport #: _Transport
       response = transport.call(outgoing)
+      # The whole response is in hand, so the offset includes its body download.
+      lifecycle&.response_started(response.status)
       yield response if block_given?
       active.check!
       Protocol.check_size!(response.body, @response_wire_limit)

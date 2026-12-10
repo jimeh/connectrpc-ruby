@@ -41,9 +41,13 @@ module ConnectRPC
         end
       end
 
+      # Only the close that claims the half-close, and returns, ends a client
+      # request; finish_transport's internal close never does.
       def close_send
         operation(:writing) do
+          claimed = !@send_closed
           close_exchange_send
+          @lifecycle&.request_ended if claimed && !@server
           nil
         end
       end
@@ -141,6 +145,7 @@ module ConnectRPC
         raise Error.new(:internal, "Missing streaming terminal"), cause: nil unless @server
 
         @eof = true
+        @lifecycle&.request_ended
         nil
       end
 

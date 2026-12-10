@@ -27,12 +27,17 @@ module ConnectRPC
       owned = nil
       # @type var error: Exception?
       error = nil
-      return bare(415, {}, cancellation: cancellation) unless http2 && @protocol.include?(:grpc)
-      return bare(405, { "allow" => ["POST"] }, cancellation: cancellation) unless http_method == "POST"
+      unless http2 && @protocol.include?(:grpc)
+        return native_rejection(bare(415, {}, cancellation: cancellation), lifecycle)
+      end
+      unless http_method == "POST"
+        return native_rejection(bare(405, { "allow" => ["POST"] }, cancellation: cancellation), lifecycle)
+      end
 
       values = Protocol.headers(headers)
       unless GRPCProtocol.media?(Protocol.single(values, "content-type"))
-        return bare(415, { "accept-post" => [GRPCProtocol::CONTENT_TYPE] }, cancellation: cancellation)
+        rejection = bare(415, { "accept-post" => [GRPCProtocol::CONTENT_TYPE] }, cancellation: cancellation)
+        return native_rejection(rejection, lifecycle)
       end
 
       lifecycle, owned = begin_native_processing(path, values, lifecycle, http_method)
@@ -102,13 +107,15 @@ module ConnectRPC
       StreamingContext.new(publish: ->(snapshot) { publish_grpc_snapshot(state, snapshot) }, **options)
     end
 
+    # Returns the published head's status; the caller starts the response.
     def publish_grpc_snapshot(state, metadata)
-      state.publish.call(grpc_head(metadata, state.encoding))
+      head = grpc_head(metadata, state.encoding)
+      state.publish.call(head)
       state.published = true
-      nil
+      head.status
     end
 
-    def publish_grpc_head(state)
+    def publish_grpc_head(state) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
       return if state.published
 
       context = state.context #: Context
@@ -117,7 +124,8 @@ module ConnectRPC
       elsif !state.head_attempted
         state.head_attempted = true
         context.response_metadata.freeze
-        publish_grpc_snapshot(state, context.response_metadata)
+        status = publish_grpc_snapshot(state, context.response_metadata)
+        state.lifecycle&.response_started(status)
       end
       raise(state.error || Error.new(:internal, "gRPC headers were not published")) unless state.published
     end

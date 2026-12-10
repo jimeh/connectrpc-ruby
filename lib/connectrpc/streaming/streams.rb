@@ -53,12 +53,15 @@ module ConnectRPC
     end
 
     # An attempt is recorded before the publisher runs, so a raising publisher
-    # is never invoked twice; head_failed? reports that failure.
+    # is never invoked twice; head_failed? reports that failure. The publisher
+    # returns the head's HTTP status. Observers learn of the head only once it
+    # is marked published, so one that yields cannot fail another send.
     def publish_snapshot
       @response_metadata.freeze
       @headers_sent = true
-      @publish.call(@response_metadata)
+      status = @publish.call(@response_metadata)
       @headers_published = true
+      @lifecycle&.response_started(status)
       nil
     end
 

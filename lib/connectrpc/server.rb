@@ -214,6 +214,8 @@ module ConnectRPC
       error = e
       raise
     ensure
+      # An error or rejection head; a no-op after encode_response's success head.
+      lifecycle.response_started(response.status) if lifecycle && response && !error
       if lifecycle && !lifecycle.outcome
         head, trailers = Instrumentation.unary_carriers(response ? response.headers : {})
         lifecycle.processing_finished(code: response&.status == 200 && cleaned && !error ? "OK" : lifecycle.code,
@@ -383,6 +385,7 @@ module ConnectRPC
       Protocol.check_size!(body, @response_wire_limit)
       context.check!
       context.commit!
+      lifecycle&.response_started(200)
       lifecycle&.message_sent(body.bytesize)
       TransportResponse.new(status: 200, headers: headers, body: body)
     end
@@ -400,6 +403,13 @@ module ConnectRPC
     def bare(status, headers, context: nil, cancellation: nil)
       context ? context.commit! : cancellation&.check!
       TransportResponse.new(status: status, headers: headers, body: "")
+    end
+
+    # A native entry point's rejection before processing starts commits its head
+    # on the handle the host passed.
+    def native_rejection(response, lifecycle)
+      lifecycle&.response_started(response.status)
+      response
     end
 
     # Record once from normalized headers, before validation, so terminal

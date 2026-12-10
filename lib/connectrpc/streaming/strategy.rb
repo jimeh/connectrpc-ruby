@@ -40,8 +40,10 @@ module ConnectRPC
       def single_response?(method) = method.is_a?(Method) || method.is_a?(ClientStreamMethod)
       def decode_error(_server) = :internal
 
-      def leading(exchange, reader, accept_encoding, timeout, input:) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+      # Client heads only. A trailers-only or rejected head still starts the response.
+      def leading(exchange, reader, accept_encoding, timeout, input:, lifecycle: nil) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength
         head = @head = exchange.response_head(timeout: wait(timeout))
+        lifecycle&.response_started(head.status)
         values = Protocol.headers(head.headers)
         GRPCProtocol.check_fields!(values)
         reject_media(input, exchange, head, timeout) unless GRPCProtocol.media?(Protocol.single(values, "content-type"))

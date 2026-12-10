@@ -105,6 +105,14 @@ ConnectRPC::Instrumentation::Outcome.new(
 ).response_trailers.fetch("x-tail", []).size
 ConnectRPC::Instrumentation::Outcome.new("OK", 200, nil, nil, 0.1, 1, 2, {}, {}).response_trailers.size
 ConnectRPC::Instrumentation::Outcome.new("OK", 200, nil, nil, 0.1, 1, 2, {}, {}, {}).response_trailers.size
+# @type var started: ConnectRPC::_ObserverResponseStarted
+started = APILifecycleObserver.new
+started.response_started(ConnectRPC::Instrumentation::ResponseStart.new(offset: 0.25, http_status: 200))
+started.response_started(ConnectRPC::Instrumentation::ResponseStart.new(0.5, 503))
+# @type var ended: ConnectRPC::_ObserverRequestEnded
+ended = APILifecycleObserver.new
+ended.request_ended(ConnectRPC::Instrumentation::RequestEnd.new(offset: 0.75))
+ended.request_ended(ConnectRPC::Instrumentation::RequestEnd.new(1.0))
 
 source = ConnectRPC::CancellationSource.new
 token = source.token

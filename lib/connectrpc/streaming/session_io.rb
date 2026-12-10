@@ -96,9 +96,11 @@ module ConnectRPC
         if strategy.is_a?(GRPCProtocol::Strategy)
           grpc = @input #: _GRPCStreamExchange
           return strategy.leading(grpc, @reader, @accept_encoding, @recovery_expires ? recovery_timeout : nil,
-                                  input: self)
+                                  input: self, lifecycle: @lifecycle)
         end
         head = @recovery_expires ? exchange.response_head(timeout: recovery_timeout) : exchange.response_head
+        # Every head the transport returns starts the response, before validation.
+        @lifecycle&.response_started(head.status)
         validate_response_status(head.status)
         values = Protocol.headers(head.headers)
         validate_response_headers(values)

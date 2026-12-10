@@ -679,6 +679,81 @@ optional `connectrpc/metrics` layer, not loaded by `require "connectrpc"`, turns
 the lifecycle and these callbacks into backend-neutral metrics for the
 Prometheus and Yabeda packages.
 
+Since 0.5.1, `response_started(start)` and `request_ended(ended)` are optional
+callbacks, discovered once and isolated per observer like the others.
+`start` is an `Instrumentation::ResponseStart` with `offset` and
+`http_status`; `ended` is an `Instrumentation::RequestEnd` with `offset`. The
+offset is a Float of monotonic seconds since the lifecycle started, the origin
+of `Completion#duration`; the handle starts just after the subscribers'
+`start` callbacks. `http_status` is the response head's Integer HTTP status.
+Neither record carries headers, metadata, trailers, payloads, peer addresses
+or exception text. Core alone fires both events. Each fires at most once per
+call, through a latch set before notifying, and the handle checks for its
+terminal finish before each observer's delivery, so no delivery starts after
+`finished`. A callback already running in another fiber when the handle
+finishes can still return after `finished`. An observer that yields inside
+`response_started` can let another fiber of the same call send a message, so a
+later observer can see that `message_sent` first.
+
+A server fires `response_started` once, when core commits a response head
+locally. A head published through a host publisher (Connect streams, gRPC and
+gRPC-Web, streamed or buffered) fires after the publisher returns and core
+marks the head published. A returned Connect unary response fires where core
+finishes building it: a success just before its `message_sent`, and an error or
+a rejection core renders (such as 415, 405, an unknown method or a timeout
+error) before `processing_finished`.
+The 505, 415 and 405 rejections `call_stream` and `call_grpc` return before
+processing starts fire on the handle the host passed, and a gRPC-Web preflight
+rejection fires with the status of the response actually returned. As with `message_sent`,
+this is local acceptance by the host or its buffer, not delivery;
+`Completion#delivery` remains the delivery fact. A head accepted locally whose
+response is then lost still counts, such as a buffered gRPC-Web aggregate that
+overflows at completion. A publisher that raises fires nothing, a gRPC-Web head
+core rejected never reaches the publisher (only its fallback head fires),
+admission and host rejections write no core head, and a CORS preflight starts
+no lifecycle.
+
+A client fires `response_started` once, when core first holds a response head
+the transport returned, before protocol validation. A non-200 status, a head
+with the wrong content type and a gRPC trailers-only head therefore fire; the
+status lets a sink classify them. A head a transport rejects itself, such as
+hyper's gRPC field check, a transport that raises before returning a head and
+a call cancelled, abandoned or expired before core reads the head fire
+nothing. Connect unary fires when `_Transport#call` returns, so its offset
+includes the body download: time to the full response, not to its first byte.
+Streams and gRPC read the head lazily, on the first `receive` or `headers` or
+when core recovers a remote error after a send failure, so a bidi caller that
+sends before reading sees a later offset than the head's arrival.
+
+`request_ended` fires once when the request stream ends by the caller's or
+handler's own action. On a client, it fires when `close_send` claims the
+half-close and the exchange's `close_send` returns without raising: an
+application's close, the close before a client-streaming response and the
+implicit close after the one request of gRPC unary and server-streaming calls,
+including a close after a failed send, forgiven or not. It means core claimed
+the half-close, not that the upload ended cleanly or that the peer received
+the end: hyper and Async H2 can retire an upload whose response ended first
+and still return from the close, and `HTTP1Transport` reports writer failures
+through `write` and `finish`. The close core makes itself when the response
+ended first, a close that raises and a call abandoned before its close fire
+nothing. On a server, it fires when the handler's session reads a clean end of
+input, from `receive` or from `request_complete?` for single-request methods,
+and for gRPC-Web when the check after its one message reads end of input; a
+clean end core reads itself before rejecting an empty request (gRPC-Web, or a
+single-request stream with no message) fires too. A handler that never reads to
+the end fires nothing. Connect unary fires `request_ended` on neither role.
+
+Per role, `response_started` precedes the first `message_sent` on a server and
+the first `message_received` on a client; `request_ended` follows the last
+`message_sent` on a client and the last `message_received` on a server. A
+server may read the request end after it responded. Native hosts deliver
+`response_started` before `processing_finished`, because they hold processing
+completion until the work returns; on Rack, Rails and Testing, a streaming or
+gRPC-Web handler error delivers `processing_finished` first. The callbacks run
+where core performs the operation: the handler's thread or task for a server
+head, and the session's owning thread or reactor on a client, possibly from
+separate read and write fibers, so recorders must be thread and fiber safe.
+
 Call facts contain role, Connect protocol, recognized immutable Method or nil,
 client endpoint host/port and a propagation carrier, never message objects.
 Since 0.3.0, client calls also carry the request's `url_scheme`, its `url_path`

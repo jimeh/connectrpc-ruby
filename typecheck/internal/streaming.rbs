@@ -70,13 +70,13 @@ module ConnectRPC
     def stream_head: (Metadata, codec, encoding) -> StreamHead
   end
   class StreamingContext
-    @publish: ^(Metadata) -> void
+    @publish: ^(Metadata) -> Integer
     @headers_sent: bool
     @headers_published: bool
     @owner_thread: Thread
     @owner_scheduler: Object?
     @stream_closed: bool
-    def initialize: (publish: ^(Metadata) -> void, ?request_metadata: metadata_input, ?deadline: Deadline?, ?lifecycle: Instrumentation::Handle?, ?cancellation: _Cancellation?) -> void
+    def initialize: (publish: ^(Metadata) -> Integer, ?request_metadata: metadata_input, ?deadline: Deadline?, ?lifecycle: Instrumentation::Handle?, ?cancellation: _Cancellation?) -> void
     private
     def check_headers_scope!: () -> nil
     def publish_headers: (?check: bool) -> nil

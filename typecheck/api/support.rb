@@ -23,6 +23,19 @@ class APISubscriber
   end
 end
 
+class APILifecycleObserver
+  def response_started(start)
+    start.offset.round
+    start.http_status.succ
+    nil
+  end
+
+  def request_ended(ended)
+    ended.offset.round
+    nil
+  end
+end
+
 class APIInvoker
   def call(method, request, context)
     context.response_metadata.add("rpc", method.name)

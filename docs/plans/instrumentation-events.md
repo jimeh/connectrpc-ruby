@@ -458,7 +458,10 @@ The new callbacks follow the existing rules:
   hosts deliver `response_started` first, because they hold processing
   completion until the work returns; on Rack, Rails and Testing a streaming
   or Web handler error delivers `processing_finished` first. A server may read
-  the request end after responding.
+  the request end after responding. An observer that yields inside
+  `response_started` can let another fiber of the same call send a message,
+  so a later observer can see that `message_sent` first (Jim's decision on
+  2026-12-10, during phase 1 review).
 - Thread and fiber: the callbacks run where core performs the operation, as
   the message callbacks do: the handler's thread or task for a server head,
   the session's owning thread or reactor for client operations, possibly from
