@@ -84,9 +84,9 @@ Terminal and end-of-input rules:
   for gRPC, a decoded rich status message takes precedence over `grpc-message`
   (`lib/connectrpc/grpc.rb:93-99`).
 - Failure records: a parse failure with an internal cause reports that cause to
-  the target's `on_error` (`terminal.rb:11-13`, `compression.rb:98-110`) or
-  records it on the lifecycle before raising the public error
-  (`server.rb:421-428`). A lifecycle may also record the public `Error`
+  the owner's `on_error` (`terminal.rb:11-13`, `framing.rb:116-117`) or records
+  it on the lifecycle before raising the public error (`server.rb:362-363`,
+  `:421-428`). A lifecycle may also record the public `Error`
   afterwards (`server.rb:198-199`, `lib/connectrpc/streaming/session.rb:122-131`);
   the first recorded failure is the call's error
   (`lib/connectrpc/instrumentation.rb:206-215`). When the deadline wins after a
@@ -105,11 +105,12 @@ gRPC-Web input and output:
   bytes at `5 + wire_limit`. The encoded bound is checked on the raw read,
   before quartet decoding, and the decoded bound after it
   (`grpc_web_io.rb:11-12`, `:33-42`). Both checks run on every read, so which
-  fires first depends on where the read boundaries fall. A declared Content-Length above the
-  encoded bound is rejected before reading (`:13-17`). Noncanonical quartets
-  and a short or partial body are `invalid_argument` (`:67`, `:77-80`). Valid
-  text reaches the encoded bound before the decoded one only with many
-  separately padded groups, since a one-byte group encodes to four bytes.
+  fires first depends on where the read boundaries fall. A declared
+  Content-Length above the encoded bound is rejected before reading (`:13-17`).
+  Noncanonical quartets and a short or partial body are `invalid_argument`
+  (`:67`, `:77-80`). Valid text reaches the encoded bound before the decoded one
+  only with many separately padded groups, since a one-byte group encodes to
+  four bytes.
 - The server writes the Web response terminal as a `0x80` frame of
   `key: value\r\n` lines, replaced by a minimal `grpc-status` terminal when it
   exceeds the status wire limit (`grpc_web.rb:93-104`); when even that cannot
@@ -199,10 +200,23 @@ Query, header and status parsing:
     (`grpc_web_server.rb:32`), and `cors_response` itself
     (`grpc_web_cors.rb:75`).
 
-  An invalid byte in `connect-timeout-ms` or `content-encoding` is a 400
-  "Malformed request metadata" (`server.rb:421-428`), and one in ordinary
-  metadata is omitted. Whether any supported host can deliver such a name or
-  value is not verified.
+  Invalid bytes in other parsed header values give mixed outcomes, observed
+  the same way on a gRPC-Web server and by the round-3 plan reviewers:
+  - `accept` raises `ArgumentError` out of `Server#call` through
+    `GRPCWeb.accept_entry` (`grpc_web.rb:45`), which `call_grpc_web` re-raises
+    (`grpc_web_server.rb:56-64`);
+  - `grpc-timeout` and `content-length` give `internal` "Internal error" with
+    the `ArgumentError` sent to `on_error`, instead of `internal` "Invalid
+    grpc-timeout" (`grpc.rb:154-155`) and `invalid_argument` "Invalid
+    Content-Length" (`protocol.rb:167-174`);
+  - `connect-timeout-ms` on a Connect GET gives 500, because GET parses the
+    timeout on its own path (`server.rb:233-244`), while on a Connect POST it
+    and `content-encoding` give 400 "Malformed request metadata"
+    (`server.rb:421-428`);
+  - ordinary metadata values are omitted.
+
+  Whether any supported host can deliver such a name or value is not
+  verified.
 
 Package-owned parsers:
 
@@ -282,18 +296,18 @@ Package-owned parsers:
   (`.github/workflows/ci.yml:111-143`); `async_specs` runs `async:test`
   (`ci.yml:391-427`); `hyper` runs `hyper:verify` (`ci.yml:999-1048`), which
   includes `hyper:check`.
-- The lifecycle campaign is the precedent for a non-gating long run: a
-  scheduled `soak.yml` matrix with a run deadline, a recorded seed, a report
-  artifact and an alert issue (`.github/workflows/soak.yml`,
-  `docs/ci.md:222-240`, `docs/development.md:883-947`). It runs RSpec with its
-  own options file and helper, so SimpleCov never starts
-  (`docs/development.md:903-905`). It first ran after merge, because a
-  workflow can be dispatched only once its file exists on the default branch
+- The lifecycle campaign is the precedent for a non-gating long run: a scheduled
+  `soak.yml` matrix with a run deadline, a recorded seed, a report artifact and
+  an alert issue (`.github/workflows/soak.yml`, `docs/ci.md:222-240`,
+  `docs/development.md:883-947`). It runs RSpec with its own options file and
+  helper, so SimpleCov never starts (`docs/development.md:903-905`). It first
+  ran after merge, because a workflow can be dispatched only once its file
+  exists on the default branch
   ([#99](https://github.com/jimeh/connectrpc-ruby/pull/99),
   [workflow_dispatch](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#workflow_dispatch));
-  once it has run, it can be dispatched against another branch or tag. Alerts cover only
-  the workflows listed in `.github/workflows/scheduled-alerts.yml:11` and
-  `scripts/scheduled_alert.rb:20-21`.
+  once it has run, it can be dispatched against another branch or tag. Alerts
+  cover only the workflows listed in `.github/workflows/scheduled-alerts.yml:11`
+  and `scripts/scheduled_alert.rb:18-22`.
 - Tool pins stay exact and must be at least seven days old
   (`docs/development.md:492-498`, `Gemfile:7`). Every bundle is independent:
   root, Rails, Async, Falcon, hyper and the others each have their own Gemfile.
@@ -321,12 +335,11 @@ Package-owned parsers:
   AGPL-3.0-only, released 2026-04-27.
 - cargo-fuzz requires a nightly Rust toolchain for its `-Z` sanitizer flags
   ([setup.md](https://github.com/rust-fuzz/book/blob/18cfe0e68cfee717392552d3511bac08458d2c01/src/cargo-fuzz/setup.md)).
-  [proptest 1.12.0](https://crates.io/api/v1/crates/proptest/1.12.0) declares
-  Rust 1.88, above hyper's MSRV;
-  [1.11.0](https://crates.io/api/v1/crates/proptest/1.11.0) declares 1.85.
+  proptest 1.12.0 declares Rust 1.88, above hyper's MSRV, and 1.11.0 declares
+  1.85 ([crates.io index entry](https://index.crates.io/pr/op/proptest)).
 
 Release dates and licenses are from the RubyGems version pages and the
-crates.io API on 2026-12-10.
+crates.io index on 2026-12-10.
 
 ## Decisions
 
@@ -388,9 +401,12 @@ the code with one of:
    the gRPC field grammars and timeout units
    ([PROTOCOL-HTTP2.md#L31-L39](https://github.com/grpc/grpc/blob/v1.76.0/doc/PROTOCOL-HTTP2.md#L31-L39),
    [#L109-L114](https://github.com/grpc/grpc/blob/v1.76.0/doc/PROTOCOL-HTTP2.md#L109-L114)),
-   widened where the repository deliberately accepts more, such as leading
-   zeros in `grpc-status` (`spec/grpc_spec.rb:14-20`), the HTTP/1.1 head
-   grammar for CONNECT replies, and the repository's documented limits and
+   whose `grpc-status` grammar (`1*DIGIT`) already allows the leading zeros
+   the repository accepts (`spec/grpc_spec.rb:14-20`), widened where the
+   repository deliberately accepts more, such as `grpc-timeout` `0S` as an
+   already expired deadline although the grammar asks for a positive value
+   (`grpc.rb:160`, `spec/grpc_spec.rb:64`), the HTTP/1.1 head grammar for
+   CONNECT replies, and the repository's documented limits and
    error table. The model has no incremental state and no limits other than
    the documented ones.
 
@@ -399,22 +415,25 @@ the code with one of:
    input and reports the fault that becomes observable at the earliest read,
    breaking ties in the reader's documented check order: for envelopes, flags,
    then length against the wire bound, then the payload
-   (`framing.rb:90-111`); for Web input, the encoded bound, then quartet
-   decoding, then the decoded bound (`grpc_web_io.rb:32-42`). The model still
-   computes from whole fields, not from the reader's state.
+   (`framing.rb:90-111`); for Web input, the read's size against the amount
+   requested, the encoded bound, quartet decoding, then the decoded bound
+   (`grpc_web_io.rb:32-42`). The model still computes from whole fields, not
+   from the reader's state. For any case with more than one fault, this model
+   is authoritative, and the single-fault properties in D3 apply only to cases
+   with one fault.
 2. **A reference encoder.** Inputs are built from known values: messages are
    framed by a spec encoder, gzip members come from `Zlib::GzipWriter`, base64
    from `Array#pack`, queries from a form encoder with randomized escaping. The
    expected output is the known value, not a decode.
-3. **A different implementation, as a secondary check.** gzip is
-   cross-checked with `Zlib::GzipReader`, read in bounded `readpartial` pieces
-   member by member, moving to the next member through `unused`
+3. **A different implementation, as a secondary check.** gzip is cross-checked
+   with `Zlib::GzipReader`, read in bounded `readpartial` pieces member by
+   member, moving to the next member through `unused`
    ([zlib.c#L4069](https://github.com/ruby/zlib/blob/v3.2.3/ext/zlib/zlib.c#L4069),
-   [#L4113](https://github.com/ruby/zlib/blob/v3.2.3/ext/zlib/zlib.c#L4113));
-   D3 item 4 gives the policy where they differ; and the three CONNECT readers are checked against each other
-   after each has been checked against the head model. Agreement between
-   implementations never replaces the model, because hyper's reader and the
-   Async one are ports of core's.
+   [#L4113](https://github.com/ruby/zlib/blob/v3.2.3/ext/zlib/zlib.c#L4113)); D3
+   item 4 gives the policy where they differ. The three CONNECT readers are
+   checked against each other after each has been checked against the head
+   model. Agreement between implementations never replaces the model, because
+   hyper's reader and the Async one are ports of core's.
 
 Successful decodes are checked against the model for every chunking, and
 first errors against the model for that case's chunking, never by comparing
@@ -435,20 +454,22 @@ Go toolchain stays available for one-off checks when a model is in doubt.
 Every property also asserts the shared invariants in D4. Inputs come from a
 grammar generator plus a mutator (flip, truncate, insert, duplicate, splice)
 applied to valid inputs. Every input is fed under a random chunking whose
-interior reads return 1 to 16,384 bytes, biased toward 1-byte, prefix-sized and
-boundary-crossing splits. A `nil` or empty read means end of input to these
-readers, so it appears only where the case ends its input, and premature end
-of input is its own generated fault: clean before a prefix, truncation inside
-one or inside a payload.
+interior reads return 1 to 16,384 bytes and never more than the reader asked
+for, as the existing `fragment` helper does (`spec/streaming_spec.rb:23-34`),
+biased toward 1-byte, prefix-sized and boundary-crossing splits. Over-long reads
+are separate generated cases. A `nil` or empty read means end of input to these
+readers, so it appears only where the case ends its input, and premature end of
+input is its own generated fault: clean before a prefix, truncation inside one
+or inside a payload.
 
 1. **Envelope reader.**
    - Fragmentation invariance: for every generated byte sequence and chunking,
      the frames read equal the model's, and the final outcome (clean end,
      terminal, or first error code and message) equals the model's for that
      chunking (D2).
-   - Wire bound before payload: a length above the applicable wire or terminal
-     bound fails `resource_exhausted` after the reader has consumed exactly the
-     5 prefix bytes.
+   - Wire bound before payload: for a prefix with valid flags, a length above
+     the applicable wire or terminal bound fails `resource_exhausted` after the
+     reader has consumed exactly the 5 prefix bytes.
    - Decoded bound after inflate: a compressed payload within the wire bound
      whose inflated size exceeds the message or terminal bound fails
      `resource_exhausted`; at exactly the bound it succeeds.
@@ -461,26 +482,35 @@ one or inside a payload.
    - Over-long chunks: an input that returns more than `exact` still needs fails
      "Input exceeded requested fragment"; one that returns more than the 16 KiB
      request but no more than is still needed is accepted, as today.
-2. **Terminal and end of input.** For generated response streams (data
+2. **Terminal and end of input.** Generated response streams (data
    envelopes, terminals with and without errors, trailing bytes, truncation
-   anywhere) driven through a client session over a scripted exchange, success
-   happens exactly when the model sees a valid terminal followed by EOF and a
-   response count the method allows: exactly one for unary and client
-   streaming, any number including zero for server streaming and bidi.
-   Otherwise the first error matches the model. The server side checks
-   `request_complete?` and the Web tail check the same way. gRPC cases vary
-   trailers-only heads and trailers.
+   anywhere) run through a client session over a scripted exchange. The model
+   sorts each into one of three outcomes:
+   - valid OK completion: an OK terminal, then EOF, with exactly one response
+     for unary and client streaming and any number including zero for server
+     streaming and bidi; only this outcome succeeds;
+   - valid remote failure: a well-formed error terminal, or non-OK gRPC
+     trailers including a trailers-only response, then EOF; the call fails with
+     the peer's error, and the response count is not checked
+     (`session_completion.rb:98-102`, `spec/grpc_spec.rb:176`);
+   - malformed: anything else, which fails with the model's first error.
+
+   The server side checks `request_complete?` and the Web tail check the same
+   way. gRPC cases vary trailers-only heads and trailers.
 3. **gRPC-Web input and output.**
    - Input: for raw bytes split into flush groups, each separately base64
      padded, then chunked arbitrarily, decoded bytes equal the raw bytes.
      Mutated encodings fail `invalid_argument` exactly when the model's quartet
-     check fails.
+     check fails and no earlier check rejects the same read.
    - Input bounds: each read checks the encoded bound on its raw bytes, then
      decodes, then checks the decoded bound, so the expected first error comes
      from the D2 model over the case's reads. Each bound is driven at, below
      and above its limit, with and without a declared Content-Length; valid
      input reaches the encoded bound only through many one-byte padded groups,
-     so the encoded cases also use Content-Length and malformed input.
+     so the encoded cases also use Content-Length and malformed input. A read
+     that returns more than the requested amount fails `resource_exhausted`
+     "Message exceeds byte limit" before any other check
+     (`grpc_web_io.rb:33`).
    - Output: generated handlers (messages, errors, trailers near and over the
      status limits) run through the server's Web path with a recording output,
      so the server, not the harness, decides the order of writes. An
@@ -493,16 +523,22 @@ one or inside a payload.
 4. **Gzip decode.**
    - Concatenated members of generated messages decode to their concatenation.
    - Policy against the bounded reference: empty input decodes to empty output
-     by design (`GzipReader` rejects it). The reference reads each member in
-     bounded pieces under the same output limit, and the first event in output
-     order decides: output past the limit is `resource_exhausted`, a reader
-     error is malformed. A member whose output crosses the limit fails
-     `resource_exhausted` even if its trailer is bad, because the trailer is
-     checked after its output. When the reference sees mid-member corruption
-     within one 16 KiB window of the limit, either outcome is accepted, since
-     zlib's detection point depends on input chunking. Otherwise the decoder
-     fails exactly when the reference rejects, and on success returns the same
-     bytes.
+     by design (`GzipReader` rejects it). `GzipReader` also rejects header
+     flag `0x02` as "multi-part"
+     ([zlib.c#L2786-L2791](https://github.com/ruby/zlib/blob/v3.2.3/ext/zlib/zlib.c#L2786-L2791)),
+     which [RFC 1952](https://www.rfc-editor.org/rfc/rfc1952) section 2.3.1
+     defines as FHCRC
+     and the decoder accepts, so an FHCRC member with a correct header CRC is
+     expected to decode. The reference reads each member in bounded pieces
+     under the same output limit, and members are decided in order: a member
+     with no fault decodes, output past the limit is `resource_exhausted`, and
+     a reader error is malformed. A member that both crosses the limit and
+     fails validation, by a bad trailer or by corruption, may fail either way,
+     because zlib can detect the error before Ruby delivers the crossing output
+     callback; the corpus pins both sides of that boundary (a three-byte member
+     under a two-byte limit is `resource_exhausted` with a valid trailer and
+     `Malformed` with a corrupt CRC). Otherwise the decoder fails exactly when
+     the reference rejects, and on success returns the same bytes.
    - Retention: the property records each native output callback as
      `spec/gzip_spec.rb:361-380` does, and asserts that inflation stops at the
      first callback whose output crosses the limit. That is the observable form
@@ -523,25 +559,31 @@ one or inside a payload.
      at most 1,024 scanned bytes between checks, generating escapes that
      straddle check offsets. Today's value decoding has no such bound (see
      Verified facts), so the first straddling case is a phase 4 finding,
-     handled under D9.
+     handled under D9. If phase 4 leaves it pending, the straddling generator
+     runs in a pinned variant that asserts today's outcome, so the generated
+     cases neither fail every run nor stop running.
 6. **Header fields.**
    - Each parser is total over generated values: arbitrary bytes, both string
      encodings, invalid UTF-8, repeated entries and values at digit-count
      limits. It returns a value or raises the documented `Error` with the
      model's code; it never raises another exception.
-   - Timeouts: parsed values equal the model's from the protocol's unit table,
-     not from `TIME_UNITS`. Encoder round trips run over budgets the format can
-     represent: `GRPCProtocol.timeout` and `Deadline#timeout_ms` produce values
-     that parse to no less than the remaining budget and within one unit of
-     it, with the model in `Rational` arithmetic so float rounding cannot fail a
-     correct encoding. Separate cases pin the saturated outputs (`99999999H`
-     and ten digits) for budgets above them.
+   - Timeouts: parsed values equal the model's from the protocol's unit table
+     with the `0S` widening, not from `TIME_UNITS`. Encoder round trips run
+     over Float budgets the format can represent: `GRPCProtocol.timeout` and
+     `Deadline#timeout_ms` produce values within one unit of the budget and no
+     less than the budget minus 1 ns, a tolerance for the budget's Float
+     representation. The encoders do not round strictly upward (a budget of
+     `0.001` encodes as `1` millisecond although its Float value is slightly
+     larger), and the plan does not claim they do. Separate cases pin the
+     saturated outputs (`99999999H` and ten digits) for budgets above them.
    - Every server entry point that takes a header map (`Server#call`,
      `request_protocol`, `call_stream`, `call_grpc`, `call_grpc_web` and the
      CORS path) never raises out for arbitrary names and values, including
-     invalid bytes in `content-type`. This covers servers with and without
-     instrumentation or a host-supplied lifecycle, and with gRPC-Web enabled.
-     The public outcome is the same with and without instrumentation.
+     invalid bytes in every value a server parses. Each malformed value gets
+     the documented code for that field, not a generic `internal`. This covers
+     servers with and without instrumentation or a host-supplied lifecycle,
+     with gRPC-Web enabled, and both Connect GET and POST. The public outcome
+     is the same with and without instrumentation.
 7. **JSON terminals and error bodies.** For generated JSON (valid shapes,
    wrong types, deep nesting, invalid encodings) and arbitrary bytes: the
    result is the model's error or the mapped `internal` or HTTP fallback, and no
@@ -558,19 +600,30 @@ one or inside a payload.
    - Each reader is checked against the head model for generated heads (status
      lines, fields, bare `\n` and `\r\n` endings, surplus bytes): the
      classification (`200`, `407`, refused, failed) matches, no byte past the
-     head end is consumed (Async and hyper), and a head over 10 MiB fails.
+     head end is consumed (Async and hyper), and a head over 10 MiB fails. The
+     status is classified before surplus, so a valid `407` or other non-200
+     head fails with its status in either mode (`proxy_tunnel.rb:125-135`,
+     `net_http.rb:251-261`, `conn.rs:797-807`).
+   - The readers diverge on a bare CR left at the end of a status-only head:
+     hyper strips it before checking the status (`conn.rs:876-878`), while the
+     Ruby readers' patterns reject it. The corpus records reader-specific
+     expectations for it, and phase 6 decides whether aligning them is a
+     behaviour change worth making.
    - Cases carry the reader's mode and an arrival schedule: which bytes each
      read or peek can return. The model derives each reader's observation from
      it: for NetHTTP, the bytes its buffered read took with the head; for Async
      and hyper, the bytes past the head's end in the peek that found it, which
      asks for at most 16 KiB or the room left under the cap. Strict mode
-     rejects observed surplus and h2c leaves it. Then the three readers' results
-     are compared for the same case where their observations agree.
+     rejects observed surplus on a `200` and h2c leaves it. Then the three
+     readers' results are compared for the same case where their observations
+     agree, outside the recorded divergences.
    - The Ruby readers take scripted sockets. hyper's `read_head` takes a
      concrete `Socket`, so phase 6 must ship one of two drivers for it: a
      private peek-and-consume trait that a test can implement, or a loopback
      pair with the test writing each piece after observing the previous one
-     consumed. Driving only `head_end_at` and `check_status` would leave the
+     consumed. A loopback driver records what each peek returned, because TCP
+     may not reproduce the same peek boundaries on replay. Driving only
+     `head_end_at` and `check_status` would leave the
      carried three-byte scan untested and does not complete phase 6.
 
 ### D4. Shared invariants
@@ -586,28 +639,41 @@ Every case of every property also checks:
   terminal, or `grpc-message`), the public message equals the model's decoded
   peer message, and no local diagnostic, such as a parse exception's text,
   reaches it; for gRPC, a decoded rich status message takes precedence over
-  `grpc-message`. When a failure has an internal cause (a JSON, argument,
-  codec or `Zlib` error, or `Compression::Malformed` with its native cause),
-  a target that reports it to `on_error` reports that cause, and a lifecycle
-  that records it records it as the first failure; a later record of the public `Error` is
+  `grpc-message`. When a failure has an internal cause (a JSON, argument, codec
+  or `Zlib` error, or `Compression::Malformed` with its native cause), a target
+  that reports it to `on_error` reports that cause, and a lifecycle that records
+  it records it as the first failure; a later record of the public `Error` is
   expected and allowed. A failure with no internal cause, such as a truncated
   envelope, records only the public `Error`. When the deadline wins after a
   native gzip failure, the model expects the raw `Zlib` error to be reported
   (Verified facts).
-- **Bounded progress.** The scripted input counts calls and bytes. Every call
-  that returns data makes progress; the number of read calls is at most the
-  bytes delivered plus the frames read plus a small constant; and no single
-  read asks for more than 16 KiB. A case that exceeds its call budget fails as a
-  hang. As a backstop for a loop that never reads, each Ruby case runs in a
-  thread joined under a bounded per-case deadline. On expiry the property
-  writes the case's failure file, fails with the case, the last read count and
-  the thread's backtrace, then kills the thread and joins it under a second
-  bound; if it still has not stopped, for example inside a native call, the
-  run aborts after writing its report rather than continue beside a live
-  thread. Each Rust case runs on a spawned thread whose result the test awaits
-  with `recv_timeout`; on expiry the test panics with the case's seed and
-  index, and the test process ends with the stuck thread. Expiry only ever
-  produces a failure, and no case waits on a fixed sleep.
+- **Bounded progress.** The scripted input counts calls, bytes and scheduled
+  waits (such as a CONNECT socket's `:wait_readable`) separately. Every call
+  that returns data makes progress; the number of data-returning read calls is
+  at most the bytes delivered plus the frames read plus a small constant,
+  waits are at most those the schedule holds, and no single read asks for more
+  than 16 KiB. A case that exceeds its call budget fails as a hang.
+- **Per-case deadline, in process.** For a loop that never reads but still
+  yields, each Ruby case runs in a thread joined under a bounded per-case
+  deadline. On expiry the property writes the case's failure file and fails
+  with the case, the last read count and the thread's backtrace, then kills
+  the thread and joins it under a second bound; if it has still not stopped,
+  the run aborts. Each Rust case runs on a spawned thread whose result the
+  test awaits with `recv_timeout`; on expiry the test writes the case's
+  failure file and panics with its seed and index, and the test process ends
+  with the stuck thread. Neither can act when the worker holds the process,
+  for example a Ruby thread stuck in native code with the GVL.
+- **Per-case deadline, out of process.** The campaign runs each lane under a
+  supervisor process, as `scripts/soak.rb` does for the lifecycle campaign
+  (`scripts/soak.rb:74-85`). Before each case the worker appends the case's
+  property, seed and index to a progress file in the report directory. When
+  no case finishes within the per-case deadline, or the run deadline passes,
+  the supervisor kills the worker's process group and writes the report
+  naming the last started case, which replays from its seed. A forced kill
+  keeps the case's identity and seed, not a backtrace or a minimized input. In
+  the gating tier, a stall the in-process deadline cannot reach ends at the CI
+  job timeout.
+- Expiry only ever produces a failure, and no case waits on a fixed sleep.
 - **Bounded consumption and retention.** Before a bound rejection, the code has
   consumed no more input than the model says it needs to decide, and, where a
   target exposes an output boundary (gzip callbacks, Web output writes), that
@@ -662,7 +728,10 @@ it.
   1.98.0 and MSRV 1.85, for about 260 lines of Rust frame and head parsing.
 
 Rust properties use a seeded generator in a `#[cfg(test)]` module (a xorshift
-PRNG, no new crate), run by the existing `cargo test --locked --lib`.
+PRNG, no new crate), run by the existing `cargo test --locked --lib`. The same
+module holds a small ddmin over the frame bytes and the split list, and a
+failure prints the seed, case index and hex input and writes a failure file
+(D7), so Rust failures replay and minimize like Ruby ones.
 Alternative: proptest 1.11.0, the newest release within MSRV. Rejected: a new
 crate tree through `cargo deny`, `cargo audit`, notices and the age rule for a
 few properties.
@@ -675,7 +744,9 @@ few properties.
   the campaign a random one that it records. `CONNECTRPC_FUZZ_CASES` scales the
   case count; `CONNECTRPC_FUZZ_ONLY` selects properties by name.
 - **Failures.** A failing case prints its replay command and writes the
-  minimized case to `vendor/fuzz/failures/<target>/` as a corpus entry.
+  minimized case as a corpus entry to `vendor/fuzz/failures/<target>/` for
+  core, `vendor/async/fuzz/failures/<target>/` for Async and
+  `vendor/hyper/fuzz/failures/<target>/` for hyper.
 - **Corpus.** Regression cases live in `spec/fixtures/fuzz/<target>.jsonl`, one
   JSON object per line, so a case replays without the generator that found it:
   - `property`: the property that runs it;
@@ -693,11 +764,15 @@ few properties.
     correct outcome, so a fix that lands without removing the marker shows up.
 
   CONNECT heads use the same fields in `spec/fixtures/fuzz/connect_head.jsonl`.
-  hyper reads a byte-identical copy inside its crate, which a core spec
-  compares with the root file, because `hyper:cross` and the canary run from
-  disposable copies of the package (`gems/connectrpc-hyper/scripts/cross.rb:9`,
-  `canary.rb:7`). The Rust test parses that fixed shape with a small
-  hand-written reader, with no JSON crate.
+  hyper keeps its corpus inside its crate, at
+  `gems/connectrpc-hyper/ext/connectrpc_hyper/fuzz/`: `frame_tap.jsonl` and a
+  byte-identical copy of `connect_head.jsonl`, which a core spec compares with
+  the root file. The crate cannot read the root file because `hyper:cross` and
+  the canary run from disposable copies of the package
+  (`gems/connectrpc-hyper/scripts/cross.rb:9`, `canary.rb:7`), and the
+  directory sits outside `src/`, so the gemspec's file list leaves it out of
+  the packaged gem (`connectrpc-hyper.gemspec:23-29`). The Rust tests parse
+  that fixed shape with a small hand-written reader, with no JSON crate.
 - **Promotion.** A fix PR adds the minimized case to the corpus with a reviewed
   expected outcome, so it replays first on every run of that target and stays
   after the generator changes. Cases are never deleted for passing; a case is
@@ -738,22 +813,28 @@ duplicating setup for every change that already selects `specs`.
 random recorded seed, a large case count and a run deadline. Like the
 lifecycle campaign it uses its own RSpec options file and helper, so SimpleCov
 does not start; the campaign is not coverage evidence, and `mise run test`
-keeps SimpleCov's full `lib/**` scope. It writes `vendor/fuzz/campaign/<Ruby>/`
-(a JSON lines log of seeds, case counts and outcome histograms, plus any
-failure files). The run deadline stops starting new cases well before the
-job's 30-minute timeout, and the per-case deadline (D4) ends a stuck case, so
-the report is written before the job could time out. A new scheduled
-workflow, `fuzz.yml`, runs it nightly and on dispatch on both Rubies, uploads
-the report for 14 days whatever the outcome, and joins `scheduled-alerts.yml` and
-`scheduled_alert.rb` with the title `Scheduled fuzz campaign failing`.
-Scheduled workflows are outside `ci.yml`, so `CIScope` does not apply.
+keeps SimpleCov's full `lib/**` scope. For that to hold, `:fuzz` spec files
+must not `require "spec_helper"` themselves, as some root specs do; they rely
+on the options file to load the right helper. A supervisor process (D4) runs
+each lane and writes `vendor/fuzz/campaign/<Ruby>/`: a JSON lines log of
+seeds, case counts and outcome histograms, the progress file, and any failure
+files. The supervisor stops the run at its deadline, well before the job's
+30-minute timeout, and ends a stalled case itself, so the report is written
+whether a case fails, hangs cooperatively or stalls the process. A new
+scheduled workflow, `fuzz.yml`, runs it nightly and on dispatch on both
+Rubies, uploads the report for 14 days whatever the outcome, and joins
+`scheduled-alerts.yml` and `scheduled_alert.rb` with the title
+`Scheduled fuzz campaign failing`. Scheduled workflows are outside `ci.yml`,
+so `CIScope` does not apply.
 
 Phase 2 adds the workflow with the core lane only. Phase 5 adds a
 `hyper:fuzz:campaign` lane (the Rust properties with a larger case count from
-the environment), and phase 6 an `async:fuzz:campaign` lane that runs the
-Async package's setup and bundle and writes `vendor/async/fuzz/campaign/<Ruby>/`. Each phase that adds a lane shows that the
-lane ran its properties and kept its report when a planted failure made it
-exit non-zero.
+the environment, writing `vendor/hyper/fuzz/campaign/`), and phase 6 an
+`async:fuzz:campaign` lane that runs the Async package's setup and bundle and
+writes `vendor/async/fuzz/campaign/<Ruby>/`. Both run under the same
+supervisor. Each phase that adds a lane shows that the lane ran its
+properties and kept its report when a planted failure, and separately a
+planted stall, made it exit non-zero.
 
 Alternatives: no campaign (gating tier only), which explores only the fixed
 seeds; or a weekly schedule, which halves the cost and the exploration.
@@ -766,16 +847,22 @@ otherwise it becomes an issue, and the case lands in the corpus with `pending`
 set to the issue number. A fix that changes a documented wire default or public
 error follows `docs/support.md`'s contract rules like any other change.
 
-The observed header-name case is phase 4's first corpus entry, with
-value-side cases for `content-type` beside it. The fix covers every path
-Verified facts lists as escaping: `request_protocol` (reached through
-`start_call`, the gRPC-Web branch of `Server#call`, `cors_response` and the
-Async host), the `record_request_metadata` normalization, `call_stream`,
-`call_grpc`, `call_grpc_web` and `cors_response`. No server entry point may
-raise on a header map, and the public outcome must not depend on
-instrumentation or on whether gRPC-Web is enabled. `process_call` already
-turns the error into a 500 inside its rescue; the fix decides whether that
-outcome should become a 400 like other malformed metadata.
+The observed header-name case is phase 4's first corpus entry, and phase 4
+fixes it, as settled. The fix covers every path Verified facts lists as
+escaping: `request_protocol` (reached through `start_call`, the gRPC-Web
+branch of `Server#call`, `cors_response` and the Async host), the
+`record_request_metadata` normalization, `call_stream`, `call_grpc`,
+`call_grpc_web` and `cors_response`. No server entry point may raise on a
+header map, and the public outcome must not depend on instrumentation or on
+whether gRPC-Web is enabled. `process_call` already turns the error into a 500
+inside its rescue; the fix decides whether that outcome should become a 400
+like other malformed metadata.
+
+The value-side cases in Verified facts (`content-type`, `accept`,
+`grpc-timeout`, `content-length`, and `connect-timeout-ms` on GET) go through
+the ordinary rule above. Phase 4 starts by recording each one's outcome at
+every entry point D3 item 6 drives, then fixes it with the header-name fix
+when the documented code is clear, or lands it as `pending` with an issue.
 
 The GET deadline gap (D3 item 5) is phase 4's second finding: phase 4 either
 makes value decoding check by scanned bytes, or files an issue and keeps the
@@ -817,8 +904,8 @@ independent, and their order follows D1's rank.
 | 1 | `spec/support/fuzz.rb` (generators, shrinker, seeds, per-case deadline, failure files), corpus layout, `mise run fuzz`; envelope reader (rank 1) and terminal and end of input (rank 2); development and support docs | core | Properties fail first on planted faults (verification map); measured gating time |
 | 2 | Campaign: `fuzz:campaign` and its helper, `fuzz.yml` with the core lane, alerts, `docs/ci.md` | core, workflows | `lint:workflows`, `scheduled_alert_spec.rb`, a local `mise run fuzz:campaign` with a planted failure before merge; the first dispatched run after merge |
 | 3 | gRPC-Web input and output (rank 3) and gzip decode (rank 4) | core | Planted faults; corpus seeded with the existing fixed cases that still apply |
-| 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name and GET cadence cases fail before their fixes or land as `pending` |
-| 5 | hyper frame tap (rank 8): Rust properties, `hyper:fuzz`, the `hyper:fuzz:campaign` lane in `fuzz.yml` | `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; lane evidence as in D8 |
+| 4 | GET query (rank 5), header fields (rank 6) including the header-name fix, JSON terminals and error bodies (rank 7) | core | Planted faults; the header-name case fails before its fix; the value-side and GET cadence cases fail before their fixes or land as `pending`; `rbs:check` for the `lib/` changes |
+| 5 | hyper frame tap (rank 8): Rust properties, shrinker and failure files, crate-local corpus, `hyper:fuzz`, the `hyper:fuzz:campaign` lane in `fuzz.yml` | `connectrpc-hyper`, workflows | `hyper:check`, `hyper:msrv` unchanged; lane evidence as in D8 |
 | 6 | CONNECT heads (rank 9): shared case file and hyper's checked copy, NetHTTP, Async and hyper properties with a `Socket` driver for `read_head`, `async:fuzz`, the `async:fuzz:campaign` lane | core, `connectrpc-async`, `connectrpc-hyper`, workflows | Each reader's spec reads the shared file; `hyper:package` still builds; lane evidence as in D8 |
 
 ## Verification map
@@ -828,7 +915,7 @@ independent, and their order follows D1's rank.
 | A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
 | A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses and h2c surplus. Known findings (the header-name and GET cadence cases) start as `pending` cases or fail first in the phase that fixes them. |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
-| Hang detection | A planted loop on an empty read fails the call-budget check; a planted loop that never reads fails the per-case deadline with its backtrace, in Ruby and in Rust, and its failure file and the run report are still written. |
+| Hang detection | A planted loop on an empty read fails the call-budget check; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report still names the last started case and its seed. |
 | Determinism | Two runs with the same seed produce identical case logs; a new property leaves the others' cases unchanged. |
 | Replay | The printed replay command reproduces a planted failure; the failure file loads as a corpus case with its configuration; a `pending` case that starts passing, or fails differently, fails the run. |
 | Runner pickup | RSpec output names each property and the run summary shows the D7 counts; `mise run fuzz` runs only the `:fuzz` examples. |
@@ -876,5 +963,14 @@ lifecycles record failures, drove Web output through the server, modelled
 what a CONNECT peek can see, required a hyper `Socket` driver in phase 6,
 pinned `pending` outcomes, and made per-case deadlines stop stuck threads in
 Ruby and Rust.
+
+A third round listed the value-side header outcomes and routed them through
+D9, split terminals into OK completion, remote failure and malformed, let a
+gzip member that both crosses the limit and fails validation fail either way
+and allowed FHCRC, made the D2 model authoritative for overlapping faults and
+added the Web read-size check, set a 1 ns tolerance for timeout round trips
+and the `0S` widening, classified CONNECT status before surplus and recorded
+the bare-CR divergence, gave the campaign an out-of-process supervisor, and
+gave Rust properties a shrinker, failure files and a crate-local corpus.
 
 No questions remain open.
