@@ -417,16 +417,7 @@ module ConnectRPC
           @progress.signal
         end
 
-        def classify(error)
-          case error
-          when Errno::ECONNREFUSED then :refused
-          when ::Async::TimeoutError, Errno::ETIMEDOUT then :timeout
-          when OpenSSL::SSL::SSLError then :tls
-          when ::Protocol::HTTP2::Error then :protocol
-          when EOFError, Errno::ECONNRESET, Errno::EPIPE, IOError then :closed
-          else :other
-          end
-        end
+        def classify(error) = ClientFailure.attempt_outcome(error)
 
         def arm_timer
           backoff = @policy.backoff

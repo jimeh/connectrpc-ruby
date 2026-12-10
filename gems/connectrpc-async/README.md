@@ -378,12 +378,15 @@ end.wait
 ```
 
 `HTTP1Transport.new(origin:, ca_file: nil, certificate_chain: nil, private_key:
-nil, connection_limit: 4, max_requests: 128, connect_timeout: 10, proxy:
-:environment)` is a Connect client over HTTP/1.1 that you select explicitly.
-Since 0.3.0 it reaches its origin through an `http://` proxy chosen by
-`proxy:`; see [Proxies](#proxies). Pass it as the `transport:` option of an
-existing core or generated client, inside an Async reactor that your
-application owns. Through core, it supports safe unary GET, both codecs
+nil, connection_limit: 4, max_requests: 128, connect_timeout: 10,
+connection_observer: nil, proxy: :environment)` is a Connect client over
+HTTP/1.1 that you select explicitly. Since 0.3.0 it reaches its origin through
+an `http://` proxy chosen by `proxy:`; see [Proxies](#proxies). Since 0.5.1
+`connection_observer:` receives the same `ConnectionEvent` values as
+`Transport`; see [Observing connections](#observing-connections). Pass it as
+the `transport:` option of an existing core or generated client, inside an
+Async reactor that your application owns. Through core, it supports safe unary
+GET, both codecs
 (protobuf and ProtoJSON) and identity or gzip encoding. Through the existing
 streaming SPI, it supports server streaming and client streaming. It has no
 gRPC or bidi capability. The standalone Async Host remains HTTP/2 only, and
@@ -1246,6 +1249,44 @@ servers do not answer it with `too_many_pings`.
   call succeeds. `close` additionally stops admission, fails waiting calls with
   `unavailable`, and cancels the backoff timer and any attempt, raw socket
   first.
+- Since 0.5.1, `HTTP1Transport` takes the same `connection_observer` and
+  publishes the same events from its owner reactor, so
+  `ConnectRPC::Metrics::ConnectionObserver` records it unchanged. An
+  `HTTP1Transport` connection serves one call at a time, so it counts in
+  `active` while open and not retiring, whether leased or idle; it counts in
+  `draining` while retiring, until its tasks join. A connection that a
+  finished call's cleanup finds not reusable, such as after a
+  `Connection: close` response, counts in `draining` from when that cleanup
+  retires it until its removal. The transport publishes that count, unless
+  another delivery is running then, which may report only the removal.
+  `pending_calls` counts calls waiting for a lease or for their own dial, and
+  `pending_bytes` is always 0.
+  Each dial is one attempt: a verdict publishes `:attempt_finished`, while a dial
+  that its call, deadline or `close` ended first publishes none and does not
+  change the last verdict. Its `:connection_closed` outcome is always
+  `:closed`. The transport has no idle reader, so an idle connection that the
+  server closed stays counted until a call finds it closed. State is `ready`
+  with an `active` connection, else `connecting` while a dial is open, else
+  `transient_failure` if the last verdict failed, else `idle`: it leaves
+  `transient_failure` when the next dial starts, not when a backoff window
+  ends. `HTTP1Transport` has no `connection_state` reader. While one delivery
+  runs, others are queued for it; an observer that stalls past 1024 queued
+  attempt, admission and close events drops the newer ones, and the last
+  delivered state and counts still match the transport once it returns. As on
+  the H2 transports, its observer's `StandardError`s, including an
+  `Async::TimeoutError`, are ignored. Deliveries run synchronously on the
+  owner reactor, in a task of the call or `close` that publishes, or of the
+  transport's abort when its owner exits, and a running delivery also
+  delivers what other calls changed meanwhile. Observer time reduces the
+  remaining deadline of the call that is delivering. During `close`, the
+  opening delivery uses part of the grace period, and later deliveries can
+  extend `close` beyond it. An interrupted delivery, such as one whose call
+  was cancelled, may already have reached the observer, so the next delivery
+  repeats the current state or counts even when they have not changed since
+  the last completed one, but not an interrupted attempt, admission or close
+  event. A repeated state names the interrupted state as its `previous_state`,
+  and if the observer already recorded it, adds one to
+  `client_connection_state_changes_total`.
 
 ## ThreadedTransport behavior
 

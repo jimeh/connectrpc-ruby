@@ -3,6 +3,7 @@
 require "uri"
 require_relative "http1_connection"
 require_relative "http1_exchange"
+require_relative "http1_observation"
 
 module ConnectRPC
   module Async
@@ -11,12 +12,15 @@ module ConnectRPC
       include Internal::Affinity
 
       def initialize(origin:, ca_file: nil, certificate_chain: nil, private_key: nil, connection_limit: 4,
-                     max_requests: 128, connect_timeout: 10, proxy: :environment)
+                     max_requests: 128, connect_timeout: 10, connection_observer: nil, proxy: :environment)
         initialize_affinity
         @origin = parse_origin(origin)
         @connection_limit = Internal.positive_integer(connection_limit, "connection_limit")
         @max_requests = Internal.positive_integer(max_requests, "max_requests")
         @connect_timeout = Internal.seconds(connect_timeout, "connect_timeout")
+        unless connection_observer.nil? || connection_observer.respond_to?(:call)
+          raise ArgumentError, "connection_observer must respond to call"
+        end
         if @origin.scheme == "http" && (ca_file || certificate_chain || private_key)
           raise ArgumentError, "TLS options require an HTTPS origin"
         end
@@ -29,6 +33,12 @@ module ConnectRPC
         @calls = {}.compare_by_identity
         @leases = []
         @idle = []
+        # Operations waiting for a lease or for their own dial.
+        @waiting = {}.compare_by_identity
+        # Whether the last dial verdict failed.
+        @failed = false
+        @connection_events = connection_observer &&
+                             Internal::HTTP1Observation.new(connection_observer, method(:observed_snapshot))
         @state = :running
         install_owner_guard
       end
@@ -39,6 +49,7 @@ module ConnectRPC
 
       def call(request)
         check_affinity!
+        @connection_events&.check_reentry!
         CallCancellation.with_request(request) do |outgoing|
           sent = first_attempt(outgoing)
           deferred = sent.lifecycle unless sent.equal?(outgoing)
@@ -69,12 +80,19 @@ module ConnectRPC
         raise ArgumentError, "A streaming block is required" unless block_given?
 
         check_affinity!
+        @connection_events&.check_reentry!
         CallCancellation.with_request(request) do |outgoing|
           with_operation(outgoing) do |operation|
             operate(operation) { dispatch(operation, streaming: true) }
             yield Internal::HTTP1Exchange.new(self, operation)
           end
         end
+      end
+
+      def close(grace: 5)
+        check_affinity!
+        @connection_events&.check_reentry!
+        super
       end
 
       private
@@ -140,7 +158,14 @@ module ConnectRPC
 
         check_request!(request)
         raise Error.new(:unavailable, "HTTP/1 transport admission is closed"), cause: nil unless @state == :running
-        raise Error.new(:unavailable, "HTTP/1 transport admission is full"), cause: nil if @calls.size >= @max_requests
+
+        if @calls.size >= @max_requests
+          if @connection_events
+            @connection_events.stage(:admission_rejected)
+            @connection_events.flush
+          end
+          raise Error.new(:unavailable, "HTTP/1 transport admission is full"), cause: nil
+        end
 
         # Registry values record cancellation delivery, not task completion.
         operation = { request: request, tasks: {}, events: {}, writer_state: :pending, writer_reported: false }
@@ -256,43 +281,116 @@ module ConnectRPC
             setup(operation, resource)
             return resource
           end
+          next if start_waiting(operation)
+
           @progress.wait
         end
+      rescue Exception => e # rubocop:disable Lint/RescueException -- a publication must not replace the escaping error
+        error = e
+        raise
+      ensure
+        # A dial's verdict has already removed its operation.
+        flush_after(error) if @waiting.delete(operation)
+      end
+
+      # Counts the operation as waiting for a lease. A publication can yield,
+      # so true means a lease released meanwhile must be looked for first.
+      def start_waiting(operation)
+        return false if @waiting.key?(operation)
+
+        @waiting[operation] = true
+        flush
       end
 
       def setup(operation, resource)
         check_operation!(operation)
         request = operation.fetch(:request)
-        expires = Internal.now + @connect_timeout
-        expires = [expires, Internal.now + request.deadline.remaining].min if request.deadline
+        started = Internal.now
+        deadline_expires = started + request.deadline.remaining if request.deadline
         check_operation!(operation)
-        resource.setup = @lifetime.async(finished: false) do |owned|
-          resource.setup = owned
-          operation.fetch(:tasks)[owned] = false
+        resource.attempt = :open
+        resource.started_at = started
+        @waiting[operation] = true
+        # The task exists and is registered before a publication can yield,
+        # so cleanup can cancel it, and it runs unless cancelled meanwhile.
+        # Like @lifetime.async, a finished lifetime starts no task.
+        raise ::Async::Task::FinishedError if @lifetime.finished?
+
+        task = ::Async::Task.new(@lifetime, finished: false) do
           activate(request) do
             check_request!(request)
             check_operation!(operation)
             dial(operation, resource)
-            socket = resource.raw
-            if @snapshot
-              socket = resource.socket = @snapshot.socket(resource.raw)
-              socket.hostname = Internal::TLS.server_name(@origin.hostname)
-              socket.connect
-              socket.post_connection_check(@origin.hostname)
-              unless [nil, "http/1.1"].include?(socket.alpn_protocol)
-                raise Internal::ALPNError, "HTTP/1.1 ALPN is required"
-              end
-            end
-            resource.socket = socket
+            resource.socket = handshake(resource)
             check_request!(request)
             check_operation!(operation)
-            resource.connection = Internal::HTTP1Connection.new(Internal::HTTP1Stream.new(socket, resource))
+            resource.connection = Internal::HTTP1Connection.new(Internal::HTTP1Stream.new(resource.socket, resource))
+            # Either verdict precedes lifecycle detachment, which can yield.
+            settle_attempt(operation, resource, :ready)
+          rescue StandardError => e
+            settle_failure(operation, resource, e)
+            raise
           end
         rescue StandardError => e
           request.lifecycle&.record_failure(e)
           raise
         end
-        Internal.wait(resource.setup, expires)
+        resource.setup = task
+        operation.fetch(:tasks)[task] = false
+        begin
+          flush
+          # connect_timeout bounds the dial, not the publication before it.
+          timeout_expires = Internal.now + @connect_timeout
+        ensure
+          task.run unless task.finished?
+        end
+        Internal.wait(task, deadline_expires ? [timeout_expires, deadline_expires].min : timeout_expires)
+      rescue Internal::Expired => e
+        # Only connect_timeout expiring strictly first, before the call or the
+        # transport ended the dial, is its verdict.
+        if timeout_expires && (!deadline_expires || timeout_expires < deadline_expires) &&
+           !local_end?(operation, resource)
+          settle_attempt(operation, resource, :failed, :timeout)
+        end
+        error = e
+        raise
+      rescue Exception => e # rubocop:disable Lint/RescueException -- a publication must not replace the escaping error
+        error = e
+        raise
+      ensure
+        settle_attempt(operation, resource, :abandoned)
+        flush_after(error)
+      end
+
+      # A dial's failure is its verdict, unless its call or the transport
+      # ended it first: then it is abandoned.
+      def settle_failure(operation, resource, error)
+        if error.is_a?(Error) || local_end?(operation, resource)
+          settle_attempt(operation, resource, :abandoned)
+        else
+          settle_attempt(operation, resource, :failed, Internal::ClientFailure.attempt_outcome(error))
+        end
+      end
+
+      # Whether the dial's call or the transport ended it.
+      def local_end?(operation, resource)
+        request = operation.fetch(:request)
+        @forced || operation[:cleaned] || operation[:retiring] || resource.aborted? ||
+          (request.cancellation ? request.cancellation.cancelled? : request.deadline&.expired?)
+      end
+
+      # Records the dial's one verdict or abandonment; later calls do nothing.
+      # Abandonment leaves the last verdict and publishes no attempt.
+      def settle_attempt(operation, resource, verdict, outcome = nil)
+        return unless resource.attempt == :open
+
+        resource.attempt = verdict
+        @waiting.delete(operation)
+        return if verdict == :abandoned
+
+        @failed = verdict == :failed
+        @connection_events&.stage(:attempt_finished, outcome: outcome || :ready,
+                                                     duration: Internal.now - resource.started_at)
       end
 
       # Publishes the raw socket to the origin or its proxy. An https://
@@ -310,6 +408,20 @@ module ConnectRPC
         # The raw socket is published, so an abort wakes the exchange.
         Internal::ProxyTunnel.establish(resource.raw, @origin.hostname, @origin.port, proxy, tls: true)
         check_operation!(operation)
+      end
+
+      # Returns the connection's socket: the raw socket, or its TLS session
+      # with an HTTPS origin.
+      def handshake(resource)
+        return resource.raw unless @snapshot
+
+        socket = resource.socket = @snapshot.socket(resource.raw)
+        socket.hostname = Internal::TLS.server_name(@origin.hostname)
+        socket.connect
+        socket.post_connection_check(@origin.hostname)
+        raise Internal::ALPNError, "HTTP/1.1 ALPN is required" unless [nil, "http/1.1"].include?(socket.alpn_protocol)
+
+        socket
       end
 
       def dispatch(operation, streaming: false)
@@ -537,7 +649,8 @@ module ConnectRPC
                 operation[:retiring] = true
                 resource&.abort
                 # Final descriptor release belongs to the owner after this
-                # child's lifecycle detachment and all worker joins.
+                # child's lifecycle detachment and all worker joins. The owner
+                # publishes too: the owner's wait on this task is bounded.
               end
             end
           end
@@ -577,12 +690,16 @@ module ConnectRPC
                 interruption ||= e
               end
               resource.finish!
-              @leases.delete(resource)
+              release_lease(resource)
             end
           end
           operation[:cleanup_complete] = true
           operation.fetch(:cleanup_done).resolve(nil)
           @progress.signal
+          @waiting.delete(operation)
+          settle_attempt(operation, resource, :abandoned) if resource
+          pending = Internal::Teardown.capture { flush }
+          interruption ||= pending
         end
         raise interruption if interruption
       end
@@ -610,7 +727,8 @@ module ConnectRPC
             interruption ||= e
           end
         end
-        interruption
+        pending = Internal::Teardown.capture { flush }
+        interruption || pending
       end
 
       def join_cleanup_task(operation, task)
@@ -666,14 +784,16 @@ module ConnectRPC
         end
         resource.finish!
         @idle.delete(resource)
-        @leases.delete(resource)
+        release_lease(resource)
         @progress.signal
+        escapes << Internal::Teardown.capture { flush }
         escapes.map! { |error| Internal::Teardown.escape(error) } if teardown
         interruption = escapes.compact.first
         raise interruption if interruption
       end
 
       def close_owned(expires)
+        flush
         waiter = @lifetime.async(finished: false) { @progress.wait until @calls.empty? }
         begin
           Internal.wait(waiter, expires)
@@ -688,6 +808,7 @@ module ConnectRPC
           Internal.cancel(waiter)
           Internal.join(waiter)
         end
+        flush
       end
 
       # Forces every lease, admitted operation and idle connection whatever
@@ -704,6 +825,7 @@ module ConnectRPC
           escapes << Internal::Teardown.capture { retire_idle(resource, teardown: true) }
         end
         @progress.signal
+        escapes << Internal::Teardown.capture { flush }
         Internal::Teardown.finish(escapes)
       end
 
@@ -716,9 +838,49 @@ module ConnectRPC
         escapes = [Internal::Teardown.capture { force_operations }]
         if @state != :closed && @leases.empty? && @calls.keys.all? { |operation| operation[:cleanup_complete] }
           finish_closed(false)
+          escapes << Internal::Teardown.capture { flush }
         end
         escapes << Internal::Teardown.capture { Internal.cancel(@lifetime) } if @state == :closed
         Internal::Teardown.finish(escapes)
+      end
+
+      # Removes a lease. Outside close, a ready connection that leaves is
+      # reported closed exactly once.
+      def release_lease(resource)
+        removed = @leases.delete(resource)
+        return unless removed && @connection_events && @state == :running && resource.attempt == :ready
+
+        @connection_events.stage(:connection_closed, outcome: :closed)
+      end
+
+      # Publishes after bookkeeping. Without an observer it does nothing.
+      def flush = @connection_events ? @connection_events.flush : false
+
+      # Publishes from a path that may be unwinding: an interruption of the
+      # publication is raised only when no other error is escaping.
+      def flush_after(error)
+        pending = Internal::Teardown.capture { flush }
+        raise pending if pending && !error
+      end
+
+      # Leased and idle connections that became ready count as active until
+      # retiring aborts them; retiring ones drain until removed.
+      def observed_snapshot
+        active = draining = 0
+        connecting = false
+        @leases.each do |resource|
+          case resource.attempt
+          when :ready then resource.aborted? ? draining += 1 : active += 1
+          when :open then connecting = true
+          end
+        end
+        state = if @state == :closing || @state == :closed then @state
+                elsif active.positive? then :ready
+                elsif connecting then :connecting
+                elsif @failed then :transient_failure
+                else :idle
+                end
+        [state, active, draining, @waiting.size]
       end
 
       def check_request!(request)

@@ -11,6 +11,22 @@ ConnectRPC::Async::HTTP1Transport.new(origin: "https://example.invalid", proxy: 
 ConnectRPC::Async::HTTP1Transport.new(origin: "http://example.invalid", proxy: URI("http://proxy.invalid:3128"))
 ConnectRPC::Async::HTTP1Transport.new(origin: "http://example.invalid", proxy: nil)
 ConnectRPC::Async::HTTP1Transport.new(origin: "http://example.invalid", proxy: :environment)
+# Since 0.5.1, connection events use the Transport observer contract.
+ConnectRPC::Async::HTTP1Transport.new(
+  origin: "http://example.invalid",
+  connection_observer: lambda do |event|
+    (event.active + event.draining + event.pending_calls + event.pending_bytes).succ
+    event.outcome&.to_s
+    nil
+  end
+)
+ConnectRPC::Async::HTTP1Transport.new(origin: "http://example.invalid", connection_observer: APIConnectionObserver.new)
+ConnectRPC::Async::HTTP1Transport.new(
+  origin: "http://example.invalid",
+  connection_observer: ConnectRPC::Metrics::ConnectionObserver.new(
+    recorder: APIRecorder.new, definitions: ConnectRPC::Metrics::Definitions.new, transport: "http1"
+  )
+)
 method = ConnectRPC::ServerStreamMethod.new(service: "test.Service", name: "Watch", request_type: String,
                                             response_type: String)
 client.server_stream(method, "query", timeout: nil) { |reader| reader.each(&:upcase) }

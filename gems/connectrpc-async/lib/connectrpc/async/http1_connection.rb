@@ -96,8 +96,10 @@ module ConnectRPC
 
       # One resource per reserved slot, including setup and destructive joins.
       # `forward` is the proxy an http:// origin's requests go through.
+      # `attempt` is nil before the dial, :open from dial start (monotonic
+      # `started_at`) until exactly one of :ready, :failed or :abandoned.
       class HTTP1Resource
-        attr_accessor :raw, :socket, :connection, :setup, :forward
+        attr_accessor :raw, :socket, :connection, :setup, :forward, :attempt, :started_at
 
         def finished? = !!@finished
         def finish! = @finished = true
