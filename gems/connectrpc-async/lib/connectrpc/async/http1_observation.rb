@@ -23,6 +23,8 @@ module ConnectRPC
           @counts = [0, 0, 0]
           @staged = []
           @delivering = nil
+          # The delivery in progress, kept if the observer does not return.
+          @uncertain = nil
         end
 
         def check_reentry!
@@ -42,10 +44,13 @@ module ConnectRPC
         # delivers what was staged. Returns whether it delivered anything.
         #
         # The last delivered state and counts change only once the observer
-        # returns. An interruption, including an Async::TimeoutError, leaves
-        # them, so the next flush delivers the interrupted state and counts
-        # again; a staged event it interrupted is not delivered again, and
-        # the rest stay staged.
+        # returns. An interrupted delivery may still have reached the
+        # observer, so the next flush repeats the current state, from the
+        # interrupted one, or the current counts, even when they equal the
+        # last delivered ones. A repeated state that the observer already
+        # saw counts as one more state change in ConnectRPC::Metrics. A
+        # staged event that was interrupted is not delivered again, and the
+        # rest stay staged.
         def flush
           return false if @delivering
 
@@ -54,17 +59,23 @@ module ConnectRPC
           begin
             loop do
               state, *counts = @snapshot.call
-              if state != @state
-                deliver(:state_changed, state, counts, previous_state: @state)
+              repeat, repeat_state = @uncertain
+              if state != @state || repeat == :state_changed
+                previous = repeat == :state_changed ? repeat_state : @state
+                @uncertain = [:state_changed, state]
+                deliver(:state_changed, state, counts, previous_state: previous)
                 @state = state
               elsif (staged = @staged.shift)
                 type, outcome, duration = staged
+                @uncertain = [type]
                 deliver(type, state, counts, outcome: outcome, duration: duration)
-              elsif counts != @counts
+              elsif counts != @counts || repeat
+                @uncertain = [:counts_changed]
                 deliver(:counts_changed, state, counts)
               else
                 break
               end
+              @uncertain = nil
               @counts = counts
               delivered = true
             end
@@ -76,8 +87,8 @@ module ConnectRPC
 
         private
 
-        # Ignores the observer's StandardError, except an Async::TimeoutError:
-        # that can be the delivering caller's own timeout, an interruption.
+        # Ignores every StandardError the observer raises, including an
+        # Async::TimeoutError, as ConnectionManager#emit does.
         def deliver(type, state, counts, previous_state: nil, outcome: nil, duration: nil)
           active, draining, pending_calls = counts
           event = ConnectionEvent.new(
@@ -86,8 +97,6 @@ module ConnectRPC
           )
           begin
             @observer.call(event)
-          rescue ::Async::TimeoutError
-            raise
           rescue StandardError
             nil
           end

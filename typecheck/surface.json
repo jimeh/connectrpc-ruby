@@ -423,7 +423,6 @@
     "ConnectRPC::Async::HTTP1Transport#acquire": {"kind":"method","visibility":"private","parameters":"operation","classification":"internal"},
     "ConnectRPC::Async::HTTP1Transport#activate": {"kind":"method","visibility":"private","parameters":"request, &work","classification":"internal"},
     "ConnectRPC::Async::HTTP1Transport#call": {"kind":"method","visibility":"public","parameters":"request","classification":"supported"},
-    "ConnectRPC::Async::HTTP1Transport#capture_flush": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::HTTP1Transport#check_cleanup!": {"kind":"method","visibility":"private","parameters":"operation","classification":"internal"},
     "ConnectRPC::Async::HTTP1Transport#check_operation!": {"kind":"method","visibility":"private","parameters":"operation","classification":"internal"},
     "ConnectRPC::Async::HTTP1Transport#check_request!": {"kind":"method","visibility":"private","parameters":"request","classification":"internal"},

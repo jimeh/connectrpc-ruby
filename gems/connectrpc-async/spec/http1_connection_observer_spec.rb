@@ -117,6 +117,20 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
                                .start(owner: self, role: :client, method: nil, carrier: {})
   end
 
+  # Holds the first matching delivery after forwarding it, until the
+  # delivering task is cancelled.
+  def forward_then_hold(entered, &match)
+    armed = true
+    lambda do |event|
+      metrics.call(event)
+      next unless armed && match.call(event)
+
+      armed = false
+      entered.resolve(nil)
+      Async::Promise.new.wait
+    end
+  end
+
   it "rejects an observer that does not respond to call" do
     reactor do
       expect { described_class.new(origin: "http://127.0.0.1:1", connection_observer: Object.new) }
@@ -372,6 +386,46 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
       expect(typed(events, :attempt_finished).map(&:outcome)).to eq([:ready])
       expect(current_state).to eq(["ready"])
       expect(count_gauges).to eq("active" => 1, "draining" => 0, "pending_calls" => 0)
+    end
+  end
+
+  it "redelivers the state after an interrupted connecting delivery, though it returns to the last one delivered" do
+    entered = Async::Promise.new
+    observer = forward_then_hold(entered) { |event| event.type == :state_changed && event.state == :connecting }
+    with_raw_http1(peer: ok_peer, connection_observer: observer) do |transport, origin, _, task|
+      source = ConnectRPC::CancellationSource.new
+      outgoing = request(origin).tap { |value| value.cancellation = source.token }
+      caller = task.async { rpc_error(nil) { transport.call(outgoing) } }
+      entered.wait
+      expect(current_state).to eq(["connecting"])
+      source.cancel
+      # The cancelled call's cleanup flushes after joining the delivering task.
+      caller.wait
+      expect(current_state).to eq(["idle"])
+      expect(count_gauges).to eq("active" => 0, "draining" => 0, "pending_calls" => 0)
+    end
+  end
+
+  it "redelivers the counts after an interrupted counts delivery, though they return to the last ones delivered" do
+    entered = Async::Promise.new
+    observer = forward_then_hold(entered) { |event| event.type == :counts_changed && event.pending_calls == 1 }
+    peer_entered = Async::Queue.new
+    peer_release = Async::Queue.new
+    with_raw_http1(peer: held_peer(peer_entered, peer_release), connection_limit: 1,
+                   connection_observer: observer) do |transport, origin, _, task|
+      first = task.async { transport.call(request(origin)) }
+      peer_entered.dequeue
+      source = ConnectRPC::CancellationSource.new
+      outgoing = request(origin).tap { |value| value.cancellation = source.token }
+      waiter = task.async { rpc_error(nil) { transport.call(outgoing) } }
+      entered.wait
+      expect(count_gauges["pending_calls"]).to eq(1)
+      source.cancel
+      waiter.wait
+      expect(current_state).to eq(["ready"])
+      expect(count_gauges).to eq("active" => 1, "draining" => 0, "pending_calls" => 0)
+      peer_release.enqueue(true)
+      expect(first.wait.body).to eq("ok")
     end
   end
 
@@ -760,29 +814,27 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "connection observer" do
     end
   end
 
-  it "raises the caller's own Async timeout out of a held admission rejection delivery" do
+  it "ignores an observer's Async timeout at closing like any other observer failure" do
     events = []
-    stalled = Async::Promise.new
     observer = lambda do |event|
       events << event
-      stalled.wait if event.type == :admission_rejected
       metrics.call(event)
+      raise Async::TimeoutError, "observer timeout" if event.type == :state_changed && event.state == :closing
     end
     entered = Async::Queue.new
     release = Async::Queue.new
-    with_raw_http1(peer: held_peer(entered, release), max_requests: 1,
-                   connection_observer: observer) do |transport, origin, _, task|
-      held = task.async { transport.call(request(origin)) }
+    with_raw_http1(peer: held_peer(entered, release), connection_observer: observer) do |transport, origin, _, task|
+      call = task.async { transport.call(request(origin)) }
       entered.dequeue
-      # The rejected caller's own timeout fires while its delivery is held.
-      expect { task.with_timeout(0.1) { transport.call(request(origin)) } }.to raise_error(Async::TimeoutError)
-      expect(typed(events, :admission_rejected).size).to eq(1)
-      expect(recorder.total(:client_admission_rejected_total)).to eq(0)
+      closer = task.async { transport.close(grace: 5) }
+      wait_until(task, "closing delivered") { events.last.state == :closing }
       release.enqueue(true)
-      expect(held.wait.body).to eq("ok")
-      expect(typed(events, :admission_rejected).size).to eq(1)
-    ensure
-      stalled.resolve(nil)
+      expect(call.wait.body).to eq("ok")
+      expect(closer.wait).to be(true)
+      expect(states(events).last(2)).to eq([%i[ready closing], %i[closing closed]])
+      expect(counts(events.last)).to eq([0, 0, 0])
+      expect(current_state).to eq(["closed"])
+      expect(count_gauges).to eq("active" => 0, "draining" => 0, "pending_calls" => 0)
     end
   end
 

@@ -698,7 +698,7 @@ module ConnectRPC
           @progress.signal
           @waiting.delete(operation)
           settle_attempt(operation, resource, :abandoned) if resource
-          pending = capture_flush
+          pending = Internal::Teardown.capture { flush }
           interruption ||= pending
         end
         raise interruption if interruption
@@ -727,7 +727,7 @@ module ConnectRPC
             interruption ||= e
           end
         end
-        pending = capture_flush
+        pending = Internal::Teardown.capture { flush }
         interruption || pending
       end
 
@@ -786,7 +786,7 @@ module ConnectRPC
         @idle.delete(resource)
         release_lease(resource)
         @progress.signal
-        escapes << capture_flush
+        escapes << Internal::Teardown.capture { flush }
         escapes.map! { |error| Internal::Teardown.escape(error) } if teardown
         interruption = escapes.compact.first
         raise interruption if interruption
@@ -825,7 +825,7 @@ module ConnectRPC
           escapes << Internal::Teardown.capture { retire_idle(resource, teardown: true) }
         end
         @progress.signal
-        escapes << capture_flush
+        escapes << Internal::Teardown.capture { flush }
         Internal::Teardown.finish(escapes)
       end
 
@@ -838,7 +838,7 @@ module ConnectRPC
         escapes = [Internal::Teardown.capture { force_operations }]
         if @state != :closed && @leases.empty? && @calls.keys.all? { |operation| operation[:cleanup_complete] }
           finish_closed(false)
-          escapes << capture_flush
+          escapes << Internal::Teardown.capture { flush }
         end
         escapes << Internal::Teardown.capture { Internal.cancel(@lifetime) } if @state == :closed
         Internal::Teardown.finish(escapes)
@@ -856,21 +856,10 @@ module ConnectRPC
       # Publishes after bookkeeping. Without an observer it does nothing.
       def flush = @connection_events ? @connection_events.flush : false
 
-      # Publishes from a disposition path. Returns the publication's
-      # interruption, including an Async::TimeoutError the observer raised,
-      # such as the delivering caller's own timeout, for the caller to raise
-      # after disposition; a StandardError is reported like other teardown.
-      def capture_flush
-        flush
-        nil
-      rescue Exception => e # rubocop:disable Lint/RescueException -- disposition continues; its caller raises the interruption
-        e.is_a?(::Async::TimeoutError) ? e : Internal::Teardown.escape(e)
-      end
-
       # Publishes from a path that may be unwinding: an interruption of the
       # publication is raised only when no other error is escaping.
       def flush_after(error)
-        pending = capture_flush
+        pending = Internal::Teardown.capture { flush }
         raise pending if pending && !error
       end
 
