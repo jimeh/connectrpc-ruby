@@ -152,7 +152,11 @@ RSpec.describe "Terminal and end-of-input properties", :fuzz do
   end
 
   succeeded = ->(expected) { expected.is_a?(Hash) && expected["result"] == "ok" }
-  remote = ->(expected) { expected.is_a?(Hash) && expected["first_failure"] == "public" && expected["result"] != "ok" }
+  # A valid remote failure: the peer's status, not a locally generated error.
+  remote = lambda do |expected|
+    expected.is_a?(Hash) && expected["first_failure"] == "public" && expected["result"] != "ok" &&
+      !Fuzz::LOCAL_MESSAGES.include?(expected["result"].last)
+  end
 
   property "terminal.connect_client", target: "terminal", cases: 500, generate: connect_client,
                                       model: ->(kase) { Fuzz::TerminalModel.connect_client(kase) },

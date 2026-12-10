@@ -73,8 +73,10 @@ module Fuzz
       number if number <= UINT32_MAX
     end
 
-    # Percent-decoding of grpc-message (PROTOCOL-HTTP2.md): a malformed
-    # escape stays as written; invalid UTF-8 becomes U+FFFD.
+    # Percent-decoding of grpc-message. PROTOCOL-HTTP2.md (grpc v1.76.0,
+    # "Responses") says a decoder must not error or drop the message on an
+    # invalid value, so a malformed escape stays as written and invalid UTF-8
+    # becomes U+FFFD.
     def decode_message(value)
       value.b.gsub(/%([0-9a-fA-F]{2})/n) { [Regexp.last_match(1).to_i(16)].pack("C") }
            .force_encoding(Encoding::UTF_8).scrub
@@ -82,7 +84,11 @@ module Fuzz
 
     # The final status from its field block, in the documented order: block
     # size, grpc-status cardinality, a missing status (HTTP fallback),
-    # grpc-message cardinality, status details, then code and message.
+    # grpc-message cardinality, status details, then code and message. The
+    # HTTP status decides only the missing-status fallback: a non-200 head
+    # whose trailers carry a status takes that status, as grpc-go v1.85.0 does
+    # for a gRPC content type (internal/transport/http2_client.go) and as
+    # spec/grpc_spec.rb pins; connect-go v1.21.1 rejects non-200 instead.
     def grpc_status(fields, cfg, http_status) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
       size = fields.sum { |name, values| values.sum { |value| name.bytesize + value.bytesize + 32 } }
       local("resource_exhausted", "gRPC field block exceeds byte limit") if size > cfg["grpc_status_wire_limit"]
@@ -230,7 +236,7 @@ module Fuzz
       return result if result == :undecidable
       return { "any" => result["any"].map { |option| server_outcome(option, request) } } if result.key?("any")
 
-      { "request" => request, "result" => result["result"], "consumed" => result["consumed"] }
+      { "request" => request, "result" => result["result"], "consumed" => result["consumed"], "reported" => [] }
     end
   end
 end

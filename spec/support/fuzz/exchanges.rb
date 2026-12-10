@@ -185,21 +185,24 @@ module Fuzz
       cfg = kase.config
       input = ScriptedInput.new(kase.input, chunks: kase.chunks, eof: cfg["eof"])
       seen = []
+      reported = []
       output = Output.new
       arguments = { path: declaration(cfg["protocol"] == "connect" ? "server_stream" : "unary").path,
                     http_method: "POST", headers: { "content-type" => [MEDIA.fetch(cfg["protocol"])] },
                     input: input, output: output, publish: ->(_head) {} }
-      dispatch(build_server(cfg, seen), cfg["protocol"], arguments)
+      dispatch(build_server(cfg, seen, reported), cfg["protocol"], arguments)
       input.verify!
       { "request" => seen.first&.unpack1("H*"), "result" => output.result(cfg["protocol"]),
-        "consumed" => input.consumed }
+        "consumed" => input.consumed, "reported" => reported.map { |error| error.class.name } }
     rescue Failure
       raise
     rescue StandardError => e
       Fuzz.crash(e)
     end
 
-    def build_server(cfg, seen)
+    # on_error records internal causes; identity request framing has none, so
+    # the model expects an empty list (D4).
+    def build_server(cfg, seen, reported)
       connect = cfg["protocol"] == "connect"
       rpc = declaration(connect ? "server_stream" : "unary")
       handler = if connect
@@ -213,7 +216,8 @@ module Fuzz
       ConnectRPC::Server.new(services: [ConnectRPC::Service.new(name: rpc.service, rpcs: [rpc])], binding: Binding,
                              status_codec: status_codec, handlers: { rpc.path => handler },
                              protocol: PROTOCOLS.fetch(cfg["protocol"]),
-                             request_wire_limit: cfg["request_wire_limit"], request_limit: cfg["request_limit"])
+                             request_wire_limit: cfg["request_wire_limit"], request_limit: cfg["request_limit"],
+                             on_error: ->(error, *) { reported << error })
     end
 
     def dispatch(server, protocol, arguments)

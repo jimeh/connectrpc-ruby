@@ -121,8 +121,19 @@ module Fuzz
   end
 
   def crash(error)
-    { "crash" => { "class" => error.class.name, "message" => error.message, "frame" => library_frame(error) } }
+    { "crash" => { "class" => error.class.name, "message" => text(error.message), "frame" => library_frame(error) } }
   end
+
+  # A diagnostic string that JSON can carry: valid UTF-8 as is, anything else
+  # as "hex:" and its bytes, so failure files and pending outcomes stay exact.
+  def text(value)
+    utf8 = value.dup.force_encoding(Encoding::UTF_8)
+    utf8.valid_encoding? ? utf8 : "hex:#{value.b.unpack1('H*')}"
+  end
+
+  # Property names declared per target, so corpus and replay rows that name
+  # no declared property fail instead of being skipped silently.
+  def registry = @registry ||= Hash.new { |hash, target| hash[target] = [] }
 
   def corpus(target)
     path = File.join(ROOT, "spec/fixtures/fuzz/#{target}.jsonl")
@@ -158,6 +169,20 @@ module Fuzz
 
     def skip(name) = skipped << name
 
+    # A replay that ran fewer rows than the file holds for the selected
+    # properties, including none, fails the run.
+    def check_replay!
+      path = Fuzz.replay_path
+      return unless path
+
+      rows = Fuzz.load_cases(path).select { |entry| Fuzz.selected?(entry["property"]) }
+      replayed = counts.values.sum { |entry| entry[:corpus] }
+      return if rows.any? && replayed == rows.size
+
+      raise "CONNECTRPC_FUZZ_REPLAY ran #{replayed} of #{rows.size} selected rows in #{path}; " \
+            "check the file and the property names it uses"
+    end
+
     def report
       return if counts.empty? && skipped.empty?
 
@@ -176,9 +201,12 @@ module Fuzz
   module DSL
     def property(name, target:, cases:, generate:, model:, run:, invariant: nil, predicates: {}, coverage: nil)
       file = caller_locations(1, 1).first.path.delete_prefix("#{Fuzz::ROOT}/")
+      Fuzz.registry[target] << name
       definition = Property.new(name: name, target: target, cases: cases, generate: generate, model: model, run: run,
                                 invariant: invariant, predicates: predicates, coverage: coverage, file: file)
-      it "property #{name}" do
+      # The caller metadata gives the example its declaration line, so a
+      # file:line selection picks one property.
+      it "property #{name}", caller: caller do
         unless Fuzz.selected?(name)
           Fuzz::Summary.skip(name)
           skip "not selected by CONNECTRPC_FUZZ_ONLY"
@@ -201,6 +229,7 @@ module Fuzz
     end
 
     def run
+      check_names unless Fuzz.replay_path
       corpus_entries.each { |entry| run_corpus(entry) }
       return if Fuzz.replay_path
 
@@ -220,6 +249,15 @@ module Fuzz
                 end
       entries.select { |entry| entry["property"] == @name }
     end
+
+    def check_names
+      unknown = Fuzz.corpus(@property.target).filter_map { |entry| entry["line"] unless known?(entry["property"]) }
+      return if unknown.empty?
+
+      fail_property("corpus rows name no declared #{@property.target} property: #{unknown.join(', ')}", nil)
+    end
+
+    def known?(name) = Fuzz.registry[@property.target].include?(name)
 
     def indices
       index = Fuzz.case_index
@@ -248,11 +286,13 @@ module Fuzz
     end
 
     # A pending case passes only while it reproduces its pinned outcome.
+    # Pinned outcomes compare by plain equality: a marker pins one exact
+    # outcome, never a set of alternatives.
     def check_pending(entry, kase, expected, status, detail)
       pending = entry["pending"]
       marker = "pending case #{entry['line']} (issue #{pending['issue']})"
       fail_property("#{marker} now matches the model; remove its marker", kase) if status == :pass
-      return Summary.record(@name, pending: 1) if Fuzz.match?(pending.fetch("outcome"), detail.observed)
+      return Summary.record(@name, pending: 1) if pending.fetch("outcome") == detail.observed
 
       text = "#{marker} failed differently from its pinned outcome: #{detail.message}"
       fail_case(kase, expected, Failure.new("pending", text, observed: detail.observed), entry["line"])
@@ -284,12 +324,21 @@ module Fuzz
     # only when it reproduces the marker's pinned outcome exactly.
     def pending_variant?(kase, failure)
       marker = @markers.find { |entry| @property.predicates.fetch(entry.dig("pending", "predicate")).call(kase) }
-      marker && Fuzz.match?(marker.dig("pending", "outcome"), failure.observed)
+      marker && marker.dig("pending", "outcome") == failure.observed
     end
 
+    # A run must execute at least half of its planned generated cases, and
+    # once it executes 20 or more, reach the targeted outcome class often
+    # enough; a generator that drifts into discards or the wrong class fails.
     def check_coverage
+      return if Fuzz.case_index
+
+      planned = indices.size
+      if @generated * 2 < planned
+        fail_property("executed #{@generated} of #{planned} planned generated cases; the rest were discarded", nil)
+      end
       fraction, = @property.coverage
-      return unless fraction && Fuzz.case_index.nil? && @generated >= 20
+      return unless fraction && @generated >= 20
       return if @hits >= fraction * @generated
 
       fail_property("generator reached the targeted outcome class in #{@hits} of #{@generated} cases, " \
@@ -311,9 +360,8 @@ module Fuzz
     def evaluate(kase, expected)
       observed = @property.run.call(kase)
       unless Fuzz.match?(expected, observed)
-        crash = observed.is_a?(Hash) && observed.key?("crash")
-        kind = crash ? "crash" : "outcome:#{Fuzz.difference(expected, observed)}"
-        return [:fail, Failure.new(kind, "observed outcome differs from the model", observed: observed)]
+        return [:fail, Failure.new(mismatch_kind(expected, observed), "observed outcome differs from the model",
+                                   observed: observed)]
       end
       @property.invariant&.call(kase, observed)
       [:pass, observed]
@@ -322,7 +370,17 @@ module Fuzz
     rescue Hang => e
       [:fail, Failure.new("progress", e.message)]
     rescue Exception => e # rubocop:disable Lint/RescueException -- report any harness escape as a failure
-      [:fail, Failure.new("harness", "#{e.class}: #{e.message}\n  #{Array(e.backtrace).first(6).join("\n  ")}")]
+      backtrace = Array(e.backtrace).first(6).join("\n  ")
+      [:fail, Failure.new("harness:#{e.class}", "#{e.class}: #{Fuzz.text(e.message)}\n  #{backtrace}")]
+    end
+
+    # The shrink key: a crash keeps its class and raising library frame, so
+    # minimization cannot trade one exception for another.
+    def mismatch_kind(expected, observed)
+      crash = observed["crash"] if observed.is_a?(Hash)
+      return "crash:#{crash['class']}@#{crash['frame']}" if crash
+
+      "outcome:#{Fuzz.difference(expected, observed)}"
     end
 
     # One reported case: its input, the model's outcome and how it failed.
@@ -555,7 +613,8 @@ module Fuzz
 
     # A gzip member with a fixed header: GzipWriter stamps the current time
     # when mtime is 0, and the OS byte depends on the build, so both are fixed
-    # to keep a seed's cases identical across runs and platforms.
+    # to keep a seed's cases identical across runs. The deflate stream still
+    # depends on the linked zlib, so another platform may generate other bytes.
     def gzip(bytes)
       io = StringIO.new(+"".b)
       writer = Zlib::GzipWriter.new(io)
@@ -605,4 +664,9 @@ require_relative "fuzz/envelope_model"
 require_relative "fuzz/terminal_model"
 require_relative "fuzz/exchanges"
 
-RSpec.configure { |config| config.after(:suite) { Fuzz::Summary.report } }
+RSpec.configure do |config|
+  config.after(:suite) do
+    Fuzz::Summary.report
+    Fuzz::Summary.check_replay!
+  end
+end

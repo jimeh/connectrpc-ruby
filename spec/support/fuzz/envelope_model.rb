@@ -72,11 +72,7 @@ module Fuzz
 
     attr_reader :consumed, :reported
 
-    # When a gzip payload may fail either way, the malformed side also
-    # reports its cause.
-    def reported_outcome
-      @either ? { "any" => [@reported, @reported + ["gzip"]] } : @reported
-    end
+    def either? = @either
 
     # Reads frames until a clean end or the first error, as Framing#read_frame
     # callers do. Returns the outcome Hash or :undecidable.
@@ -91,7 +87,15 @@ module Fuzz
       rescue Stop => e
         e.result
       end
-      { "frames" => frames, "end" => finish, "consumed" => model.consumed, "reported" => model.reported_outcome }
+      base = { "frames" => frames, "consumed" => model.consumed }
+      return base.merge("end" => finish, "reported" => model.reported) unless model.either?
+
+      # A gzip payload that may fail either way: each alternative pairs its
+      # error with its report, and only the malformed side reports a cause.
+      { "any" => finish["any"].map do |result|
+        cause = result.last == "Malformed compressed envelope" ? ["gzip"] : []
+        base.merge("end" => result, "reported" => model.reported + cause)
+      end }
     rescue Undecidable
       :undecidable
     end

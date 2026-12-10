@@ -177,13 +177,16 @@ paths or RSpec options after `--`. Its coverage report covers only those specs.
 | `CONNECTRPC_FUZZ_CASES` | 1 | Multiplier for every property's generated case count, such as `0.1` or `20`. |
 | `CONNECTRPC_FUZZ_ONLY` | all | Comma-separated property names to run; the others are skipped and listed as skipped in the summary. |
 | `CONNECTRPC_FUZZ_CASE` | none | Run only this generated case index of each selected property, without the corpus. |
-| `CONNECTRPC_FUZZ_REPLAY` | none | Run only the cases in this JSON lines file, such as a failure file, instead of the corpus and generated cases. |
+| `CONNECTRPC_FUZZ_REPLAY` | none | Run only the cases in this JSON lines file, such as a failure file, instead of the corpus and generated cases. The run fails unless it replays every row whose property is selected, and at least one. |
 | `CONNECTRPC_FUZZ_LOG` | none | Append one line per case (property, case label, case digest) to this file. Two runs with the same seed log the same lines per property; RSpec's random example order interleaves properties differently unless `--seed` is also fixed. |
 
 Each run first replays the property's corpus cases, then its generated cases,
 and prints a per-property summary: corpus cases, pending cases, generated
 cases, generated cases discarded because the model could not decide them, and
-properties skipped by `CONNECTRPC_FUZZ_ONLY`. A generated failure is minimized over the
+properties skipped by `CONNECTRPC_FUZZ_ONLY`. A property also fails when it
+executes fewer than half its planned generated cases, when a corpus row names
+no property its target declares, or when its generator misses its coverage
+floor for the outcome class it targets. A generated failure is minimized over the
 input bytes and then the read chunking, with a 30-second cap. The failure
 message shows the property, seed, case, configuration, original and minimized
 input in hex, the expected and observed outcomes and two replay commands, for
@@ -213,8 +216,8 @@ changes deliberately, and say why in the PR.
 
 A `pending` marker keeps an unfixed finding without failing the run:
 `{"issue": N, "outcome": OBSERVED}`, where `outcome` is the current wrong
-outcome and an optional `"predicate"` names one of the property's
-`predicates`. The case must reproduce `outcome` exactly; passing or failing in
+outcome, compared by plain equality, and an optional `"predicate"` names one
+of the property's `predicates`. The case must reproduce `outcome` exactly; passing or failing in
 any other way fails the run, so a fix that leaves the marker behind is
 caught. A generated case counts as pending only when it matches the predicate
 and reproduces the same outcome; any other failure inside the predicate fails.
