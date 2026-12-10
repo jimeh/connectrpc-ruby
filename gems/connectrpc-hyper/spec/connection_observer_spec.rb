@@ -290,7 +290,12 @@ RSpec.describe "Connection observer" do
       expect(retried.value).to eq(MSG.new)
       native_driver.release("dial:deciding")
       expect(waiter.value).to eq(MSG.new)
+      # The first call already left ready [1, 0, 0], so wait for B's verdict.
+      log.wait("B's verdict") { |events| events.count { |event| event.type == :attempt_finished } >= 2 }
       log.settle(:ready, [1, 0, 0])
+      # close flushes every earlier event, so a verdict from A would show.
+      expect(transport.close).to be(true)
+      log.settle(:closed)
       expect(log.outcomes(:attempt_finished)).to eq(%i[ready ready])
       expect(peer.count(/\Arawgo accept /, from: from)).to eq(3)
     ensure
@@ -456,8 +461,15 @@ RSpec.describe "Connection observer" do
       peer.command("raw-goaway rawgo")
       # B is idle, which outranks A's failure.
       log.settle(:idle)
+      seen = log.events.size
       with_relay(port, URI(peer["raw"]).port) { expect(ok("http://127.0.0.1:#{port}", transport)).to eq(MSG.new) }
-      log.wait("A ready") { |events| events.any? { |event| event.type == :state_changed && event.state == :ready } }
+      # B's earlier ready would satisfy a wait over every event, and A's
+      # ready state can coalesce away if its connection ends before the
+      # observer catches up; its verdict cannot.
+      log.wait("A's ready verdict") do |events|
+        events.drop(seen).any? { |event| event.type == :attempt_finished && event.outcome == :ready }
+      end
+      expect(log.outcomes(:attempt_finished)).to eq(%i[refused ready ready])
       states = log.of(:state_changed).map(&:state)
       expect(states.uniq).to include(:transient_failure, :ready, :idle)
     end
@@ -497,6 +509,8 @@ RSpec.describe "Connection observer" do
     it "counts per-call HTTP/2 connections and closes each with its call" do
       transport, log = observed(connections: :per_call)
       2.times { expect(ok(peer["raw"], transport)).to eq(MSG.new) }
+      # The first call's close alone already shows idle with zero counts.
+      log.wait("both connections closed") { |events| events.count { |event| event.type == :connection_closed } >= 2 }
       log.settle(:idle)
       expect(log.outcomes(:attempt_finished)).to eq(%i[ready ready])
       expect(log.outcomes(:connection_closed)).to eq(%i[closed closed])
@@ -759,20 +773,23 @@ RSpec.describe "Connection observer" do
     end
 
     # The observer runs on the thread's root fiber, where Fiber.yield raises
-    # FiberError, which the thread swallows like any StandardError.
+    # FiberError, which the thread swallows like any StandardError. The gate
+    # yields at the ready verdict, a queued event that never coalesces, so
+    # the gate always sees it and the log never records it; the ready state
+    # is always published after it.
     it "keeps delivering after an observer calls Fiber.yield" do
       yielded = Queue.new
-      transport, log = observed(gate: lambda { |_event|
-        next unless yielded.empty?
+      transport, log = observed(gate: lambda { |event|
+        next unless event.type == :attempt_finished
 
-        yielded << Thread.current
+        yielded << [Thread.current, event.outcome]
         Fiber.yield
       })
       expect(ok(peer["raw"], transport)).to eq(MSG.new)
       log.settle(:ready, [1, 0, 0])
-      expect(yielded.pop(timeout: 1)).to eq(observer_thread(transport))
+      expect(yielded.pop(timeout: 1)).to eq([observer_thread(transport), :ready])
       expect(observer_thread(transport)).to be_alive
-      expect(log.outcomes(:attempt_finished)).to eq([:ready])
+      expect(log.of(:attempt_finished)).to be_empty
     end
 
     describe "in a forked child" do
