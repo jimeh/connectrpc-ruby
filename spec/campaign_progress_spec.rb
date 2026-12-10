@@ -31,9 +31,10 @@ RSpec.describe Fuzz::Runner do
                                              skipped: [], ran: [])
     allow(Fuzz).to receive(:corpus).with("probe").and_return(corpus)
     @release = Queue.new
-    @finishes = []
+    @hung = []
+    @events = []
     allow(Fuzz::Progress).to receive(:finish).and_wrap_original do |original, *arguments|
-      @finishes << [arguments, failure_entries]
+      @events << [:finish, arguments, failure_entries]
       original.call(*arguments)
     end
   end
@@ -42,13 +43,18 @@ RSpec.describe Fuzz::Runner do
   let(:marker) { { "issue" => 1, "predicate" => "bad", "outcome" => { "end" => "bad" } } }
 
   # A probe whose run block returns ok for "ok" and {"end" => input} for any
-  # other input, and blocks until the example ends for an input in hang.
+  # other input, and, for an input in hang, records its thread and blocks
+  # until the example ends.
   def probe(inputs:, hang: [], predicates: {})
     release = @release
+    hung = @hung
     ok = self.ok
     generate = ->(rng) { Fuzz::Case.new(config: {}, input: inputs[rng.rand(inputs.size)].b, chunks: []) }
     run = lambda do |kase|
-      release.pop if hang.include?(kase.input)
+      if hang.include?(kase.input)
+        hung << Thread.current
+        release.pop
+      end
       kase.input == "ok" ? { "end" => "ok" } : { "end" => kase.input }
     end
     Fuzz::Property.new(name: "probe.records", target: "probe", cases: 3, generate: generate, model: ->(_) { ok },
@@ -68,7 +74,23 @@ RSpec.describe Fuzz::Runner do
     file && File.readlines(file).map { |line| JSON.parse(line).fetch("note")[/\A[a-z ]+/].strip }
   end
 
-  def run(property) = described_class.new(property).run
+  # Runs the property, recording each stop of a stuck case thread in events.
+  def run(property)
+    runner = described_class.new(property)
+    allow(runner).to receive(:stop).and_wrap_original do |original, *arguments|
+      @events << [:stop]
+      original.call(*arguments)
+    end
+    yield runner if block_given?
+    runner.run
+  end
+
+  # The hang finish record with the failure file's notes at that moment, and
+  # the events after it.
+  def hang_and_after
+    index = @events.index { |(event, arguments)| event == :finish && arguments.last == "hang" }
+    index ? [@events[index], @events.drop(index + 1)] : [nil, []]
+  end
 
   def failing(property) = expect { run(property) }.to raise_error(RSpec::Expectations::ExpectationNotMetError)
 
@@ -94,22 +116,38 @@ RSpec.describe Fuzz::Runner do
     expect(attempts.map { |record| record["event"] }.uniq.size).to eq(2)
   end
 
-  it "keeps a hung case open until its failure file exists, then finishes it as a hang" do
+  it "keeps a hung case open until its failure file exists, then finishes it as a hang before stopping it" do
     failing(probe(inputs: %w[stuck], hang: %w[stuck]))
-    hang = @finishes.find { |(arguments, _)| arguments.last == "hang" }
+    hang, after = hang_and_after
     expect(hang).not_to be_nil
     expect(hang.last).to eq(["original"])
+    expect(after).to eq([[:stop]])
+    expect(@hung.map(&:alive?)).to eq([false])
     expect(records.last).to include("event" => "finish", "outcome" => "hang")
     expect(records.count { |record| record["event"] == "start" }).to eq(records.count { |r| r["event"] == "finish" })
   end
 
-  it "writes the failure file with the hung shrink attempt before that attempt's hang finish" do
+  it "writes the failure file with the hung shrink attempt before that attempt's hang finish, then stops it" do
     failing(probe(inputs: ["abcd"], hang: %w[ab cd]))
-    hang = @finishes.find { |(arguments, _)| arguments.last == "hang" }
+    hang, after = hang_and_after
     expect(hang).not_to be_nil
-    expect(hang.first[2]).to eq(1)
+    expect(hang[1][2]).to eq(1)
     expect(hang.last).to eq(["minimized", "original", "shrink attempt"])
+    expect(after).to eq([[:stop]])
+    expect(@hung.map(&:alive?)).to eq([false])
     expect(records.last).to include("event" => "finish", "attempt" => 1, "outcome" => "hang")
+  end
+
+  it "finishes a hung shrink attempt as an error, stops its thread and raises when the failure file fails" do
+    expect do
+      run(probe(inputs: ["abcd"], hang: %w[ab cd])) do |runner|
+        allow(runner).to receive(:write_failure).and_raise(Errno::ENOSPC)
+      end
+    end.to raise_error(Errno::ENOSPC)
+    expect(outcomes).not_to include("hang")
+    expect(records.last).to include("event" => "finish", "attempt" => 1, "outcome" => "error")
+    expect(@events.last).to eq([:stop])
+    expect(@hung.map(&:alive?)).to eq([false])
   end
 
   context "with a corpus case that matches the model but not its pinned outcome" do

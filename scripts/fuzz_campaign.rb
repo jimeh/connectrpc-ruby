@@ -3,6 +3,7 @@
 require "fileutils"
 require "json"
 require "rbconfig"
+require "shellwords"
 require "time"
 
 # Supervises the core property-test campaign (docs/plans/fuzzing.md D4 and
@@ -15,8 +16,9 @@ require "time"
 # whatever the worker is doing. Either way the supervisor appends its own
 # record to campaign.jsonl and renders summary.md, naming the case that was
 # running and how to replay it. A worker that exits 0 still fails when its
-# records show it ran no property or, unfiltered, not every declared one.
-# Arguments go to RSpec.
+# records show a failed or aborted property, no property that executed a case
+# or, unfiltered, a declared property that did not. Console output never
+# blocks the worker or the report. Arguments go to RSpec.
 #   ruby scripts/fuzz_campaign.rb [RSPEC ARGS...]
 module FuzzCampaign
   ROOT = File.expand_path("..", __dir__)
@@ -34,6 +36,10 @@ module FuzzCampaign
   POLL = 0.2
   TEE_BOUND = 5
   TEE_CLOSE_BOUND = 1
+  # Chunks of up to 16 KiB the console may fall behind by before the tee
+  # drops them from the console; output.log keeps every chunk.
+  TEE_QUEUE = 64
+  CONSOLE_BOUND = 1
 
   # The run's seed, case multiplier, run deadline and stall deadline.
   Settings = Struct.new(:seed, :cases, :deadline, :stall, keyword_init: true) do
@@ -58,6 +64,14 @@ module FuzzCampaign
 
     # Integral values print as integers, so a recorded 40.0 reads as 40.
     def fields = to_h.transform_values { |value| value.is_a?(Float) && value == value.floor ? value.to_i : value }
+
+    # The worker's environment for a run reporting to directory.
+    def environment(directory)
+      { "CONNECTRPC_FUZZ_SEED" => seed.to_s, "CONNECTRPC_FUZZ_CASES" => fields[:cases].to_s,
+        "CONNECTRPC_FUZZ_REPORT" => directory,
+        "CONNECTRPC_FUZZ_PROGRESS" => File.join(directory, "progress.jsonl"),
+        "CONNECTRPC_FUZZ_FAILURES" => File.join(directory, "failures") }
+    end
   end
 
   # Tracks the progress file: the case that started and has not finished,
@@ -135,8 +149,9 @@ module FuzzCampaign
 
     # Why a worker that exited on its own did not run a clean campaign: the
     # problems the worker recorded, the coverage helper loaded or unchecked at
-    # start or end, no recorded end, no property run or, in an unfiltered run,
-    # a declared property that did not run. A run is filtered by RSpec
+    # start or end, no recorded end, a failed or aborted property, whatever
+    # the exit status, no property that executed a case or, in an unfiltered
+    # run, a declared property that did not. A run is filtered by RSpec
     # arguments or by CONNECTRPC_FUZZ_ONLY, _CASE or _REPLAY.
     def problems(records, filtered:)
       of = records.group_by { |record| record["type"] }
@@ -153,36 +168,73 @@ module FuzzCampaign
     end
 
     def property_problems(environment, properties, filtered)
-      ran = properties.reject { |record| record["status"] == "skipped" }.map { |record| record["property"] }
+      broken(properties) + run_problems(environment, properties, filtered)
+    end
+
+    def broken(properties)
+      properties.filter_map do |record|
+        "property #{record['property']} #{record['status']}" if %w[failed aborted].include?(record["status"])
+      end
+    end
+
+    def run_problems(environment, properties, filtered)
+      ran = properties.select { |record| executed?(record) }.map { |record| record["property"] }
       return ["no property ran"] if ran.empty?
       return [] if filtered || environment.values_at("only", "case", "replay").any?
 
       missing = Array(environment["properties"]) - ran
       missing.empty? ? [] : ["declared properties that did not run: #{missing.join(', ')}"]
     end
+
+    # A property ran only when it executed a case; a hook that skips its
+    # example records no case.
+    def executed?(record)
+      record["status"] != "skipped" &&
+        %w[corpus pending generated discarded].sum { |key| record[key].to_i }.positive?
+    end
+  end
+
+  # Bounds a console write: a closed console raises, which is ignored, and a
+  # full one blocks, so the write runs in a thread killed after
+  # CONSOLE_BOUND.
+  def self.console(&)
+    writer = Thread.new do
+      Thread.current.report_on_exception = false
+      yield
+    rescue IOError, SystemCallError
+      nil
+    end
+    writer.kill unless writer.join(CONSOLE_BOUND)
   end
 
   # Copies the worker's output to output.log and to this process's stdout.
-  # Each chunk is logged first; a console that fails or closes stops the
-  # forwarding but not the log.
+  # One thread drains the pipe into the log and hands each chunk to a
+  # forwarding thread through a bounded queue, so a slow, full or failed
+  # console never stops the drain: chunks the console has no room for, or
+  # that arrive after it failed, are dropped from the console only.
   class Tee
     def initialize(reader, path)
       @reader = reader
       @console = $stdout
       @log = File.open(path, "wb")
       @log.sync = true
-      @thread = Thread.new { copy }
+      @chunks = SizedQueue.new(TEE_QUEUE)
+      @forwarder = Thread.new { forward }
+      @copier = Thread.new { copy }
     end
 
-    # A descendant that left the process group can hold the pipe open, and a
-    # full console can block a write, so the copy gets a bound before the
-    # reader is closed under it and a short one before it is killed.
+    # A descendant that left the process group can hold the pipe open, so
+    # the copy gets a bound before the reader is closed under it and a short
+    # one before it is killed. The forwarder then gets a short bound to
+    # drain the queue, since a full console can block its write.
     def finish
-      @thread.join(TEE_BOUND)
+      @copier.join(TEE_BOUND)
       @reader.close
-      @thread.kill unless @thread.join(TEE_CLOSE_BOUND)
-      @thread.join(TEE_CLOSE_BOUND)
+      @copier.kill unless @copier.join(TEE_CLOSE_BOUND)
+      @copier.join(TEE_CLOSE_BOUND)
       @log.close
+      @chunks.close
+      @forwarder.kill unless @forwarder.join(TEE_CLOSE_BOUND)
     end
 
     private
@@ -190,20 +242,26 @@ module FuzzCampaign
     def copy
       while (chunk = @reader.readpartial(16_384))
         @log.write(chunk)
-        forward(chunk)
+        hand_off(chunk)
       end
     # EOFError at the end of the output, IOError once finish closes the reader.
     rescue IOError
       nil
     end
 
-    def forward(chunk)
-      return unless @console
+    def hand_off(chunk)
+      @chunks.push(chunk, true) unless @failed
+    rescue ThreadError, ClosedQueueError
+      nil
+    end
 
-      @console.write(chunk)
-      @console.flush
+    def forward
+      while (chunk = @chunks.pop)
+        @console.write(chunk)
+        @console.flush
+      end
     rescue IOError, SystemCallError
-      @console = nil
+      @failed = true
     end
   end
 
@@ -222,15 +280,19 @@ module FuzzCampaign
       @filtered = filtered
     end
 
-    # Returns "passed", "failed", "stalled" or "deadline".
+    # Returns "passed", "failed", "stalled" or "deadline". A kill's warning
+    # goes to the console only once the report is written.
     def run
       FileUtils.rm_rf(@directory)
       FileUtils.mkdir_p(File.join(@directory, "failures"))
+      @notice = nil
       outcome = supervise
       check(outcome)
       Records.append(@directory, record(outcome))
       Summary.new(@directory).write
       outcome.status
+    ensure
+      FuzzCampaign.console { warn(@notice) } if @notice
     end
 
     def summary_path = File.join(@directory, "summary.md")
@@ -245,13 +307,6 @@ module FuzzCampaign
       outcome.status = "failed" unless outcome.problems.empty?
     end
 
-    def environment
-      { "CONNECTRPC_FUZZ_SEED" => @settings.seed.to_s, "CONNECTRPC_FUZZ_CASES" => @settings.fields[:cases].to_s,
-        "CONNECTRPC_FUZZ_REPORT" => @directory,
-        "CONNECTRPC_FUZZ_PROGRESS" => File.join(@directory, "progress.jsonl"),
-        "CONNECTRPC_FUZZ_FAILURES" => File.join(@directory, "failures") }
-    end
-
     def supervise
       progress = Progress.new(File.join(@directory, "progress.jsonl"))
       started = self.class.monotonic
@@ -264,12 +319,14 @@ module FuzzCampaign
       tee&.finish
     end
 
-    # The case named is the one the stall decision found open, the one open
-    # when the run deadline's kill landed, or, after a non-zero exit, the one
-    # left open: every exit path in Ruby finishes its case first, so an open
-    # case there means the worker crashed.
+    # Reads the records the worker wrote before it ended. The case named is
+    # the one the stall decision found open, the one open when the run
+    # deadline's kill landed, or, after a non-zero exit, the one left open:
+    # every exit path in Ruby finishes its case first, so an open case there
+    # means the worker crashed.
     def outcome(status, stalled, waiter, progress, started)
       process = waiter.value
+      progress.poll
       kase = case status
              when "stalled" then stalled
              when "deadline" then progress.open
@@ -281,7 +338,8 @@ module FuzzCampaign
 
     def spawn_worker
       reader, writer = IO.pipe
-      pid = Process.spawn(environment, *@command, pgroup: true, in: File::NULL, out: writer, err: writer, chdir: ROOT)
+      pid = Process.spawn(@settings.environment(@directory), *@command, pgroup: true, in: File::NULL,
+                                                                        out: writer, err: writer, chdir: ROOT)
       [pid, Tee.new(reader, File.join(@directory, "output.log"))]
     ensure
       writer&.close
@@ -289,16 +347,20 @@ module FuzzCampaign
 
     # Waits for the worker, ending it at the stall or run deadline, and
     # returns the status and, for a stall, the case that stalled. Each wait
-    # ends by the run deadline, and a successful exit counts only before it.
+    # ends by the run deadline. An exit counts, passed or failed, only when a
+    # wait that ended before the deadline observed it; otherwise the deadline
+    # wins, also when it passes while the records are read.
     def watch(waiter, progress, deadline)
       opened = nil
       loop do
         exited = wait(waiter, deadline)
+        return [exit_status(waiter)] if exited && self.class.monotonic < deadline
+
+        started = progress.poll.positive?
         now = self.class.monotonic
-        opened = now if progress.poll.positive?
-        return [exit_status(waiter)] if exited && (now < deadline || !waiter.value.success?)
-        return stop(waiter, progress, "deadline") if now >= deadline
-        return stop(waiter, progress, "stalled", progress.open) if stalled?(progress, opened, now)
+        opened = now if started
+        return stop(waiter, "deadline") if now >= deadline
+        return stop(waiter, "stalled", progress.open) if stalled?(progress, opened, now)
       end
     end
 
@@ -306,14 +368,13 @@ module FuzzCampaign
     def exit_status(waiter) = waiter.value.success? ? "passed" : "failed"
     def stalled?(progress, opened, now) = progress.open && now - opened >= @settings.stall
 
-    # Kills the worker before writing to a console that may block, then reads
-    # the records it wrote before dying, so a deadline names the case running
-    # at the kill.
-    def stop(waiter, progress, status, stalled = nil)
+    # Kills the worker and waits for it, so the records read afterwards name
+    # the case running at the kill. The warning waits for the report, since
+    # the console may be closed or full.
+    def stop(waiter, status, stalled = nil)
       kill(waiter.pid)
-      warn(stop_message(status, stalled))
+      @notice = stop_message(status, stalled)
       waiter.join
-      progress.poll
       [status, stalled]
     end
 
@@ -411,16 +472,18 @@ module FuzzCampaign
     # points into.
     def replay(open)
       env = last("environment")
-      only = "CONNECTRPC_FUZZ_ONLY=#{open['property']}"
-      target = env.dig("files", open["property"])&.then { |file| " -- #{file}" }
+      only = "CONNECTRPC_FUZZ_ONLY=#{shell(open['property'])}"
+      target = env.dig("files", open["property"])&.then { |file| " -- #{shell(file)}" }
       if open["case"].is_a?(Integer)
-        return "Replay with `CONNECTRPC_FUZZ_SEED=#{open['seed']} #{only} CONNECTRPC_FUZZ_CASE=#{open['case']} " \
-               "mise run fuzz#{target}`."
+        return "Replay with `CONNECTRPC_FUZZ_SEED=#{shell(open['seed'])} #{only} " \
+               "CONNECTRPC_FUZZ_CASE=#{open['case']} mise run fuzz#{target}`."
       end
 
-      source = "CONNECTRPC_FUZZ_REPLAY=#{env['replay']} " if env["replay"]
+      source = "CONNECTRPC_FUZZ_REPLAY=#{shell(env['replay'])} " if env["replay"]
       "Replay its corpus case with `#{source}#{only} mise run fuzz#{target}`."
     end
+
+    def shell(value) = Shellwords.escape(value.to_s)
 
     def properties
       rows = of("property").map do |record|
@@ -463,7 +526,7 @@ module FuzzCampaign
     supervisor = Supervisor.new(directory: directory, settings: settings, command: command,
                                 filtered: !arguments.empty?)
     status = supervisor.run
-    puts "Fuzz campaign #{status}; report #{supervisor.summary_path}"
+    console { puts "Fuzz campaign #{status}; report #{supervisor.summary_path}" }
     exit(status == "passed" ? 0 : 1)
   end
 

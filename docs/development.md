@@ -246,12 +246,15 @@ the run fails if either is, or if the suite never records its end.
 A worker that exits 0 must also have run a property. Before any case runs, the
 helper records the declared properties, their spec files and the run's
 filters, and it fails at once when `CONNECTRPC_FUZZ_ONLY` names a property no
-spec declares. The run then fails when no property ran and, when it has no
-RSpec arguments and no `CONNECTRPC_FUZZ_ONLY`, `_CASE` or `_REPLAY`, when a
-declared property did not run; the summary lists these problems. A property
-whose example ends with an exception RSpec does not rescue, such as the
-`SystemExit` from a case thread that survived its kill, is recorded as
-`aborted`.
+spec declares. A property counts as run only when it executed a case, so a
+hook that skips every example does not pass. The run then fails when no
+property ran and, when it has no RSpec arguments and no
+`CONNECTRPC_FUZZ_ONLY`, `_CASE` or `_REPLAY`, when a declared property did not
+run. A property recorded as `failed` or `aborted` fails the run whatever the
+worker's exit status, for example under `--failure-exit-code 0`. The summary
+lists these problems. A property whose example ends with an exception RSpec
+does not rescue, such as the `SystemExit` from a case thread that survived its
+kill, is recorded as `aborted`.
 
 The runner appends a start record before every case and shrink attempt and a
 finish record after it, whatever the outcome, to the report's
@@ -260,12 +263,15 @@ record carries the case's final disposition: `pass`, `fail`, `pending`,
 `discarded`, `hang` or `error`. A failing case finishes before it is shrunk,
 and each shrink attempt has its own pair with its attempt number. A hung case
 or shrink attempt stays open until its failure file is written, then finishes
-as `hang` before its thread is joined. When a case has started without
+as `hang` before its thread is joined. If the failure file for a hung shrink
+attempt cannot be written, the attempt finishes as `error`, its thread is
+still stopped, and the write error propagates. When a case has started without
 finishing within the stall deadline, which must exceed the in-process
 5-second case deadline plus its 2-second kill bound, the supervisor kills the
 process group, for example a worker stuck in native code or stopped with
 `SIGSTOP`. At the run deadline it kills the group whatever the worker is
-doing, and a worker that exits successfully after the deadline does not pass.
+doing. An exit counts, passed or failed, only when the supervisor observed it
+before the deadline; any later exit reports the deadline.
 The report then names the case, with its seed, case index and replay command:
 as stalled (the case open when the supervisor decided to kill), as incomplete
 (the case open when the deadline's kill landed), or, when the worker exited
@@ -275,7 +281,8 @@ cases names no case. A forced kill keeps the case's identity and seed, not a
 backtrace or a minimized input. Failures, hangs, crashes, a stall and either
 deadline exit non-zero.
 
-The replay command for an interrupted case passes the property's spec file.
+The replay command for an interrupted case passes the property's spec file,
+with paths shell-escaped.
 For a generated case it sets the seed, `CONNECTRPC_FUZZ_ONLY` and
 `CONNECTRPC_FUZZ_CASE`; for a corpus case it sets `CONNECTRPC_FUZZ_ONLY` and,
 when the run read a `CONNECTRPC_FUZZ_REPLAY` file, that file.
@@ -308,7 +315,10 @@ Ruby replaces it, so copy it aside first to keep it:
   problems and any interrupted case;
 - `progress.jsonl`: the start and finish records;
 - `failures/<target>/`: failure files, in the corpus format above;
-- `output.log`: the RSpec output, which the supervisor also prints;
+- `output.log`: the RSpec output, which the supervisor also prints. A closed
+  or slow console loses output only on the console, never in the log or by
+  blocking the worker, and the supervisor prints a kill's warning after the
+  report is written;
 - `summary.md`: the result, the reproduce command, any problems, the
   interrupted case and a table of the properties, rendered from the JSON lines
   also after a kill.
@@ -318,13 +328,14 @@ Reproduce a run with its seed and multiplier, such as
 or replay one case with the command the summary or failure message prints.
 `spec/campaign_supervisor_spec.rb` drives the supervisor with scripted workers
 through a pass, a stopped worker, a stalled shrink attempt, a crash, records
-that change between a stall decision and the kill, a late successful exit,
+that change between a stall decision and the kill, exits after the deadline,
 deadlines during a case, in setup and between cases, a closed or full
-console, runs missing properties and the settings checks, and runs the real
-worker on two selections that run no property.
-`spec/campaign_progress_spec.rb` drives `Fuzz::Runner` with a probe property
-and checks the progress records, their dispositions and the order of a hang's
-writes.
+console, runs missing properties or with failed, aborted or caseless property
+records, replay escaping and the settings checks. It runs the real worker on
+two selections that run no property and on probe properties that fail under
+`--failure-exit-code 0` or abort. `spec/campaign_progress_spec.rb` drives
+`Fuzz::Runner` with a probe property and checks the progress records, their
+dispositions and the order of a hang's writes, finish and stop.
 
 ### Package isolation
 

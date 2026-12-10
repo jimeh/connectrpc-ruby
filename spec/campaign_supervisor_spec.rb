@@ -2,6 +2,7 @@
 
 require "json"
 require "rbconfig"
+require "shellwords"
 require "stringio"
 require "tmpdir"
 require_relative "../scripts/fuzz_campaign"
@@ -10,7 +11,8 @@ require_relative "support/fuzz"
 # scripts/fuzz_campaign.rb against scripted workers: each worker appends the
 # records the real campaign helper and runner write, then exits, hangs or
 # stops itself, so most supervisor outcomes are reached in about a second.
-# Two examples run the real worker on a selection that runs no property.
+# Four examples run the real worker: on selections that run no property, and
+# on probe properties that fail or abort.
 RSpec.describe FuzzCampaign::Supervisor do
   around do |example|
     Dir.mktmpdir("connectrpc-fuzz-campaign-") do |directory|
@@ -57,16 +59,18 @@ RSpec.describe FuzzCampaign::Supervisor do
       record("coverage", stage: "start", loaded: false)
     end
 
-    def property(name)
+    # A property record; without executed cases, every count is zero.
+    def property(name, status: "passed", executed: true)
       progress("start", name, 0)
       progress("finish", name, 0, outcome: "pass")
-      record("property", property: name, file: FILES[name], status: "passed", elapsed: 0.1, floor: 0.15, corpus: 4,
-                         pending: 0, generated: 3, discarded: 0, targeted: 1, outcomes: { "eof" => 3 })
+      counts = executed ? { corpus: 4, generated: 3, targeted: 1 } : { corpus: 0, generated: 0, targeted: 0 }
+      record("property", property: name, file: FILES[name], status: status, elapsed: 0.1, floor: 0.15,
+                         pending: 0, discarded: 0, **counts, outcomes: executed ? { "eof" => 3 } : {})
     end
 
-    def clean_suite(finished: true, loaded: false, declared: ["envelope.skip"], ran: declared)
+    def clean_suite(finished: true, loaded: false, declared: ["envelope.skip"], ran: declared, **property)
       environment(properties: declared)
-      ran.each { |name| property(name) }
+      ran.each { |name| property(name, **property) }
       record("coverage", stage: "end", loaded: loaded)
       record("finished") if finished
     end
@@ -109,6 +113,31 @@ RSpec.describe FuzzCampaign::Supervisor do
                      filtered: true).first).to eq("passed")
   end
 
+  it "does not count a property record without executed cases as a property that ran" do
+    status, run, = supervise("clean_suite(executed: false)")
+    expect([status, run["problems"]]).to eq(["failed", ["no property ran"]])
+    status, run, = supervise("clean_suite(executed: false)", filtered: true)
+    expect([status, run["problems"]]).to eq(["failed", ["no property ran"]])
+
+    status, run, = supervise(<<~RUBY)
+      environment(properties: ["envelope.skip", "envelope.direction"])
+      property("envelope.skip")
+      property("envelope.direction", executed: false)
+      record("coverage", stage: "end", loaded: false)
+      record("finished")
+    RUBY
+    expect([status, run["problems"]]).to eq(["failed", ["declared properties that did not run: envelope.direction"]])
+  end
+
+  it "fails a worker that exits 0 with a failed or aborted property record" do
+    %w[failed aborted].each do |property_status|
+      status, run, summary = supervise("clean_suite(status: #{property_status.inspect})")
+      expect([status, run["exit_status"], run["problems"]])
+        .to eq(["failed", 0, ["property envelope.skip #{property_status}"]])
+      expect(summary).to include("- property envelope.skip #{property_status}")
+    end
+  end
+
   context "with the real worker" do
     # The supervisor forwards the worker's RSpec output, whose expected
     # errors would otherwise read as failures in this suite's output.
@@ -129,6 +158,36 @@ RSpec.describe FuzzCampaign::Supervisor do
                                             command: real_worker("--example", "no property has this name"))
       expect([status, run["exit_status"], run["problems"]]).to eq(["failed", 0, ["no property ran"]])
       expect(summary).to include("- no property ran")
+    end
+
+    # A spec file beside the report that declares one probe property whose
+    # generator, model and run block are body's.
+    def probe_spec(name, body)
+      path = File.join(File.dirname(@directory), "fuzz_probe_spec.rb")
+      File.write(path, <<~RUBY)
+        RSpec.describe "Campaign probe", :fuzz do
+          extend Fuzz::DSL
+          property #{name.inspect}, target: "probe", cases: 1, #{body}
+        end
+      RUBY
+      path
+    end
+
+    it "fails a worker that exits 0 after a property failed" do
+      file = probe_spec("probe.fails", 'generate: ->(_) { Fuzz::Case.new(config: {}, input: "x", chunks: []) },
+                                         model: ->(_) { { "end" => "ok" } }, run: ->(_) { { "end" => "other" } }')
+      status, run, summary = supervise(nil, filtered: true, command: real_worker("--failure-exit-code", "0", file))
+      expect([status, run["exit_status"], run["problems"]]).to eq(["failed", 0, ["property probe.fails failed"]])
+      expect(summary).to include("| probe.fails | failed |")
+    end
+
+    it "records a property whose example ends by SystemExit as aborted" do
+      file = probe_spec("probe.aborts", 'generate: ->(_) { abort("probe aborts") }, model: ->(_) { {} },
+                                          run: ->(_) { {} }')
+      status, run, = supervise(nil, filtered: true, command: real_worker(file))
+      property = records.find { |record| record["type"] == "property" }
+      expect([status, run["exit_status"], property["status"]]).to eq(["failed", 1, "aborted"])
+      expect(run["problems"]).to include("property probe.aborts aborted")
     end
 
     it "fails a CONNECTRPC_FUZZ_ONLY that names no declared property before any case runs" do
@@ -157,10 +216,11 @@ RSpec.describe FuzzCampaign::Supervisor do
         calls << :kill
         kill.call(pid)
       end
-      allow(supervisor).to receive(:warn) { calls << :warn }
+      allow(supervisor).to receive(:warn) { calls << [:warn, File.exist?(supervisor.summary_path)] }
     end
     expect(status).to eq("stalled")
-    expect(calls.first(2)).to eq(%i[kill warn])
+    expect(calls.first).to eq(:kill)
+    expect(calls.grep(Array)).to eq([[:warn, true]])
     expect(run).to include("signal" => 9, "case" => { "property" => "envelope.direction", "case" => 7, "seed" => 42 })
     expect(summary).to include("Case `7` of `envelope.direction` stalled and was killed. Seed 42.",
                                "CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_ONLY=envelope.direction " \
@@ -247,38 +307,149 @@ RSpec.describe FuzzCampaign::Supervisor do
     expect([status, run["elapsed"]]).to match(["deadline", be < 3])
   end
 
-  context "with a console that fails" do
-    before { stub_const("FuzzCampaign::TEE_BOUND", 0.5) }
+  context "with a run clock the example moves past the deadline" do
+    before do
+      offset = 0
+      real = FuzzCampaign::Supervisor.method(:monotonic)
+      allow(FuzzCampaign::Supervisor).to receive(:monotonic) { real.call + offset }
+      @expire = -> { offset += 3600 }
+      allow(Process).to receive(:detach).and_wrap_original do |detach, pid|
+        @waiter = detach.call(pid)
+      end
+    end
 
-    # Runs the supervisor with $stdout replaced by console, in a thread
-    # joined under a bound, and returns the status or nil on timeout.
-    def supervise_with_console(console)
+    def expect_incomplete(code, status, run, summary)
+      expect([status, run["exit_status"], run.dig("case", "case")]).to eq(["deadline", code, 5])
+      expect(summary).to include("Case `5` of `envelope.direction` was incomplete when the run deadline expired")
+    end
+
+    it "counts neither a zero nor a non-zero exit that a wait observed only after the deadline" do
+      [0, 3].each do |code|
+        status, run, summary = supervise(<<~RUBY) do
+          environment(properties: ["envelope.direction"])
+          progress("start", "envelope.direction", 5)
+          exit!(#{code})
+        RUBY
+          allow(Process).to receive(:detach).and_wrap_original do |detach, pid|
+            detach.call(pid).tap do |waiter|
+              allow(waiter).to receive(:join).and_wrap_original do |join, *arguments|
+                join.call(*arguments).tap { |exited| @expire.call if exited }
+              end
+            end
+          end
+        end
+        expect_incomplete(code, status, run, summary)
+      end
+    end
+
+    # The worker exits on a signal the wrapped poll sends once it has read
+    # the start record, after moving the clock past the deadline, and the
+    # poll returns only once the worker is reaped.
+    it "ends the run at the deadline when it passes while the records are read and the worker exits" do
+      [0, 3].each do |code|
+        released = false
+        status, run, summary = supervise(<<~RUBY) do
+          trap("USR1") { exit!(#{code}) }
+          environment(properties: ["envelope.direction"])
+          progress("start", "envelope.direction", 5)
+          sleep
+        RUBY
+          allow(FuzzCampaign::Progress).to receive(:new).and_wrap_original do |new, *arguments|
+            new.call(*arguments).tap do |progress|
+              allow(progress).to receive(:poll).and_wrap_original do |poll|
+                poll.call.tap do |started|
+                  next if released || started.zero?
+
+                  released = true
+                  @expire.call
+                  Process.kill("USR1", @waiter.pid)
+                  expect(@waiter.join(5)).not_to be_nil
+                end
+              end
+            end
+          end
+        end
+        expect_incomplete(code, status, run, summary)
+      end
+    end
+  end
+
+  it "renders an interrupted case's replay paths as single shell words" do
+    FileUtils.mkdir_p(@directory)
+    FuzzCampaign::Records.append(@directory, type: "environment", replay: "vendor/fuzz/my rows.jsonl",
+                                             files: { "terminal.grpc_client" => "spec/fuzz terminal_spec.rb" })
+    FuzzCampaign::Records.append(@directory, type: "supervisor", status: "deadline", signal: 9, elapsed: 1, seed: 42,
+                                             case: { property: "terminal.grpc_client", case: "rows.jsonl:4", seed: 42 })
+    summary = File.read(FuzzCampaign::Summary.new(@directory).write)
+    command = summary[/Replay its corpus case with `([^`]+)`/, 1]
+    expect(Shellwords.split(command)).to eq(["CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/my rows.jsonl",
+                                             "CONNECTRPC_FUZZ_ONLY=terminal.grpc_client", "mise", "run", "fuzz",
+                                             "--", "spec/fuzz terminal_spec.rb"])
+  end
+
+  context "with a console that fails" do
+    # Runs the supervisor with $stdout or $stderr replaced by console, in a
+    # thread joined under a bound, and returns the status, the supervisor's
+    # record and the summary, the class name of an error the run raised, or
+    # nil on timeout. The thread does not report its error: reporting it to a
+    # broken $stderr would never return.
+    def supervise_with_console(console, body:, stream: :stdout, **, &)
+      original = { stdout: $stdout, stderr: $stderr }
+      stream == :stdout ? $stdout = console : $stderr = console
+      runner = Thread.new do
+        Thread.current.report_on_exception = false
+        supervise(body, **, &)
+      rescue StandardError => e
+        [e.class.name]
+      end
+      runner.join(15)&.value
+    ensure
+      $stdout, $stderr = original.values_at(:stdout, :stderr)
+    end
+
+    # A pipe whose reader is closed, and one whose buffer is full and never
+    # read.
+    def consoles
+      closed_reader, closed = IO.pipe
+      closed_reader.close
+      full_reader, full = IO.pipe
+      loop { full.write_nonblock("x" * 65_536) }
+    rescue IO::WaitWritable
+      { "closed" => closed, "full" => full }.tap { @pipes = [closed, full_reader, full] }
+    end
+
+    after { @pipes&.each(&:close) }
+
+    it "keeps logging and reports when stdout is closed or never drains, without stalling the worker" do
+      consoles.each do |kind, console|
+        result = supervise_with_console(console, body: "clean_suite\n$stdout.write('x' * 524_288)")
+        expect([kind, result&.first, result&.dig(1, "elapsed")]).to match([kind, "passed", be < 10])
+        expect(File.size(File.join(@directory, "output.log"))).to eq(524_288)
+      end
+    end
+
+    it "writes the report on a stall kill when stderr is closed or full" do
+      consoles.each do |kind, console|
+        result = supervise_with_console(console, stream: :stderr, stall: 0.5, body: <<~RUBY) do |supervisor|
+          progress("start", "envelope.direction", 7)
+          sleep
+        RUBY
+          allow(supervisor).to receive(:warn).and_call_original
+        end
+        expect([kind, result&.first, result&.dig(1, "case", "case")]).to eq([kind, "stalled", 7])
+        expect(result.last).to include("Case `7` of `envelope.direction` stalled and was killed.")
+      end
+    end
+
+    it "makes main exit with the campaign status when stdout is closed" do
+      supervisor = instance_double(described_class, run: "passed", summary_path: "summary.md")
+      allow(described_class).to receive(:new).and_return(supervisor)
       original = $stdout
-      $stdout = console
-      runner = Thread.new { supervise("clean_suite\n$stdout.write('x' * 81_920)").first }
-      runner.join(10)&.value
+      $stdout = consoles.fetch("closed")
+      expect { FuzzCampaign.main([], { "CONNECTRPC_FUZZ_SEED" => "1" }) }
+        .to raise_error(SystemExit) { |error| expect(error.status).to eq(0) }
     ensure
       $stdout = original
-    end
-
-    it "keeps logging and reports when stdout is closed" do
-      reader, writer = IO.pipe
-      reader.close
-      expect(supervise_with_console(writer)).to eq("passed")
-      expect(File.size(File.join(@directory, "output.log"))).to eq(81_920)
-      expect(File.exist?(File.join(@directory, "summary.md"))).to be(true)
-    ensure
-      writer&.close
-    end
-
-    it "bounds the copy and reports when stdout is full" do
-      reader, writer = IO.pipe
-      expect(supervise_with_console(writer)).to eq("passed")
-      expect(File.size(File.join(@directory, "output.log"))).to be >= 65_536
-      expect(File.exist?(File.join(@directory, "summary.md"))).to be(true)
-    ensure
-      reader&.close
-      writer&.close
     end
   end
 

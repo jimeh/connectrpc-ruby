@@ -3,6 +3,7 @@
 require "digest"
 require "fileutils"
 require "json"
+require "shellwords"
 require "stringio"
 require "zlib"
 require "connectrpc"
@@ -483,6 +484,7 @@ module Fuzz
       # finishes it once the failure file is written.
       def defer = tap { @deferred = true }
       def deferred? = @deferred
+      def finished? = @finished
     end
 
     # Runs the block between a case's start and finish records and returns
@@ -550,6 +552,14 @@ module Fuzz
       minimized = Result.new(best, @property.model.call(best), best_failure)
       return report(original, minimized, label) unless shrinker.hung
 
+      report_hung_attempt(original, minimized, shrinker, label)
+    ensure
+      abandon_hung_attempt(shrinker&.worker) if @hung_attempt && !@hung_attempt.finished?
+    end
+
+    # Writes the failure file with the hung shrink attempt as a separate
+    # case, then finishes the attempt as a hang and stops its thread.
+    def report_hung_attempt(original, minimized, shrinker, label)
       hung = hang_result(shrinker.hung, "no completion within #{CASE_DEADLINE}s; not minimized")
       path = write_failure(label, [entry(minimized, "minimized", label), entry(original, "original", label),
                                    entry(hung, "shrink attempt", label)])
@@ -557,8 +567,14 @@ module Fuzz
       stop(shrinker.worker, path)
       raise_failure(message(original, minimized, label, path,
                             "a shrink attempt hung and ended shrinking; the failure file holds it as a separate case"))
-    ensure
-      @hung_attempt&.finish("hang")
+    end
+
+    # An exception before the failure file was written leaves no hang to
+    # report: the attempt finishes as an error, its thread is still stopped,
+    # and the exception propagates.
+    def abandon_hung_attempt(worker)
+      @hung_attempt.finish("error")
+      stop(worker, nil)
     end
 
     # Returns [Failure, nil] for a candidate that fails the same way, nil for
@@ -606,7 +622,7 @@ module Fuzz
       worker.kill
       return if worker.join(KILL_BOUND)
 
-      abort("Fuzz: #{@name} case thread did not stop after kill; failure file #{path}")
+      abort("Fuzz: #{@name} case thread did not stop after kill; failure file #{path || 'not written'}")
     end
 
     def entry(result, role, label)
@@ -646,11 +662,12 @@ module Fuzz
     end
 
     def replay(label, path)
-      only = "CONNECTRPC_FUZZ_ONLY=#{@name}"
+      only = "CONNECTRPC_FUZZ_ONLY=#{@name.shellescape}"
+      file = @property.file.shellescape
       rerun = only
       rerun = "CONNECTRPC_FUZZ_SEED=#{Fuzz.run_seed} #{only} CONNECTRPC_FUZZ_CASE=#{label}" if label.is_a?(Integer)
-      ["  replay: #{rerun} mise run fuzz -- #{@property.file}",
-       "  replay file: CONNECTRPC_FUZZ_REPLAY=#{path} #{only} mise run fuzz -- #{@property.file}"]
+      ["  replay: #{rerun} mise run fuzz -- #{file}",
+       "  replay file: CONNECTRPC_FUZZ_REPLAY=#{path.shellescape} #{only} mise run fuzz -- #{file}"]
     end
 
     def fail_property(text, kase)
