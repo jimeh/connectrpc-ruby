@@ -108,7 +108,10 @@ gRPC-Web input and output:
   fires first depends on where the read boundaries fall. A declared
   Content-Length above the encoded bound is rejected before reading (`:13-17`).
   Noncanonical quartets and a short or partial body are `invalid_argument`
-  (`:67`, `:77-80`). Valid text reaches the encoded bound before the decoded one
+  (`:67`, `:77-80`). Ruby's strict `unpack1("m0")` already rejects nonzero
+  unused bits, so a noncanonical quartet fails as "Malformed Web base64"
+  (`:73-74`) and the re-encode check at `:67` does not fire on the supported
+  Rubies; the Phase 3 model accepts either message. Valid text reaches the encoded bound before the decoded one
   only with many separately padded groups, since a one-byte group encodes to
   four bytes.
 - The server writes the Web response terminal as a `0x80` frame of `key:
