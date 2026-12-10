@@ -561,9 +561,9 @@ Contract:
 - Origin state: `ready` if it has a connection counted in `active`, else
   `connecting` if it has an attempt without a verdict or abandonment, else
   `transient_failure` if its last verdict failed, else `idle`. It leaves
-  `transient_failure` when its next attempt starts. The Async H2 manager instead returns to `idle` once its backoff
-  window ends (`connection_manager.rb:211-218`); the hyper README states the
-  difference.
+  `transient_failure` when its next attempt starts. The Async H2 manager
+  instead leaves it when its backoff window ends
+  (`connection_manager.rb:211-218`); the hyper README states the difference.
 - Transport state: its origins aggregated by grpc-go's rule (ready, else
   connecting, else idle, else transient failure). With no origins it is
   `idle`, where grpc-go reports transient failure: a new transport has not
@@ -649,6 +649,33 @@ peer and call lifecycle the spec drives, not from the transport's own
 snapshot. Anything a phase 4 review finds beyond this contract is settled
 there.
 
+Phase 4 must also settle these points, which the final plan review raised
+after the last D7 correction:
+
+- Fork and restart publication: a child keeps lazy start, so its inherited
+  gauges keep the parent's values until its first call or dial, and the
+  README says so. A child or restarted dispatcher's first publication is an
+  unconditional `:state_changed` (to `idle` with zero counts for a child,
+  with `previous_state` from the inherited last-published state), before any
+  event of its own; the fork and restart specs assert the recorder's state
+  gauge, and restart is exercised through `close` as well as a call.
+- Close publication: whether `closing` may coalesce into `closed` when
+  teardown is immediate, and how a `close` before first use, which has no
+  dispatcher yet, still delivers the final `closed` event.
+- Preface deadline spec: spend a known part of the budget before the
+  handshake completes, keep call deadlines beyond the dial deadline, and
+  assert one `:timeout` verdict measured from the original dial start, so a
+  timer restarted at handshake fails it.
+- Invalid SETTINGS spec: a complete non-ACK SETTINGS frame that the tap
+  recognizes and h2 rejects, such as one with a nonzero stream id, so an
+  implementation that trusts the tap's ordinary SETTINGS signal fails it.
+  The tap sets `started` at `wire.rs:272-300`, including `end_frame`.
+- Documentation: the hyper README's `connect_timeout` row and its
+  connections section describe the budget as ending at the HTTP/2
+  handshake (`gems/connectrpc-hyper/README.md:84`) and change with the
+  preface deadline; a configured keepalive can already end a silent peer's
+  wait today, which the README states beside it.
+
 Alternatives: settle the hook map in this plan (four review rounds each found
 new hook-level faults that depend on code this plan does not change); report
 a silent preface truthfully as `connecting` until the peer or caller gives up
@@ -677,8 +704,9 @@ H2 transports, from its reactor:
   (`http1_transport.rb:138-143`), as the H2 manager does for a full count. A
   call after `close` is not an admission rejection.
 - `active` counts open connections outside retirement, whether leased or
-  idle, the D7 meaning for connections that serve one call at a time; `draining` counts
-  connections retiring toward the cap until their task joins; `pending_calls`
+  idle, the D7 meaning for connections that serve one call at a time;
+  `draining` counts connections retiring toward the cap until their task
+  joins; `pending_calls`
   counts callers waiting for a lease or a dial; `pending_bytes` is 0, since the
   transport reserves no request bytes.
 - State by the D7 per-origin rule over its one origin.
@@ -831,6 +859,8 @@ changing any of them:
   abandonment as publishing no attempt event, close as `closing` with live
   counts and no `:connection_closed` for the connections it closes, a fresh
   publication in a forked child, and a dispatcher that starts lazily and
-  restarts after being killed. Later D7 concerns go to phase 4's review.
+  restarts after being killed. Later D7 concerns go to phase 4's review;
+  the points the final review raised are listed in D7 under "Phase 4 must
+  also settle".
 - D8 publishes `:admission_rejected` at the `max_requests` cap, because
   `HTTP1Transport` does reject calls there.
