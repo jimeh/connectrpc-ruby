@@ -161,13 +161,16 @@ Query, header and status parsing:
   11 bytes (`:9`). Unknown values are validated without being retained, and
   repeats of a known key are `invalid_argument`. URL-safe base64 is
   canonical-only (`:57-77`). The deadline is checked when the byte offset within
-  a field or value is a multiple of 1,024 (`:116`, `:127`). The field scan
-  advances one byte at a time, but value decoding advances three bytes for a
-  percent escape (`:129-135`, `:144`), so escapes placed to straddle each
-  multiple of 1,024 skip every check after the value's first byte. Today the
-  work between checks in value decoding is bounded only by the value's length,
-  which the GET query limit caps (by default about four times the request wire
-  limit plus 1 KiB, `server.rb:47-48`, `:234`).
+  a field, name or value is a multiple of 1,024 (`:116`, `:127`; D3 item 5
+  gives the full schedule). The field scan
+  advances one byte at a time, but `component` decoding, which serves names
+  and values alike, advances three bytes for a percent escape (`:129-135`,
+  `:144`), so escapes placed to straddle each multiple of 1,024 skip every
+  check after the component's first byte. A field with no `=` is decoded
+  entirely as its name (`:120`, `:27`). Today the work between checks in name
+  or value decoding is bounded only by the field's length, which the GET query
+  limit caps (by default about four times the request wire limit plus 1 KiB,
+  `server.rb:47-48`, `:234`).
 - Header values parsed by core: `connect-timeout-ms` (`server.rb:442-451`),
   `grpc-timeout` (`grpc.rb:151-161`), `grpc-status` (`grpc.rb:49-70`),
   `grpc-message` percent decoding (`grpc.rb:76-78`), with leading zeros in
@@ -726,11 +729,14 @@ or inside a payload.
      after N, parsing fails `deadline_exceeded`, and the property records the
      bytes scanned between consecutive checks. It asserts the intended bound of
      at most 1,024 scanned bytes between checks, generating escapes that
-     straddle check offsets. Today's value decoding has no such bound (see
+     straddle check offsets in names and values, including a field with no
+     `=`. Today's `component` decoding has no such bound for either (see
      Verified facts), so the first straddling case is a phase 4 finding,
-     handled under D9. If phase 4 leaves it pending, the straddling generator
-     runs in a pinned variant that asserts today's outcome, so the generated
-     cases neither fail every run nor stop running.
+     handled under D9. If phase 4 leaves it pending, every case with an escape
+     whose second or third byte sits at a multiple of 1,024 from its
+     component's start, in a name or a value, runs in a pinned variant that
+     asserts today's outcome, so the generated cases neither fail every run
+     nor stop running.
 6. **Header fields.**
    - Each parser is total over generated values: arbitrary bytes, both string
      encodings, invalid UTF-8, repeated entries and values at digit-count
@@ -1198,8 +1204,8 @@ entry point D3 item 6 drives, then fixes it with the header-name fix when the
 documented code is clear, or lands it as `pending` with an issue.
 
 The GET deadline gap (D3 item 5) is phase 4's second finding: phase 4 either
-makes value decoding check by scanned bytes, or files an issue and keeps the
-straddling case as `pending`.
+makes `component` decoding, which serves names and values, check by scanned
+bytes, or files an issue and keeps the straddling case as `pending`.
 
 ## What the evidence proves
 
@@ -1435,5 +1441,8 @@ from the member's start.
 A twenty-fifth round separated the GET deadline-check schedule from the byte
 order of decoding faults, since the scan of a whole field checks the deadline
 before its name is decoded.
+
+A twenty-sixth round extended the GET deadline gap to names, which share the
+value decoder, and gave the pinned variant's predicate for names and values.
 
 No questions remain open.
