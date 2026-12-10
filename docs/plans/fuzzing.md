@@ -423,20 +423,23 @@ the code with one of:
    client-streaming response, the frame checks on a second data frame (flags,
    bounds, inflate), then its count check, then binding decode
    (`session_messages.rb:124-129`, `:152-170`); for a Connect GET, the query
-   size check, then deadline setup (a syntactically invalid timeout is
-   deferred, while an invalidly encoded one raises `ArgumentError` there and
-   ends as a 500 today), then `parse` faults, then the codec and empty-body
-   415s, the missing message, the deferred timeout error and the unknown
-   method (`server.rb:233-262`), and last the payload (`server.rb:264`): for
-   base64, its alphabet, group shape, decoded size and finally its canonical
-   unused bits (`get_query.rb:57-71`); for a plain message, UTF-8 validity
-   and then size (`get_query.rb:47-52`). The reader asks
-   its input for the smaller of `amount` and the encoded room left plus one, but
-   checks the returned size against `amount`, so a return above the actual
-   request but within `amount` reaches the encoded bound instead. The model
-   still computes from whole fields, not from the reader's state. For any case
-   with more than one fault, this model is authoritative, and the single-fault
-   properties in D3 apply only to cases with one fault.
+   size check, then deadline setup (a syntactically invalid timeout is deferred,
+   while an invalidly encoded one raises `ArgumentError` there and ends as a 500
+   today), then `parse` faults, then the codec 415, then the body check (an
+   invalid `content-length` is `invalid_argument`, a non-empty body is 415),
+   then the `compression` control (`unimplemented`) and the `connect` version
+   control (`invalid_argument`), then the missing message, the deferred timeout
+   error, a deadline check and the unknown method (`server.rb:233-262`,
+   `:278-299`, `:430-439`; precedence pinned by `spec/get_spec.rb:149-162`), and
+   last the payload (`server.rb:264`): for base64, its alphabet, group shape,
+   decoded size and finally its canonical unused bits (`get_query.rb:57-71`);
+   for a plain message, UTF-8 validity and then size (`get_query.rb:47-52`). The
+   reader asks its input for the smaller of `amount` and the encoded room left
+   plus one, but checks the returned size against `amount`, so a return above
+   the actual request but within `amount` reaches the encoded bound instead. The
+   model still computes from whole fields, not from the reader's state. For any
+   case with more than one fault, this model is authoritative, and the
+   single-fault properties in D3 apply only to cases with one fault.
 2. **A reference encoder.** Inputs are built from known values: messages are
    framed by a spec encoder, gzip members come from `Zlib::GzipWriter`, base64
    from `Array#pack`, queries from a form encoder with randomized escaping. The
@@ -518,20 +521,22 @@ or inside a payload.
    - valid remote failure: a well-formed error terminal, or non-OK gRPC trailers
      including a trailers-only response, then EOF; the call fails with the
      peer's error. A final `grpc-status` that is present but not a valid number,
-     beside a valid `grpc-message`, is a remote failure with code `unknown` and
-     the decoded peer message (`grpc.rb:84-99`), whereas the same value on a
-     non-end-stream initial head fails locally with `unknown` "Malformed initial
-     grpc-status" (`streaming/strategy.rb:50-52`). gRPC counts surplus responses
-     and leaves cardinality to the terminal, where a non-OK status wins
-     (`session_completion.rb:98-102`, `spec/grpc_spec.rb:176`); a surplus frame
-     holding malformed gzip before non-OK trailers is a control where the remote
-     status wins (`spec/grpc_spec.rb:164`, `:176-183`), and a surplus frame over
-     the wire bound is the counter-control that still fails (`:185-190`).
-     Connect checks a client-streaming call's count once a second data frame has
-     passed its frame checks, so a well-formed second response fails
-     `unimplemented` before a later error terminal is read, while a malformed or
-     truncated second frame fails with its framing error (D2 order), which the
-     corpus pins;
+     beside a valid `grpc-message` and no `grpc-status-details-bin`, is a remote
+     failure with code `unknown` and the decoded peer message (`grpc.rb:84-99`),
+     whereas the same value on a non-end-stream initial head fails locally with
+     `unknown` "Malformed initial grpc-status" (`streaming/strategy.rb:50-52`).
+     With status details present, a non-numeric final status fails `internal`
+     "Invalid gRPC status details" before `grpc-message` is used (`grpc.rb:93`,
+     `:109-120`). gRPC counts surplus responses and leaves cardinality to the
+     terminal, where a non-OK status wins (`session_completion.rb:98-102`,
+     `spec/grpc_spec.rb:176`); a surplus frame holding malformed gzip before
+     non-OK trailers is a control where the remote status wins
+     (`spec/grpc_spec.rb:164`, `:176-183`), and a surplus frame over the wire
+     bound is the counter-control that still fails (`:185-190`). Connect checks
+     a client-streaming call's count once a second data frame has passed its
+     frame checks, so a well-formed second response fails `unimplemented` before
+     a later error terminal is read, while a malformed or truncated second frame
+     fails with its framing error (D2 order), which the corpus pins;
    - malformed: anything else, which fails with the model's first error.
 
    The server side checks `request_complete?` and the Web tail check the same
@@ -646,20 +651,26 @@ or inside a payload.
      `request_protocol`, `call_stream`, `call_grpc`, `call_grpc_web` and the
      CORS path) never raises out for arbitrary names and values, including
      invalid bytes in every value a server parses. Each boundary has its own
-     expected outcome: `request_protocol` only classifies, returning a
-     protocol from the method and `content-type` and skipping header work for
-     Connect GET (`server.rb:61-73`). The CORS path answers an allowed
-     preflight with 204 and its CORS fields, answers a disallowed origin or an
-     oversized or invalid preflight with 403, and passes other requests on,
-     decorated when the origin is allowed (`grpc_web_cors.rb:67-101`,
-     `:121-142`). The dispatching entry points give a negotiation failure its
-     bare HTTP status, such as 406 for a malformed or unacceptable Web
-     `accept` (`grpc_web_server.rb:71-83`), and give each malformed field
-     value the documented RPC code for that field, not a generic `internal`;
-     ordinary metadata that is not parsed is passed through, not rejected. This
-     covers servers with and without instrumentation or a host-supplied
-     lifecycle, with gRPC-Web enabled, and both Connect GET and POST. The
-     public outcome is the same with and without instrumentation.
+     expected outcome: `request_protocol` only classifies, returning a protocol
+     from the method and `content-type` and skipping header work for Connect GET
+     (`server.rb:61-73`). The CORS path answers an allowed preflight with 204
+     and its CORS fields when it owns the response, or keeps a supplied
+     response's status and body and adds the CORS fields
+     (`grpc_web_cors.rb:82-88`, `spec/grpc_web_spec.rb:395-400`); it answers a
+     disallowed origin or an oversized or invalid preflight with 403, and passes
+     other requests on, decorated when the origin is allowed
+     (`grpc_web_cors.rb:67-101`, `:121-142`). Both preflight paths have a
+     control case. The dispatching entry points give a negotiation failure its
+     bare HTTP status, such as 406 for a malformed or unacceptable Web `accept`
+     (`grpc_web_server.rb:71-83`), and give each malformed field value the
+     documented RPC code for that field, not a generic `internal`. An ordinary
+     metadata field whose name or a value is outside Connect's metadata contract
+     never rejects the request: the whole field is omitted from the handler's
+     request metadata, and adjacent valid fields are kept
+     (`protocol.rb:146-161`). This covers servers with and without
+     instrumentation or a host-supplied lifecycle, with gRPC-Web enabled, and
+     both Connect GET and POST. The public outcome is the same with and without
+     instrumentation.
 7. **JSON terminals and error bodies.** For generated JSON (valid shapes,
    wrong types, deep nesting, invalid encodings) and arbitrary bytes: the
    result is the model's error or the mapped `internal` or HTTP fallback, and no
@@ -708,10 +719,13 @@ Every case of every property also checks:
 
 - **No unexpected exception.** Only `ConnectRPC::Error` (or the target's
   documented failure type, such as `ProxyFailure` or `Failure`) may leave the
-  code under test. Any other exception fails the property as a crash, except
-  for a corpus case whose `pending` marker (D7) pins exactly that exception;
-  the exact match passes for that case only, and a different exception, a
-  hang or the corrected outcome still fails.
+  code under test. Any other exception fails the property as a crash, except for
+  a `pending` finding (D7). Its corpus case passes only on the exact pinned
+  exception; a different exception, a hang or the corrected outcome still fails.
+  Generated cases inside the finding's declared scope (the property, entry point
+  and field) may raise that same exception class and are counted as pending, not
+  failed; outside that scope, and for any other exception, the crash rule
+  applies unchanged.
 - **Safe public errors, trusted diagnostics.** For errors the library generates
   locally, the public message comes from the target's fixed set and never
   contains input bytes. For a valid remote error (a Connect error body or
@@ -741,24 +755,27 @@ Every case of every property also checks:
   deadline. On expiry the property writes the case's failure file and fails with
   the case, the last read count and the thread's backtrace, then kills the
   thread and joins it under a second bound; if it has still not stopped, the run
-  writes the case's finish record with a hang outcome and aborts. Each Rust case
-  runs on a spawned thread whose result the test awaits with `recv_timeout`; on
-  expiry the test writes the case's failure file and finish record, writes the
-  seed and index directly to `std::io::stderr()` (the harness captures test
-  output and shows it only for a failed test that returns), and exits the
-  process with a non-zero status. It does not panic, because the test harness
-  catches a panicking test and runs the next one in the same process, beside the
-  stuck thread ([rustc test
+  writes the case's finish record with a hang outcome, when a progress file is
+  configured, and aborts. Each Rust case runs on a spawned thread whose result
+  the test awaits with `recv_timeout`; on expiry the test writes the case's
+  failure file and, when a progress file is configured, its finish record,
+  writes the seed and index directly to `std::io::stderr()` (the harness
+  captures test output and shows it only for a failed test that returns), and
+  exits the process with a non-zero status. It does not panic, because the test
+  harness catches a panicking test and runs the next one in the same process,
+  beside the stuck thread ([rustc test
   harness](https://doc.rust-lang.org/rustc/tests/index.html)). Hang failures are
   not shrunk, since every attempt would wait out the deadline; the failure file
   holds the original case. A shrink attempt that times out ends shrinking: the
-  worker writes the best case found so far, with the original failure's
-  outcome, then fails the property with it (Ruby) or exits (Rust). A Ruby run
-  aborts instead only when the attempt's thread does not stop. Shrinking also
-  has a total time cap, after which the best case so far is written and
-  reported in the same way. Neither mechanism can act when the worker
-  holds the process, for example a Ruby thread stuck in native code with the
-  GVL.
+  worker writes the best case found so far, with the original failure's outcome,
+  adds the timed-out attempt's input and configuration to the failure file as a
+  separate, unshrunk hang case, writes the attempt's finish record with a hang
+  outcome when a progress file is configured, then fails the property with it
+  (Ruby) or exits (Rust). A Ruby run aborts instead only when the attempt's
+  thread does not stop. Shrinking also has a total time cap, after which the
+  best case so far is written and reported in the same way. Neither mechanism
+  can act when the worker holds the process, for example a Ruby thread stuck in
+  native code with the GVL.
 - **Per-case deadline, out of process.** The campaign runs each lane under a
   supervisor process, as `scripts/soak.rb` does for the lifecycle campaign
   (`scripts/soak.rb:74-85`). Each lane runs its cases serially: RSpec in one
@@ -872,7 +889,10 @@ few properties.
   - `pending` (optional): an unfixed finding's issue number and its current,
     wrong outcome. The case must reproduce exactly that outcome. Any other
     outcome fails the run: a new crash, hang or different error, and also the
-    correct outcome, so a fix that lands without removing the marker shows up.
+    correct outcome, so a fix that lands without removing the marker shows up. A
+    marker may also declare a scope (property, entry point and field) for
+    generated cases that reach the same finding (D4); the run summary counts
+    them.
 
   CONNECT heads use the same fields in `spec/fixtures/fuzz/connect_head.jsonl`,
   and the frame tap uses `spec/fixtures/fuzz/frame_tap.jsonl`. hyper's Rust
@@ -1029,8 +1049,8 @@ independent, and their order follows D1's rank.
 
 | Concern | Evidence |
 | --- | --- |
-| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
-| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero timeouts in every unit, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases with their generated variants pinned. |
+| A property can fail | Per target, one planted fault per failure class it claims makes the property fail at its assertion, with a minimized case; the fault is then reverted and the property rerun green. Examples: the wire bound moved after the payload read, the GET decoded-size check moved after base64 decoding, the GET missing-message check moved ahead of the `compression` check, a quartet carry dropped, a `Malformed` mapped to `internal` on a request, a terminal accepted before `verify_tail`, the Web server writing its terminal before the last message, the Web output dropping a data write, the gzip limit checked only after `inflate` returns, a CONNECT surplus accepted in strict mode, the carried scan in hyper's `read_head` shortened, `disabled` not set on an unknown frame kind. |
+| A property accepts supported behaviour | Before planting faults, each property runs green on the unmodified code with the corpus seeded from the existing fixed specs, including zero-message server streams, skipped compressed frames, leading-zero statuses, zero timeouts in every unit, FHCRC members and h2c surplus. The header-name case fails first and is fixed in phase 4; the value-side and GET cadence findings either fail first and are fixed, or start as `pending` cases whose declared scope covers their generated variants (D4). |
 | Chunking matters | A planted fault that only fires when a prefix splits across reads is caught by the generated chunkings and not by the whole-input corpus case. |
 | Hang detection | A planted loop on an empty read fails the end-of-input read budget; a planted loop that never reads fails the in-process deadline with its failure file, in Ruby and in Rust, and no later case starts in that Rust process; a campaign worker stopped with `SIGSTOP` is killed by the supervisor, and the report names the started case without a finish record and its seed, not a case that finished before it. |
 | Determinism | Two runs with the same seed produce identical case logs; a new property leaves the others' cases unchanged. |
@@ -1119,5 +1139,12 @@ one (a local failure), let an exact `pending` match override the crash rule
 for that case only, tied Web status replacement to the gRPC terminal checks,
 made a timed-out shrink attempt end shrinking under a total cap, and sized
 the campaign case count to its deadline.
+
+An eighth round added the `compression` and `connect` version checks to the
+GET order, kept a supplied response's status on an allowed CORS preflight,
+stated that invalid ordinary metadata is omitted field by field, gave
+`pending` findings a declared scope for their generated variants, qualified
+the non-numeric final status by the absence of status details, and kept a
+timed-out shrink attempt as its own hang case.
 
 No questions remain open.
