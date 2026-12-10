@@ -78,7 +78,7 @@ RSpec.describe "Gzip decode properties", :fuzz do
   bombs = lambda do |rng|
     sizes = Array.new(rng.rand(1..2)) { gen.pick(rng, [1, 100, 16_385, 20_000, 50_000, 200_000, 1 << 20]) }
     body = sizes.map { |size| gen.gzip(gen.pick(rng, ["a", "\0", "xyz0"]) * size) }.join
-    body = gen.corrupt_gzip(rng, body) if gen.chance?(rng, 0.1)
+    body = gen.corrupt_gzip(rng, body) if gen.chance?(rng, 0.3)
     total = sizes.sum
     cfg = { "limit" => gen.pick(rng, [0, 1, 100, 16_383, 16_384, 16_385, 32_768, total - 1, total].map do |value|
       [value, 0].max
@@ -162,13 +162,13 @@ RSpec.describe "Gzip decode properties", :fuzz do
       in [:ok, _] then { "result" => "ok", "data" => verdict.last.unpack1("H*"), "cause" => nil }
       in [:over_limit, _] then { "result" => exhausted, "data" => nil, "cause" => "public" }
       in [:malformed, "server"]
-        { "result" => ["invalid_argument", "Cannot decompress request"], "data" => nil, "cause" => "gzip" }
+        { "result" => ["invalid_argument", "Cannot decompress request"], "data" => nil, "cause" => "malformed" }
       in [:malformed, "client"]
         result = cfg["status"] == 200 ? ["internal", "Cannot decompress response"] : fallback
-        { "result" => result, "data" => nil, "cause" => "gzip" }
+        { "result" => result, "data" => nil, "cause" => "malformed" }
       in [:malformed, "framing"]
         code = cfg["request"] ? "invalid_argument" : "internal"
-        { "result" => [code, "Malformed compressed envelope"], "data" => nil, "cause" => "gzip" }
+        { "result" => [code, "Malformed compressed envelope"], "data" => nil, "cause" => "malformed" }
       end
     end
     next outcome.call(verdict.first) unless verdict.first == :either
@@ -177,13 +177,17 @@ RSpec.describe "Gzip decode properties", :fuzz do
   end
 
   rpc = ConnectRPC::Method.new(service: "fuzz.Gzip", name: "Echo", request_type: :request, response_type: :response)
-  # The first failure a lifecycle or on_error recorded: the public error or
-  # a gzip cause.
+  # The first failure a lifecycle or on_error recorded: the public error,
+  # Compression::Malformed, or a native Zlib error. Without a deadline every
+  # native failure reaches the callers as Malformed (compression.rb:41-47,
+  # :98-104), so they record that; the raw Zlib error is recorded only when a
+  # deadline wins after it, which spec/gzip_spec.rb:405-425 pins.
   cause = lambda do |error|
     case error
     when nil then nil
     when ConnectRPC::Error then "public"
-    when ConnectRPC::Compression::Malformed, Zlib::Error then "gzip"
+    when ConnectRPC::Compression::Malformed then "malformed"
+    when Zlib::Error then "zlib"
     else "other:#{error.class}"
     end
   end
@@ -245,6 +249,50 @@ RSpec.describe "Gzip decode properties", :fuzz do
     Fuzz.crash(e)
   end
 
+  # A deadline that expires while a native Zlib error is being handled, the
+  # race D4 names: compression.rb:98-104 then reports the raw Zlib error, not
+  # Malformed, and the deadline error wins (docs/plans/fuzzing.md, Verified
+  # facts, failure records).
+  native_deadline = Class.new do
+    def check!
+      raise ConnectRPC::Error.new(:deadline_exceeded, "Deadline exceeded") if $!.is_a?(Zlib::Error) # rubocop:disable Style/SpecialGlobalVars
+    end
+  end
+
+  # Under that deadline: a member zlib rejects ends at the deadline with the
+  # raw error reported once; a truncated member is Malformed and reports
+  # nothing; an over-limit member reports nothing.
+  deadline_model = lambda do |kase|
+    verdict = reference.decode(kase.input, kase.config["limit"])
+    exceeded = { "result" => ["deadline_exceeded", "Deadline exceeded"], "data" => nil, "reported" => ["zlib"] }
+    malformed = { "result" => "malformed", "data" => nil, "reported" => [] }
+    failures = { native: [exceeded], truncated: [malformed], unknown: [exceeded, malformed] }
+    case verdict.first
+    when :ok then { "result" => "ok", "data" => verdict.last.unpack1("H*"), "reported" => [] }
+    when :over_limit then { "result" => exhausted, "data" => nil, "reported" => [] }
+    when :malformed
+      options = failures.fetch(verdict.last)
+      options.size == 1 ? options.first : { "any" => options }
+    else { "any" => [{ "result" => exhausted, "data" => nil, "reported" => [] }, *failures.fetch(verdict.last)] }
+    end
+  end
+
+  under_deadline = lambda do |kase|
+    reported = []
+    result = begin
+      bytes = ConnectRPC::Compression.decode(kase.input, limit: kase.config["limit"], deadline: native_deadline.new,
+                                                         on_error: ->(error) { reported << cause.call(error) })
+      { "result" => "ok", "data" => bytes.unpack1("H*") }
+    rescue ConnectRPC::Compression::Malformed
+      { "result" => "malformed", "data" => nil }
+    rescue ConnectRPC::Error => e
+      { "result" => [e.code, e.message], "data" => nil }
+    end
+    result.merge("reported" => reported)
+  rescue StandardError => e
+    Fuzz.crash(e)
+  end
+
   decode_only = ->(kase) { decode.call(kase).first }
   ok_result = ->(expected) { expected["result"] == "ok" }
   failed = ->(expected) { expected.key?("any") || expected["result"] != "ok" }
@@ -257,4 +305,8 @@ RSpec.describe "Gzip decode properties", :fuzz do
                              coverage: [0.5, ->(expected) { expected["result"] == exhausted }]
   property "gzip.callers", target: "gzip", cases: 200, generate: callers, model: mapped, run: through_caller,
                            coverage: [0.3, failed]
+  property "gzip.deadline", target: "gzip", cases: 150, generate: mutations, model: deadline_model,
+                            run: under_deadline, coverage: [0.3, lambda { |expected|
+                              Array(expected["any"] || [expected]).any? { |option| option["reported"] == ["zlib"] }
+                            }]
 end

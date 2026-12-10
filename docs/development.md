@@ -159,20 +159,20 @@ proof. The separate Go peer tests establish the advertised unary subset.
 
 `spec/fuzz_*_spec.rb` holds seeded property tests for the envelope reader, for
 terminal and end-of-input handling, for the gRPC-Web request reader and
-response, and for gzip decoding and its callers, specified in the
-[fuzzing plan](plans/fuzzing.md). Each property compares the code with a model
-in `spec/support/fuzz/` that is not the code under test, over generated
-inputs, chunkings, limits, peer terminals, base64 flush groups, Web handlers
-and gzip members. The runner, generators and shrinker live in
+response, and for gzip decoding, its callers and its deadline reporting,
+specified in the [fuzzing plan](plans/fuzzing.md). Each property compares the
+code with a model in `spec/support/fuzz/` that is not the code under test, over
+generated inputs, chunkings, limits, peer terminals, base64 flush groups, Web
+handlers and gzip members. The runner, generators and shrinker live in
 `spec/support/fuzz.rb`; the specs load it with `require_relative` and are
 tagged `:fuzz`. No gem is involved. Loading `spec/support/fuzz/gzip_model.rb`
 prepends a recorder to `Zlib::Inflate#inflate` that only records while a gzip
-case sets its thread-local log, so other specs see the native method.
+case sets its fiber-local log, so other specs see the native method.
 
 The properties are part of `mise run test`, so `specs` runs them on both Rubies
-with the fixed default seed. Case counts are sized so they add about 10 seconds
-to `mise run test` on either Ruby locally, within the plan's 15-second budget
-per lane. `mise run fuzz` runs
+with the fixed default seed. Case counts are sized so they add about 10
+seconds to `mise run test` on Ruby 3.4 and 11 on Ruby 4.0 locally, within the
+plan's 15-second budget per lane. `mise run fuzz` runs
 only the `:fuzz` examples, by default every `spec/fuzz_*_spec.rb`; pass spec
 paths or RSpec options after `--`. Its coverage report covers only those specs.
 
@@ -297,7 +297,7 @@ when the run read a `CONNECTRPC_FUZZ_REPLAY` file, that file.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CONNECTRPC_FUZZ_SEED` | random | Run seed; always recorded |
-| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 540,000 generated cases per run |
+| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 550,000 generated cases per run |
 | `CONNECTRPC_FUZZ_DEADLINE` | 1200 | Run deadline in seconds |
 | `CONNECTRPC_FUZZ_STALL` | 30 | Seconds a started case may run without finishing; must exceed 7 |
 

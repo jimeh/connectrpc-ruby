@@ -157,39 +157,59 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
     def abort = @events << [:abort]
   end
 
-  # Decodes the recorded writes independently: each write and the terminal
-  # is a whole base64 text of its own for text, and at most 16 KiB on the
-  # wire; frames are then read from the bytes in order.
-  decode_response = lambda do |events, text|
-    stream = +"".b
-    events.each do |kind, bytes|
-      next if kind == :abort
-      if bytes.bytesize > 16_384
-        raise Fuzz::Failure.new("web-output",
-                                "a #{kind} of #{bytes.bytesize} bytes exceeds 16 KiB")
-      end
+  web_failure = ->(message) { raise Fuzz::Failure.new("web-output", message) }
 
-      decoded = text ? model.decode_text(bytes) : bytes
-      raise Fuzz::Failure.new("web-output", "a #{kind} is not independently padded base64") unless decoded
-
-      stream << decoded
-    end
+  # Reads the frames in bytes, in order, failing on a frame cut short.
+  read_frames = lambda do |stream|
     frames = []
     offset = 0
     while offset < stream.bytesize
       flags, length = stream.byteslice(offset, 5).unpack("CN")
       payload = stream.byteslice(offset + 5, length.to_i)
-      if length.nil? || payload.bytesize != length
-        raise Fuzz::Failure.new("web-output", "the response ends inside a frame at byte #{offset}")
-      end
-
-      frames << (flags == 128 ? [128, Fuzz::WebFields.parse(payload)] : [flags, payload.unpack1("H*")])
+      web_failure.call("a frame is cut short at byte #{offset}") if length.nil? || payload.bytesize != length
+      frames << [flags, payload]
       offset += 5 + length
     end
     frames
   end
 
-  output_server = lambda do |kase|
+  # Decodes the host's view of a response (docs/grpc-web.md:152-170): data
+  # writes of at most 16 KiB on the wire, then either one staged terminal or
+  # an abort, and nothing after it. For text, every write and the terminal
+  # is a whole base64 text of its own. Writes carry only data frames; the
+  # terminal is exactly one 0x80 frame whose lines fit the status wire limit.
+  decode_response = lambda do |events, text, cfg|
+    kinds = events.map(&:first)
+    unless kinds[0...-1].all?(:write) && %i[terminal abort].include?(kinds.last)
+      web_failure.call("the output events #{kinds.inspect} are not writes then one terminal or abort")
+    end
+
+    decode = lambda do |kind, bytes|
+      decoded = text ? model.decode_text(bytes) : bytes
+      decoded || web_failure.call("a #{kind} is not independently padded base64")
+    end
+    stream = events[0...-1].map do |_, bytes|
+      web_failure.call("a write of #{bytes.bytesize} bytes exceeds 16 KiB") if bytes.bytesize > 16_384
+      decode.call(:write, bytes)
+    end.join.b
+    frames = read_frames.call(stream).map do |flags, payload|
+      web_failure.call("a write carries a 0x80 frame") if flags == 128
+      [flags, payload.unpack1("H*")]
+    end
+    return frames unless kinds.last == :terminal
+
+    terminal = read_frames.call(decode.call(:terminal, events.last.last))
+    unless terminal.size == 1 && terminal.first.first == 128
+      web_failure.call("the terminal is not exactly one 0x80 frame")
+    end
+    payload = terminal.first.last
+    if payload.bytesize > cfg["status_wire_limit"]
+      web_failure.call("a terminal of #{payload.bytesize} bytes exceeds the status wire limit")
+    end
+    frames + [[128, Fuzz::WebFields.parse(payload)]]
+  end
+
+  output_server = lambda do |kase, reported|
     cfg = kase.config
     rpc = Fuzz::Exchanges.declaration(cfg["kind"])
     messages = model.messages(kase)
@@ -203,7 +223,9 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
       ConnectRPC::Error.new(error["code"].to_sym, error["message"], details: details,
                                                                     trailers: error.fetch("trailers", {}))
     end
-    prepare = ->(context) { cfg.fetch("trailers", {}).each { |name, values| context.response_trailers[name] = values } }
+    prepare = lambda do |context|
+      model.response_trailers(cfg).each { |name, values| context.response_trailers[name] = values }
+    end
     handler = if cfg["kind"] == "unary"
                 lambda { |_request, context|
                   prepare.call(context)
@@ -223,7 +245,7 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
                            protocol: :grpc_web, handlers: { rpc.path => handler },
                            response_limit: 70_000, response_wire_limit: 70_000,
                            grpc_status_wire_limit: cfg["status_wire_limit"], grpc_status_limit: cfg["status_limit"],
-                           on_error: ->(*) {})
+                           on_error: ->(error) { reported << error.class.name })
   end
 
   respond = lambda do |kase|
@@ -232,19 +254,22 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
     request = gen.envelope(0, "q")
     request = [request].pack("m0") if text
     output = recording.new
+    input = Fuzz::ScriptedInput.new(request, chunks: [])
+    reported = []
     raised = begin
-      output_server.call(kase).call_grpc_web(
+      output_server.call(kase, reported).call_grpc_web(
         path: Fuzz::Exchanges.declaration(cfg["kind"]).path, http_method: "POST",
         headers: { "content-type" => [text ? "application/grpc-web-text" : "application/grpc-web"] },
-        input: Fuzz::ScriptedInput.new(request, chunks: []), output: output, publish: ->(_head) {},
-        capabilities: %i[unary server_stream]
+        input: input, output: output, publish: ->(_head) {}, capabilities: %i[unary server_stream]
       )
       nil
     rescue ConnectRPC::Error => e
       model.check_message!(e.message)
       [e.code, e.message]
     end
-    model.observation(decode_response.call(output.events, text), raised, output.events.include?([:abort]))
+    input.verify!
+    frames = decode_response.call(output.events, text, cfg)
+    model.observation(frames, raised, output.events.last == [:abort], reported)
   rescue Fuzz::Failure
     raise
   rescue StandardError => e
@@ -284,9 +309,16 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
     cfg["status_limit"] = gen.pick(rng, [65_536, 65_536, binary - 1, binary, binary + 1, binary * 4 / 3].map do |limit|
       [limit, 1].max
     end)
+    if gen.chance?(rng, 0.15) && (base = model.status_fields(cfg))
+      # A field block at, just under or over the 64 KiB gRPC field limit, or
+      # a large one well under it: terminals far above the 16 KiB data write.
+      room = 65_536 - model.field_size(base) - "x-big".bytesize - 32
+      cfg["big"] = [room + gen.pick(rng, [-1, 0, 0, 1, -rng.rand(1..40_000)]), 0].max
+    end
     fields = model.status_fields(cfg)
     size = fields ? model.field_size(fields) : 44
     wire_limits = [65_536, 70_000, 43, 44, 45, size - 1, size, size + 1, size + 40]
+    wire_limits += [65_536, 70_000, 70_000] if cfg["big"]
     cfg["status_wire_limit"] = gen.pick(rng, wire_limits.map { |value| [value, 1].max })
     input = gen.bytes(rng, sizes.sum)
     Fuzz::Case.new(config: cfg, input: input, chunks: [])

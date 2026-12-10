@@ -110,7 +110,9 @@ module Fuzz
     def stop(result) = raise(Stop, result)
 
     # A declared Content-Length: nil, or its value, after the header checks
-    # the reader makes before any read.
+    # the reader makes before any read. RFC 9110 section 8.6 allows 1*DIGIT;
+    # the 20-digit cap is the repository's contract (protocol.rb:167-174,
+    # spec/server_spec.rb:46).
     def declared(values, encoded_limit)
       return unless values
 
@@ -179,10 +181,18 @@ module Fuzz
       fields.merge("grpc-status-details-bin" => [[binary].pack("m0").delete("=")])
     end
 
+    # The handler's response trailers: the config's, plus one "x-big" value
+    # of "big" bytes that brings a field block near the 64 KiB gRPC limit.
+    def response_trailers(cfg)
+      fields = cfg.fetch("trailers", {}).transform_values(&:dup)
+      fields["x-big"] = ["v" * cfg["big"]] if cfg["big"]
+      fields
+    end
+
     # Response trailers, then the error's own trailers appended per name, as
     # connect-go places them; a name with no values is not on the wire.
     def trailers(cfg)
-      fields = cfg.fetch("trailers", {}).transform_values(&:dup)
+      fields = response_trailers(cfg)
       cfg.dig("error", "trailers")&.each { |name, values| (fields[name] ||= []).concat(values) }
       fields.reject { |_, values| values.empty? }
     end
@@ -214,19 +224,23 @@ module Fuzz
 
     # The frames a Web response holds, in order: each data message as
     # [0, hex], then [128, fields] for a completed response. A raised call
-    # aborts its output and writes no terminal.
+    # aborts its output and writes no terminal. Only a handler's private
+    # exception reaches the server's on_error (server.rb:92-93, :468-490); a
+    # handler's ConnectRPC::Error is public and reports nothing.
     def response(kase)
       cfg = kase.config
       kind, value = terminal(cfg)
       frames = messages(kase).map { |message| [0, message.unpack1("H*")] }
       frames += [[128, value]] unless kind == :raise
-      observation(frames, kind == :raise ? value : nil, kind == :raise)
+      reported = cfg.dig("error", "runtime") ? ["RuntimeError"] : []
+      observation(frames, kind == :raise ? value : nil, kind == :raise, reported)
     end
 
     # A Web response outcome; result names how it ended for the campaign
     # histograms: the raised error, or the terminal's status as a code name.
-    def observation(frames, raised, aborted)
-      { "frames" => frames, "raised" => raised, "aborted" => aborted, "result" => raised || status(frames.last) }
+    def observation(frames, raised, aborted, reported)
+      { "frames" => frames, "raised" => raised, "aborted" => aborted, "reported" => reported,
+        "result" => raised || status(frames.last) }
     end
 
     def status(frame)
@@ -265,7 +279,8 @@ module Fuzz
         raise Failure.new("web-terminal", "the terminal does not end with CRLF")
       end
 
-      payload.split("\r\n").each_with_object({}) do |line, fields|
+      # Exactly one CRLF ends each line, so an empty line is malformed.
+      payload.delete_suffix("\r\n").split("\r\n", -1).each_with_object({}) do |line, fields|
         name, value = field(line)
         (fields[name] ||= []) << value
       end

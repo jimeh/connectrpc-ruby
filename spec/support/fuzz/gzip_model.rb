@@ -8,9 +8,17 @@ module Fuzz
   # section 2.3.1 defines it (the low 16 bits of the CRC-32 of the header bytes
   # before the CRC), and hands a matching member to the reader with the flag
   # cleared and the two CRC bytes removed. Returns [:ok, bytes], [:over_limit],
-  # [:malformed] or [:either], the last for a member that fails validation
+  # [:malformed, origin] or [:either, origin], the last for a member that fails validation
   # after its output may already have crossed the limit: zlib may report the
-  # error before Ruby delivers the crossing output callback.
+  # error before Ruby delivers the crossing output callback. Ruby's inflate
+  # delivers output in pieces of at most 16 KiB, so it holds back at most one
+  # piece: a failing member whose output passed the limit by more than that
+  # has delivered the crossing piece and is over the limit, and one whose
+  # output never reached the limit is malformed. The origin says whether zlib
+  # itself rejects the member (:native: corrupt data, a header CRC, data CRC
+  # or length check), the input ends inside it (:truncated: zlib waits for
+  # more input and the decoder detects the end), or the reader's error does
+  # not tell (:unknown, such as a short or foreign header).
   module GzipModel
     FHCRC = 0x02
     FEXTRA = 0x04
@@ -18,8 +26,9 @@ module Fuzz
     FCOMMENT = 0x10
     # The most one input byte can inflate to is under 1.3 KiB (four
     # 258-byte matches of two bits each, plus a match straddling the byte), so
-    # output that a failing member had decoded within this many bytes of the
-    # limit may or may not have crossed it before the error.
+    # output decoded before corrupt deflate data is known to within this many
+    # bytes. A header, trailer or truncation error comes after all the output
+    # the member's bytes can produce, so that output is exact.
     SLACK = 2048
 
     # The members' decoded bytes, retained up to the limit, and a running total.
@@ -69,15 +78,14 @@ module Fuzz
       offset = 0
       while offset < bytes.bytesize
         offset = member(bytes, offset, output, limit)
-        return [:malformed] if offset == :malformed
-        return [:either] if offset == :either
+        return offset if offset.is_a?(Array)
         return [:over_limit] if output.over?(limit)
       end
       [:ok, output.bytes]
     end
 
-    # Decides one member and returns the offset of the next, :malformed or
-    # :either.
+    # Decides one member and returns the offset of the next, or the verdict
+    # for a member that fails.
     def member(bytes, offset, output, limit)
       unless fhcrc?(bytes, offset)
         result = read_member(bytes, offset, output, limit)
@@ -85,10 +93,10 @@ module Fuzz
       end
 
       finish = header_end(bytes, offset)
-      return :malformed unless finish && finish + 2 <= bytes.bytesize
+      return %i[malformed truncated] unless finish && finish + 2 <= bytes.bytesize
 
       header = bytes.byteslice(offset, finish - offset)
-      return :malformed unless bytes.byteslice(finish, 2).unpack1("v") == (Zlib.crc32(header) & 0xffff)
+      return %i[malformed native] unless bytes.byteslice(finish, 2).unpack1("v") == (Zlib.crc32(header) & 0xffff)
 
       header.setbyte(3, header.getbyte(3) & ~FHCRC)
       copy = header + bytes.byteslice((finish + 2)..)
@@ -127,9 +135,22 @@ module Fuzz
       unused = reader.unused
       reader.finish
       io.pos - (unused&.bytesize || 0)
-    rescue Zlib::Error
+    rescue Zlib::Error => e
       decoded = before + decoded_before_error(bytes.byteslice(offset..))
-      decoded + SLACK > limit ? :either : :malformed
+      slack = e.is_a?(Zlib::GzipFile::Error) ? 0 : SLACK
+      return [:malformed, origin(e)] if decoded + slack <= limit
+      return [:over_limit] if decoded - slack - MAX_READ > limit
+
+      [:either, origin(e)]
+    end
+
+    def origin(error)
+      case error
+      when Zlib::GzipFile::NoFooter then :truncated
+      when Zlib::GzipFile::CRCError, Zlib::GzipFile::LengthError, Zlib::DataError, Zlib::BufError then :native
+      when Zlib::GzipFile::Error then error.message.include?("unexpected end of file") ? :truncated : :unknown
+      else :unknown
+      end
     end
 
     # The output GzipReader decodes before it reports the member's error, read
@@ -143,9 +164,10 @@ module Fuzz
     end
   end
 
-  # Records each native inflate output while a thread opts in, as
-  # spec/gzip_spec.rb:361-380 does with a stub: a call with a block records
-  # each chunk it yields, and one without a block records its return value.
+  # Records each native inflate output while the current fiber opts in
+  # (Thread#[] storage is fiber-local), as spec/gzip_spec.rb:361-380 does with
+  # a stub: a call with a block records each chunk it yields, and one without a
+  # block records its return value.
   module InflateTap
     def inflate(*, **, &block)
       log = Thread.current[:fuzz_inflate_log]
