@@ -63,7 +63,7 @@ run = "mise exec -- bundle _4.0.23_ exec rspec"
 [tasks.fuzz]
 description = "Run the core property specs (:fuzz) alone with the fixed seed (accepts spec paths/options; see docs/development.md)"
 depends = ["setup"]
-run = "mise exec -- ruby scripts/fuzz.rb"
+run = "mise exec -- bundle _4.0.23_ exec ruby scripts/fuzz.rb"
 
 [tasks.build]
 description = "Build the core gem into pkg/"
