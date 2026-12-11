@@ -12,10 +12,10 @@ module Fuzz
   # ASCII strings under a valid name, and omits any other field, as
   # docs/streaming.md documents. connect-go decodes it as http.Header instead:
   # a string or object value fails the whole terminal, and null yields no
-  # values. The JSON grammar itself
-  # is the installed json gem's (an upstream parser), at nesting 64 for
-  # terminals and the gem's default 100 for error bodies; duplicate keys
-  # follow its default (json 3.0 rejects them, json 2.x keeps the last).
+  # values. The JSON grammar itself is the installed json gem's (an upstream
+  # parser), at nesting 64 for terminals and the gem's default 100 for error
+  # bodies; duplicate keys follow its default (json 3.0 rejects them, json 2.x
+  # keeps the last).
   module JSONModel
     STD_ALPHABET = [*"A".."Z", *"a".."z", *"0".."9", "+", "/"].join.b.freeze
     QUALIFIED_NAME = /\A[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*\z/
