@@ -451,14 +451,16 @@ fn connect_run(case: &Case, _expected: &Trace) -> Trace {
         limits,
         setup.strict,
     ));
+    // A failure counts only with its kind's fixed detail: Ruby shows the
+    // detail as the error's message, so proxy bytes must never reach it.
     let result = match decision {
         Ok(()) => "ok".to_owned(),
-        Err(failure) => match failure.kind {
-            "proxy_failed" => "failed".to_owned(),
-            "proxy_auth" => "auth".to_owned(),
-            "proxy_refused" => "refused".to_owned(),
-            "proxy_timeout" => "timeout".to_owned(),
-            kind => format!("unknown:{kind}"),
+        Err(failure) => match (failure.kind, failure.detail.as_str()) {
+            ("proxy_failed", "proxy tunnel failed") => "failed".to_owned(),
+            ("proxy_auth", "proxy authentication failed") => "auth".to_owned(),
+            ("proxy_refused", "proxy tunnel refused") => "refused".to_owned(),
+            ("proxy_timeout", "proxy tunnel timed out") => "timeout".to_owned(),
+            (kind, detail) => format!("unknown:{kind}:{}", detail.escape_debug()),
         },
     };
     let script = socket.script.into_inner();

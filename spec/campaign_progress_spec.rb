@@ -45,7 +45,7 @@ RSpec.describe Fuzz::Runner do
   # A probe whose run block returns ok for "ok" and {"end" => input} for any
   # other input, and, for an input in hang, records its thread and blocks
   # until the example ends.
-  def probe(inputs:, hang: [], predicates: {})
+  def probe(inputs:, hang: [], predicates: {}, file: "spec/probe_spec.rb")
     release = @release
     hung = @hung
     ok = self.ok
@@ -58,7 +58,7 @@ RSpec.describe Fuzz::Runner do
       kase.input == "ok" ? { "end" => "ok" } : { "end" => kase.input }
     end
     Fuzz::Property.new(name: "probe.records", target: "probe", cases: 3, generate: generate, model: ->(_) { ok },
-                       run: run, invariant: nil, predicates: predicates, coverage: nil, file: "spec/probe_spec.rb")
+                       run: run, invariant: nil, predicates: predicates, coverage: nil, file: file)
   end
 
   def corpus_entry(input, line, outcome: ok, pending: nil)
@@ -102,6 +102,20 @@ RSpec.describe Fuzz::Runner do
       [{ "event" => "start", "property" => property_name, "seed" => 7, "case" => index },
        { "event" => "finish", "property" => property_name, "seed" => 7, "case" => index, "outcome" => "pass" }]
     end)
+  end
+
+  it "replays an Async package property with async:fuzz, a gem-relative spec and an absolute replay file" do
+    file = "gems/connectrpc-async/spec/probe_fuzz_spec.rb"
+    property = probe(inputs: ["abcd"], file: file)
+    expect { run(property) }.to raise_error(RSpec::Expectations::ExpectationNotMetError) do |error|
+      expect(error.message).to include(
+        "replay: CONNECTRPC_FUZZ_SEED=7 CONNECTRPC_FUZZ_ONLY=probe.records CONNECTRPC_FUZZ_CASE=0 " \
+        "mise run async:fuzz -- spec/probe_fuzz_spec.rb",
+        "replay file: CONNECTRPC_FUZZ_REPLAY=#{File.join(@directory, 'failures/probe')}/"
+      )
+    end
+    expect(Fuzz::Package.failures(file)).to eq("vendor/async/fuzz/failures")
+    expect(Fuzz::Package.failures("spec/fuzz_envelope_spec.rb")).to eq("vendor/fuzz/failures")
   end
 
   it "finishes a failing case before shrinking, and numbers each shrink attempt from 1 in its own pair" do

@@ -189,8 +189,8 @@ module Fuzz
     # (0 is :wait_writable; the list ends unlimited). After the input every
     # read is an end of input (nil). Progress is counted for the D4 budget:
     # a request above 16 KiB, peeks or consuming reads beyond the bytes plus
-    # slack, a second end of input or a wait the schedule does not hold
-    # raise Hang.
+    # slack, a second end of input, a wait the schedule does not hold, or a
+    # read or write retried after a :wait_* without waiting first raise Hang.
     class Socket
       attr_reader :consumed, :written, :peeks, :data_reads, :eof_reads, :waits
 
@@ -223,6 +223,7 @@ module Fuzz
       def write_nonblock(data, exception: true)
         raise ArgumentError, "the scripted socket only answers exception: false" if exception
 
+        violate!("a write retried without wait_writable") if @pending_write_waits.positive?
         cap = @writes.shift
         if cap&.zero?
           @pending_write_waits += 1
@@ -261,6 +262,7 @@ module Fuzz
 
       def take(length, consume:)
         violate!("a read asked for #{length} bytes") unless length.between?(1, MAX_READ)
+        violate!("a read retried without wait_readable") if @pending_waits.positive?
         advance
         return end_of_input unless @front
         return wait if @front == :wait
@@ -339,16 +341,20 @@ module Fuzz
       raise Failure.new("request", "wrote #{Fuzz.hex(socket.written, 200)}, expected #{Fuzz.hex(expected, 200)}")
     end
 
-    # Replaces a reader's head cap constant for one case.
-    def with_cap(owner, name, value)
+    # Replaces a reader's head cap constant for one case. A kill of the
+    # case's thread (its deadline) is deferred while a swap is half done, so
+    # the constant is never left unset; the reader itself stays killable.
+    def with_cap(owner, name, value, &)
       original = owner.const_get(name)
       return yield if original == value
 
-      swap(owner, name, value)
-      begin
-        yield
-      ensure
-        swap(owner, name, original)
+      Thread.handle_interrupt(Object => :never) do
+        swap(owner, name, value)
+        begin
+          Thread.handle_interrupt(Object => :immediate, &)
+        ensure
+          swap(owner, name, original)
+        end
       end
     end
 

@@ -256,8 +256,10 @@ clipped piece; Async and hyper peek, then consume only through the head's end.
 The `outcome` is the reader's result (`ok`, `auth`, `refused` or `failed`) and
 the number of bytes it consumed. Every case also checks that the reader wrote
 exactly the CONNECT request the model expects. A second read at end of input,
-more reads or peeks than the input has bytes (plus a small slack), or a wait
-the schedule did not ask for fails the case. The model follows D3 item 9 of the
+more reads or peeks than the input has bytes (plus a small slack), a wait
+the schedule did not ask for, or a read or write retried after a would-block
+result without waiting first fails the case. hyper's failures must also carry
+their kind's fixed message, so no proxy bytes reach the error. The model follows D3 item 9 of the
 [fuzzing plan](plans/fuzzing.md), including the recorded bare-CR divergence:
 hyper strips a bare CR left at the end of a status-only head, and the Ruby
 readers reject it. [RFC 9112 section 2.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2)
