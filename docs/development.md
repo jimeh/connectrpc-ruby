@@ -157,18 +157,23 @@ proof. The separate Go peer tests establish the advertised unary subset.
 
 ### Property tests
 
-`spec/fuzz_*_spec.rb` holds seeded property tests for the envelope reader and
-for terminal and end-of-input handling, specified in the
-[fuzzing plan](plans/fuzzing.md). Each property compares the code with a model
-in `spec/support/fuzz/` that is not the code under test, over generated
-inputs, chunkings, limits and peer terminals. The runner, generators and
-shrinker live in `spec/support/fuzz.rb`; the specs load it with
-`require_relative` and are tagged `:fuzz`. No gem is involved.
+`spec/fuzz_*_spec.rb` holds seeded property tests for the envelope reader, for
+terminal and end-of-input handling, for the gRPC-Web request reader and
+response, and for gzip decoding, its callers and its deadline reporting,
+specified in the [fuzzing plan](plans/fuzzing.md). Each property compares the
+code with a model in `spec/support/fuzz/` that is not the code under test, over
+generated inputs, chunkings, limits, peer terminals, base64 flush groups, Web
+handlers and gzip members. The runner, generators and shrinker live in
+`spec/support/fuzz.rb`; the specs load it with `require_relative` and are
+tagged `:fuzz`. No gem is involved. Loading `spec/support/fuzz/gzip_model.rb`
+prepends recorders to `Zlib::Inflate#inflate` for its outputs and native
+errors. They only record while a gzip case sets their fiber-local logs, so
+other specs see the native behaviour.
 
 The properties are part of `mise run test`, so `specs` runs them on both Rubies
-with the fixed default seed. Case counts are sized so they add about 7 seconds
-to `mise run test` on either Ruby locally, within the plan's 15-second budget
-per lane. `mise run fuzz` runs
+with the fixed default seed. Case counts are sized so they add about 10
+seconds to `mise run test` on Ruby 3.4 and 11 on Ruby 4.0 locally, within the
+plan's 15-second budget per lane. `mise run fuzz` runs
 only the `:fuzz` examples, by default every `spec/fuzz_*_spec.rb`; pass spec
 paths or RSpec options after `--`. Its coverage report covers only those specs.
 
@@ -293,7 +298,7 @@ when the run read a `CONNECTRPC_FUZZ_REPLAY` file, that file.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CONNECTRPC_FUZZ_SEED` | random | Run seed; always recorded |
-| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 390,000 generated cases per run |
+| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 550,000 generated cases per run |
 | `CONNECTRPC_FUZZ_DEADLINE` | 1200 | Run deadline in seconds |
 | `CONNECTRPC_FUZZ_STALL` | 30 | Seconds a started case may run without finishing; must exceed 7 |
 
@@ -301,10 +306,10 @@ The supervisor rejects a case multiplier or run deadline that is not a positive
 number, and a stall deadline of 7 seconds or less, then exits non-zero without
 starting a worker.
 
-On a local Linux x86-64 machine, clean default runs took 241 seconds on Ruby
-3.4.12 and 231 seconds on Ruby 4.0.9, about a fifth of the run deadline;
-`envelope.fragmentation` alone takes a quarter of that. The margin covers
-slower CI runners and the 30-second shrink cap of each failing property.
+On a local Linux x86-64 machine, clean default runs took 558 seconds on Ruby
+3.4.12 and 496 seconds on Ruby 4.0.9, under half the run deadline; `web.output`
+alone takes about a fifth of that. The margin covers slower CI runners and the
+30-second shrink cap of each failing property.
 
 The report goes to `vendor/fuzz/campaign/<Ruby>/` and the next run on that
 Ruby replaces it, so copy it aside first to keep it:
