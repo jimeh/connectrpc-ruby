@@ -91,7 +91,15 @@ module ConnectRPC
 
     def self.headers(values)
       result = {} #: headers
-      values.each_with_object(result) { |(key, entries), result| (result[key.downcase] ||= []).concat(Array(entries)) }
+      values.each_with_object(result) do |(key, entries), result|
+        (result[field_text(key).downcase(:ascii)] ||= []).concat(Array(entries).map { |entry| field_text(entry) })
+      end
+    end
+
+    # A host string whose bytes are invalid in its encoding is read as bytes,
+    # so every field check sees the same bytes whatever the encoding tag.
+    def self.field_text(value)
+      value.is_a?(String) && !value.valid_encoding? ? value.b : value
     end
 
     def self.single(headers, key)

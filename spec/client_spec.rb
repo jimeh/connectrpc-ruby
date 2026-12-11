@@ -311,13 +311,16 @@ RSpec.describe ConnectRPC::Client do
     expect { client.call(method, "hello") }.to raise_error(failure)
   end
 
-  it "maps response headers with invalid encodings to internal before decode" do
+  it "reads response headers with invalid encodings as bytes" do
     invalid = "\xff".dup.force_encoding(Encoding::UTF_8)
+    reply.headers = { "content-type" => ["application/proto"], "x-#{invalid}" => ["value"], "x-ok" => ["1"] }
+    expect(client.call(method, "hello").metadata.to_h).to eq("x-ok" => ["1"])
+
     expect(binding).not_to receive(:decode)
-    [{ "x-#{invalid}" => ["value"] }, { "content-type" => ["application/#{invalid}"] },
-     { "content-encoding" => [invalid] }].each do |fields|
+    { { "content-type" => ["application/#{invalid}"] } => "Unexpected response content type",
+      { "content-encoding" => [invalid] } => "Unsupported response content encoding" }.each do |fields, message|
       reply.headers = { "content-type" => ["application/proto"] }.merge(fields)
-      expect { client.call(method, "hello") }.to raise_error(ConnectRPC::Error, "Malformed response metadata") { |e|
+      expect { client.call(method, "hello") }.to raise_error(ConnectRPC::Error, message) { |e|
         expect(e.code).to eq("internal")
       }
     end

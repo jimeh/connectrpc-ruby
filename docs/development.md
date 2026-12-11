@@ -159,8 +159,9 @@ proof. The separate Go peer tests establish the advertised unary subset.
 
 `spec/fuzz_*_spec.rb` holds seeded property tests for the envelope reader, for
 terminal and end-of-input handling, for the gRPC-Web request reader and
-response, for gzip decoding, its callers and its deadline reporting, and for
-NetHTTP's [CONNECT reply reader](#connect-head-properties), specified in the
+response, for gzip decoding, its callers and its deadline reporting, for
+NetHTTP's [CONNECT reply reader](#connect-head-properties), for the Connect GET
+query, for header fields and for Connect JSON error objects, specified in the
 [fuzzing plan](plans/fuzzing.md). Each property compares the code with a model
 in `spec/support/fuzz/` that is not the code under test, over generated
 inputs, chunkings, limits, peer terminals, base64 flush groups, Web handlers,
@@ -338,7 +339,7 @@ when the run read a `CONNECTRPC_FUZZ_REPLAY` file, that file.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CONNECTRPC_FUZZ_SEED` | random | Run seed; always recorded |
-| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 700,000 generated cases per run |
+| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 1,220,000 generated cases per run |
 | `CONNECTRPC_FUZZ_DEADLINE` | 1200 | Run deadline in seconds |
 | `CONNECTRPC_FUZZ_STALL` | 30 | Seconds a started case may run without finishing; must exceed 7 |
 

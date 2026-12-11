@@ -95,7 +95,7 @@ module ConnectRPC
         entries = entries.is_a?(Array) ? entries : Array(entries) # rubocop:disable Style/RedundantSelfAssignmentBranch
         next unless entries.all?(String)
 
-        (result[key.downcase] ||= []).concat(entries.map { |entry| entry.dup.freeze })
+        (result[Protocol.field_text(key).downcase(:ascii)] ||= []).concat(entries.map { |entry| entry.dup.freeze })
       end
       values.transform_values!(&:freeze).freeze
     rescue StandardError

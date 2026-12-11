@@ -5,6 +5,48 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.2
+
+### Behavior changes
+
+- Servers now read a request header name or value whose bytes are invalid in
+  its string's encoding, such as a UTF-8 string holding a stray `0xFF` byte,
+  as bytes. That is how they already treated the same bytes tagged
+  ASCII-8BIT. No server entry point raises on such a header map any more:
+  `Server#call` (Connect POST and GET), `request_protocol`, `start_call`,
+  `call_stream`, `call_grpc`, `call_grpc_web` and `cors_response`, with or
+  without instrumentation or gRPC-Web. Before, an instrumented or
+  gRPC-Web-enabled server raised `ArgumentError` out of these calls, and a
+  plain server answered 500 `internal` and passed the `ArgumentError` to
+  `on_error`. Now:
+  - An invalid name is left out of request metadata, like any other name
+    outside Connect's metadata rules. It still counts toward the gRPC and
+    gRPC-Web field-block limit. Instrumentation carriers keep the field, with
+    its name as bytes, where before the carrier was empty and lost trace
+    context.
+  - An invalid value gets the result any other malformed value of that field
+    gets: 415 for `content-type`, 406 for a gRPC-Web `accept`, `internal`
+    "Invalid grpc-timeout" or "Invalid grpc-encoding", `invalid_argument`
+    "Invalid Content-Length", `invalid_argument` "Invalid Connect timeout" for
+    a Connect GET's `connect-timeout-ms`, and 403 for a preflight's
+    `access-control-request-headers`. An invalid ordinary metadata value is
+    omitted, as before.
+  - On a Connect POST, an invalid `content-encoding` is now 501
+    `unimplemented` "Supported content encodings: ..." and an invalid
+    `connect-timeout-ms` is 400 `invalid_argument` "Invalid Connect timeout".
+    Both were 400 `invalid_argument` "Malformed request metadata".
+- Header names now fold to lower case with ASCII rules only, as HTTP field
+  names are ASCII tokens. Before, a valid UTF-8 name such as `X-\u212A`
+  (Kelvin sign) folded to the ASCII name `x-k` and reached request metadata
+  under that name; now it stays non-ASCII and is omitted like any other name
+  outside Connect metadata rules.
+- Clients also read invalidly encoded response headers as bytes. A unary
+  Connect call whose response carries an invalidly encoded field name now
+  succeeds without that field in its metadata, an invalid `content-type` fails `internal`
+  "Unexpected response content type" and an invalid `content-encoding` fails
+  `internal` "Unsupported response content encoding". Each of the three
+  failed `internal` "Malformed response metadata" before.
+
 ## 0.5.1
 
 ### Behavior changes

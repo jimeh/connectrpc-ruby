@@ -2219,6 +2219,7 @@
     "ConnectRPC::Protocol.content_encoding": {"kind":"method","visibility":"public","parameters":"headers","classification":"internal"},
     "ConnectRPC::Protocol.content_length!": {"kind":"method","visibility":"public","parameters":"entries, invalid_code:","classification":"internal"},
     "ConnectRPC::Protocol.error_body": {"kind":"method","visibility":"public","parameters":"error, limit","classification":"internal"},
+    "ConnectRPC::Protocol.field_text": {"kind":"method","visibility":"public","parameters":"value","classification":"internal"},
     "ConnectRPC::Protocol.gzip_acceptable?": {"kind":"method","visibility":"public","parameters":"token","classification":"internal"},
     "ConnectRPC::Protocol.headers": {"kind":"method","visibility":"public","parameters":"values","classification":"internal"},
     "ConnectRPC::Protocol.identity_encoding?": {"kind":"method","visibility":"public","parameters":"headers","classification":"internal"},

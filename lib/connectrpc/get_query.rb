@@ -122,10 +122,16 @@ module ConnectRPC
 
     def component(query, start, ending, cap, payload: false)
       bytes = +"".b
-      index = start
+      index = checked = start
       while index < ending
-        @deadline&.check! if ((index - start) % 1024).zero?
         byte = query.getbyte(index) #: Integer
+        # Check at the first byte, then before any token (a byte, or a
+        # three-byte escape) that would end more than 1,024 scanned bytes
+        # after the last check, so escapes cannot straddle the cadence.
+        if index == start || index + (byte == 37 ? 3 : 1) > checked + 1024
+          @deadline&.check!
+          checked = index
+        end
         if byte == 37
           raise Error.new(:invalid_argument, "Malformed GET percent encoding") if index + 2 >= ending
 

@@ -876,6 +876,9 @@ require_relative "fuzz/envelope_model"
 require_relative "fuzz/terminal_model"
 require_relative "fuzz/exchanges"
 require_relative "fuzz/connect_head"
+require_relative "fuzz/get_query_model"
+require_relative "fuzz/header_model"
+require_relative "fuzz/json_model"
 
 RSpec.configure do |config|
   config.after(:suite) do
