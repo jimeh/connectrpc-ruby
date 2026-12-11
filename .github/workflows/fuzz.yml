@@ -27,7 +27,7 @@ env:
   BUNDLE_PATH: ${{ github.workspace }}/vendor/bundle
   BUNDLE_DISABLE_SHARED_GEMS: "true"
   BUNDLE_VERSION: "4.0.23"
-  # 100 times the gating case count, about 540,000 cases per lane (see
+  # 100 times the gating case count, about 700,000 cases per lane (see
   # docs/development.md#fuzz-campaign for the measured run time). The run
   # deadline leaves room for setup and the report upload inside the 30-minute
   # job timeout.

@@ -172,8 +172,9 @@ errors. They only record while a gzip case sets their fiber-local logs, so
 other specs see the native behaviour.
 
 The properties are part of `mise run test`, so `specs` runs them on both Rubies
-with the fixed default seed. Case counts are sized so they add about GATING_TIMES
-locally, within the plan's 15-second budget per lane. `mise run fuzz` runs
+with the fixed default seed. Case counts are sized so they add about 11
+seconds to `mise run test` on Ruby 3.4 and 13 on Ruby 4.0 locally, within the
+plan's 15-second budget per lane. `mise run fuzz` runs
 only the `:fuzz` examples, by default every `spec/fuzz_*_spec.rb`; pass spec
 paths or RSpec options after `--`. Its coverage report covers only those specs.
 
@@ -345,8 +346,11 @@ The supervisor rejects a case multiplier or run deadline that is not a positive
 number, and a stall deadline of 7 seconds or less, then exits non-zero without
 starting a worker.
 
-On a local Linux x86-64 machine, clean default runs took CAMPAIGN_TIMES. The margin covers slower CI runners and the
-30-second shrink cap of each failing property.
+On a local Linux x86-64 machine, clean default runs took 692 seconds on Ruby
+3.4.12 and 589 seconds on Ruby 4.0.9, under three fifths of the run deadline;
+`web.output` and `connect_head.net_http` together take nearly a third of that.
+The margin covers slower CI runners and the 30-second shrink cap of each failing
+property.
 
 The report goes to `vendor/fuzz/campaign/<Ruby>/` and the next run on that
 Ruby replaces it, so copy it aside first to keep it:
