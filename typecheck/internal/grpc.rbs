@@ -56,6 +56,7 @@ module ConnectRPC
       def terminal: (_GRPCStreamExchange, Metadata) -> [Error?, Metadata]
       private
       def drain_rejected_media: (_StreamingInput, _GRPCStreamExchange, Numeric?) -> headers
+      def final_fields: (_GRPCStreamExchange) -> headers?
     end
     class ServerState
       attr_reader headers: headers

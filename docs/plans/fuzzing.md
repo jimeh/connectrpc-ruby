@@ -703,15 +703,21 @@ or inside a payload.
      rather than the protocol text, which sets no cap: a known control's value
      keeps its first 16 decoded bytes and a field name its first 12, with no
      error, while the bytes past the cap are still decoded and validated, as
-     for unknown values. Decoding faults surface in byte order
-     (`get_query.rb:24-36`, `:129-143`): fields left to right, and within a
-     field the name is decoded, then the repeat check runs, then value bytes
-     are decoded in order, each escape before the cap check for that byte.
-     Deadline checks follow their own schedule, which the model also follows:
-     one before each field (`:25`), then checks while scanning the whole field
-     to its `&` (`:116`), then while decoding the name and then the value
-     (`:127`), and one after the last field (`:38`). An expiry during a field's
-     scan therefore precedes any decoding fault in that field. The
+     for unknown values. (Phase 4 correction: this item's `get_query.rb`
+     references are to the file as #299 changed it.) Decoding faults surface
+     in byte order (`get_query.rb:24-36`, `:130-154`): fields left to right,
+     and within a field the name is decoded, then the repeat check runs, then
+     value bytes are decoded in order, each escape before the cap check for
+     that byte. Deadline checks follow their own schedule, which the model
+     also follows, and each check precedes the bytes it covers: the field scan
+     checks before reading each 1,024-byte run from the field's first byte,
+     its `&` included (`:117`); name and then value decoding each check before
+     their first byte and before any token that could end more than 1,024
+     bytes after the last check, an escape (3 bytes) being the widest
+     (`:133-136`); and one check follows the last field (`:37`). There is no
+     separate check before each field, as there was at `83d924b`; the scan's
+     first check takes its place. An expiry during a field's scan therefore
+     precedes any decoding fault in that field. The
      corpus pins `message=AAAA%GG` (`invalid_argument`) and `message=AAAAA%GG`
      (`resource_exhausted`) under a wire limit of 3, whose `message` cap is 4,
      and a malformed name escape before an over-cap `message`
@@ -720,11 +726,11 @@ or inside a payload.
      known bytes, decodes to those bytes, and a plain `message` returns its
      bytes when they are valid UTF-8. Through the server, the GET query limit
      is set separately, while the `message` cap and the decoded limit both
-     derive from the request wire limit (`get_query.rb:33`,
+     derive from the request wire limit (`get_query.rb:32`,
      `server.rb:47-48`, `:247`, `:264`), so inputs are chosen so that each
      bound fires alone under one wire limit, as `spec/get_spec.rb:219` does.
      Direct `GetQuery.parse` and `.payload` cases may vary the two separately.
-     The decoded size is checked before decoding (`get_query.rb:65`), so an
+     The decoded size is checked before decoding (`get_query.rb:64`), so an
      input that is valid in alphabet and shape, over the decoded limit, and
      has nonzero unused bits in its last group (such as `AAB=` under a
      one-byte limit) fails `resource_exhausted`, not `invalid_argument`.
@@ -749,7 +755,11 @@ or inside a payload.
      its fields through `Protocol.headers` first. After D9's fix that reads a
      string that is invalid in its encoding, or whose encoding is not
      ASCII-compatible, as bytes. Server entry points and clients normalize
-     first. Two callers parse raw fields: the Net::HTTP transport passes
+     first, the gRPC client's trailers-only HEADERS and trailers included.
+     `Instrumentation.carrier` reads names the same way and keeps raw values;
+     the Connect unary trailer snapshot (`Instrumentation.unary_carriers`)
+     validates `Protocol.headers` fields, as the reply's trailers do. Two
+     callers parse raw fields: the Net::HTTP transport passes
      `Net::HTTPResponse#get_fields("content-length")` to
      `Protocol.content_length!` (`net_http.rb:685`), and connectrpc-falcon's
      HTTP/1 Web input passes protocol-http1's fields to

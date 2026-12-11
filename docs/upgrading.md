@@ -41,23 +41,28 @@ The [changelog](../CHANGELOG.md) lists every change.
   - On a Connect POST, an invalid `content-encoding` is now 501
     `unimplemented` "Supported content encodings: ..." and an invalid
     `connect-timeout-ms` is 400 `invalid_argument` "Invalid Connect timeout".
-    Both were 400 `invalid_argument` "Malformed request metadata".
+    For invalid UTF-8 values, both were 400 `invalid_argument` "Malformed
+    request metadata". A UTF-16LE `content-encoding` already gave the 501,
+    and a UTF-16LE `connect-timeout-ms` gave 500 `internal`, with
+    `Encoding::CompatibilityError` passed to `on_error`.
 - Header names, in requests and responses, now fold to lower case with ASCII
   rules only, as HTTP field names are ASCII tokens. Before, a valid UTF-8 name
   such as `X-\u212A` (Kelvin sign) folded to the ASCII name `x-k` and reached
   request or response metadata under that name; now it stays non-ASCII and is
   omitted like any other name outside Connect metadata rules.
 - Clients, for unary, streaming and gRPC calls, also read response header
-  fields that are invalid in their encoding, or whose encoding is not
-  ASCII-compatible, as bytes. An invalid name is left out of response
-  metadata, and an invalid `content-type` or `content-encoding` fails as any
-  other unexpected value of that field does. Before, a unary Connect call
-  failed `internal` "Malformed response metadata", and a gRPC or streaming
-  call raised `ArgumentError` to the caller.
+  and gRPC trailer fields that are invalid in their encoding, or whose
+  encoding is not ASCII-compatible, as bytes. An invalid name is left out of
+  response metadata and trailers, and an invalid `content-type` or
+  `content-encoding` fails as any other unexpected value of that field does.
+  Before, an invalid UTF-8 header name failed a unary Connect call with
+  `internal` "Malformed response metadata" and raised `ArgumentError` to the
+  caller of a gRPC or streaming call. A UTF-16LE name, in response headers
+  or gRPC trailers, raised `Encoding::CompatibilityError` to the caller.
 - A streaming terminal's metadata field whose value is not a list is now
   omitted, as [Bounds and protocol](streaming.md#bounds-and-protocol)
   documents for invalid fields. Before, a string became a one-value field,
-  and `null` or an object an empty one.
+  and `null` or an empty object an empty one.
 
 ## 0.5.1
 

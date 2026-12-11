@@ -124,6 +124,29 @@ RSpec.describe "gRPC public callers and status codec" do
     expect(core.call(method, "q").metadata.to_h).to eq("x-ok" => ["1"])
   end
 
+  describe "final field names with invalid or non-ASCII-compatible encodings" do
+    let(:fields) do
+      names = ["x-\xFF".dup.force_encoding(Encoding::UTF_8), "x-b".encode(Encoding::UTF_16LE), "X-K"]
+      names.to_h { |name| [name, ["v"]] }.merge("x-ok" => ["1"])
+    end
+
+    it "reads ordinary trailers as bytes and returns the reply" do
+      core, method, = client(body: envelope("reply"), extra_fields: fields)
+      response = core.call(method, "q")
+      expect([response.message, response.trailers.to_h]).to eq(["reply", { "x-ok" => ["1"] }])
+    end
+
+    [false, true].each do |trailers_only|
+      it "reads them as bytes and raises the peer status with trailers-only=#{trailers_only}" do
+        core, method, = client(body: trailers_only ? "" : envelope("reply"), status: "5",
+                               trailers_only: trailers_only, extra_fields: fields)
+        expect { core.call(method, "q") }.to raise_error(ConnectRPC::Error) { |error|
+          expect([error.code, error.trailers.to_h]).to eq(["not_found", { "x-ok" => ["1"] }])
+        }
+      end
+    end
+  end
+
   %w[0 00 0000].each do |status|
     [false, true].each do |trailers_only|
       it "validates #{status} with trailers-only=#{trailers_only} through a gRPC-only transport" do

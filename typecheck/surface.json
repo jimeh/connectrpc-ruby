@@ -2544,6 +2544,7 @@
     "ConnectRPC::GRPCProtocol::Framing#validate_flags": {"kind":"method","visibility":"private","parameters":"flags","classification":"internal"},
     "ConnectRPC::GRPCProtocol::Strategy#decode_error": {"kind":"method","visibility":"public","parameters":"_server","classification":"internal"},
     "ConnectRPC::GRPCProtocol::Strategy#drain_rejected_media": {"kind":"method","visibility":"private","parameters":"input, exchange, timeout","classification":"internal"},
+    "ConnectRPC::GRPCProtocol::Strategy#final_fields": {"kind":"method","visibility":"private","parameters":"exchange","classification":"internal"},
     "ConnectRPC::GRPCProtocol::Strategy#framing": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::GRPCProtocol::Strategy#grpc?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::GRPCProtocol::Strategy#initialize": {"kind":"method","visibility":"public","parameters":"codec:, wire_limit:, limit:, on_error: nil","classification":"internal"},

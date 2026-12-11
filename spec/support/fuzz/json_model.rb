@@ -9,8 +9,10 @@ module Fuzz
   # follows its last slash. The repository is deliberately stricter on detail
   # types (a protobuf full name) and reads detail values as standard base64,
   # padded or not. Metadata keeps each well-formed field, a list of printable
-  # ASCII strings under a valid name, and omits the rest (docs/streaming.md),
-  # like connect-go, which decodes it as http.Header. The JSON grammar itself
+  # ASCII strings under a valid name, and omits any other field, as
+  # docs/streaming.md documents. connect-go decodes it as http.Header instead:
+  # a string or object value fails the whole terminal, and null yields no
+  # values. The JSON grammar itself
   # is the installed json gem's (an upstream parser), at nesting 64 for
   # terminals and the gem's default 100 for error bodies; duplicate keys
   # follow its default (json 3.0 rejects them, json 2.x keeps the last).

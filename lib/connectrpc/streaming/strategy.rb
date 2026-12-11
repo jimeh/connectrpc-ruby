@@ -59,16 +59,15 @@ module ConnectRPC
       end
 
       def reject_media(input, exchange, head, timeout)
-        terminal = head.end_stream ? head.headers : drain_rejected_media(input, exchange, timeout)
+        terminal = Protocol.headers(head.end_stream ? head.headers : drain_rejected_media(input, exchange, timeout))
         GRPCProtocol.check_fields!(terminal, @wire_limit)
-        grpc = terminal.key?("grpc-status") || head.headers.key?("grpc-status")
+        grpc = terminal.key?("grpc-status") || Protocol.headers(head.headers).key?("grpc-status")
         code = grpc ? "internal" : Error::HTTP_FALLBACK.fetch(head.status, "unknown")
         raise Error.new(code, "Unexpected gRPC response content type"), cause: nil
       end
 
       def recoverable?(exchange)
-        head = @head #: GRPCHead
-        fields = head.end_stream ? head.headers : exchange.response_trailers
+        fields = final_fields(exchange)
         return false unless fields
 
         number = GRPCProtocol.status_value(fields)
@@ -77,12 +76,19 @@ module ConnectRPC
 
       def terminal(exchange, metadata)
         head = @head #: GRPCHead
-        fields = head.end_stream ? head.headers : exchange.response_trailers
-        GRPCProtocol.parse_status(fields || {}, codec: @codec, http_status: head.status, metadata: metadata,
-                                                wire_limit: @wire_limit, limit: @limit, on_error: @on_error)
+        GRPCProtocol.parse_status(final_fields(exchange) || {}, codec: @codec, http_status: head.status,
+                                                                metadata: metadata, wire_limit: @wire_limit,
+                                                                limit: @limit, on_error: @on_error)
       end
 
       private
+
+      # Trailers-only HEADERS or the trailers, read like the leading head.
+      def final_fields(exchange)
+        head = @head #: GRPCHead
+        fields = head.end_stream ? head.headers : exchange.response_trailers
+        Protocol.headers(fields) if fields
+      end
 
       # A body of up to RECOVERY_LIMIT bytes reaches EOF and the trailers. The
       # read stops at the first byte past that, so a larger body yields no

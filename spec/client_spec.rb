@@ -327,6 +327,19 @@ RSpec.describe ConnectRPC::Client do
     end
   end
 
+  it "snapshots the same response trailers the reply reads" do
+    outcomes = []
+    subscriber = Object.new
+    observer = Object.new
+    observer.define_singleton_method(:processing_finished) { |outcome| outcomes << outcome }
+    subscriber.define_singleton_method(:start) { |_call| observer }
+    reply.headers = { "content-type" => ["application/proto"],
+                      "trailer-x-test" => ["ok".dup.force_encoding(Encoding::UTF_16LE)] }
+    response = client(instrumentation: ConnectRPC::Instrumentation.new(subscribers: [subscriber])).call(method, "hello")
+    expect([response.trailers.to_h, outcomes.map(&:response_trailers)])
+      .to eq([{ "x-test" => ["ok"] }, [{ "x-test" => ["ok"] }]])
+  end
+
   { "text/plain" => "unknown", "application/json" => "internal", "application/grpc" => "internal" }.each do |type, code|
     it "rejects a 200 #{type} response as #{code}" do
       reply.headers["content-type"] = [type]
