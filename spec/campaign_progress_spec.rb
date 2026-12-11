@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "json"
+require "pathname"
+require "shellwords"
 require "tmpdir"
 require_relative "support/fuzz"
 
@@ -106,14 +108,23 @@ RSpec.describe Fuzz::Runner do
 
   it "replays an Async package property with async:fuzz, a gem-relative spec and an absolute replay file" do
     file = "gems/connectrpc-async/spec/probe_fuzz_spec.rb"
-    property = probe(inputs: ["abcd"], file: file)
-    expect { run(property) }.to raise_error(RSpec::Expectations::ExpectationNotMetError) do |error|
-      expect(error.message).to include(
-        "replay: CONNECTRPC_FUZZ_SEED=7 CONNECTRPC_FUZZ_ONLY=probe.records CONNECTRPC_FUZZ_CASE=0 " \
-        "mise run async:fuzz -- spec/probe_fuzz_spec.rb",
-        "replay file: CONNECTRPC_FUZZ_REPLAY=#{File.join(@directory, 'failures/probe')}/"
-      )
+    # A failure directory relative to the repository root, as the default
+    # vendor/async/fuzz/failures is, so the replay file must be made absolute
+    # for the package task, which runs in the gem's directory.
+    relative = Pathname(File.join(@directory, "failures")).relative_path_from(Fuzz::ROOT).to_s
+    allow(Fuzz).to receive(:failures_root).and_return(relative)
+    message = nil
+    Dir.chdir(Fuzz::ROOT) do
+      expect { run(probe(inputs: ["abcd"], file: file)) }
+        .to raise_error(RSpec::Expectations::ExpectationNotMetError) { |error| message = error.message }
     end
+    replay, replay_file = ["replay", "replay file"].map { |label| Shellwords.split(message[/^  #{label}: (.+)$/, 1]) }
+    expect(replay).to eq(%w[CONNECTRPC_FUZZ_SEED=7 CONNECTRPC_FUZZ_ONLY=probe.records CONNECTRPC_FUZZ_CASE=0
+                            mise run async:fuzz -- spec/probe_fuzz_spec.rb])
+    expect(replay_file).to eq(["CONNECTRPC_FUZZ_REPLAY=#{@directory}/failures/probe/probe.records-7-0.jsonl",
+                               "CONNECTRPC_FUZZ_ONLY=probe.records", "mise", "run", "async:fuzz", "--",
+                               "spec/probe_fuzz_spec.rb"])
+    expect(File).to exist("#{@directory}/failures/probe/probe.records-7-0.jsonl")
     expect(Fuzz::Package.failures(file)).to eq("vendor/async/fuzz/failures")
     expect(Fuzz::Package.failures("spec/fuzz_envelope_spec.rb")).to eq("vendor/fuzz/failures")
   end

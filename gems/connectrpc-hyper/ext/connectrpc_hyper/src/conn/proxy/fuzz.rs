@@ -451,8 +451,9 @@ fn connect_run(case: &Case, _expected: &Trace) -> Trace {
         limits,
         setup.strict,
     ));
-    // A failure counts only with its kind's fixed detail: Ruby shows the
-    // detail as the error's message, so proxy bytes must never reach it.
+    // A failure counts only with its kind's fixed detail: Ruby keeps the
+    // detail as the message of the error's native cause, so proxy bytes must
+    // never reach it.
     let result = match decision {
         Ok(()) => "ok".to_owned(),
         Err(failure) => match (failure.kind, failure.detail.as_str()) {
