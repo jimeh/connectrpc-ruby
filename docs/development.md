@@ -159,8 +159,9 @@ proof. The separate Go peer tests establish the advertised unary subset.
 
 `spec/fuzz_*_spec.rb` holds seeded property tests for the envelope reader, for
 terminal and end-of-input handling, for the gRPC-Web request reader and
-response, for gzip decoding, its callers and its deadline reporting, and for
-NetHTTP's [CONNECT reply reader](#connect-head-properties), specified in the
+response, for gzip decoding, its callers and its deadline reporting, for
+NetHTTP's [CONNECT reply reader](#connect-head-properties), for the Connect GET
+query, for header fields and for Connect JSON error objects, specified in the
 [fuzzing plan](plans/fuzzing.md). Each property compares the code with a model
 in `spec/support/fuzz/` that is not the code under test, over generated
 inputs, chunkings, limits, peer terminals, base64 flush groups, Web handlers,
@@ -172,8 +173,8 @@ errors. They only record while a gzip case sets their fiber-local logs, so
 other specs see the native behaviour.
 
 The properties are part of `mise run test`, so `specs` runs them on both Rubies
-with the fixed default seed. Case counts are sized so they add about 11
-seconds to `mise run test` on Ruby 3.4 and 13 on Ruby 4.0 locally, within the
+with the fixed default seed. Case counts are sized so they add about 14
+seconds to `mise run test` on Ruby 3.4 and 15 on Ruby 4.0 locally, at the
 plan's 15-second budget per lane. `mise run fuzz` runs
 only the `:fuzz` examples, by default every `spec/fuzz_*_spec.rb`; pass spec
 paths or RSpec options after `--`. Its coverage report covers only those specs.
@@ -338,7 +339,7 @@ when the run read a `CONNECTRPC_FUZZ_REPLAY` file, that file.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CONNECTRPC_FUZZ_SEED` | random | Run seed; always recorded |
-| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 700,000 generated cases per run |
+| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 1,230,000 generated cases per run |
 | `CONNECTRPC_FUZZ_DEADLINE` | 1200 | Run deadline in seconds |
 | `CONNECTRPC_FUZZ_STALL` | 30 | Seconds a started case may run without finishing; must exceed 7 |
 
@@ -346,11 +347,11 @@ The supervisor rejects a case multiplier or run deadline that is not a positive
 number, and a stall deadline of 7 seconds or less, then exits non-zero without
 starting a worker.
 
-On a local Linux x86-64 machine, clean default runs took 692 seconds on Ruby
-3.4.12 and 589 seconds on Ruby 4.0.9, under three fifths of the run deadline;
-`web.output` and `connect_head.net_http` together take nearly a third of that.
-The margin covers slower CI runners and the 30-second shrink cap of each failing
-property.
+On a local Linux x86-64 machine, clean default runs took 859 seconds on Ruby
+3.4.12 and 731 seconds on Ruby 4.0.9, under three quarters of the run deadline;
+`web.output` and `connect_head.net_http` together take about a quarter of that,
+and the GET query, header and JSON targets about a fifth. The margin covers
+slower CI runners and the 30-second shrink cap of each failing property.
 
 The report goes to `vendor/fuzz/campaign/<Ruby>/` and the next run on that
 Ruby replaces it, so copy it aside first to keep it:

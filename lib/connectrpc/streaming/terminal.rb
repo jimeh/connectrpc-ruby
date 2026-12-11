@@ -18,7 +18,9 @@ module ConnectRPC
       trailers = object.fetch("metadata", empty)
       raise ArgumentError unless trailers.is_a?(Hash)
 
-      Protocol.metadata(trailers).freeze
+      # A field whose value is not a list is invalid and omitted; Metadata#[]=
+      # would otherwise wrap a lone string, null or object as a value list.
+      Protocol.metadata(trailers.select { |_, entries| entries.is_a?(Array) }).freeze
     end
 
     def self.terminal_error(error, metadata, trailers)

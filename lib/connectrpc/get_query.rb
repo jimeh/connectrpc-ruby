@@ -22,7 +22,6 @@ module ConnectRPC
       values = {} #: Hash[String, String]
       offset = 0
       while offset < query.bytesize
-        @deadline&.check!
         ending, separator = field(query, offset)
         name = component(query, offset, separator, 12)
         known = KEYS.include?(name)
@@ -109,12 +108,17 @@ module ConnectRPC
 
     private
 
+    # Every deadline check precedes the bytes it covers: at most 1,024 bytes
+    # are read between two checks, across the field scan and both components.
     def field(query, offset)
       ending = offset
       separator = nil #: Integer?
-      while ending < query.bytesize && query.getbyte(ending) != 38
+      while ending < query.bytesize
         @deadline&.check! if ((ending - offset) % 1024).zero?
-        separator ||= ending if query.getbyte(ending) == 61
+        byte = query.getbyte(ending)
+        break if byte == 38
+
+        separator ||= ending if byte == 61
         ending += 1
       end
       [ending, separator || ending]
@@ -122,9 +126,14 @@ module ConnectRPC
 
     def component(query, start, ending, cap, payload: false)
       bytes = +"".b
-      index = start
+      index = checked = start
       while index < ending
-        @deadline&.check! if ((index - start) % 1024).zero?
+        # Check at the start, then before any token that could end past 1,024
+        # bytes after the last check; an escape is the widest token (3 bytes).
+        if index == start || index + 3 > checked + 1024
+          @deadline&.check!
+          checked = index
+        end
         byte = query.getbyte(index) #: Integer
         if byte == 37
           raise Error.new(:invalid_argument, "Malformed GET percent encoding") if index + 2 >= ending

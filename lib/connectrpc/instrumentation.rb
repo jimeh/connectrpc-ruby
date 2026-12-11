@@ -95,7 +95,7 @@ module ConnectRPC
         entries = entries.is_a?(Array) ? entries : Array(entries) # rubocop:disable Style/RedundantSelfAssignmentBranch
         next unless entries.all?(String)
 
-        (result[key.downcase] ||= []).concat(entries.map { |entry| entry.dup.freeze })
+        (result[Protocol.field_text(key).downcase(:ascii)] ||= []).concat(entries.map { |entry| entry.dup.freeze })
       end
       values.transform_values!(&:freeze).freeze
     rescue StandardError
@@ -105,11 +105,12 @@ module ConnectRPC
 
     # Connect unary responses carry trailers as trailer-prefixed headers. Split
     # one snapshot into headers and prefix-stripped, validated trailing metadata.
-    # A trailer without values writes no header line, so it is omitted.
+    # A trailer without values writes no header line, so it is omitted. Trailers
+    # are validated from Protocol.headers fields, as the reply reads them.
     def self.unary_carriers(headers)
       values = carrier(headers)
       [values.reject { |key, _| key.start_with?("trailer-") }.freeze,
-       carrier(Protocol.metadata(values, trailers: true).to_h.reject { |_, entries| entries.empty? })]
+       carrier(Protocol.metadata(Protocol.headers(values), trailers: true).to_h.reject { |_, entries| entries.empty? })]
     rescue StandardError
       empty = {} #: headers
       [empty.freeze, empty]

@@ -423,6 +423,8 @@ module ConnectRPC
       Context.new(request_metadata: Protocol.metadata(headers), deadline: request_deadline(headers),
                   lifecycle: lifecycle, cancellation: cancellation)
     rescue ArgumentError => e
+      # Defensive: Protocol.headers reads strings that would fail String checks
+      # as bytes, so no header string is known to raise here.
       lifecycle&.record_failure(e)
       raise Error.new(:invalid_argument, "Malformed request metadata"), cause: nil
     end

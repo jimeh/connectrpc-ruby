@@ -72,6 +72,7 @@ module ConnectRPC
     def self.server_protocols: (server_protocol_selection) -> Array[server_protocol]
     def self.content_codec: (String?) -> codec?
     def self.headers: (headers | Metadata) -> headers
+    def self.field_text: (String) -> String
     def self.single: (headers, String) -> String?
     def self.identity_encoding?: (headers) -> bool?
     def self.content_encoding: (headers) -> encoding?

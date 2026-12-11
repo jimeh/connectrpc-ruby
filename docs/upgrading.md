@@ -5,6 +5,65 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.2
+
+### Behavior changes
+
+- Servers now read a request header name or value that is invalid in its
+  string's encoding, such as a UTF-8 string holding a stray `0xFF` byte, or
+  whose encoding is not ASCII-compatible, such as UTF-16LE, as bytes. That is
+  how they already treated the same bytes tagged ASCII-8BIT. No server entry
+  point raises on such a header map any more: `Server#call` (Connect POST and
+  GET), `request_protocol`, `start_call`, `call_stream`, `call_grpc`,
+  `call_grpc_web` and `cors_response`, with or without instrumentation or
+  gRPC-Web. Before, the result depended on the field and the entry point. An
+  invalid name or `content-type` raised `ArgumentError` out of the native
+  entry points and `request_protocol`, and out of `Server#call` on an
+  instrumented or gRPC-Web-enabled server; a plain server's `Server#call`
+  answered 500 `internal`. A gRPC-Web `accept` and the preflight fields also
+  raised where they were read. Other invalid values reached the call's error
+  handling, which passed the `ArgumentError` to `on_error` and answered 500
+  `internal` on Connect or status `internal` "Internal error" on gRPC and
+  gRPC-Web, except as listed below. A UTF-16LE string could instead raise
+  `Encoding::CompatibilityError`. Now:
+  - An invalid name is left out of request metadata, like any other name
+    outside Connect's metadata rules. It still counts toward the gRPC and
+    gRPC-Web field-block limit. Instrumentation carriers keep the field, with
+    its name as bytes, where before the carrier was empty and lost trace
+    context.
+  - An invalid value gets the result any other malformed value of that field
+    gets: 415 for `content-type`, 406 for a gRPC-Web `accept`, `internal`
+    "Invalid grpc-timeout" or "Invalid grpc-encoding", `invalid_argument`
+    "Invalid Content-Length", `invalid_argument` "Invalid Connect timeout" for
+    a Connect GET's `connect-timeout-ms`, and 403 for a preflight's
+    `access-control-request-headers`. An invalid ordinary metadata value is
+    omitted, as before.
+  - On a Connect POST, an invalid `content-encoding` is now 501
+    `unimplemented` "Supported content encodings: ..." and an invalid
+    `connect-timeout-ms` is 400 `invalid_argument` "Invalid Connect timeout".
+    For invalid UTF-8 values, both were 400 `invalid_argument` "Malformed
+    request metadata". A UTF-16LE `content-encoding` already gave the 501,
+    and a UTF-16LE `connect-timeout-ms` gave 500 `internal`, with
+    `Encoding::CompatibilityError` passed to `on_error`.
+- Header names, in requests and responses, now fold to lower case with ASCII
+  rules only, as HTTP field names are ASCII tokens. Before, a valid UTF-8 name
+  such as `X-\u212A` (Kelvin sign) folded to the ASCII name `x-k` and reached
+  request or response metadata under that name; now it stays non-ASCII and is
+  omitted like any other name outside Connect metadata rules.
+- Clients, for unary, streaming and gRPC calls, also read response header
+  and gRPC trailer fields that are invalid in their encoding, or whose
+  encoding is not ASCII-compatible, as bytes. An invalid name is left out of
+  response metadata and trailers, and an invalid `content-type` or
+  `content-encoding` fails as any other unexpected value of that field does.
+  Before, an invalid UTF-8 header name failed a unary Connect call with
+  `internal` "Malformed response metadata" and raised `ArgumentError` to the
+  caller of a gRPC or streaming call. A UTF-16LE name, in response headers
+  or gRPC trailers, raised `Encoding::CompatibilityError` to the caller.
+- A streaming terminal's metadata field whose value is not a list is now
+  omitted, as [Bounds and protocol](streaming.md#bounds-and-protocol)
+  documents for invalid fields. Before, a string became a one-value field,
+  and `null` or an empty object an empty one.
+
 ## 0.5.1
 
 ### Behavior changes

@@ -311,16 +311,33 @@ RSpec.describe ConnectRPC::Client do
     expect { client.call(method, "hello") }.to raise_error(failure)
   end
 
-  it "maps response headers with invalid encodings to internal before decode" do
+  it "reads response headers with invalid encodings as bytes" do
     invalid = "\xff".dup.force_encoding(Encoding::UTF_8)
+    reply.headers = { "content-type" => ["application/proto"], "x-#{invalid}" => ["value"], "x-ok" => ["1"],
+                      "x-b".encode(Encoding::UTF_16LE) => ["value"], "X-\u212A" => ["value"] }
+    expect(client.call(method, "hello").metadata.to_h).to eq("x-ok" => ["1"])
+
     expect(binding).not_to receive(:decode)
-    [{ "x-#{invalid}" => ["value"] }, { "content-type" => ["application/#{invalid}"] },
-     { "content-encoding" => [invalid] }].each do |fields|
+    { { "content-type" => ["application/#{invalid}"] } => "Unexpected response content type",
+      { "content-encoding" => [invalid] } => "Unsupported response content encoding" }.each do |fields, message|
       reply.headers = { "content-type" => ["application/proto"] }.merge(fields)
-      expect { client.call(method, "hello") }.to raise_error(ConnectRPC::Error, "Malformed response metadata") { |e|
+      expect { client.call(method, "hello") }.to raise_error(ConnectRPC::Error, message) { |e|
         expect(e.code).to eq("internal")
       }
     end
+  end
+
+  it "snapshots the same response trailers the reply reads" do
+    outcomes = []
+    subscriber = Object.new
+    observer = Object.new
+    observer.define_singleton_method(:processing_finished) { |outcome| outcomes << outcome }
+    subscriber.define_singleton_method(:start) { |_call| observer }
+    reply.headers = { "content-type" => ["application/proto"],
+                      "trailer-x-test" => ["ok".dup.force_encoding(Encoding::UTF_16LE)] }
+    response = client(instrumentation: ConnectRPC::Instrumentation.new(subscribers: [subscriber])).call(method, "hello")
+    expect([response.trailers.to_h, outcomes.map(&:response_trailers)])
+      .to eq([{ "x-test" => ["ok"] }, [{ "x-test" => ["ok"] }]])
   end
 
   { "text/plain" => "unknown", "application/json" => "internal", "application/grpc" => "internal" }.each do |type, code|

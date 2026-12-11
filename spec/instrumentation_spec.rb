@@ -496,9 +496,6 @@ RSpec.describe "RPC lifecycle instrumentation" do
       "decompress" => lambda {
         [{ transport: reply({ "content-encoding" => ["gzip"] }, body: "bad"), accept_encoding: [:gzip] },
          be_a(ConnectRPC::Compression::Malformed)]
-      },
-      "response header" => lambda {
-        [{ transport: reply({ "x-#{"\xff".dup.force_encoding(Encoding::UTF_8)}" => ["value"] }) }, be_a(ArgumentError)]
       }
     }.each do |stage, setup|
       it "raises the client #{stage} error without a cause and observes the original" do
