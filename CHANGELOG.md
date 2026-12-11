@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.2](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.1...v0.5.2) (2026-12-11)
+
+
+### Bug Fixes
+
+* **core:** read invalidly encoded header fields as bytes ([#299](https://github.com/jimeh/connectrpc-ruby/issues/299)) ([167e1f6](https://github.com/jimeh/connectrpc-ruby/commit/167e1f61830cca2005203c55f0bedba0a937b98c))
+
 ## [0.5.1](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.0...v0.5.1) (2026-12-10)
 
 
