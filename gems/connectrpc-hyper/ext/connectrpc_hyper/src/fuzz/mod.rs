@@ -30,11 +30,18 @@ const REPLAY_TASK: &str = "hyper:fuzz";
 
 /// Every target's declared properties, so corpus and replay rows and
 /// `CONNECTRPC_FUZZ_ONLY` names that match none fail instead of being skipped.
-const TARGETS: &[&Target] = &[&crate::wire::fuzz::TARGET];
+const TARGETS: &[&Target] = &[
+    &crate::wire::fuzz::TARGET,
+    &crate::conn::proxy::fuzz::TARGET,
+];
 
 pub struct Target {
     pub name: &'static str,
     pub properties: &'static [&'static str],
+    /// Properties that other packages' specs declare over this target's
+    /// corpus file, such as connect_head.jsonl, which core NetHTTP and the
+    /// Async reader also read: their rows are known here without running here.
+    pub elsewhere: &'static [&'static str],
 }
 
 /// The steps a case observed or the model expects, one JSON object each.
@@ -1222,13 +1229,15 @@ impl Runner {
             }
             rows
         } else {
-            let names = TARGETS
+            let (names, elsewhere) = TARGETS
                 .iter()
                 .find(|item| item.name == target)
-                .map_or(&[][..], |item| item.properties);
+                .map_or((&[][..], &[][..]), |item| (item.properties, item.elsewhere));
             let unknown: Vec<&str> = all
                 .iter()
-                .filter(|(_, row)| !names.contains(&row_property(row)))
+                .filter(|(_, row)| {
+                    !names.contains(&row_property(row)) && !elsewhere.contains(&row_property(row))
+                })
                 .map(|(label, _)| label.as_str())
                 .collect();
             if !unknown.is_empty() {

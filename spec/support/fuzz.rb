@@ -65,8 +65,9 @@ module Fuzz
   def replay_path = ENV.fetch("CONNECTRPC_FUZZ_REPLAY", nil)
   def log_path = ENV.fetch("CONNECTRPC_FUZZ_LOG", nil)
   def progress_path = ENV.fetch("CONNECTRPC_FUZZ_PROGRESS", nil)
-  def failures_root = ENV.fetch("CONNECTRPC_FUZZ_FAILURES") { File.join(ROOT, "vendor/fuzz/failures") }
   def selected?(name) = only.nil? || only.include?(name)
+  # A property's failure directory: CONNECTRPC_FUZZ_FAILURES, or its package's (D7).
+  def failures_root(file = nil) = ENV.fetch("CONNECTRPC_FUZZ_FAILURES") { File.join(ROOT, Package.failures(file)) }
 
   # Derived from the run seed and the property name alone, so adding a
   # property leaves every other property's cases unchanged.
@@ -131,9 +132,10 @@ module Fuzz
     reached || options.first
   end
 
-  # The first backtrace line inside lib/, relative to the checkout.
+  # The first backtrace line inside core's or a package's lib/, relative to
+  # the checkout.
   def library_frame(error)
-    line = (error.backtrace || []).find { |frame| frame.start_with?(File.join(ROOT, "lib/")) }
+    line = (error.backtrace || []).find { |frame| frame.match?(%r{\A#{Regexp.escape(ROOT)}/(gems/[^/]+/)?lib/}) }
     line&.delete_prefix("#{ROOT}/")
   end
 
@@ -332,7 +334,9 @@ module Fuzz
       fail_property("corpus rows name no declared #{@property.target} property: #{unknown.join(', ')}", nil)
     end
 
-    def known?(name) = Fuzz.registry[@property.target].include?(name)
+    def known?(name)
+      Fuzz.registry[@property.target].include?(name) || Fuzz.elsewhere[@property.target].include?(name)
+    end
 
     def indices
       index = Fuzz.case_index
@@ -655,7 +659,7 @@ module Fuzz
     end
 
     def write_failure(label, entries)
-      directory = File.join(Fuzz.failures_root, @property.target)
+      directory = File.join(Fuzz.failures_root(@property.file), @property.target)
       FileUtils.mkdir_p(directory)
       path = File.join(directory, "#{@name}-#{Fuzz.run_seed}-#{label}.jsonl".gsub(/[^A-Za-z0-9._-]/, "_"))
       File.write(path, entries.map { |line| "#{JSON.generate(line)}\n" }.join)
@@ -686,11 +690,14 @@ module Fuzz
 
     def replay(label, path)
       only = "CONNECTRPC_FUZZ_ONLY=#{@name.shellescape}"
-      file = @property.file.shellescape
+      task, file = Package.replay(@property.file)
+      command = "mise run #{task} -- #{file.shellescape}"
       rerun = only
       rerun = "CONNECTRPC_FUZZ_SEED=#{Fuzz.run_seed} #{only} CONNECTRPC_FUZZ_CASE=#{label}" if label.is_a?(Integer)
-      ["  replay: #{rerun} mise run fuzz -- #{file}",
-       "  replay file: CONNECTRPC_FUZZ_REPLAY=#{path.shellescape} #{only} mise run fuzz -- #{file}"]
+      # A package task runs in the gem's directory, so its replay file is absolute.
+      path = File.expand_path(path, ROOT) unless task == "fuzz"
+      ["  replay: #{rerun} #{command}",
+       "  replay file: CONNECTRPC_FUZZ_REPLAY=#{path.shellescape} #{only} #{command}"]
     end
 
     def fail_property(text, kase)
@@ -862,11 +869,13 @@ module Fuzz
   end
 end
 
+require_relative "fuzz/package"
 require_relative "fuzz/scripted_input"
 require_relative "fuzz/messages"
 require_relative "fuzz/envelope_model"
 require_relative "fuzz/terminal_model"
 require_relative "fuzz/exchanges"
+require_relative "fuzz/connect_head"
 
 RSpec.configure do |config|
   config.after(:suite) do

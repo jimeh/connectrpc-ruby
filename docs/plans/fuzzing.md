@@ -867,7 +867,10 @@ or inside a payload.
      Ruby readers' patterns reject it. The model carries reader-specific
      expectations for that input class, in generated cases as well as in the
      corpus, and phase 6 decides whether aligning them is a behaviour change
-     worth making.
+     worth making. Phase 6 kept both: RFC 9112 section 2.2 lets a recipient
+     treat a bare CR as invalid or replace it with SP, and hyper's strip
+     classifies these heads as replacing it with SP would, so each reader
+     conforms. The corpus pins the divergence for every reader.
    - Cases carry the reader's mode and an arrival schedule: which bytes each
      read or peek can return. The model derives each reader's observation from
      it: for NetHTTP, the bytes its buffered read took with the head; for Async

@@ -24,6 +24,10 @@ require "time"
 # With --lane hyper it runs connectrpc-hyper's Rust properties instead; see
 # scripts/fuzz_campaign_hyper.rb.
 #   ruby scripts/fuzz_campaign.rb --lane hyper [TEST BINARY ARGS...]
+#
+# With --lane async it runs the Async package's property specs under the
+# Async bundle; see scripts/fuzz_campaign_async.rb.
+#   ruby scripts/fuzz_campaign.rb --lane async [RSPEC ARGS...]
 module FuzzCampaign
   ROOT = File.expand_path("..", __dir__)
   OPTIONS = "spec/support/fuzz/campaign.rspec"
@@ -236,6 +240,8 @@ module FuzzCampaign
       def reproduce_task = "fuzz:campaign"
       def replay_task = "fuzz"
       def replay_hint = "mise run fuzz -- <spec file>"
+      # A spec file as the replay task takes it.
+      def spec_path(file) = file
       def runtime(env) = ("Ruby: #{env['ruby']}; zlib #{env['zlib']}. " unless env.empty?)
       def problems(records, filtered:, **) = Records.problems(records, filtered: filtered)
     end
@@ -548,7 +554,7 @@ module FuzzCampaign
     end
 
     def replay_task(env, property) = "mise run #{@lane.replay_task}#{spec_target(env, property)}"
-    def spec_target(env, property) = env.dig("files", property)&.then { |file| " -- #{shell(file)}" }
+    def spec_target(env, property) = env.dig("files", property)&.then { |file| " -- #{shell(@lane.spec_path(file))}" }
     def shell(value) = Shellwords.escape(value.to_s)
 
     # A Markdown code span that holds text whatever backticks it contains:
@@ -596,10 +602,12 @@ module FuzzCampaign
   module_function
 
   # stdout is synchronous so that a full console only ever blocks a bounded
-  # write, never the flush at exit. --lane hyper selects the hyper lane.
+  # write, never the flush at exit. --lane hyper selects the hyper lane and
+  # --lane async the Async one.
   def main(arguments, env = ENV)
     $stdout.sync = true
     return Hyper.main(arguments.drop(2), env) if arguments.first(2) == %w[--lane hyper]
+    return Async.main(arguments.drop(2), env) if arguments.first(2) == %w[--lane async]
 
     settings = read_settings(env)
     directory = File.join(ROOT, "vendor/fuzz/campaign", RUBY_VERSION)
@@ -623,5 +631,6 @@ module FuzzCampaign
 end
 
 require_relative "fuzz_campaign_hyper"
+require_relative "fuzz_campaign_async"
 
 FuzzCampaign.main(ARGV) if $PROGRAM_NAME == __FILE__

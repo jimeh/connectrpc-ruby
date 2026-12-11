@@ -38,12 +38,17 @@ arguments = case command
               ["exec", "rspec", "--options", "soak/.rspec", "--default-path", "soak", "--pattern", "**/*_soak.rb",
                *ARGV]
             when "check" then ["exec", "rubocop", ".", "--config", File.join(root, ".rubocop.yml")]
-            when "build", "package", "example", "interop", "streaming_interop", "http1_interop", "window_benchmark"
+            when "build", "package", "example", "interop", "streaming_interop", "http1_interop", "window_benchmark",
+                 "fuzz"
               ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
             else
-              abort "Usage: run.rb setup|floors|canary|test|soak|check|build|package|example|interop|" \
+              abort "Usage: run.rb setup|floors|canary|test|fuzz|soak|check|build|package|example|interop|" \
                     "window_benchmark|exec"
             end
+# The property specs run in the gem's directory, so a replay file named
+# relative to where the task started is made absolute here.
+replay = ENV.fetch("CONNECTRPC_FUZZ_REPLAY", "")
+environment["CONNECTRPC_FUZZ_REPLAY"] = File.expand_path(replay) unless replay.empty?
 unless command == "exec"
   puts "Async backend; Ruby #{RUBY_VERSION}; Bundler 4.0.23; Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
 end

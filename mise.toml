@@ -249,6 +249,22 @@ description = "Run optional HTTP/2 backend product specs"
 depends = ["async:setup"]
 run = "mise exec -- ruby gems/connectrpc-async/scripts/run.rb test"
 
+# The Async property specs (*_fuzz_spec.rb, :fuzz) alone with the fixed seed;
+# async:test also runs them. Spec paths are relative to gems/connectrpc-async.
+[tasks."async:fuzz"]
+description = "Run the optional HTTP/2 backend property specs (:fuzz) alone with the fixed seed (accepts gem-relative spec paths/options; see docs/development.md)"
+depends = ["async:setup"]
+run = "mise exec -- ruby gems/connectrpc-async/scripts/run.rb fuzz"
+
+# Non-gating, run nightly by .github/workflows/fuzz.yml. scripts/fuzz_campaign.rb
+# supervises the Async :fuzz specs under the Async bundle with a recorded seed,
+# a run deadline and a stall deadline; reports go to
+# vendor/async/fuzz/campaign/<ruby>/. See docs/development.md.
+[tasks."async:fuzz:campaign"]
+description = "Run the optional HTTP/2 backend property-test campaign with a random recorded seed and a large case count (accepts RSpec options; see docs/development.md)"
+depends = ["async:setup"]
+run = "mise exec -- ruby scripts/fuzz_campaign.rb --lane async"
+
 [tasks."async:check"]
 description = "Check optional HTTP/2 backend source"
 depends = ["async:setup"]

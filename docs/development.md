@@ -159,11 +159,12 @@ proof. The separate Go peer tests establish the advertised unary subset.
 
 `spec/fuzz_*_spec.rb` holds seeded property tests for the envelope reader, for
 terminal and end-of-input handling, for the gRPC-Web request reader and
-response, and for gzip decoding, its callers and its deadline reporting,
-specified in the [fuzzing plan](plans/fuzzing.md). Each property compares the
-code with a model in `spec/support/fuzz/` that is not the code under test, over
-generated inputs, chunkings, limits, peer terminals, base64 flush groups, Web
-handlers and gzip members. The runner, generators and shrinker live in
+response, for gzip decoding, its callers and its deadline reporting, and for
+NetHTTP's [CONNECT reply reader](#connect-head-properties), specified in the
+[fuzzing plan](plans/fuzzing.md). Each property compares the code with a model
+in `spec/support/fuzz/` that is not the code under test, over generated
+inputs, chunkings, limits, peer terminals, base64 flush groups, Web handlers,
+gzip members and proxy replies. The runner, generators and shrinker live in
 `spec/support/fuzz.rb`; the specs load it with `require_relative` and are
 tagged `:fuzz`. No gem is involved. Loading `spec/support/fuzz/gzip_model.rb`
 prepends recorders to `Zlib::Inflate#inflate` for its outputs and native
@@ -171,9 +172,8 @@ errors. They only record while a gzip case sets their fiber-local logs, so
 other specs see the native behaviour.
 
 The properties are part of `mise run test`, so `specs` runs them on both Rubies
-with the fixed default seed. Case counts are sized so they add about 10
-seconds to `mise run test` on Ruby 3.4 and 11 on Ruby 4.0 locally, within the
-plan's 15-second budget per lane. `mise run fuzz` runs
+with the fixed default seed. Case counts are sized so they add about GATING_TIMES
+locally, within the plan's 15-second budget per lane. `mise run fuzz` runs
 only the `:fuzz` examples, by default every `spec/fuzz_*_spec.rb`; pass spec
 paths or RSpec options after `--`. Its coverage report covers only those specs.
 
@@ -229,6 +229,43 @@ of the property's `predicates`. The case must reproduce `outcome` exactly; passi
 any other way fails the run, so a fix that leaves the marker behind is
 caught. A generated case counts as pending only when it matches the predicate
 and reproduces the same outcome; any other failure inside the predicate fails.
+
+### CONNECT head properties
+
+Three readers parse the reply to an HTTP CONNECT: core NetHTTP, the Async
+package's `ProxyTunnel` and connectrpc-hyper's `proxy::tunnel`. Each has its own
+property against the head model in `spec/support/fuzz/connect_head.rb`:
+`connect_head.net_http` in `spec/fuzz_connect_head_spec.rb`,
+`connect_head.async` in the [Async property tests](#async-property-tests) and
+`connect_head.hyper` in the [hyper property tests](#hyper-property-tests). All
+three read `spec/fixtures/fuzz/connect_head.jsonl`. Each row names one reader's
+property, and a run accepts rows for the other readers without running them.
+
+A case's `config` holds the mode (`strict` for a TLS origin, `h2c` for a
+cleartext HTTP/2 one, which NetHTTP never tunnels to), the origin's host and
+port, whether the proxy URL carries credentials, a write schedule (`writes`)
+and the head cap (`max_head`), which is 10 MiB or a smaller value swapped in for
+the case. `chunks` is the arrival schedule. A positive entry delivers the next
+that many bytes as one piece, and `0` makes the next read or peek wait once.
+After the list, the last positive entry repeats, and an empty list delivers the
+whole input at once. `writes` caps successive request writes the same way.
+Each read or peek returns the front piece clipped to the reader's window, at
+most 16 KiB or the room left under the cap. NetHTTP's read takes the whole
+clipped piece; Async and hyper peek, then consume only through the head's end.
+
+The `outcome` is the reader's result (`ok`, `auth`, `refused` or `failed`) and
+the number of bytes it consumed. Every case also checks that the reader wrote
+exactly the CONNECT request the model expects. A second read at end of input,
+more reads or peeks than the input has bytes (plus a small slack), or a wait
+the schedule did not ask for fails the case. The model follows D3 item 9 of the
+[fuzzing plan](plans/fuzzing.md), including the recorded bare-CR divergence:
+hyper strips a bare CR left at the end of a status-only head, and the Ruby
+readers reject it. [RFC 9112 section 2.2](https://www.rfc-editor.org/rfc/rfc9112.html#section-2.2)
+lets a recipient treat a bare CR as invalid or replace it with SP, which
+classifies these heads as hyper does. The Async property also runs NetHTTP's reader on every strict
+case and fails when the two results differ. The core spec checks that every
+corpus case has a row for each reader that supports its mode, with the model's
+result.
 
 ### Fuzz campaign
 
@@ -298,7 +335,7 @@ when the run read a `CONNECTRPC_FUZZ_REPLAY` file, that file.
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `CONNECTRPC_FUZZ_SEED` | random | Run seed; always recorded |
-| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 550,000 generated cases per run |
+| `CONNECTRPC_FUZZ_CASES` | 100 | Case count multiplier, about 700,000 generated cases per run |
 | `CONNECTRPC_FUZZ_DEADLINE` | 1200 | Run deadline in seconds |
 | `CONNECTRPC_FUZZ_STALL` | 30 | Seconds a started case may run without finishing; must exceed 7 |
 
@@ -306,9 +343,7 @@ The supervisor rejects a case multiplier or run deadline that is not a positive
 number, and a stall deadline of 7 seconds or less, then exits non-zero without
 starting a worker.
 
-On a local Linux x86-64 machine, clean default runs took 558 seconds on Ruby
-3.4.12 and 496 seconds on Ruby 4.0.9, under half the run deadline; `web.output`
-alone takes about a fifth of that. The margin covers slower CI runners and the
+On a local Linux x86-64 machine, clean default runs took CAMPAIGN_TIMES. The margin covers slower CI runners and the
 30-second shrink cap of each failing property.
 
 The report goes to `vendor/fuzz/campaign/<Ruby>/` and the next run on that
@@ -817,6 +852,40 @@ is ignored. SimpleCov starts before backend/core requires, includes every
 backend library file and writes `coverage/async/<Ruby>/`. Green coverage does
 not establish interoperability or hosted clean-environment success.
 
+### Async property tests
+
+`gems/connectrpc-async/spec/*_fuzz_spec.rb` holds the package's property tests,
+now only `connect_head.async` (see [CONNECT head properties](#connect-head-properties)).
+They use the core runner in `spec/support/fuzz.rb`, its `CONNECTRPC_FUZZ_*`
+variables and its fixed seed, and `async:test` runs them. `mise run async:fuzz`
+runs only them, under the Async bundle. Spec paths and RSpec options follow
+`--`, with paths relative to the gem, as in
+`mise run async:fuzz -- spec/connect_head_fuzz_spec.rb`. A relative
+`CONNECTRPC_FUZZ_REPLAY` is taken from the repository root. Failure files go to
+`vendor/async/fuzz/failures/<target>/`, and the printed replay commands use
+`async:fuzz`.
+
+### Async fuzz campaign
+
+`mise run async:fuzz:campaign` is the Async lane of the
+[fuzz campaign](#fuzz-campaign), run by the same supervisor with
+`--lane async` ([`scripts/fuzz_campaign_async.rb`](../scripts/fuzz_campaign_async.rb)).
+It is non-gating; [`fuzz.yml`](../.github/workflows/fuzz.yml) runs it nightly
+on both Rubies. It runs after `async:setup`, under the Async bundle, with
+`gems/connectrpc-async/spec/support/fuzz_campaign.rspec`, which replaces the
+package's `.rspec`, so neither `spec_helper` nor SimpleCov loads. Extra task
+arguments go to RSpec, with spec paths relative to the gem, and the
+`CONNECTRPC_FUZZ_*` variables apply. The case multiplier defaults to 150, or
+225,000 generated cases.
+
+The deadlines, progress records, checks and report work as in the core lane.
+The report goes to `vendor/async/fuzz/campaign/<Ruby>/`, and its replay
+commands use `async:fuzz` with gem-relative spec paths. On a local Linux x86-64
+machine, clean default runs took 210 seconds on Ruby 3.4.12 and 200 seconds on
+Ruby 4.0.9, about a sixth of the run deadline. Reproduce a run with its seed and
+multiplier, such as
+`CONNECTRPC_FUZZ_SEED=651542448 CONNECTRPC_FUZZ_CASES=150 mise run async:fuzz:campaign`.
+
 ## Optional Rack development
 
 The [middleware guide](../gems/connectrpc-rack/README.md) owns installation,
@@ -1019,13 +1088,20 @@ frame tap in `wire.rs` with two properties in `src/wire/fuzz.rs`:
   write it checks the tap's record and the `unprocessed` and `unsent` stream
   lists.
 
+`connect_head.hyper` in `src/conn/proxy/fuzz.rs` is hyper's
+[CONNECT head property](#connect-head-properties). `proxy::tunnel` and its
+`read_head` take any socket that implements the crate's `Peek` trait (peek,
+then consume) and `AsyncWrite`. The property passes a scripted socket and runs
+`tunnel` on a current-thread runtime, so it checks the request `tunnel` writes
+and the reply decision after `check_status` and the strict-mode surplus check.
+
 The model follows RFC 9113 sections 4.1 and 6.8 and the rules that
 `wire.rs`'s comments state, and never calls `Frames`. The harness in
 `src/fuzz/` mirrors `spec/support/fuzz.rb`. It uses the same
 `CONNECTRPC_FUZZ_*` variables, seed derivation, corpus format, `pending`
 markers, coverage floors and 30-second ddmin shrinking (over the input bytes,
-then the split list). Both directories sit outside the gemspec's `src/*.rs`
-glob, so the source gem ships no test code. The corpus is
+then the split list). These directories sit outside the gemspec's `src/*.rs`
+glob, so the source gem ships no test code. The frame tap's corpus is
 `spec/fixtures/fuzz/frame_tap.jsonl`. Its `chunks` are read caps for the read
 property, where `0` is a `Pending` poll and the last cap repeats. For the
 write property, each `chunks` entry is one write `[offer, result, slices...]`,
@@ -1037,7 +1113,8 @@ value, the first step that differs from the model, as the failure file
 records it.
 
 `hyper:check` runs the properties inside `cargo test --lib` with the fixed
-seed, 1,000 generated cases each. `mise run hyper:fuzz` runs only them
+seed: 1,000 generated cases for each frame tap property and 1,500 for
+`connect_head.hyper`. `mise run hyper:fuzz` runs only them
 (`cargo test --locked --lib fuzz_ -- --nocapture` on `hyper:check`'s target
 directory) and prints a line per property with its corpus, pending, generated
 and discarded counts. To run one property, name it in `CONNECTRPC_FUZZ_ONLY`,
@@ -1051,7 +1128,7 @@ checks them as the [campaign lane](#hyper-fuzz-campaign) does. It fails when
 `CONNECTRPC_FUZZ_ONLY` names no declared property, when test binary arguments
 leave no property test to run, when a replay runs no row or skips a row of a
 property that ran, and when a property did not run its planned cases.
-libtest runs the two properties on parallel threads, so a
+libtest runs the properties on parallel threads, so a
 `CONNECTRPC_FUZZ_LOG` file interleaves them unless `--test-threads=1` is
 passed. Each property's lines are the same for the same seed.
 
@@ -1090,7 +1167,7 @@ serially (`--test-threads=1`) in its own process group through
 `gems/connectrpc-hyper/scripts/fuzz.rb`, which appends a `finished` record
 once the binary exits 0. Extra task arguments go to the test binary, and the
 `CONNECTRPC_FUZZ_*` variables apply. The case multiplier defaults to 300, or
-600,000 generated cases.
+1,050,000 generated cases.
 
 The stall and run deadlines, progress records, interrupted-case naming and
 report work as in the core lane. The report goes to
@@ -1111,10 +1188,11 @@ when:
   replay, the property ran every row of the file that names it, and the
   replay ran at least one row.
 
-On a local Linux x86-64 machine, a clean default run took 224 seconds, about
-a fifth of the run deadline, as in the core lane. A cold build of the test
-binary took 64 seconds before that, outside the run deadline. The progress
-file of such a run is about 100 MB. Reproduce a run with its seed and multiplier, such as
+On a local Linux x86-64 machine, a clean default run took 385 seconds, about a
+third of the run deadline; `connect_head.hyper` took 187 of them, and the run
+took 224 seconds before it was added. A cold build of the test binary took
+64 seconds, before and outside the run deadline. The progress
+file of such a run is about 180 MB. Reproduce a run with its seed and multiplier, such as
 `CONNECTRPC_FUZZ_SEED=651542448 CONNECTRPC_FUZZ_CASES=300 mise run hyper:fuzz:campaign`.
 `spec/campaign_supervisor_spec.rb` drives the hyper lane with scripted test
 binaries through the real launcher: a pass, a missing environment record, a

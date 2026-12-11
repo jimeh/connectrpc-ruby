@@ -13,8 +13,8 @@ module FuzzCampaign
   # vendor/hyper/fuzz/campaign/. Arguments go to the test binary.
   #   ruby scripts/fuzz_campaign.rb --lane hyper [TEST BINARY ARGS...]
   module Hyper
-    # The lane's default case multiplier, sized like the core lane's to run in
-    # about a fifth of the run deadline (see
+    # The lane's default case multiplier, sized to run in about a third of the
+    # run deadline (see
     # docs/development.md#hyper-fuzz-campaign for the measured run time).
     CASES = 300
     DIRECTORY = File.join(ROOT, "vendor/hyper/fuzz/campaign")
@@ -80,6 +80,7 @@ module FuzzCampaign
       def reproduce_task = "hyper:fuzz:campaign"
       def replay_task = "hyper:fuzz"
       def replay_hint = "mise run hyper:fuzz"
+      def spec_path(file) = file
       def runtime(_env) = nil
 
       def problems(records, filtered:, unfinished: [], **)

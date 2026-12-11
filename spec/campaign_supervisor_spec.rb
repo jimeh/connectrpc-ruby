@@ -437,6 +437,22 @@ RSpec.describe FuzzCampaign::Supervisor do
     expect(Shellwords.split(command).first).to eq("CONNECTRPC_FUZZ_REPLAY=vendor/fuzz/my`rows.jsonl")
   end
 
+  it "names an interrupted Async case with async:fuzz and a spec path relative to the gem" do
+    FileUtils.mkdir_p(@directory)
+    FuzzCampaign::Records.append(@directory, type: "environment",
+                                             files: { "connect_head.async" =>
+                                                      "gems/connectrpc-async/spec/connect_head_fuzz_spec.rb" })
+    FuzzCampaign::Records.append(@directory, type: "supervisor", status: "deadline", signal: 9, elapsed: 1, seed: 42,
+                                             cases: 150, case: { property: "connect_head.async", case: 7, seed: 42 })
+    summary = File.read(FuzzCampaign::Summary.new(@directory, FuzzCampaign::Async::LANE).write)
+    expect(summary).to include("# Async fuzz campaign on Ruby #{RUBY_VERSION}",
+                               "CONNECTRPC_FUZZ_SEED=42 CONNECTRPC_FUZZ_CASES=150 mise run async:fuzz:campaign")
+    command = summary[/Replay with `([^`]+)`/, 1]
+    expect(Shellwords.split(command)).to eq(["CONNECTRPC_FUZZ_SEED=42", "CONNECTRPC_FUZZ_ONLY=connect_head.async",
+                                             "CONNECTRPC_FUZZ_CASE=7", "mise", "run", "async:fuzz", "--",
+                                             "spec/connect_head_fuzz_spec.rb"])
+  end
+
   context "with a console that fails" do
     # Runs the supervisor with $stdout or $stderr replaced by console, in a
     # thread joined under a bound, and returns the status, the supervisor's
