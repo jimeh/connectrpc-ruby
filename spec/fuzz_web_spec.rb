@@ -176,9 +176,10 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
   # Decodes the host's view of a response (docs/grpc-web.md:152-170): data
   # writes of at most 16 KiB on the wire, then either one staged terminal or
   # an abort, and nothing after it. A host lifecycle whose cleanup fails may
-  # abort after the terminal; these calls have no lifecycle, so none does. For text, every write and the terminal
-  # is a whole base64 text of its own. Writes carry only data frames; the
-  # terminal is exactly one 0x80 frame whose lines fit the status wire limit.
+  # abort after the terminal; these calls have no lifecycle, so none does.
+  # For text, every write and the terminal is a whole base64 text of its own.
+  # Writes carry only data frames; the terminal is exactly one 0x80 frame
+  # whose lines fit the status wire limit.
   decode_response = lambda do |events, text, cfg|
     kinds = events.map(&:first)
     unless kinds[0...-1].all?(:write) && %i[terminal abort].include?(kinds.last)
@@ -248,7 +249,8 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
                            response_limit: 70_000, response_wire_limit: 70_000,
                            grpc_status_wire_limit: cfg["status_wire_limit"], grpc_status_limit: cfg["status_limit"],
                            on_error: lambda { |error|
-                             reported << (private_errors.any? { |raised| raised.equal?(error) } ? "RuntimeError" : "other:#{error.class}")
+                             own = private_errors.any? { |raised| raised.equal?(error) }
+                             reported << (own ? "RuntimeError" : "other:#{error.class}")
                            })
   end
 

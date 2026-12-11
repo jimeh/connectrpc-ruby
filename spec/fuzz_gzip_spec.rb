@@ -187,7 +187,7 @@ RSpec.describe "Gzip decode properties", :fuzz do
   # The first failure a lifecycle or on_error recorded: the public error,
   # Compression::Malformed with or without the native error zlib raised as its
   # cause, or that native Zlib error itself. Native errors are the objects
-  # Fuzz::InflateTap saw inflate raise, compared by identity. Without a
+  # Fuzz::InflateErrors saw inflate raise, compared by identity. Without a
   # deadline every native failure reaches the callers as Malformed
   # (compression.rb:41-47); the raw Zlib error is recorded only when a
   # deadline wins after it (gzip.deadline).
