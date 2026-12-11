@@ -70,7 +70,7 @@ RSpec.describe "Header field properties", :fuzz do
   }
 
   entries_of = lambda do |kase|
-    tag = kase.config["tag"] == "binary" ? Encoding::BINARY : Encoding::UTF_8
+    tag = model::TAGS.fetch(kase.config["tag"])
     pieces = kase.config["split"] ? kase.input.split("\n", -1) : [kase.input]
     pieces.map { |piece| piece.dup.force_encoding(tag) }
   end
@@ -179,7 +179,8 @@ RSpec.describe "Header field properties", :fuzz do
 
   parser_case = lambda do |rng|
     parser = gen.pick(rng, parsers.keys)
-    cfg = { "parser" => parser, "tag" => gen.pick(rng, %w[utf-8 binary]), "split" => gen.chance?(rng, 0.2) }
+    cfg = { "parser" => parser, "tag" => gen.weighted(rng, { "utf-8" => 4, "binary" => 4, "utf-16le" => 1 }),
+            "split" => gen.chance?(rng, 0.2) }
     cfg["limit"] = gen.pick(rng, [1, 4, 64]) if parser == "grpc-status-details-bin"
     cfg["enabled"] = gen.pick(rng, %w[gzip identity]) if parser == "grpc-encoding"
     cfg["request"] = gen.pick(rng, %w[binary text]) if parser == "accept"
@@ -194,9 +195,11 @@ RSpec.describe "Header field properties", :fuzz do
     Fuzz::Case.new(config: cfg, input: input, chunks: [])
   end
 
-  # Timeout encoders round trip under a clock frozen at zero: the encoded
-  # duration is no less than the budget minus 1 ns and within one unit above
-  # it; budgets past the format saturate.
+  # Timeout encoders round trip under a clock frozen at zero: the value has
+  # the wire format's digit count and unit (grpc-timeout: 1 to 8 digits and a
+  # unit; connect-timeout-ms: 1 to 10 digits), the encoded duration is no
+  # less than the budget minus 1 ns and within one unit above it, and budgets
+  # past the format saturate.
   encoder_model = lambda do |kase|
     cfg = kase.config
     budget = Float(cfg["budget"]).to_r
@@ -219,14 +222,14 @@ RSpec.describe "Header field properties", :fuzz do
     cfg = kase.config
     budget = Float(cfg["budget"])
     deadline = ConnectRPC::Deadline.new(budget, clock: -> { 0.0 })
-    encoded, exact, unit = if cfg["encoder"] == "connect"
-                             value = deadline.timeout_ms
-                             [value, Rational(Integer(value, 10), 1000), 1/1000r]
-                           else
-                             value = grpc.timeout(deadline)
-                             amount = Integer(value[0...-1], 10)
-                             [value, amount * model::UNITS.fetch(value[-1]), model::UNITS.fetch(value[-1])]
-                           end
+    connect = cfg["encoder"] == "connect"
+    encoded = connect ? deadline.timeout_ms : grpc.timeout(deadline)
+    unless (connect ? /\A[0-9]{1,10}\z/ : /\A[0-9]{1,8}[HMSmun]\z/).match?(encoded)
+      raise Fuzz::Failure.new("format", "#{cfg['encoder']} timeout #{encoded.inspect} is malformed")
+    end
+
+    unit = connect ? 1/1000r : model::UNITS.fetch(encoded[-1])
+    exact = Integer(connect ? encoded : encoded[0...-1], 10) * unit
     next encoded if %w[9999999999 99999999H].include?(encoded)
 
     # The Float product and quotient may round down by an ulp before the
@@ -237,6 +240,8 @@ RSpec.describe "Header field properties", :fuzz do
     { "encoded" => encoded, "budget" => budget.to_s }
   rescue ConnectRPC::Error => e
     error_result.call(e)
+  rescue Fuzz::Failure
+    raise
   rescue StandardError => e
     Fuzz.crash(e)
   end
@@ -319,17 +324,20 @@ RSpec.describe "Header field properties", :fuzz do
   end
 
   # Server entry points. A string in a header list is UTF-8 text; a hash
-  # carries hex bytes and a tag, for invalid encodings and binary strings.
+  # carries hex bytes and a tag, for invalid encodings, binary strings and
+  # UTF-16LE strings (valid, or invalid with a trailing odd byte).
   bad = ->(prefix) { { "hex" => "#{prefix.unpack1('H*')}ff", "tag" => "utf-8" } }
   binary = ->(text) { { "hex" => text.b.unpack1("H*"), "tag" => "binary" } }
+  utf16 = ->(text, tail = "") { { "hex" => (text.encode("UTF-16LE").b + tail.b).unpack1("H*"), "tag" => "utf-16le" } }
   content_types = {
     "connect" => [["application/json"], ["Application/JSON; charset=utf-8"], ["text/plain"],
                   [bad.call("application/proto")], [binary.call("application/proto\xFE")],
+                  [utf16.call("application/proto")],
                   ["application/proto", "application/proto"], ["application/grpc"]],
     "stream" => [["application/connect+json"], ["APPLICATION/CONNECT+PROTO"], [bad.call("application/connect+proto")],
                  ["application/proto"]],
     "grpc" => [["application/grpc+proto"], ["application/grpc+json"], [bad.call("application/grpc")],
-               ["APPLICATION/GRPC"]],
+               ["APPLICATION/GRPC"], [utf16.call("application/grpc")]],
     "web" => [["application/grpc-web"], ["application/grpc-web+json"], [bad.call("application/grpc-web")],
               ["application/grpc-web", "application/grpc-web"], [binary.call("application/grpc-web\xFE")]]
   }
@@ -337,7 +345,8 @@ RSpec.describe "Header field properties", :fuzz do
             "web" => "application/grpc-web+proto" }
   variants = {
     "connect-timeout-ms" => [["60000"], ["0"], ["abc"], [bad.call("1")], %w[60000 60000], [binary.call("6\xFE")]],
-    "grpc-timeout" => [["100S"], ["0m"], ["0H"], ["1s"], [bad.call("1S")], %w[1S 1S], ["00000000n"]],
+    "grpc-timeout" => [["100S"], ["0m"], ["0H"], ["1s"], [bad.call("1S")], %w[1S 1S], ["00000000n"],
+                       [utf16.call("1S")]],
     "content-encoding" => [["identity"], ["IDENTITY"], ["gzip"], ["br"], [bad.call("gz")], %w[identity identity]],
     "connect-content-encoding" => [["identity"], ["gzip"], ["br"], [bad.call("gz")]],
     "connect-protocol-version" => [["1"], ["2"], [bad.call("1")]],
@@ -367,8 +376,9 @@ RSpec.describe "Header field properties", :fuzz do
             "call_stream" => "stream", "call_grpc" => "grpc", "call_grpc_web" => "web", "web_call" => "web",
             "cors_post" => "web" }
   meta_names = ["x-meta", "X-Mixed", "x_u.d", "x-é", "X-\u212A", bad.call("x-"), binary.call("x-\xFE"), "bad name", "",
-                "grpc-custom", "Connect-X", "trailer-x", "host", "X-META"]
-  meta_values = ["v", "", "a b", "\u007f", bad.call("v"), binary.call("v\xFE"), "é", "\t", "x" * 40]
+                "grpc-custom", "Connect-X", "trailer-x", "host", "X-META", utf16.call("x-a"), utf16.call("x-a", "\xFF")]
+  meta_values = ["v", "", "a b", "\u007f", bad.call("v"), binary.call("v\xFE"), "é", "\t", "x" * 40, utf16.call("v"),
+                 utf16.call("v", "\xFF")]
   spell = ->(rng, name) { gen.chance?(rng, 0.2) ? name.split("-").map(&:capitalize).join("-") : name }
 
   entry_case = lambda do |rng|
@@ -409,11 +419,22 @@ RSpec.describe "Header field properties", :fuzz do
       headers << [gen.pick(rng, meta_names), values]
     end
     headers << ["x-big", [bad.call("a" * 65_600)]] if %w[grpc web].include?(kind) && gen.chance?(rng, 0.04)
+    if %w[grpc web].include?(kind) && gen.chance?(rng, 0.06)
+      # A field block within a few bytes of the limit that counts an invalid
+      # name, so dropping that name from the count changes the outcome.
+      headers << [bad.call("x-"), ["v"]]
+      used = model.field_size(model.normalize(model.host(headers)))
+      headers << ["x-pad", ["a" * [model::FIELD_LIMIT + rng.rand(-40..40) - used - 37, 0].max]]
+    end
     headers.shuffle!(random: rng)
     cfg["headers"] = headers
     cfg["method"] = gen.pick(rng, %w[POST GET PUT]) if entry == "request_protocol"
     cfg["method"] = gen.pick(rng, %w[PUT DELETE]) if entry == "connect_other"
-    cfg["supplied"] = gen.chance?(rng, 0.5) if entry.start_with?("cors")
+    if entry.start_with?("cors")
+      cfg["supplied"] = gen.chance?(rng, 0.5)
+      cfg["policy"] = { "credentials" => gen.chance?(rng, 0.5), "max_age" => gen.pick(rng, [0, 600, 86_400]),
+                        "expose" => gen.pick(rng, [[], ["x-trace"]]) }
+    end
     cfg["oversized"] = gen.chance?(rng, 0.1) if entry == "connect_get"
     Fuzz::Case.new(config: cfg, input: body, chunks: [])
   end
@@ -423,7 +444,12 @@ RSpec.describe "Header field properties", :fuzz do
   stream = ConnectRPC::ServerStreamMethod.new(service: "fuzz.Headers", name: "Stream", request_type: String,
                                               response_type: String)
   service = ConnectRPC::Service.new(name: rpc.service, rpcs: [rpc, stream])
-  cors = ConnectRPC::GRPCWebCORS.new(origins: [model::ORIGIN], request_headers: ["x-custom"])
+  cors_policy = lambda do |cfg|
+    policy = model.policy(cfg)
+    ConnectRPC::GRPCWebCORS.new(origins: [model::ORIGIN], request_headers: ["x-custom"],
+                                credentials: policy["credentials"], max_age: policy["max_age"],
+                                expose_headers: policy["expose"])
+  end
   protocols = { "connect" => :connect, "stream" => :connect, "grpc" => :grpc, "web" => :grpc_web,
                 "web_call" => %i[connect grpc_web], "routing" => %i[connect grpc grpc_web] }
 
@@ -444,7 +470,7 @@ RSpec.describe "Header field properties", :fuzz do
     options = { services: [service], binding: Fuzz::Exchanges::Binding, handlers: handlers,
                 protocol: protocols.fetch(config == "web" ? "web_call" : kind),
                 status_codec: Fuzz::Exchanges.status_codec, on_error: ->(error, *) { probe[:reported] << error } }
-    options[:cors] = cors if config == "web" || kind == "web"
+    options[:cors] = probe[:cors] if config == "web" || kind == "web"
     options[:get_query_limit] = 8 if probe[:oversized]
     if %w[instrumented lifecycle].include?(config)
       subscriber = Object.new
@@ -501,11 +527,11 @@ RSpec.describe "Header field properties", :fuzz do
       "reported" => probe[:reported].map { |error| error.class.name } }
   end
 
-  native = lambda do |entry, server, path, headers, input|
+  native = lambda do |entry, server, path, headers, input, lifecycle|
     output = Fuzz::Exchanges::Output.new
     heads = []
     arguments = { path: path, http_method: "POST", headers: headers, input: input, output: output,
-                  publish: ->(head) { heads << head } }
+                  publish: ->(head) { heads << head }, lifecycle: lifecycle }
     response = case entry
                when "call_stream" then server.call_stream(**arguments, http2: true)
                when "call_grpc" then server.call_grpc(**arguments, http2: true)
@@ -522,7 +548,7 @@ RSpec.describe "Header field properties", :fuzz do
   call_entry = lambda do |kase, config|
     cfg = kase.config
     entry = cfg["entry"]
-    probe = { seen: [], reported: [], carriers: [], oversized: cfg["oversized"] }
+    probe = { seen: [], reported: [], carriers: [], oversized: cfg["oversized"], cors: cors_policy.call(cfg) }
     kind = kinds[entry] || "routing"
     server = build_server.call(entry.start_with?("cors") ? "web" : kind, config, probe)
     headers = model.host(cfg["headers"])
@@ -532,12 +558,14 @@ RSpec.describe "Header field properties", :fuzz do
     when "request_protocol"
       next { "protocol" => server.request_protocol(headers: headers, http_method: cfg["method"]).to_s }
     when "cors_preflight", "cors_post"
-      supplied = ConnectRPC::TransportResponse.new(status: 299, headers: { "x-app" => ["1"] }, body: "app")
+      supplied = ConnectRPC::TransportResponse.new(status: 299, headers: model::SUPPLIED_FIELDS, body: "app")
       response = server.cors_response(path: rpc.path, http_method: entry == "cors_post" ? "POST" : "OPTIONS",
                                       headers: headers, response: cfg["supplied"] ? supplied : nil)
-      next { "status" => response&.status, "allowed" => response&.headers&.fetch("access-control-allow-origin", nil) }
+      next response && { "status" => response.status, "headers" => response.headers, "body" => response.body }
     when "call_stream", "call_grpc", "call_grpc_web"
-      status, result = native.call(entry, server, path, headers, input)
+      lifecycle = server.start_call(path: path, headers: headers) if config == "lifecycle"
+      status, result = native.call(entry, server, path, headers, input, lifecycle)
+      lifecycle&.finish(delivery: :unobserved)
       next [outcome.call(status, result, probe), probe[:carriers]]
     end
     http_method = { "connect_get" => "GET", "connect_other" => cfg["method"] }.fetch(entry, "POST")
@@ -557,8 +585,8 @@ RSpec.describe "Header field properties", :fuzz do
   entry_run = lambda do |kase|
     entry = kase.config["entry"]
     configs = if entry.start_with?("connect") then %w[plain instrumented lifecycle web]
-              elsif %w[call_stream call_grpc call_grpc_web web_call].include?(entry) then %w[plain instrumented]
-              else ["plain"]
+              elsif entry.start_with?("cors") || entry == "request_protocol" then ["plain"]
+              else %w[plain instrumented lifecycle]
               end
     expected_carrier = model.normalize(model.host(kase.config["headers"]))
     results = configs.map do |config|

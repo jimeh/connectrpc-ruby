@@ -8,12 +8,13 @@ module Fuzz
   # truncated to 16 decoded bytes (names to 12) with no error, unknown values
   # are validated and dropped, a repeated control is invalid, and "message"
   # fails resource_exhausted past 4 * ceil(wire_limit / 3) decoded bytes.
-  # Faults surface in byte order. Deadline checks follow the documented
-  # schedule: one before each field, one per 1,024 bytes while scanning the
-  # field to its "&", then while decoding the name and the value one at the
-  # first byte and one before any token (a byte, or a three-byte escape) that
-  # would end more than 1,024 scanned bytes after the last check, and one
-  # after the last field (D9's cadence fix).
+  # Faults surface in byte order. Every deadline check precedes the bytes it
+  # covers, so at most 1,024 bytes are read between two checks (D9's cadence
+  # fix): the field scan checks before reading each 1,024-byte run up to and
+  # including its "&", then decoding the name and the value checks at the
+  # first byte and before any token that could end more than 1,024 bytes
+  # after the last check (an escape, 3 bytes, is the widest), and one check
+  # follows the last field.
   module GetQueryModel # rubocop:disable Metrics/ModuleLength
     # https://connectrpc.com/docs/protocol/#unary-get-request
     KEYS = %w[connect base64 compression encoding message].freeze
@@ -55,16 +56,20 @@ module Fuzz
       clock = { checks: 0, limit: expire_after }
       result = catch(:fail) do
         values = {}
-        fields(query).each { |field| parse_field(field, values, wire_limit, clock) }
+        pieces = fields(query)
+        pieces.each_with_index do |field, index|
+          terminated = index < pieces.size - 1 || query.end_with?("&")
+          parse_field(field, terminated, values, wire_limit, clock)
+        end
         check(clock)
         values.transform_values { |value| value.unpack1("H*") }
       end
       { "result" => result, "checks" => clock[:checks] }
     end
 
-    def parse_field(field, values, wire_limit, clock)
-      check(clock)
-      ((field.bytesize + CADENCE - 1) / CADENCE).times { check(clock) }
+    def parse_field(field, terminated, values, wire_limit, clock)
+      scanned = field.bytesize + (terminated ? 1 : 0)
+      ((scanned + CADENCE - 1) / CADENCE).times { check(clock) }
       raw_name, _, raw_value = field.partition("=")
       name = decode(raw_name, NAME_CAP, clock)
       known = KEYS.include?(name)
@@ -78,18 +83,19 @@ module Fuzz
     end
 
     # Decodes one name or value in byte order: the cadence check before a
-    # token, then its escape, then the cap for the byte it yields.
+    # token whose widest form could pass the cadence, then its escape, then
+    # the cap for the byte it yields.
     def decode(bytes, cap, clock, payload: false) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
       output = +"".b
       offset = 0
       checked = nil
       while offset < bytes.bytesize
-        escape = bytes.getbyte(offset) == 0x25
-        width = escape ? 3 : 1
-        if checked.nil? || offset + width - checked > CADENCE
+        if checked.nil? || offset + 3 - checked > CADENCE
           check(clock)
           checked = offset
         end
+        escape = bytes.getbyte(offset) == 0x25
+        width = escape ? 3 : 1
         if escape
           digits = bytes.byteslice(offset + 1, 2)
           fail!("invalid_argument", "Malformed GET percent encoding") unless /\A\h\h\z/n.match?(digits)
@@ -118,8 +124,10 @@ module Fuzz
     # base64 is "1", else UTF-8 text. For base64 the alphabet and the group
     # shape come first, then the decoded size, then the unused bits, so an
     # over-limit noncanonical value is resource_exhausted. Returns hex bytes
-    # or [code, message].
-    def payload(values, limit:) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
+    # or [code, message]; causes collects "cause:base64" when the final
+    # group's unused bits fail after every earlier check passed (the decoder's
+    # own ArgumentError is the internal cause, D4).
+    def payload(values, limit:, causes: []) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
       message = values.fetch("message").b
       if values["base64"] == "1"
         return ["invalid_argument", "Invalid GET base64"] unless /\A[A-Za-z0-9_-]*={0,2}\z/n.match?(message)
@@ -132,7 +140,10 @@ module Fuzz
         return ["resource_exhausted", "Message exceeds byte limit"] if digits.bytesize * 3 / 4 > limit
 
         bytes = base64_decode(digits)
-        return ["invalid_argument", "Invalid GET base64"] unless bytes
+        unless bytes
+          causes << "cause:base64"
+          return ["invalid_argument", "Invalid GET base64"]
+        end
 
         return bytes.unpack1("H*")
       end
@@ -162,8 +173,25 @@ module Fuzz
     # parse faults, the codec 415, the body checks, the compression and
     # connect controls, the missing message, the deferred timeout, the
     # unknown method, then the payload, inflation and the request limit.
-    # Returns {"status", "error", "body", "reported"}.
-    def server(kase) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
+    # Returns {"status", "error", "body", "reported", "reads"}: "reads" holds
+    # the length of each body read, none for a positive Content-Length and one
+    # 1-byte read otherwise once the body check is reached. An instrumented
+    # server's outcome adds "first_failure", its lifecycle's first recorded
+    # failure (D4): nil without an RPC error, the internal cause when there is
+    # one, else "public".
+    def server(kase)
+      state = { reads: [], causes: [] }
+      result = server_result(kase, state)
+      return result if result == :undecidable
+
+      result = result.merge("reads" => state[:reads])
+      return result unless kase.config["server"] == "instrumented"
+
+      failure = state[:causes].first || "public" if result["error"]
+      result.merge("first_failure" => failure)
+    end
+
+    def server_result(kase, state) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
       cfg = kase.config
       query = kase.input
       wire_limit = cfg.fetch("wire_limit")
@@ -185,6 +213,7 @@ module Fuzz
         return error("invalid_argument", "Invalid Content-Length") unless HeaderModel.content_length?(length)
         return bare(415) if length.first.to_i.positive?
       end
+      state[:reads] << 1 if cfg["body"]
       return bare(415) unless cfg["body"].to_s.empty?
 
       coding = values["compression"].to_s.downcase
@@ -199,7 +228,7 @@ module Fuzz
       return error("invalid_argument", "Invalid Connect timeout") if invalid_timeout
       return error("unimplemented", "Unknown method") unless cfg["path"] == "known"
 
-      bytes = payload(values, limit: wire_limit)
+      bytes = payload(values, limit: wire_limit, causes: state[:causes])
       return error(*bytes) if bytes.is_a?(Array)
 
       bytes = [bytes].pack("H*")
@@ -208,7 +237,9 @@ module Fuzz
         case decoded
         when :undecidable, [:either] then return :undecidable
         when [:over_limit] then return error("resource_exhausted", "Message exceeds byte limit")
-        when [:malformed] then return error("invalid_argument", "Cannot decompress request")
+        when [:malformed]
+          state[:causes] << "cause:gzip"
+          return error("invalid_argument", "Cannot decompress request")
         end
         bytes = decoded.last
       end
@@ -244,16 +275,15 @@ module Fuzz
 
   # A query that records which bytes the parser reads between deadline
   # checks. It answers bytesize and getbyte, all GetQuery#parse uses. A gap
-  # counts the distinct non-"&" bytes read since the last check; the byte
-  # read just before a check, when a parser peeks a token before deciding
-  # to check, counts toward the next gap. Delimiters are not field bytes.
+  # counts the distinct offsets read, delimiters included, between two
+  # consecutive checks (or the start or end of the parse); a byte read again
+  # after a check counts again.
   class QueryRecorder
     attr_reader :max_gap
 
     def initialize(bytes)
       @bytes = bytes.b
       @interval = {}
-      @last = nil
       @max_gap = 0
     end
 
@@ -261,16 +291,11 @@ module Fuzz
 
     def getbyte(index)
       byte = @bytes.getbyte(index)
-      @interval[index] = true if byte && byte != 0x26
-      @last = index
+      @interval[index] = true if byte
       byte
     end
 
-    def checked!
-      carried = @last && @interval.delete(@last)
-      close
-      @interval[@last] = true if carried
-    end
+    def checked! = close
 
     def close
       @max_gap = [@max_gap, @interval.size].max

@@ -96,10 +96,13 @@ module ConnectRPC
       end
     end
 
-    # A host string whose bytes are invalid in its encoding is read as bytes,
-    # so every field check sees the same bytes whatever the encoding tag.
+    # A host string whose bytes are invalid in its encoding, or whose encoding
+    # is not ASCII-compatible (such as UTF-16LE), is read as bytes, so every
+    # field check sees the same bytes whatever the encoding tag.
     def self.field_text(value)
-      value.is_a?(String) && !value.valid_encoding? ? value.b : value
+      return value unless value.is_a?(String)
+
+      value.valid_encoding? && value.encoding.ascii_compatible? ? value : value.b
     end
 
     def self.single(headers, key)

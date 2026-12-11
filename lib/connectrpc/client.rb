@@ -334,7 +334,8 @@ module ConnectRPC
       validate_response!(response.status, headers, body, response.cause)
       [headers, body]
     rescue ArgumentError => e
-      # Header names and values with invalid encodings fail String case and pattern checks.
+      # Defensive: Protocol.headers reads strings that would fail String checks
+      # as bytes, so no header string is known to raise here.
       lifecycle&.record_failure(e)
       raise Error.new(:internal, "Malformed response metadata"), cause: nil
     end

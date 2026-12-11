@@ -4,11 +4,13 @@ module Fuzz
   # Model of header normalization, the header field parsers and the server
   # entry points' header handling (D3 item 6). Host strings keep their
   # encoding tag: a config string is a JSON string (UTF-8 text) or
-  # {"hex" => bytes, "tag" => "utf-8" | "binary"}. Normalization lower-cases
-  # every name, as text when its bytes are valid in its encoding and as bytes
-  # otherwise (D9: an invalid string is read as bytes), and merges repeated
-  # names in order. The model then reads every name and value as bytes, with
-  # ASCII case-insensitive comparisons for media types and codings (RFC 9110
+  # {"hex" => bytes, "tag" => "utf-8" | "binary" | "utf-16le"}. Normalization
+  # lower-cases the ASCII letters of every name's bytes and merges repeated
+  # names in order. The library reads a string that is invalid in its
+  # encoding, or whose encoding is not ASCII-compatible, as bytes (D9), and
+  # ASCII folding of a valid ASCII-compatible string changes the same bytes.
+  # The model then reads every name and value as bytes, with ASCII
+  # case-insensitive comparisons for media types and codings (RFC 9110
   # sections 5.1 and 8.3.1). Ruby's String#strip trims HTTP whitespace plus
   # NUL, LF, VT, FF and CR; the repository's list parsers use it, so the
   # model accepts that widening, like the zero grpc-timeout one.
@@ -31,6 +33,11 @@ module Fuzz
     ACCEPT_LIMIT = 8192
     ACCEPT_ENTRIES = 32
     ORIGIN = "https://a.example"
+    # The host response the CORS cases may supply, and its fields as given.
+    SUPPLIED_FIELDS = { "X-App" => ["1"], "Vary" => ["Accept-Encoding"] }.freeze
+    PREFLIGHT_VARY = %w[Origin Access-Control-Request-Method Access-Control-Request-Headers].freeze
+    DEFAULT_POLICY = { "credentials" => false, "max_age" => 0, "expose" => [] }.freeze
+    TAGS = { "utf-8" => Encoding::UTF_8, "binary" => Encoding::BINARY, "utf-16le" => Encoding::UTF_16LE }.freeze
     # Every public message the header targets generate locally (D4).
     MESSAGES = ["Invalid Connect timeout", "Invalid grpc-timeout", "Duplicate grpc-status",
                 "Invalid gRPC status details", "Message exceeds byte limit", "Invalid Content-Length",
@@ -52,14 +59,7 @@ module Fuzz
       return value.dup.force_encoding(Encoding::UTF_8) if value.is_a?(String)
 
       bytes = [value.fetch("hex")].pack("H*")
-      value.fetch("tag") == "binary" ? bytes.b : bytes.force_encoding(Encoding::UTF_8)
-    end
-
-    # The config form of a host string.
-    def spelling(value)
-      return value.dup if value.encoding == Encoding::UTF_8 && value.valid_encoding?
-
-      { "hex" => value.b.unpack1("H*"), "tag" => value.encoding == Encoding::BINARY ? "binary" : "utf-8" }
+      bytes.force_encoding(TAGS.fetch(value.fetch("tag")))
     end
 
     # [[name, [values]]] as host strings, in order.
@@ -369,14 +369,14 @@ module Fuzz
 
     # A preflight: the request-control fields within 8 KiB, at most 32
     # requested field names, each a token the policy allows, an allowed
-    # origin and POST. Allowed: 204 with the CORS fields, or the supplied
-    # response's status with the fields added; otherwise 403.
+    # origin and POST. Allowed: 204 with the vary and CORS fields, or the
+    # supplied response decorated with them; otherwise 403 with only vary. A
+    # request that is not a preflight returns the supplied response as is.
     def cors_preflight(headers, cfg) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
-      return cors_result(cfg["supplied"] ? 299 : nil, false) unless headers.key?("origin") ||
-                                                                    headers.key?("access-control-request-method")
+      return supplied(cfg) unless headers.key?("origin") || headers.key?("access-control-request-method")
 
       controls = headers.select { |name, _| name == "origin" || name.start_with?("access-control-request-") }
-      return cors_result(403, false) if field_size(controls) > 8192
+      return response(403, { "vary" => PREFLIGHT_VARY }, "") if field_size(controls) > 8192
 
       requested = headers.fetch("access-control-request-headers", []).flat_map do |value|
         value.split(",", -1).map(&:strip)
@@ -384,23 +384,45 @@ module Fuzz
       permitted = requested.size <= 32 && requested.all? { |name| TOKEN.match?(name) } &&
                   single(headers, "origin") == ORIGIN.b && single(headers, "access-control-request-method") == "POST" &&
                   requested.all? { |name| cors_request_headers.include?(name.downcase) }
-      return cors_result(403, false) unless permitted
+      return response(403, { "vary" => PREFLIGHT_VARY }, "") unless permitted
 
-      cors_result(cfg["supplied"] ? 299 : 204, true)
+      fields = cors_fields(cfg).merge("access-control-allow-methods" => ["POST"],
+                                      "access-control-allow-headers" => [cors_request_headers.join(", ")],
+                                      "access-control-max-age" => [policy(cfg).fetch("max_age").to_s])
+      cfg["supplied"] ? decorate(fields, PREFLIGHT_VARY) : response(204, { "vary" => PREFLIGHT_VARY }.merge(fields), "")
     end
 
     # A Web POST through the CORS evaluation: a disallowed origin is 403,
-    # otherwise the supplied response (or nil) gains the fields when the
-    # origin is allowed.
+    # otherwise the supplied response (or nil) is decorated with vary and,
+    # when the origin is allowed, the CORS fields. A request without Web
+    # intent returns the supplied response as is.
     def cors_post(headers, cfg)
-      supplied = cfg["supplied"] ? 299 : nil
-      return cors_result(supplied, false) unless intent?(headers, "application/grpc-web")
-      return cors_result(403, false) if cors_denied?(headers)
+      return supplied(cfg) unless intent?(headers, "application/grpc-web")
+      return response(403, { "vary" => %w[Origin Accept] }, "") if cors_denied?(headers)
+      return unless cfg["supplied"]
 
-      cors_result(supplied, supplied && headers.key?("origin"))
+      decorate(headers.key?("origin") ? cors_fields(cfg) : {}, %w[Origin Accept])
     end
 
-    def cors_result(status, allowed) = { "status" => status, "allowed" => allowed ? [ORIGIN] : nil }
+    def policy(cfg) = cfg["policy"] || DEFAULT_POLICY
+    def response(status, fields, body) = { "status" => status, "headers" => fields, "body" => body }
+    def supplied(cfg) = cfg["supplied"] ? response(299, SUPPLIED_FIELDS, "app") : nil
+
+    def cors_fields(cfg)
+      exposed = %w[grpc-status grpc-message grpc-status-details-bin] + policy(cfg).fetch("expose")
+      fields = { "access-control-allow-origin" => [ORIGIN], "access-control-expose-headers" => [exposed.join(", ")] }
+      fields["access-control-allow-credentials"] = ["true"] if policy(cfg).fetch("credentials")
+      fields
+    end
+
+    # The supplied response with lower-cased names, the CORS fields added and
+    # each vary token appended unless already listed (RFC 9110 section 12.5.5).
+    def decorate(fields, vary)
+      decorated = SUPPLIED_FIELDS.to_h { |name, values| [name.downcase, values] }.merge(fields)
+      tokens = decorated["vary"].flat_map { |value| value.split(",").map(&:strip) }
+      vary.each { |name| tokens << name unless tokens.any? { |token| token.casecmp?(name) } }
+      response(299, decorated.merge("vary" => tokens), "app")
+    end
 
     def cors_request_headers = %w[content-type x-grpc-web x-user-agent grpc-timeout accept x-custom]
   end

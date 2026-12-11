@@ -8,10 +8,12 @@ module Fuzz
   # null code, message, details or detail value, and a type URL whose name
   # follows its last slash. The repository is deliberately stricter on detail
   # types (a protobuf full name) and reads detail values as standard base64,
-  # padded or not. Metadata keeps each well-formed field and omits the rest;
-  # Metadata#[]= also takes one string or null as a value list. The JSON
-  # grammar itself is the json gem's (an upstream parser), at nesting 64 for
-  # terminals and the gem's default 100 for error bodies.
+  # padded or not. Metadata keeps each well-formed field, a list of printable
+  # ASCII strings under a valid name, and omits the rest (docs/streaming.md),
+  # like connect-go, which decodes it as http.Header. The JSON grammar itself
+  # is the installed json gem's (an upstream parser), at nesting 64 for
+  # terminals and the gem's default 100 for error bodies; duplicate keys
+  # follow its default (json 3.0 rejects them, json 2.x keeps the last).
   module JSONModel
     STD_ALPHABET = [*"A".."Z", *"a".."z", *"0".."9", "+", "/"].join.b.freeze
     QUALIFIED_NAME = /\A[A-Za-z_][A-Za-z_0-9]*(?:\.[A-Za-z_][A-Za-z_0-9]*)*\z/
@@ -70,19 +72,17 @@ module Fuzz
       [bits.byteslice(0, used)].pack("B*") if bits.byteslice(used..).delete("0").empty?
     end
 
-    def metadata(object) # rubocop:disable Metrics/CyclomaticComplexity
+    def metadata(object) # rubocop:disable Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity
       object.each_with_object({}) do |(key, entries), result|
         next unless key.valid_encoding? && /\A[0-9A-Za-z_.-]+\z/.match?(key)
 
         name = key.downcase
         next if reserved?(name)
 
-        # Metadata#[]= coerces with Kernel#Array, so one string, null or an
-        # empty object also reads as a value list.
-        values = Array(entries)
-        next unless values.all? { |value| value.is_a?(String) && /\A[\x20-\x7e]*\z/n.match?(value.b) }
+        next unless entries.is_a?(Array)
+        next unless entries.all? { |value| value.is_a?(String) && /\A[\x20-\x7e]*\z/n.match?(value.b) }
 
-        result[name] = values
+        result[name] = entries
       end
     end
 

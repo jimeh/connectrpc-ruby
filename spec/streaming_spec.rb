@@ -33,11 +33,11 @@ RSpec.describe "Connect streaming framing and scope" do
                         encoding: encoding, **)
   end
 
-  def transport(bytes, content_type: "application/connect+proto", encoding: nil)
+  def transport(bytes, content_type: "application/connect+proto", encoding: nil, fields: {})
     reader = input(bytes, fragment: 1)
     exchange = Object.new
     writes = []
-    head = { "content-type" => [content_type], "x-head" => ["a"] }
+    head = { "content-type" => [content_type], "x-head" => ["a"] }.merge(fields)
     head["connect-content-encoding"] = [encoding] if encoding
     exchange.define_singleton_method(:response_head) { ConnectRPC::StreamHead.new(status: 200, headers: head) }
     exchange.define_singleton_method(:read) { |length, **| reader.read(length) }
@@ -215,8 +215,20 @@ RSpec.describe "Connect streaming framing and scope" do
     end
   end
 
+  it "reads response header names with invalid or non-ASCII-compatible encodings as bytes and omits them" do
+    names = ["x-\xFF".dup.force_encoding(Encoding::UTF_8), "x-b".encode(Encoding::UTF_16LE), "X-\u212A"]
+    custom, = transport(frame("one") + frame("{}", 2), fields: names.to_h { |name| [name, ["v"]] })
+    headers = nil
+    client(custom).server_stream(declaration, "q", timeout: nil) do |stream|
+      stream.each { nil }
+      headers = stream.headers.to_h
+    end
+    expect(headers).to eq("x-head" => ["a"])
+  end
+
   it "omits invalid individual metadata while deeply freezing valid snapshots" do
-    _, metadata = engine.parse_terminal('{"metadata":{"x-good":["a"],"x-bad":[4]}}')
+    terminal = '{"metadata":{"x-good":["a"],"x-bad":[4],"x-str":"a","x-null":null,"x-obj":{}}}'
+    _, metadata = engine.parse_terminal(terminal)
     expect(metadata.to_h).to eq("x-good" => ["a"])
     expect { metadata["x-good"] = ["changed"] }.to raise_error(FrozenError)
     expect { metadata.to_h["x-good"].first.replace("changed") }.to raise_error(FrozenError)

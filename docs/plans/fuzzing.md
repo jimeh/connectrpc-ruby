@@ -745,11 +745,20 @@ or inside a payload.
      encodings, invalid UTF-8, repeated entries and values at digit-count
      limits. It returns a value or raises the documented `Error` with the
      model's code; it never raises another exception. (Phase 4 correction: the
-     parsers are total only over normalized headers. Every production caller
-     passes the host's map through `Protocol.headers` first, which after D9's
-     fix reads an invalidly encoded string as bytes, so the property does the
-     same; `Protocol.content_length!` given a raw invalid UTF-8 string still
-     raises from its pattern match.)
+     parsers are total only over normalized headers, so the property passes
+     its fields through `Protocol.headers` first. After D9's fix that reads a
+     string that is invalid in its encoding, or whose encoding is not
+     ASCII-compatible, as bytes. Server entry points and clients normalize
+     first. Two callers parse raw fields: the Net::HTTP transport passes
+     `Net::HTTPResponse#get_fields("content-length")` to
+     `Protocol.content_length!` (`net_http.rb:685`), and connectrpc-falcon's
+     HTTP/1 Web input passes protocol-http1's fields to
+     `GRPCProtocol.request_deadline` (`http1.rb:730`). A probe showed that
+     both receive binary (ASCII-8BIT) strings, which the parsers reject with
+     the documented `Error`; protocol-http1 also rejects a field name outside
+     the token grammar before the host sees it. A raw invalid UTF-8 string
+     passed straight to `Protocol.content_length!` still raises from its
+     pattern match.)
    - Web `accept` caps: the property calls `GRPCWeb.representation` directly
      (a private constant, reached with `const_get`; `grpc_web.rb:123`), passes
      `accept` values whose `split` is counted, and counts calls to the per-entry
@@ -1219,23 +1228,30 @@ makes `component` decoding, which serves names and values, check by scanned
 bytes, or files an issue and keeps the straddling case as `pending`.
 
 Phase 4 outcome: `Protocol.headers` and `Instrumentation.carrier` read a string
-whose bytes are invalid in its encoding as bytes (`Protocol.field_text`), so the
-name is omitted like other out-of-contract metadata and every value-side case
-gets its field's documented outcome; `upgrading.md` (0.5.2) lists the two
-Connect POST results and the unary client results that changed. The
-`ArgumentError` rescues in `Server#request_context` and
-`Client#accept_response` no longer see invalid encodings and stay as
-defensive paths. `component` checks the deadline before any
-token that would end more than 1,024 scanned bytes after the last check. No
-case landed as `pending`. Header names also fold with ASCII rules only now:
+that is invalid in its encoding, or whose encoding is not ASCII-compatible
+(such as UTF-16LE), as bytes (`Protocol.field_text`), so the name is omitted
+like other out-of-contract metadata and every value-side case gets its field's
+documented outcome; `upgrading.md` (0.5.2) lists the server and client results
+that changed. The `ArgumentError` rescues in `Server#request_context` and
+`Client#accept_response` no longer see header strings that raise and stay as
+defensive paths. Every GET query deadline check now precedes the bytes it
+covers: the field scan checks before reading each 1,024-byte run, its `&`
+included, and `component` checks before its first byte and before any token
+that could end more than 1,024 bytes after the last check, an escape (3 bytes)
+being the widest. At most 1,024 bytes are read between two checks, across the
+scan-to-name and name-to-value transitions; the property counts every byte
+read, delimiters included, in the interval in which it was read. No case
+landed as `pending`. Header names also fold with ASCII rules only now:
 with Unicode rules a valid UTF-8 name such as `X-\u212A` (Kelvin sign) became
-the ASCII metadata name `x-k`, and a corpus case pins its omission. One
-behaviour the JSON model mirrors rather than flags: terminal metadata coerces
-one string, `null` or `{}` to a value list through `Metadata#[]=`. connect-go
-accepts `null` but rejects a string or object value as `internal`
-([protocol_connect.go#L926-L929](https://github.com/connectrpc/connect-go/blob/v1.21.1/protocol_connect.go#L926-L929)),
-as it rejects the non-string values phase 1 already omits field by field, so
-this stays within the repository's lenient terminal-metadata policy.
+the ASCII metadata name `x-k`, and a corpus case pins its omission. Terminal
+metadata now omits a field whose value is not a list, as `docs/streaming.md`
+documents for invalid individual fields; before, `Metadata#[]=` wrapped one
+string, `null` or `{}` as a value list. connect-go decodes the object as
+`http.Header`, so `null` gives no values and a string or object value fails
+the terminal as `internal`
+([protocol_connect.go#L926-L929](https://github.com/connectrpc/connect-go/blob/v1.21.1/protocol_connect.go#L926-L929));
+the repository omits such a field, as it already omitted non-string values
+field by field.
 The header models also accept that list parsers trim with Ruby's `strip`,
 which removes NUL, VT, FF, CR and LF as well as the SP and HTAB of HTTP
 whitespace; a valid field value holds none of the first five

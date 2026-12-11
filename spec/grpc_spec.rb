@@ -117,6 +117,13 @@ RSpec.describe "gRPC public callers and status codec" do
 
   def envelope(bytes, flags = 0) = [flags, bytes.bytesize].pack("CN") + bytes
 
+  it "reads response header names with invalid or non-ASCII-compatible encodings as bytes and omits them" do
+    names = ["x-\xFF".dup.force_encoding(Encoding::UTF_8), "x-b".encode(Encoding::UTF_16LE), "X-\u212A"]
+    fields = names.to_h { |name| [name, ["v"]] }.merge("x-ok" => ["1"])
+    core, method, = client(body: envelope("reply"), head_fields: fields)
+    expect(core.call(method, "q").metadata.to_h).to eq("x-ok" => ["1"])
+  end
+
   %w[0 00 0000].each do |status|
     [false, true].each do |trailers_only|
       it "validates #{status} with trailers-only=#{trailers_only} through a gRPC-only transport" do

@@ -313,7 +313,8 @@ RSpec.describe ConnectRPC::Client do
 
   it "reads response headers with invalid encodings as bytes" do
     invalid = "\xff".dup.force_encoding(Encoding::UTF_8)
-    reply.headers = { "content-type" => ["application/proto"], "x-#{invalid}" => ["value"], "x-ok" => ["1"] }
+    reply.headers = { "content-type" => ["application/proto"], "x-#{invalid}" => ["value"], "x-ok" => ["1"],
+                      "x-b".encode(Encoding::UTF_16LE) => ["value"], "X-\u212A" => ["value"] }
     expect(client.call(method, "hello").metadata.to_h).to eq("x-ok" => ["1"])
 
     expect(binding).not_to receive(:decode)

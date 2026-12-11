@@ -71,8 +71,8 @@ RSpec.describe "GET query properties", :fuzz do
   end
 
   # A long name or value whose escapes straddle the 1,024-byte check
-  # offsets, in fields with and without "=", with an expiry point drawn below
-  # the model's check count.
+  # offsets, in fields with and without "=" and with sizes around the
+  # cadence, with an expiry point drawn below the model's check count.
   component = lambda do |rng, size|
     bytes = +"".b
     while bytes.bytesize < size
@@ -89,10 +89,12 @@ RSpec.describe "GET query properties", :fuzz do
   cadence_case = lambda do |rng|
     cfg = { "wire_limit" => 8192, "expire_after" => nil }
     fields = Array.new(rng.rand(1..3)) do
-      name = gen.chance?(rng, 0.3) ? "message" : component.call(rng, gen.pick(rng, [0, 3, 1100, rng.rand(1..3000)]))
+      sizes = [rng.rand(1021..1025), rng.rand(2045..2049)]
+      name_size = gen.pick(rng, [0, 3, 1100, rng.rand(1..3000)] + sizes)
+      name = gen.chance?(rng, 0.3) ? "message" : component.call(rng, name_size)
       next name if gen.chance?(rng, 0.3) && name != "message"
 
-      "#{name}=".b + component.call(rng, gen.pick(rng, [5, 1030, 2050, rng.rand(1..5000)]))
+      "#{name}=".b + component.call(rng, gen.pick(rng, [5, 1030, 2050, rng.rand(1..5000)] + sizes))
     end
     query = fields.join("&")
     total = model.parse(query, wire_limit: cfg["wire_limit"])["checks"]
@@ -185,17 +187,16 @@ RSpec.describe "GET query properties", :fuzz do
   rpc = ConnectRPC::Method.new(service: "fuzz.Get", name: "Read", request_type: String, response_type: String,
                                idempotency: :no_side_effects)
   service = ConnectRPC::Service.new(name: rpc.service, rpcs: [rpc])
-  instrumentation = ConnectRPC::Instrumentation.new(subscribers: [])
   cors = ConnectRPC::GRPCWebCORS.new(origins: [Fuzz::HeaderModel::ORIGIN])
 
-  build_server = lambda do |cfg, reported|
+  build_server = lambda do |cfg, reported, recorder|
     handler = ->(value, _) { value }
     options = { services: [service], binding: Fuzz::Exchanges::Binding, handlers: { rpc.path => handler },
                 request_wire_limit: cfg["wire_limit"], request_limit: cfg["request_limit"],
                 get_query_limit: cfg["query_limit"], encoding: cfg["encoding"].to_sym,
                 on_error: ->(error, *) { reported << error } }
     case cfg["server"]
-    when "instrumented" then options[:instrumentation] = instrumentation
+    when "instrumented" then options[:instrumentation] = ConnectRPC::Instrumentation.new(subscribers: [recorder])
     when "web"
       options.merge!(protocol: %i[connect grpc_web], status_codec: Fuzz::Exchanges.status_codec, cors: cors)
     end
@@ -218,14 +219,44 @@ RSpec.describe "GET query properties", :fuzz do
     { "status" => response.status, "error" => error, "body" => body }
   end
 
+  # Scripted request body input that keeps each read's requested length.
+  body_input = Class.new(Fuzz::ScriptedInput) do
+    def lengths = @lengths ||= []
+
+    def read(length, **)
+      lengths << length
+      super
+    end
+  end
+
+  # How the lifecycle's first recorded failure relates to the response (D4).
+  first_failure = lambda do |recorded|
+    case recorded
+    when nil then nil
+    when ConnectRPC::Error then "public"
+    when ArgumentError then "cause:base64"
+    when ConnectRPC::Compression::Malformed, Zlib::Error then "cause:gzip"
+    else "other:#{recorded.class}"
+    end
+  end
+
   server_run = lambda do |kase|
     cfg = kase.config
     reported = []
-    body = cfg["body"]&.then { |bytes| StringIO.new(bytes) }
+    recorder = Fuzz::Exchanges::Recorder.new
+    body = cfg["body"]&.then { |bytes| body_input.new(bytes, chunks: []) }
     path = cfg["path"] == "known" ? rpc.path : "/fuzz.Get/Missing"
-    response = build_server.call(cfg, reported).call(path: path, http_method: "GET", query: kase.input.dup,
-                                                     headers: Fuzz::HeaderModel.host(cfg["headers"]), input: body)
-    response_outcome.call(response).merge("reported" => reported.map { |error| error.class.name })
+    response = build_server.call(cfg, reported, recorder).call(path: path, http_method: "GET", query: kase.input.dup,
+                                                               headers: Fuzz::HeaderModel.host(cfg["headers"]),
+                                                               input: body)
+    body&.verify!
+    outcome = response_outcome.call(response).merge("reported" => reported.map { |error| error.class.name },
+                                                    "reads" => body ? body.lengths : [])
+    next outcome unless cfg["server"] == "instrumented"
+
+    outcome.merge("first_failure" => first_failure.call(recorder.outcomes.last&.error))
+  rescue Fuzz::Failure
+    raise
   rescue StandardError => e
     Fuzz.crash(e)
   end
@@ -233,18 +264,39 @@ RSpec.describe "GET query properties", :fuzz do
   timeouts = [nil, ["60000"], ["0"], ["abc"], [{ "hex" => "31ff", "tag" => "utf-8" }], %w[60000 60000]]
   lengths = [nil, ["0"], ["1"], ["x1"], [{ "hex" => "30ff", "tag" => "utf-8" }], %w[0 0]]
 
+  # A query that passes every check before the payload, so the base64 and
+  # gzip causes, and the lifecycle's record of them, are reached often.
+  payload_stage_case = lambda do |rng|
+    cfg = { "wire_limit" => 1024, "request_limit" => 1024, "query_limit" => nil,
+            "encoding" => gen.pick(rng, %w[identity gzip]), "server" => gen.pick(rng, %w[plain instrumented web]),
+            "path" => "known", "body" => gen.pick(rng, [nil, ""]), "headers" => [] }
+    bytes = gen.bytes(rng, rng.rand(1..40))
+    gzip = cfg["encoding"] == "gzip" && gen.chance?(rng, 0.5)
+    if gzip
+      member = gen.gzip(bytes)
+      bytes = gen.chance?(rng, 0.5) ? gen.corrupt_gzip(rng, member) : member
+    end
+    message = [bytes].pack("m0").tr("+/", "-_").delete("=")
+    message = corrupt.call(rng, message) if gen.chance?(rng, 0.6)
+    fields = ["encoding=proto", "base64=1", "message=#{form.call(rng, message)}"]
+    fields << "compression=gzip" if gzip
+    Fuzz::Case.new(config: cfg, input: fields.shuffle(random: rng).join("&").b, chunks: [])
+  end
+
   # Queries that combine faults from every stage of the GET order: an
   # oversized query, invalid timeouts, parse faults, codecs, body checks,
   # compression, the connect version, a missing message, an unknown method
   # and payload faults, with limits chosen so each bound can fire alone.
   server_case = lambda do |rng|
+    next payload_stage_case.call(rng) if gen.chance?(rng, 0.2)
+
     wire_limit = gen.weighted(rng, { 1 => 1, 3 => 1, 16 => 1, 1024 => 3 })
     cfg = { "wire_limit" => wire_limit, "request_limit" => gen.weighted(rng, { 1 => 1, 16 => 1, 1024 => 4 }),
             "query_limit" => gen.chance?(rng, 0.2) ? rng.rand(8..200) : nil,
             "encoding" => gen.weighted(rng, { "identity" => 3, "gzip" => 1 }),
             "server" => gen.pick(rng, %w[plain instrumented web]),
             "path" => gen.weighted(rng, { "known" => 9, "unknown" => 1 }),
-            "body" => gen.weighted(rng, { nil => 16, "" => 1, "x" => 1 }) }
+            "body" => gen.weighted(rng, { nil => 4, "" => 12, "x" => 2 }) }
     headers = []
     [["connect-timeout-ms", timeouts], ["content-length", lengths]].each do |name, choices|
       values = gen.weighted(rng, choices.to_h { |choice| [choice, choice.nil? ? 16 : 1] })
