@@ -32,6 +32,7 @@ use crate::observe::Hooks;
 pub const TARGET: Target = Target {
     name: "frame_tap",
     properties: &["frame_tap.read", "frame_tap.write"],
+    elsewhere: &[],
 };
 
 /// The model: RFC 9113 section 4.1 frame layout (a 24-bit length, 8-bit

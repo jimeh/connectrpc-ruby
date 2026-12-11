@@ -1,6 +1,8 @@
 # frozen_string_literal: true
 
 require "json"
+require "pathname"
+require "shellwords"
 require "tmpdir"
 require_relative "support/fuzz"
 
@@ -45,7 +47,7 @@ RSpec.describe Fuzz::Runner do
   # A probe whose run block returns ok for "ok" and {"end" => input} for any
   # other input, and, for an input in hang, records its thread and blocks
   # until the example ends.
-  def probe(inputs:, hang: [], predicates: {})
+  def probe(inputs:, hang: [], predicates: {}, file: "spec/probe_spec.rb")
     release = @release
     hung = @hung
     ok = self.ok
@@ -58,7 +60,7 @@ RSpec.describe Fuzz::Runner do
       kase.input == "ok" ? { "end" => "ok" } : { "end" => kase.input }
     end
     Fuzz::Property.new(name: "probe.records", target: "probe", cases: 3, generate: generate, model: ->(_) { ok },
-                       run: run, invariant: nil, predicates: predicates, coverage: nil, file: "spec/probe_spec.rb")
+                       run: run, invariant: nil, predicates: predicates, coverage: nil, file: file)
   end
 
   def corpus_entry(input, line, outcome: ok, pending: nil)
@@ -102,6 +104,29 @@ RSpec.describe Fuzz::Runner do
       [{ "event" => "start", "property" => property_name, "seed" => 7, "case" => index },
        { "event" => "finish", "property" => property_name, "seed" => 7, "case" => index, "outcome" => "pass" }]
     end)
+  end
+
+  it "replays an Async package property with async:fuzz, a gem-relative spec and an absolute replay file" do
+    file = "gems/connectrpc-async/spec/probe_fuzz_spec.rb"
+    # A failure directory relative to the repository root, as the default
+    # vendor/async/fuzz/failures is, so the replay file must be made absolute
+    # for the package task, which runs in the gem's directory.
+    relative = Pathname(File.join(@directory, "failures")).relative_path_from(Fuzz::ROOT).to_s
+    allow(Fuzz).to receive(:failures_root).and_return(relative)
+    message = nil
+    Dir.chdir(Fuzz::ROOT) do
+      expect { run(probe(inputs: ["abcd"], file: file)) }
+        .to raise_error(RSpec::Expectations::ExpectationNotMetError) { |error| message = error.message }
+    end
+    replay, replay_file = ["replay", "replay file"].map { |label| Shellwords.split(message[/^  #{label}: (.+)$/, 1]) }
+    expect(replay).to eq(%w[CONNECTRPC_FUZZ_SEED=7 CONNECTRPC_FUZZ_ONLY=probe.records CONNECTRPC_FUZZ_CASE=0
+                            mise run async:fuzz -- spec/probe_fuzz_spec.rb])
+    expect(replay_file).to eq(["CONNECTRPC_FUZZ_REPLAY=#{@directory}/failures/probe/probe.records-7-0.jsonl",
+                               "CONNECTRPC_FUZZ_ONLY=probe.records", "mise", "run", "async:fuzz", "--",
+                               "spec/probe_fuzz_spec.rb"])
+    expect(File).to exist("#{@directory}/failures/probe/probe.records-7-0.jsonl")
+    expect(Fuzz::Package.failures(file)).to eq("vendor/async/fuzz/failures")
+    expect(Fuzz::Package.failures("spec/fuzz_envelope_spec.rb")).to eq("vendor/fuzz/failures")
   end
 
   it "finishes a failing case before shrinking, and numbers each shrink attempt from 1 in its own pair" do

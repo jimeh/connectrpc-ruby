@@ -712,12 +712,36 @@ fn registering(holds: &Holds) {
 /// bytes never reach errors.
 pub mod proxy {
     use std::fmt;
+    use std::io;
     use std::time::{Duration, Instant};
 
-    use tokio::io::AsyncWriteExt;
+    use tokio::io::{AsyncWrite, AsyncWriteExt};
 
     use super::Socket;
     use crate::failure::Failure;
+
+    #[cfg(test)]
+    pub(crate) mod fuzz;
+
+    /// How `tunnel` reads the reply: TCP's peek, then a read of bytes already
+    /// peeked. `Socket` is the only production implementation; the property
+    /// tests (`proxy/fuzz.rs`) script where each peek ends.
+    pub trait Peek {
+        /// Copies bytes waiting to be read without consuming them.
+        async fn peek(&self, buffer: &mut [u8]) -> io::Result<usize>;
+        /// Reads exactly `buffer.len()` bytes.
+        async fn consume(&mut self, buffer: &mut [u8]) -> io::Result<()>;
+    }
+
+    impl Peek for Socket {
+        async fn peek(&self, buffer: &mut [u8]) -> io::Result<usize> {
+            Socket::peek(self, buffer).await
+        }
+
+        async fn consume(&mut self, buffer: &mut [u8]) -> io::Result<()> {
+            Socket::consume(self, buffer).await
+        }
+    }
 
     /// How a request reaches its origin through a proxy.
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -770,8 +794,8 @@ pub mod proxy {
     /// Opens a tunnel to `authority` over a connected proxy socket. Nothing past
     /// the response head is consumed. `strict` rejects bytes that arrive with the
     /// head: only an h2c server may speak first (its SETTINGS preface).
-    pub async fn tunnel(
-        socket: &mut Socket,
+    pub async fn tunnel<S: Peek + AsyncWrite + Unpin>(
+        socket: &mut S,
         authority: &str,
         authorization: Option<&http::HeaderValue>,
         limits: Limits,
@@ -827,7 +851,7 @@ pub mod proxy {
 
     /// Reads the head without its terminator, peeking so that no byte after it is
     /// consumed, and reports whether more bytes were already buffered.
-    async fn read_head(socket: &mut Socket, max: usize) -> Result<(Vec<u8>, bool), Failure> {
+    async fn read_head<S: Peek>(socket: &mut S, max: usize) -> Result<(Vec<u8>, bool), Failure> {
         let mut head = Vec::new();
         let mut buffer = vec![0u8; 16_384];
         loop {

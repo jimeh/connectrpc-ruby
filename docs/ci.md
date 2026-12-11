@@ -258,11 +258,18 @@ bundle of `ci.yml`'s `hyper` job, with the same runtime guard. It runs
 300 times the gating case count under the same 1,200-second run deadline and
 30-minute job timeout. See [development](development.md#hyper-fuzz-campaign).
 
+Its `async` job runs `mise run async:fuzz:campaign`, the Async package's
+property tests, on Ruby 3.4.12 and 4.0.9 with `fail-fast: false`. It uses the
+environment and bundle of `ci.yml`'s `async_specs` job and runs 150 times the
+gating case count under the same 1,200-second run deadline and 30-minute job
+timeout. See [development](development.md#async-fuzz-campaign).
+
 Whatever the outcome, every lane appends the campaign's `summary.md` to the job
 summary and uploads `vendor/fuzz/campaign/<Ruby>/` (the JSON lines, progress
 records, failure files, RSpec output and summary) as the `fuzz-ruby-<Ruby>`
 artifact for 14 days. The `hyper` job uploads `vendor/hyper/fuzz/campaign/`,
-which adds the build log, as the `fuzz-hyper` artifact. A red run is an
+which adds the build log, as the `fuzz-hyper` artifact, and the `async` job
+uploads `vendor/async/fuzz/campaign/<Ruby>/` as `fuzz-async-ruby-<Ruby>`. A red run is an
 investigation signal: download its artifact, then replay the failure file or the interrupted case locally with the
 command the summary prints, or rerun the whole campaign with the recorded seed.
 A failing scheduled run also opens or updates a

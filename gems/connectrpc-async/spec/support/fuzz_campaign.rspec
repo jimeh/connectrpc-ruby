@@ -1,0 +1,6 @@
+--require ../../spec/support/fuzz/campaign
+--default-path spec
+--pattern *_fuzz_spec.rb
+--tag fuzz
+--order defined
+--format documentation

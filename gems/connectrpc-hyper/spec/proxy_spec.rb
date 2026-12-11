@@ -235,6 +235,13 @@ RSpec.describe "Proxies" do
   end
 
   describe "CONNECT replies" do
+    # The connect_head.hyper property (src/conn/proxy/fuzz.rs) sets its own
+    # cap, so the one the driver receives is pinned here, as core NetHTTP's
+    # and Async's are in their CONNECT properties.
+    it "caps the reply head at 10 MiB" do
+      expect(hyper.send(:tunnel_limits).last).to eq(10 * 1024 * 1024)
+    end
+
     {
       "a 407 with a body" => ["HTTP/1.1 407 Proxy Authentication Required\r\nProxy-Authenticate: Basic " \
                               "realm=\"secret\"\r\nContent-Length: 6\r\n\r\nsecret", "proxy authentication failed"],
