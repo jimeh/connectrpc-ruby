@@ -249,9 +249,8 @@ none can drive every scenario below.
 Terms used below: a **scenario** is a workload (shape, protocol, payload,
 concurrency, connection state). A **variant** is the host or client under
 test with its options. A **run** is one timed window after a warm-up. A
-**round** runs every compared variant once, in a seeded, counterbalanced order
-(D6). A
-**group** is the set of variants one comparison covers, such as hyper
+**round** runs every compared variant once, in a seeded, counterbalanced
+order (D6). A **group** is the set of variants one comparison covers, such as hyper
 `:pooled` and `ThreadedTransport` on one scenario, interleaved round by round.
 A group can hold a variant in both plaintext and TLS form, so a TLS
 comparison stays inside one group (D4).
@@ -524,8 +523,8 @@ mechanisms and proves each property in the self-test (verification map):
   that stay exact.
 - *Connections may grow.* A connection opened during an open-loop window is
   recorded with the outcome rather than failing the run, since a pool can
-  grow under a burst at any rate; closed-loop full-reuse cells still open
-  none (D1, D3).
+  grow under a burst at any rate. In closed loop, a pooled variant in a
+  full-reuse cell still opens none during its window (D1, D3).
 
 Open-loop rates are absolute and shared by every variant in a group, so hyper
 and `ThreadedTransport` are compared at the same offered load. They come from
@@ -606,8 +605,10 @@ Per run and per side:
   The rule applies per variant, in the cells D1 names. In a full-reuse cell,
   a pooled variant's calls all use connections that were ready before the
   window, on the declared HTTP version, and the window opens none. A
-  per-call variant's calls each use a connection that was opened after the
-  call started and that no other call used. A churn cell reports its
+  per-call variant's calls each use the connection that was opened for that
+  call, after it started, and that no other call used; phase 1 shows the
+  match, for example by pairing the client's local port with the port the
+  Go server accepted. A churn cell reports its
   connections opened instead. A call that ended before reaching the wire,
   such as an immediate rejection or an open-loop call that timed out before
   dispatch, records no connection and is counted by its outcome; a call
@@ -794,9 +795,10 @@ a primary comparison can carry a finding (D8). Every other comparison,
 including other metrics of a primary pair, runs or reads as exploratory; an
 exploratory difference can only propose a primary comparison for a later
 run. The summary states how many primary comparisons it made, so a reader
-can weigh chance differences across them: phase 1 makes about 28 across both
-Rubies, and at 0.8% each the chance of at least one chance difference is
-about 20% even with exchangeable runs. Phase 1's primary comparisons:
+can weigh chance differences across them: phase 1 makes 28 across both
+Rubies. At 0.8% each, the chance of at least one chance difference is about
+20% if the comparisons are independent and at most about 22% by the union
+bound, even with exchangeable runs. Phase 1's primary comparisons:
 
 - hyper `:pooled` against `ThreadedTransport` in the six warm 1 KiB
   closed-loop groups, plaintext and TLS, on throughput;
@@ -905,10 +907,11 @@ does, so absolute numbers will differ between the two. Phase 1 runs #279's
 "watcher never started" ablation against the unpatched server through both
 tools on one revision. The script has no ablation option
 (`gems/connectrpc-falcon/scripts/http1_benchmark.rb:23-39`), so phase 1 adds
-one that makes the server child it spawns (`:112`) require the same patch
-file the harness uses. The patch targets the watcher as it is after #279.
-Both variants load the same instrumentation, which counts watcher starts,
-and only the patched one disables the watcher, so each run shows that the
+one. The server child it spawns (`:112`) always requires the shared
+instrumentation the harness uses, which counts watcher starts, and the
+option adds only the patch that disables the watcher, as it is after #279.
+Both variants therefore load the same instrumentation, and only the patched
+one disables the watcher, so each run shows that the
 unpatched server started the watcher and the patched one did not without
 the two differing in anything else. The two tools run different workloads:
 the script sends a fixed 7-byte message, a 5-byte name, over 1 and 4
@@ -964,13 +967,13 @@ added to a package's `scripts/run.rb` is development tooling.
 | A hung side is reported | A planted side that never ends its window is killed at the run deadline, the report names it, and no process of its group survives. |
 | Latency figures are right | Histogram percentiles match sorted samples within the bucket error, and a shared fixture of samples produces the same buckets in Ruby and Go. A stub server planted to pause every response once for a known time: at concurrency 1, a closed-loop run shows the pause in one call, and an open-loop run shows it in every call scheduled during the pause. |
 | Open-loop accounting | A pause longer than the deadline yields timed-out calls, and a stub that rejects some calls at once yields immediate rejections; in both, ranks they reach show "no success by the deadline", lower ones stay exact, and the outcome counts add up to the cohort. A stub that falls behind during the window and completes every call within the deadline reports achieved throughput below the offered rate and a nonzero backlog, with no "sustained" label. A stub with an admission budget below the worker pool fails the self-test's pool check. |
-| Order is counterbalanced | Over five rounds of the phase 1 warm 1 KiB group (four Ruby variants and two Go references), each entry takes each position as equally often as five allows, each member of the primary pair runs before the other in as many rounds as five allows, the records carry each run's position, and the same seed gives the same order. |
+| Order is counterbalanced | Over five rounds of the phase 1 warm 1 KiB group (four Ruby entries, two variants in plaintext and TLS, and two Go references), each entry takes each position as equally often as five allows, each member of each primary pair runs before the other in as many rounds as five allows (3 to 2 either way, for the plaintext and the TLS pair alike), the records carry each run's position, and the same seed gives the same order. |
 | References stay references | A stub variant planted above, at and below its Go reference gets the same treatment in each case: no verdict about which side limited it and no suppressed comparison; a group missing a reference renders with it marked missing; references appear only under "Go references". |
 | Window counters are right | `spec/bench_harness_spec.rb` for Ruby sides and `bench/peer/` Go tests for Go sides: a stub completes a known number of calls before, inside and after marked window boundaries, and the side reports only the calls inside. |
-| Connections are counted and assigned | `bench/peer/` Go tests: a client that opens a known number of connections is counted exactly by the connect-go and grpc-go servers' accept counts and by the driver's dial count, and each call's recorded connection matches the one that carried it. In the self-test, a closed-loop full-reuse stub that opens a connection fails; a per-call stub that reuses a connection fails even when the totals match, and so does one that uses a connection opened during warm-up; a pooled variant in a fresh-connection group passes when it opens none; an immediate rejection with no connection record passes, and an on-wire call without one fails. |
+| Connections are counted and assigned | `bench/peer/` Go tests: a client that opens a known number of connections is counted exactly by the connect-go and grpc-go servers' accept counts and by the driver's dial count, and each call's recorded connection matches the one that carried it. In the self-test, a closed-loop full-reuse stub that opens a connection fails; a per-call stub that reuses a connection fails even when the totals match, and so does one that uses a connection opened during warm-up, or two overlapping calls that each use the connection opened for the other; a pooled variant in a fresh-connection group passes when it opens none; an open-loop immediate rejection with no connection record passes the connection check, and an on-wire call without one fails. |
 | Concurrency is observed | Phase 1 local evidence: with a Go server stream limit below the concurrency, `ThreadedTransport` calls wait and the gauges show it, and an HTTP/2 run shows its calls on one connection. Phase 5 repeats it with `HTTP1Transport` leases all held. |
 | Attribution stays declared | A stub group with a planted difference between `PerCallTransport` and `NetHTTP` stubs renders no attribution; the hyper connection-mode pair renders a labelled connection-mode difference only when both run in one group and pass D6's rule. |
-| The ablation took effect | In phase 1, the patch's watcher-start count is nonzero for every unpatched run and zero for every patched run, through both tools. |
+| The ablation took effect | In phase 1, the shared instrumentation's watcher-start count is nonzero for every unpatched run and zero for every patched run, through both tools. |
 | First calls are timed | The self-test starts 20 stub processes and records 20 first-call timings at phase 1's boundary; a process that fails before its first call fails the run. |
 | Results reproduce | Two runs with the same seed run variants in the same order; the run and per-process records carry every D6 field and no hostname or path. |
 | The peer builds | The `interop` job runs `bench:peer`; the self-test fails when `bench/peer/go.mod` and the interop modules require different versions. |
@@ -1004,8 +1007,8 @@ history is in that PR; these are the outcomes that shaped the decisions:
   verdict on a Ruby pairing; results are framed as pairings with the fixed
   peer.
 - Connections are counted at the Go side's accept and dial, which covers
-  grpc-go as well as `net/http`, and each call records the connection that
-  carried it.
+  grpc-go as well as `net/http`, and each call that reached the wire records
+  the connection that carried it.
 - Findings rest only on predeclared five-round primary comparisons with one
   metric each, run in counterbalanced order, because range overlap at three
   rounds, or with a position effect, reports chance differences too often.
