@@ -195,14 +195,14 @@ top-level directory needs its own `PATH_RULES` entry, as `browser/` has
   (`gems/connectrpc-hyper/README.md:470-474`).
 - Go's `net/http` keeps at most `DefaultMaxIdleConnsPerHost = 2` idle
   connections per host unless `MaxIdleConnsPerHost` is set
-  ([transport.go](https://github.com/golang/go/blob/go1.27.3/src/net/http/transport.go#L62)),
-  and `httptrace.GotConnInfo.Reused` reports whether a request reused a
-  connection
-  ([trace.go](https://github.com/golang/go/blob/go1.27.3/src/net/http/httptrace/trace.go#L297)).
-  On the server side, `http.Server.ConnState` reports each accepted
-  connection as `StateNew`
-  ([server.go](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L3148),
-  [`StateNew`](https://github.com/golang/go/blob/go1.27.3/src/net/http/server.go#L3369)).
+  ([transport.go](https://github.com/golang/go/blob/go1.27.3/src/net/http/transport.go#L62)).
+- grpc-go serves its own listener through `grpc.Server.Serve`, not through
+  `net/http` (`interop/grpc/main.go:235-238`), so `net/http`'s server hooks
+  never see its connections.
+- connect-go clients ask for gzipped responses by default
+  ([client.go](https://github.com/connectrpc/connect-go/blob/v1.21.1/client.go#L30-L33)),
+  and connect-go handlers register gzip by default
+  ([handler.go](https://github.com/connectrpc/connect-go/blob/v1.21.1/handler.go#L383)).
 
 ### Upstream load tools
 
@@ -248,7 +248,9 @@ concurrency, connection state). A **variant** is the host or client under
 test with its options. A **run** is one timed window after a warm-up. A
 **round** runs every compared variant once, in a seeded random order. A
 **group** is the set of variants one comparison covers, such as hyper
-`:pooled` and `ThreadedTransport` on one scenario.
+`:pooled` and `ThreadedTransport` on one scenario, interleaved round by round.
+A group can hold a variant in both plaintext and TLS form, so a TLS
+comparison stays inside one group (D4).
 
 ### D1. Scenarios, ranked by the decisions they serve
 
@@ -258,7 +260,7 @@ test with its options. A **run** is one timed window after a warm-up. A
 | 2 | Native hosts: Connect and gRPC unary | Falcon HTTP/1.1 (Connect only), Falcon HTTP/2, Async `Host`, and Falcon's Rack fallback over HTTP/1.1 | Falcon HTTP/1.1 watcher and token cost; HTTP/1.1 or HTTP/2 guidance |
 | 3 | Server streaming, both roles | Rank 1 clients that support it; rank 2 hosts | Streaming from threads; host streaming cost |
 | 4 | Portable hosts: Connect unary and gRPC-Web unary | Rack and Rails on Puma; native Falcon as reference | Cost of the Rack and Rails paths against native |
-| 5 | Reactor and HTTP/1.1 clients, and client and bidi streaming | One fiber per call in one reactor: Async `Transport`, `HTTP1Transport`. One thread per call: hyper with `http2: false`. Client and bidi streams: hyper from threads, Async `Transport` from fibers; Async `Host` and Falcon HTTP/2 serving them | Whether #71 should reopen; fiber application guidance |
+| 5 | Reactor and HTTP/1.1 clients, and client and bidi streaming | One fiber per call in one reactor: Async `Transport`, `HTTP1Transport`. One thread per call: hyper with `http2: false`. Client and bidi streams: hyper from threads, Async `Transport` from fibers; Async `Host` and Falcon HTTP/2 serving them. HTTP/1.1 client and server streams: `HTTP1Transport` against Falcon HTTP/1.1 | The cost of the existing client and bidi streaming paths, as evidence for #71; fiber application guidance |
 | 6 | gRPC-Web server streaming, binary | Async `Host`, Falcon HTTP/1.1 and HTTP/2 | Browser-facing hosts |
 | 7 | Resource scenarios: idle connections, sustained streams | Every host; pooled clients | Memory per connection and per stream |
 
@@ -278,7 +280,11 @@ Parameters for every scenario, recorded with each run:
   both sides support it; gRPC-Web binary in ranks 4 and 6, against hosts only,
   since Ruby has no gRPC-Web client (`docs/support.md:225`). ProtoJSON and
   gzip appear only as component measurements (D4), because they change the
-  codec cost and not the transport path.
+  codec cost and not the transport path. Every other run uses identity
+  encoding. connect-go asks for and serves gzip by default (see Verified
+  facts), so the Go peer turns compression off on both sides, and each side
+  records the encodings it saw; a run whose observed encoding differs from
+  its scenario's fails its validity check.
 - **Payloads.** 16 bytes, 1 KiB and 64 KiB of `payload` in every unary
   scenario, and 1 MiB as a transfer variant at concurrency 1 and 8 only,
   below the 4 MiB default limit and the Async transports' request-byte budget
@@ -290,7 +296,7 @@ Parameters for every scenario, recorded with each run:
   messages of 16 bytes and 1 KiB, and 100 of 64 KiB. Each payload is a fixed
   pattern per size, generated before the warm-up, with the call and message
   index in a fixed-size header, so the checker in D2 verifies content as well
-  as length without allocating inside the window.
+  as length.
 - **Concurrency.** 1, 8 and 64 calls offered at once. Offered calls are not
   always active on the wire, so each run also records admitted calls and
   active connections and streams (D3):
@@ -302,9 +308,10 @@ Parameters for every scenario, recorded with each run:
     a call past either budget is rejected
     (`gems/connectrpc-async/lib/connectrpc/async/threaded_transport.rb:142`).
     The default cells stay inside both: 64 calls of at most 64 KiB, and 1 MiB
-    only at concurrency 8 or less. A run records any rejection as an admission
-    result and fails its validity check, so a rejection never reads as
-    latency.
+    only at concurrency 8 or less. A closed-loop run records any rejection
+    as an admission result and fails its validity check, so a rejection
+    never reads as latency; in open loop a rejection is one of a call's
+    outcomes (D2).
   - hyper has no admission budget (`gems/connectrpc-hyper/README.md:307-310`);
     its `:pooled` connection multiplexes calls up to the peer's
     `SETTINGS_MAX_CONCURRENT_STREAMS` (`gems/connectrpc-hyper/README.md:134-136`).
@@ -321,21 +328,26 @@ Parameters for every scenario, recorded with each run:
   HTTP/1.1 for an HTTP/1.1 variant (`NetHTTP`, Falcon HTTP/1.1,
   `HTTP1Transport`, hyper with `http2: false`). Three connection states, each
   measured in plaintext and over TLS:
-  - *process-first use*: one run is 20 fresh client processes, each timing
-    only its first call, with no warm-up. It includes runtime start (hyper's native
-    runtime, `ThreadedTransport`'s owner thread). The run reports the minimum,
-    median and maximum of the 20 first calls and no throughput.
+  - *first call in a new process*: one run is 20 fresh client processes,
+    each timing only its first call, with no warm-up. The run reports the
+    minimum, median and maximum of the 20 first calls and no throughput. A
+    first call pays for everything not yet started or loaded, such as
+    hyper's native runtime, `ThreadedTransport`'s owner thread, lazy loading
+    and the first TLS context, so the result is reported as a whole and never
+    attributed to one of them. Phase 1 defines the timed boundary, including
+    whether constructing the transport is inside it, and records it.
   - *fresh connection*: calls in a process that has already made calls,
     each on a new connection. The per-call variants (hyper `:per_call`,
-    `PerCallTransport`, `NetHTTP`) are always in this state after warm-up.
-    The connection count (D3) must equal the call count.
+    `PerCallTransport`, `NetHTTP`) are always in this state after warm-up,
+    and the connection count (D3) must match the calls.
   - *reused connection*: the pooled variants (hyper `:pooled`,
     `ThreadedTransport`, and the Async transports in rank 5) after warm-up,
     which reuse connections opened during it.
 
   TLS uses locally generated certificates as the interop specs do; mTLS is
   out of scope (D9). Warm runs use plaintext for every cell and add TLS for
-  the 1 KiB cells.
+  the 1 KiB cells, in the same group as their plaintext runs. First-call and
+  fresh-connection runs use the 1 KiB payload.
 - **Defaults.** Variants run with their documented defaults. A tuned variant
   is named as its own variant and never replaces the default.
 - **Ruby and YJIT.** Every scenario runs on Ruby 3.4.12 and 4.0.9, the
@@ -354,25 +366,31 @@ Parameters for every scenario, recorded with each run:
 - **Rack and Rails host.** Puma 8.x in single mode, one process, with its
   thread count set to the scenario's concurrency and recorded. Summaries label
   it as an unqualified host (`docs/support.md:78`).
-- **Run time.** Phase 1's rank 1 matrix per round, for 2 pooled variants and
-  2 protocols unless stated:
-  - warm closed loop in plaintext: 3 payloads at 3 concurrencies plus 1 MiB at
-    2, so 44 runs;
-  - warm closed loop over TLS, 1 KiB at 3 concurrencies: 12 runs;
-  - open loop, 1 KiB in plaintext at 3 rates: 12 runs;
-  - CPU contention, Connect only, 2 concurrencies and 2 time slices: 8 runs;
-  - process-first use, 9 variant and protocol pairs (`NetHTTP` is Connect
-    only) in plaintext and TLS: 18 runs;
-  - fresh connection, 5 per-call variant and protocol pairs in plaintext and
-    TLS at concurrency 1 and 8: 20 runs.
+- **Phase 1 matrix.** Rank 1 per round, for the 2 pooled variants (hyper
+  `:pooled`, `ThreadedTransport`) and 2 protocols unless stated. This list is
+  the matrix; `mise run bench -- --list` prints the same cells:
+  - warm closed loop: 16 bytes, 1 KiB and 64 KiB at concurrency 1, 8 and 64,
+    and 1 MiB at 1 and 8, in plaintext: 22 groups and 44 runs. The six 1 KiB
+    groups also hold each variant over TLS: 12 more runs;
+  - warm open loop: 1 KiB in plaintext at 3 rates, calibrated from the 1 KiB
+    plaintext group at concurrency 64 (D2): 6 groups and 12 runs;
+  - CPU contention: Connect, 16 bytes, concurrency 1 and 8, 2 time slices:
+    4 groups and 8 runs;
+  - first call in a new process: 1 KiB, one group per protocol, with every
+    rank 1 variant (`NetHTTP` is Connect only) in plaintext and TLS: 18 runs;
+  - fresh connection: 1 KiB at concurrency 1 and 8, one group per protocol
+    and concurrency, with hyper `:per_call`, `PerCallTransport`, `NetHTTP`
+    (Connect only) and hyper `:pooled` for the D4 pair, in plaintext and TLS:
+    28 runs;
+  - matched controls (D5), one per wire topology in each closed-loop group
+    except the first-call and CPU contention groups: 28 for the warm groups
+    and 20 for the fresh-connection groups, so 48 runs.
 
-  That is 114 runs per round. Each closed-loop group also runs the matched
-  control (D5): 22 warm plaintext groups, 6 TLS groups and 8 fresh-connection
-  groups add 36, for 150 runs per round. At about 15 seconds each, three
-  rounds on two Rubies take about 4 hours, plus the YJIT subset and the
-  Falcon group. This is an estimate from the matrix, not a measurement;
-  process-first runs take a different time, and phase 1 records the actual
-  time.
+  That is 170 runs per round. Three rounds on two Rubies at about 15 seconds a
+  run take about 4.3 hours; the five-round primary groups (D6) add about
+  40 minutes, plus the YJIT subset and the Falcon group. This is an estimate
+  from the matrix, not a measurement; first-call runs take a different time,
+  and phase 1 records the actual time.
 
 Alternatives:
 
@@ -390,8 +408,8 @@ Alternatives:
 is a fixed peer:
 
 - A Ruby client is measured against a Go server: connect-go for Connect, and
-  grpc-go for native gRPC. The server is far from saturated (D5), so the
-  client's cost dominates.
+  grpc-go for native gRPC. Whether the server limited a run is what D5's
+  controls report, not an assumption.
 - A Ruby host is measured under load from an in-repo Go driver built on the
   pinned connect-go, whose clients switch from Connect to gRPC or gRPC-Web with
   [`WithGRPC()`](https://pkg.go.dev/connectrpc.com/connect@v1.21.1#WithGRPC) or
@@ -420,52 +438,70 @@ against what the scenario defines, and a failed check fails the run:
   unary, an end-of-stream message without an error for Connect streams, and
   `grpc-status: 0` in the trailers for gRPC and gRPC-Web.
 
-The check compares against the patterns generated before the warm-up and
-allocates nothing per call, so its cost stays small and identical across
-variants. `bench:components` measures it per payload size, and summaries
-state that cost beside the client results it is part of.
+The check compares against the patterns generated before the warm-up, and
+it must cost the same for every variant in a group. `bench:components`
+measures its time and allocations per payload size, and summaries state that
+cost beside the client results it is part of.
 
 **Ruby drivers.** A Ruby client scenario runs in its own process under the
 client's package bundle, through the package launcher, with the calling model
 D1 gives each variant.
 
-**Closed and open loop.** Every group runs closed loop. A group with a
-matching closed-loop calibration group (below) also runs open loop:
+**Closed and open loop.** Every group except the first-call groups runs
+closed loop. Open loop runs only for the groups a phase's matrix names; in
+phase 1, the warm 1 KiB plaintext groups.
 
 - Closed loop: each of N workers starts its next call when the previous one
   finishes. It measures throughput at concurrency N. Its latencies are reported
-  as service time at that concurrency, never as latency under load, because a
-  slow response delays the next request and hides the wait (coordinated
-  omission, as the wrk2 README describes).
+  as closed-loop latency at that concurrency, which includes any queueing
+  inside the client, such as `HTTP1Transport`'s leases (D1). They are never
+  reported as latency under load, because a slow response delays the next
+  request and hides the wait (coordinated omission, as the wrk2 README
+  describes).
 - Open loop: a dispatcher schedules calls at a constant rate, and each call's
-  latency runs from its intended start, not its actual one, as wrk2 does. A
-  worker pool larger than the expected in-flight count runs the calls; a call
-  that waits for a free worker counts that wait.
+  latency runs from its intended start, not its actual one, as wrk2 does.
 
-Open-loop accounting follows the intended arrival time:
+The plan fixes what open-loop results must satisfy. Phase 1 chooses the
+mechanisms and proves each property in the self-test (verification map):
 
-- The run's cohort is every call whose intended start falls inside the window.
-  Each is reconciled as completed, failed, or outstanding.
-- After the window, the run drains for a bounded time. A call still
-  outstanding at the drain deadline is censored: its latency is unknown.
-- A run with no censored calls reports the cohort's latency distribution.
-  A run with any censored call did not sustain the offered rate, and is
-  reported as *overloaded at that rate*, with its achieved throughput and its
-  completed, failed and censored counts. It reports no cohort percentiles,
-  because censored latencies make every rank uncertain; the completed calls'
-  latencies are shown only under a "completed calls only, biased low" label.
-  Being overloaded at a rate is itself the comparison's result.
-- Late starts are counted and their delay recorded.
+- *Every call ends.* The cohort is every call whose intended start falls
+  inside the window. Each call has a deadline counted from its intended
+  start, and ends in exactly one outcome: completed, rejected by the
+  transport, timed out at the deadline, or failed check. A failed check fails
+  the run, as in closed loop. The drain after the window lasts until every
+  cohort call has ended, which the deadline bounds, so no call is left
+  unresolved. Phase 1 sets the deadline well above the closed-loop p99.9 of
+  the calibration group and records it.
+- *Percentiles are exact or bounded.* A completed call took less than the
+  deadline, and a rejected or timed-out call did not complete within it. So
+  a cohort percentile is exact while completed calls fill its rank, and is
+  shown as at least the deadline once rejected and timed-out calls reach it.
+  The counts of each outcome are always shown beside the percentiles.
+- *Excess load waits alike.* The worker pool that runs the calls is no
+  larger than the smallest admission budget among the group's variants, such
+  as the Async transports' 128 calls (D1), so a variant with a budget does
+  not reject calls that another variant would queue. A call waiting for a
+  free worker counts that wait.
+- *Throughput is what the window completed.* Achieved throughput counts the
+  calls completed inside the window over its length, and the backlog at the
+  window's end is recorded. A run that falls behind and catches up during
+  the drain therefore does not report the offered rate as achieved.
+- *The rate was sustained or it was not.* A run in which every cohort call
+  completed sustained the rate. Otherwise its outcome counts are the result
+  at that rate, and variants compare on those counts and on the percentiles
+  that stay exact. Late starts are counted and their delay recorded.
+- *Connections may grow.* A connection opened during an open-loop window is
+  recorded with the outcome rather than failing the run, since a pool can
+  grow under a burst at any rate; closed-loop warm windows still open none
+  (D3).
 
 Open-loop rates are absolute and shared by every variant in a group, so hyper
 and `ThreadedTransport` are compared at the same offered load. They come from
-the calibration group: the closed-loop group with the same variants,
+a named calibration group, the closed-loop group with the same variants,
 protocol, payload and connection security at concurrency 64, which runs
-first. Only warm groups have one, so fresh-connection and process-first
-groups run closed loop only. The rates are 25%, 50% and 75%
-of the slowest variant's throughput in that group's first round. The rates
-are recorded; they are load points relative to the group, not targets.
-Open-loop runs cover the 1 KiB payload.
+first. The rates are 25%, 50% and 75% of the slowest variant's throughput in
+that group's first round. The rates are recorded; they are load points
+relative to the group, not targets.
 
 **Isolation.** Client, server and load driver are separate processes on
 loopback. A supervisor, `scripts/bench.rb`, starts them, pins each to a
@@ -495,6 +531,9 @@ Alternatives:
   host's own rate, so it would measure itself.
 - Rates relative to each variant's own capacity. That compares variants at
   different offered loads.
+- A drain deadline without per-call deadlines. Calls still outstanding at the
+  drain's end have unknown latency, which leaves every percentile they could
+  reach uncertain, and one stuck call reads the same as an overload.
 - Extending `interop/` or the hyper peer module. Benchmarks would then change
   modules that interop evidence depends on.
 
@@ -509,15 +548,27 @@ Per run and per side:
   as a log-linear histogram with sub-microsecond resolution at the low end and
   a bounded relative error, implemented identically in Ruby and Go so runs
   merge. Reports show p50, p90, p99, p99.9 and the maximum. A run shows p99
-  only with at least 1,000 calls and p99.9 only with at least 10,000. An
-  overloaded open-loop run reports no percentiles (D2).
-- **Concurrency on the wire:** calls admitted and waiting, and active
-  connections and streams, sampled at the window's boundaries.
-- **Connections opened:** the Go side counts connections opened during the
-  window, whichever role it plays: the Go server through `ConnState`
-  (`StateNew`), and the Go driver through `httptrace.GotConnInfo.Reused`. A
-  warm window must open none, so a run whose pool churns fails its validity
-  check, and a fresh-connection window must open one per call.
+  only with at least 1,000 calls and p99.9 only with at least 10,000. In open
+  loop, a percentile that rejected or timed-out calls reach is shown as at
+  least the deadline (D2).
+- **Concurrency observed:** calls admitted and calls waiting in the client,
+  from the variant's own counters where it exposes them and otherwise from
+  the harness's count of calls started and not finished, each labelled with
+  its source; in-flight calls and open connections on the Go side. All are
+  sampled each second through the window, as RSS is. Phase 1 names each
+  gauge's source per variant, and shows the distinction with an HTTP/1.1 run
+  whose leases are all held, where waiting calls appear, and an HTTP/2 run
+  whose calls share one connection.
+- **Connections opened:** counted on the Go side where connections are
+  created, the same way for every Go library: the server counts sockets
+  accepted on its listener, and the driver counts completed dials. grpc-go
+  never reaches `net/http`'s server hooks (see Verified facts), so those hooks
+  would miss half of rank 1. A closed-loop warm window must open none, so a
+  run whose pool churns fails its validity check. A fresh-connection window
+  must open one connection per call started in it, within the number of
+  calls in flight at either boundary. Go tests in `bench/peer/` prove both
+  counts against the real connect-go and grpc-go servers and the real driver,
+  with a client that opens a known number of connections.
 - **CPU:** user and system time of each process over the window, from
   `/proc/<pid>/stat`, as CPU seconds per 1,000 calls and as utilization. This
   covers every thread of the process, so hyper's Tokio threads and
@@ -537,13 +588,15 @@ CPU-contention runs (D1) report no CPU, GC or allocation figures per call,
 because the four CPU-bound threads share the process's counters.
 
 Rank 7's resource scenarios hold a verified number of idle connections or open
-streams, counted at each sampling boundary from both sides, at two or more
+streams, counted at each sample from both sides, at two or more
 counts. They report memory per connection or stream as the slope of RSS
 against that count above the quiescent baseline. Their records carry zero
 completed calls, and the summary reads them without a throughput.
 
-Native memory outside Ruby's heap, such as hyper's Rust allocations, appears
-only in RSS. GC counters see none of it, and reports say so beside every
+CPU and memory come from Linux's `/proc`, so baselines run on Linux; RSS
+figures are labelled as kernel-reported, since `proc_pid_status(5)` warns
+that they can be inaccurate. Native memory outside Ruby's heap, such as hyper's
+Rust allocations, appears only in RSS. GC counters see none of it, and reports say so beside every
 hyper result. All memory figures are observations of one run on one machine,
 never bounds; `docs/design.md:207` already disclaims a total allocation
 guarantee.
@@ -575,19 +628,23 @@ no spread check reveals.
    They show what each component costs in isolation, and they bound which
    components can matter for a payload size. They are not subtracted from
    anything.
-2. **Matched comparisons.** Two end-to-end variants that differ in one thing
-   attribute the difference to that thing, when their ranges do not overlap
-   (D6):
-   - connection setup: hyper `:per_call` against hyper `:pooled`, the one pair
-     that differs only in connection mode;
-   - runtime start: a variant's process-first use against its fresh
-     connection runs;
-   - TLS: a variant's plaintext against its TLS runs;
-   - Rack translation: a host's native path against its Rack fallback.
+2. **Matched comparisons.** Two variants that differ in one configuration
+   attribute a difference to that configuration, never to a narrower
+   component. Both run in one interleaved group on the same payload and
+   concurrency, and the difference must pass D6's rule. The declared pairs:
+   - *connection mode*: hyper `:per_call` against hyper `:pooled`, in the
+     fresh-connection groups. The modes differ in connection setup and in
+     multiplexing, so the result is a connection-mode difference;
+   - *TLS*: a variant's plaintext runs against its TLS runs in the same group;
+   - *execution path*: a host's native path against its Rack fallback, which
+     differ in routing, translation and cancellation handling.
 
+   First calls in a new process are reported as a whole (D1).
    `PerCallTransport`, `ThreadedTransport` and `NetHTTP` differ from each
-   other in more than connection state, so they are compared as whole
-   variants, without attributing the difference to a component.
+   other in more than one configuration, so they are compared as whole
+   variants. A narrower claim, such as the share of a connection-mode
+   difference spent in the TLS handshake, needs a direct timing or an
+   ablation (item 3).
 3. **Ablation.** As #279 did, a variant patched in the benchmark process
    disables or stubs one part, such as the watcher, and is compared with the
    unpatched variant in the same group. This is a method for an investigation,
@@ -604,31 +661,34 @@ only what core sees, so they serve later investigations, not the baseline.
 - **Fixed peers.** The Go server and the Go driver are fixtures that hold the
   other side constant, not subjects. Reports list them under "Controls" and
   never in the same table as Ruby results.
-- **Matched control.** Every closed-loop group, except the process-first and
-  CPU contention groups, includes one control variant
-  with Go on both sides: the fixed peer against its Go counterpart, with the
-  same protocol, payload, concurrency, connection and stream counts and CPU
-  pinning as the Ruby variants. The control shows that the fixed peer
-  sustained that throughput in that exact shape, whatever limits it, whether
-  CPU, a serial per-connection loop or flow control. A Ruby result whose range
-  lies wholly below the control's range was not limited by the fixed peer. A
-  Ruby result that overlaps the control is reported as *possibly
-  peer-limited*, never as the Ruby side's own limit. The check rests on one
-  assumption the reports state: the fixed peer does about the same work per
-  call whichever implementation is on the other side.
-  Process-first runs measure process and runtime start, which a Go process
-  cannot match, and CPU contention runs load the Ruby process on purpose, so
-  neither has a control.
-- **Harness ceiling.** The same controls show what loopback, the machine and
-  the harness allow for each shape.
+- **Pairing results.** Throughput and latency describe a Ruby variant paired
+  with the fixed peer. The Ruby side's own cost is its process CPU per call
+  (D3), which waiting on the peer does not add to.
+- **Matched controls.** Every closed-loop group, except the first-call and
+  CPU contention groups, carries a Go-to-Go control for each wire topology its
+  variants use: HTTP version, connection security, and pooled or per-call
+  connections. A control has the same protocol, payload, concurrency and CPU
+  pinning as the Ruby variants, and measures what the fixed peer sustained
+  against its Go counterpart: the harness ceiling for that shape. First-call
+  runs measure process start, which a Go process cannot match, and CPU
+  contention runs load the Ruby process on purpose, so neither has a control.
+- **What a control supports.** A Ruby result within its control's range is
+  reported as *at the harness ceiling*, where the comparison cannot separate
+  variants. A result below that range is reported as below the ceiling. That
+  alone does not show the Ruby side is the limit, because the peer can behave
+  differently against another implementation, for example through flow-control
+  windows. A finding that needs to say the peer was not the limit must show it
+  for that pairing, such as from the peer's CPU and its in-flight calls (D3),
+  or state that the limit is unresolved.
 - **Wording.** Summaries say "the Go peer" and "the harness ceiling", never
   "Go is N times faster". Cross-runtime ratios are not computed.
 
 Alternatives for detecting peer limits: per-thread CPU of the peer, which
 misses work that Go spreads across OS threads; and a rerun with more peer
 capacity, which cannot add capacity to a serial loop and changes connection
-topology when the driver is split. The matched control covers both cases
-with one mechanism.
+topology when the driver is split. Neither proves the peer was not the limit
+for a given pairing, so the plan reports the ceiling and leaves that claim
+to findings that show it.
 
 Alternatives for the driver: grpc-go as the load driver for gRPC host
 scenarios. connect-go's
@@ -657,15 +717,26 @@ side writes a per-process record, since sides run under different bundles:
 No hostname, user name or absolute path is recorded, so a results directory can
 be committed as it is. Development locks are not committed and bundles resolve
 the newest allowed versions (`docs/support.md:67-69`), so a later run may
-resolve different versions; the summary lists every version that differs from
-a committed baseline it is compared with.
+resolve different versions. When a later run is read beside a committed
+baseline, its summary lists every version that differs, as a note on drift;
+it reports no differences across results directories.
 
 **Repetition.** A comparison runs at least three rounds, each running every
 variant of the group once in a seeded random order, as #279 alternated
 revisions. Reports show the median of each variant's runs with its minimum and
 maximum. A difference is reported only when the two variants' ranges across
 those rounds do not overlap; otherwise the report says it is within the
-observed spread. Results compare only within one results directory, since a
+observed spread. With no real difference, the 2n runs of two variants over n
+rounds are exchangeable, so their ranges fail to overlap by chance with
+probability 2 / C(2n, n): 10% at three rounds and 0.8% at five. Each phase
+therefore names its primary comparisons in advance and runs their groups for
+five rounds, and only a primary comparison can carry a finding (D8). Every
+other comparison runs three rounds and is labelled exploratory; an
+exploratory difference can only propose a primary comparison for a later
+run. The summary states how many primary comparisons it made, so a reader
+can weigh chance differences across them. Phase 1's primary comparisons are
+hyper `:pooled` against `ThreadedTransport` in the warm 1 KiB groups, and the
+watcher ablation. Results compare only within one results directory, since a
 machine's speed drifts between sessions as #279 observed.
 
 **Results.** Every run writes JSON lines to
@@ -688,9 +759,11 @@ Alternatives:
 - CSV. It cannot hold a histogram or nested environment fields without a
   second file.
 - Not committing results (see [Settled questions](#settled-questions)).
-- Confidence intervals or a bootstrap instead of range overlap. Three rounds
-  are too few for either to mean much; range overlap is the conservative rule
-  for that count.
+- Confidence intervals or a bootstrap instead of range overlap. Three or
+  five rounds are too few for either to mean much, while range overlap has
+  the exact chance rate stated above.
+- Five rounds for every group. That adds about two thirds to each phase's
+  run time for comparisons no decision rests on.
 
 ### D7. Tasks and CI
 
@@ -700,7 +773,7 @@ Tasks, each non-gating and in no `test` or `verify` task:
 | --- | --- |
 | `mise run bench -- SCENARIO...` | The supervisor with the named scenarios; `--list` prints them. Accepts the variant, round, pinning, YJIT and label options. |
 | `mise run bench:components` | D4's in-process component measurements under the core bundle. |
-| `mise run bench:peer` | Downloads the module's dependencies into `vendor/interop/mod`, then vets and builds the Go peer under `vendor/bench/go` with `GOFLAGS=-mod=readonly`, as the interop tasks do. |
+| `mise run bench:peer` | Downloads the module's dependencies into `vendor/interop/mod`, then vets, tests and builds the Go peer under `vendor/bench/go` with `GOFLAGS=-mod=readonly`, as the interop tasks do. The Go tests include D3's connection counts. |
 
 `bench` depends on `bench:peer` and nothing else. Each scenario names the
 package bundles its sides need, and the supervisor stops before starting
@@ -717,7 +790,8 @@ variation rather than the code's. CI checks the harness:
   `bench/peer/go.mod` requires the same connect-go, grpc-go and protobuf
   versions as `interop/go.mod` and `interop/grpc/go.mod`.
 - The core `interop` job, which already installs Go, runs `mise run
-  bench:peer`, so a change that breaks the peer's build fails CI.
+  bench:peer`, so a change that breaks the peer's build or its connection
+  counts fails CI.
 - `scripts/ci_scope.rb` gains a `bench/` rule selecting `static`, `specs` and
   `interop`, so a change under `bench/` does not select every job;
   `spec/ci_scope_spec.rb` covers the rule. Paths under `interop/` already
@@ -747,7 +821,7 @@ from #35 and #21; no phase changes library code to act on its own findings.
 
 - Performance targets, universal speedup claims or hard memory bounds.
 - Selecting a new backend or a codec offloading model.
-- A CI gate or scheduled job (D7).
+- A CI performance gate or a scheduled measurement job (D7).
 - Networks other than loopback. Added latency stays with
   `async:bench:windows`.
 - mTLS, proxies and `CONNECT` tunnels, multi-process scaling (Falcon worker
@@ -759,11 +833,14 @@ from #35 and #21; no phase changes library code to act on its own findings.
 `async:bench:windows` stays as it is: it answers a tuning question through a
 latency proxy that the harness does not model.
 
-`falcon:bench:http1` also stays as it is in this plan. Its hand-written Ruby
-client measures the same host as the harness's Go driver does, so absolute
-numbers will differ between the two. Phase 1 runs #279's "watcher never
-started" ablation against the unpatched server through both tools on one
-revision. When the difference has the same sign in both and lies outside each
+`falcon:bench:http1` also stays, with one development-only addition. Its
+hand-written Ruby client measures the same host as the harness's Go driver
+does, so absolute numbers will differ between the two. Phase 1 runs #279's
+"watcher never started" ablation against the unpatched server through both
+tools on one revision. The script has no ablation option
+(`gems/connectrpc-falcon/scripts/http1_benchmark.rb:23-39`), so phase 1 adds
+one that makes the server child it spawns (`:112`) require the same patch
+file the harness uses. When the difference has the same sign in both and lies outside each
 tool's spread, the tools corroborate each other. Otherwise the cross-check is
 reported as inconclusive, with both results, which is a valid outcome: the
 remaining watcher cost may be within either tool's spread. Phase 2's findings
@@ -775,7 +852,9 @@ keeps its numbers as history.
 A baseline shows how one revision behaved on one machine, with one set of
 dependencies, under synthetic loopback workloads. It supports comparisons
 between variants measured in the same results directory, and attribution
-through matched comparisons and ablations. Component measurements show
+through matched comparisons and ablations. Throughput and latency describe a
+Ruby variant paired with the fixed Go peer, and process CPU per call describes
+the Ruby side alone. Component measurements show
 isolated costs, not shares of an end-to-end call. It does not predict another
 machine's numbers, a real network's, or an application's whose handlers do
 real work: #273 noted that a handler doing I/O sees a much smaller share of
@@ -790,8 +869,8 @@ follows D1's rank. The Go `load` mode grows with the shapes each phase needs.
 
 | Phase | Scope | Packages | Evidence |
 | --- | --- | --- | --- |
-| 1 | Harness: `scripts/bench.rb`, the shared Ruby histogram, record and `/proc` sampler, the call checker, the Go peer's `serve` mode and a unary `load` mode for the harness ceiling and the Falcon group, `bench`, `bench:peer` and `bench:components` tasks, `spec/bench_harness_spec.rb`, the `interop` job step, the `bench/` CI scope rule, a development guide section. Rank 1 scenarios; the Falcon HTTP/1.1 watcher ablation group from rank 2; every D4 component measurement except core server work | core, `connectrpc-async`, `connectrpc-falcon`, `connectrpc-hyper` (launcher commands only), workflows | Self-test planted failures; matched controls; the warm and per-call connection counts; the watcher ablation through both tools (see [Existing tasks](#existing-tasks)); rank 1 baseline on both Rubies with the YJIT subset |
-| 2 | The Go `load` mode against Ruby hosts for every protocol, with HTTP/1.1 connection reuse checks; the rest of rank 2 including the Falcon Rack fallback; core server component measurements | `connectrpc-async`, `connectrpc-falcon` | Matched controls for each Ruby host; the connection counts with the Go driver; rank 2 baseline |
+| 1 | Harness: `scripts/bench.rb`, the shared Ruby histogram, record and `/proc` sampler, the call checker, the Go peer's `serve` mode and a unary `load` mode for the harness ceiling and the Falcon group, `bench`, `bench:peer` and `bench:components` tasks, `spec/bench_harness_spec.rb`, the Go peer's connection-count tests, the `interop` job step, the `bench/` CI scope rule, a development guide section. Rank 1 scenarios; the Falcon HTTP/1.1 watcher ablation group from rank 2; every D4 component measurement except core server work | core, `connectrpc-async`, `connectrpc-falcon`, `connectrpc-hyper` (launcher commands only), workflows | Self-test planted failures; the Go connection-count tests against both Go servers; matched controls; the watcher ablation through both tools (see [Existing tasks](#existing-tasks)); rank 1 baseline on both Rubies with the YJIT subset, primary groups at five rounds |
+| 2 | The Go `load` mode against Ruby hosts for every protocol; the rest of rank 2 including the Falcon Rack fallback; core server component measurements | `connectrpc-async`, `connectrpc-falcon` | Matched controls for each Ruby host and wire topology; rank 2 baseline |
 | 3 | Rank 3: server streaming on clients and hosts; streaming in the `load` mode | `connectrpc-async`, `connectrpc-falcon`, `connectrpc-hyper` | Rank 3 baseline |
 | 4 | Rank 4 and rank 6: Rack and Rails on Puma, gRPC-Web | `connectrpc-rack`, `connectrpc-on-rails`, `connectrpc-async`, `connectrpc-falcon` | Rank 4 and 6 baselines |
 | 5 | Rank 5 and rank 7: reactor and HTTP/1.1 clients, client and bidi streaming, idle connections and sustained streams | `connectrpc-async`, `connectrpc-falcon`, `connectrpc-hyper` | Rank 5 and 7 baselines; the #71 finding |
@@ -805,14 +884,17 @@ added to a package's `scripts/run.rb` is development tooling.
 | --- | --- |
 | A broken side fails the run | `spec/bench_harness_spec.rb`: a planted same-length payload corruption, a short stream, a wrong status and a missing gRPC status trailer each fail the run with a report naming the side; reverting the plant passes. |
 | A hung side is reported | A planted side that never ends its window is killed at the run deadline, the report names it, and no process of its group survives. |
-| Latency figures are right | Histogram percentiles match sorted samples within the bucket error. A side planted to stall once: at concurrency 1, a closed-loop run shows the stall in one call, and an open-loop run shows it in every call scheduled during the stall. |
-| Open-loop accounting | A stall planted across the window's end leaves calls outstanding at the drain deadline; the run is reported as overloaded at that rate, the completed, failed and censored counts add up to the scheduled calls, and the summary shows no cohort percentiles. |
-| Controls are honest | A Ruby stub variant planted to match the control's throughput is reported as possibly peer-limited, and one planted at half of it is not; a group without its control fails to render; controls appear only under "Controls". |
-| Warm means warm | A stub planted to report one new connection during a warm window fails the run's validity check, and a per-call stub that reuses a connection fails it too. From phase 1, the Falcon HTTP/1.1 group runs with the Go side's real connection count. |
+| Latency figures are right | Histogram percentiles match sorted samples within the bucket error. A stub server planted to pause every response once for a known time: at concurrency 1, a closed-loop run shows the pause in one call, and an open-loop run shows it in every call scheduled during the pause. |
+| Open-loop accounting | A pause longer than the deadline yields timed-out calls; percentiles their ranks reach show as at least the deadline, lower ones stay exact, and the outcome counts add up to the cohort. A stub that falls behind during the window and catches up in the drain reports achieved throughput below the offered rate and a nonzero backlog. A stub with an admission budget below the worker pool fails the self-test's pool check. |
+| Controls are honest | A stub variant planted at its control's throughput is reported as at the harness ceiling, and one planted below it as below the ceiling, with no claim about which side limits it; a group missing a control renders with that control marked missing; controls appear only under "Controls". |
+| Connections are counted | `bench/peer/` Go tests: a client that opens a known number of connections is counted exactly by the connect-go and grpc-go servers' accept counts and by the driver's dial count. In the self-test, a stub reporting a new connection during a closed-loop warm window fails the run, and so does a per-call stub that reuses a connection. |
+| Concurrency is observed | Phase 1 local evidence: an `HTTP1Transport` run with every lease held shows waiting calls, and an HTTP/2 run shows its calls on one connection. |
+| Attribution stays declared | A stub group with a planted difference between `PerCallTransport` and `NetHTTP` stubs renders no attribution; the hyper connection-mode pair renders a labelled connection-mode difference only when both run in one group and pass D6's rule. |
+| First calls are timed | The self-test starts 20 stub processes and records 20 first-call timings at phase 1's boundary; a process that fails before its first call fails the run. |
 | Results reproduce | Two runs with the same seed run variants in the same order; the run and per-process records carry every D6 field and no hostname or path. |
 | The peer builds | The `interop` job runs `bench:peer`; the self-test fails when `bench/peer/go.mod` and the interop modules require different versions. |
 | Runner pickup | RSpec output names the self-test examples; `mise run bench -- --list` prints each phase's scenarios. |
-| CI selection | `mise run ci:scope -- origin/main HEAD` on each phase branch selects `static`, `specs` and `interop` for `bench/` paths; `spec/ci_scope_spec.rb` covers the rule. |
+| CI selection | `spec/ci_scope_spec.rb` covers the `bench/` rule: a change only under `bench/` selects `static`, `specs` and `interop`. A phase branch that also changes `mise.toml` or workflows selects more. |
 | This plan | `mise run check`; links and anchors resolve. |
 
 ## Settled questions
@@ -829,62 +911,19 @@ Jim settled these on 2026-12-12, each as recommended:
 4. D1: Rack and Rails scenarios run on Puma in single mode, labelled as an
    unqualified host.
 
-Codex and Claude reviewed the first draft. Their findings were applied without
-changing these decisions:
+Codex and Claude reviewed four drafts of this plan in PR #301. The review
+history is in that PR; these are the outcomes that shaped the decisions:
 
-- D4 no longer subtracts component costs from end-to-end CPU; attribution
-  comes from matched comparisons and ablations, and connection state splits
-  into process-first use, fresh and reused.
-- Open-loop runs account for every scheduled call, censor calls outstanding at
-  the drain deadline, and use rates shared by every variant in a group.
-- Phase 1 gains a unary `load` mode for the harness ceiling, and phases 3 to 5
-  depend on phase 2.
-- Calls are checked for content, message count and protocol completion; warm
-  HTTP/1.1 runs check connection reuse.
-- Runs record admitted calls and active connections; `HTTP1Transport`'s lease
-  queueing is named, with a tuned variant.
-- Memory adds a quiescent baseline, per-second RSS and a window peak; rank 7
-  reports a slope against verified counts.
-- The peer saturation check uses per-thread CPU and a headroom rerun.
-- CI builds the Go peer in the `interop` job and checks its versions against
-  the interop modules.
-- `falcon:bench:http1` stays, and an ablation cross-checks it.
-- `bench` depends only on the Go peer; the supervisor names missing setups.
-
-A second round of both reviews checked those corrections. Its material
-findings were applied the same way:
-
-- Process-first use is a run of fresh processes timing their first call, and
-  plaintext covers `NetHTTP`'s HTTP/1.1.
-- The Async transports' 16 MiB request-byte budget bounds the default cells,
-  and a rejection fails the run's validity check; hyper has no admission
-  budget.
-- Censored open-loop calls are stored apart from the histogram, and the
-  percentiles and maximum they could reach are shown as lower bounds.
-- The peer-limit check relies on the busy-thread signal for a serial
-  bottleneck, and a headroom rerun that cannot add capacity is inconclusive.
-- Phase 1 runs the Falcon HTTP/1.1 watcher ablation through both tools, with
-  an inconclusive outcome allowed, and its baseline includes headroom reruns.
-- The call checker compares against precomputed patterns, and its cost is
-  measured and stated.
-- Open-loop rates come from a named closed-loop group, the run-time estimate
-  is recounted, and the warm reuse check runs as phase 2 local evidence with
-  a burst after the pool fills.
-
-A third round found that several second-round corrections were themselves
-wrong in the same components. Instead of patching them again, those
-components were redesigned, and both reviewers then reviewed them afresh:
-
-- An open-loop run with any censored call is reported as overloaded at that
-  rate, with counts and no cohort percentiles; the lower-bound rule is gone.
-  Open loop runs only for warm groups with a calibration group.
-- One matched Go control variant per closed-loop group replaces the
-  busy-thread check and the headroom rerun. A Ruby result counts as not
-  peer-limited only when its range lies wholly below the control's.
-- The Go side counts new connections through `ConnState` and
-  `GotConnInfo.Reused`: a warm window opens none and a per-call window opens
-  one per call, from phase 1. The burst procedure is gone.
-- Connection setup is attributed only between hyper `:per_call` and
-  `:pooled`; other per-call variants are compared as whole variants.
-- Plaintext means h2c or cleartext HTTP/1.1 by variant, and the run-time
-  estimate includes the controls.
+- Attribution never subtracts component costs, and comes only from declared
+  pairs in one interleaved group and from ablations.
+- Open-loop runs give every call a deadline from its intended start, so every
+  call ends and every percentile is exact or bounded by the deadline.
+- Controls report the harness ceiling per wire topology, and results are
+  framed as pairings with the fixed peer.
+- Connections are counted at the Go side's accept and dial, which covers
+  grpc-go as well as `net/http`.
+- Findings rest only on five-round primary comparisons, because range
+  overlap at three rounds reports a chance difference 10% of the time.
+- Where earlier drafts specified mechanisms that reviews kept finding wrong,
+  the plan states the property and phase 1 proves its mechanism in the
+  self-test or the Go tests.
