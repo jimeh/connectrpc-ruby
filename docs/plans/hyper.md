@@ -445,43 +445,44 @@ stage and reset its stream.
     frame that leaves `is_end_stream` true, or trailers), the call stops
     polling it (`RecvHalf::end_response`), since ending an upload that is
     still open then resets the stream with NO_ERROR. h2's `is_end_stream` is
-    true only after END_STREAM arrived and nothing, trailers included, is
-    left queued. h2 keeps an end that arrived before a peer's reset (since
-    0.4.16) or a connection error (0.4.21), but its `send_reset` marks the
-    stream reset even after the end, so a later poll fails with the client's
-    own reset. Up to 1.13.0 hyper read any NO_ERROR reset as the body's end;
+    true only after END_STREAM arrived and nothing, trailers included, is left
+    queued. h2 keeps an end that arrived before a peer's reset (since 0.4.16)
+    or a connection error (0.4.21), but its `send_reset` marks the stream
+    reset even after the end, so a later poll fails with the client's own
+    reset. Up to 1.13.0 hyper read any NO_ERROR reset as the body's end;
     1.13.1 (hyperium/hyper#4296) passes it on as a body error. The canary
     caught that on 2026-12-07: three Connect specs in `write_spec.rb` failed
     because a read after the end-stream message raised `stream reset`, until
-    the call stopped polling at the end. The gRPC specs passed, likely
-    because their next poll after the trailers ran before h2 recorded the
-    local reset: the same `probe` or `read` loop polls again at once, and an
-    upload waiting for send window is not reset until the window opens.
-    hyper 1.13.1 also turns a peer's RST_STREAM(NO_ERROR) before END_STREAM,
-    which 1.13.0 read as a clean end, into a body error. A write that finds
-    the body dropped reads that error through its `probe` and raises it too.
-    (2026-12-14) The lock moved to 1.13.1 (#271). Both protocols raise
-    `internal` "HTTP/2 stream reset" for that reset, as connect-go
-    (`wrapIfRSTError` maps NO_ERROR to `internal` on every protocol) and
-    grpc-go (`http2ErrConvTab`) do; Go clients against the raw peer's
-    `end-on-data:head-reset:0` and `data-reset:0` report `internal` too. The
-    gRPC mapping already gave `internal`; Connect, which maps other resets to
-    `unavailable` (`stream reset`), maps NO_ERROR to `internal`, which also
-    keeps the code 0.5.2 reported for a Connect stream ("Missing streaming
-    terminal"), while a Connect reset before the head moves from
-    `unavailable` to `internal`. A write behind unread response data still
-    raises `stream closed`. Hold point `read:frame`, after `read` applies a
-    frame, orders the client's own reset between consuming the end (gRPC
-    trailers, or a Connect end-stream message in DATA with END_STREAM) and
-    the next poll: `write_spec.rb`'s two specs for it fail deterministically
-    without `RecvHalf::end_response` marking the body done. With that change
-    reverted, the three Connect specs the canary caught fail on 1.13.1 too,
-    though they depend on the reset landing before the next poll. The write's `probe` loop has no hold point
-    and stops on `done` the same way.
+    the call stopped polling at the end. The gRPC specs passed, likely because
+    their next poll after the trailers ran before h2 recorded the local reset:
+    the same `probe` or `read` loop polls again at once, and an upload waiting
+    for send window is not reset until the window opens. hyper 1.13.1 also
+    turns a peer's RST_STREAM(NO_ERROR) before END_STREAM, which 1.13.0 read
+    as a clean end, into a body error. A write that finds the body dropped
+    reads that error through its `probe` and raises it too. (2026-12-14) The
+    lock moved to 1.13.1 (#271). Both protocols raise `internal` "HTTP/2
+    stream reset" for that reset, as connect-go (`wrapIfRSTError` maps
+    NO_ERROR to `internal` on every protocol) and grpc-go (`http2ErrConvTab`)
+    do; Go clients against the raw peer's `end-on-data:head-reset:0` and
+    `data-reset:0` report `internal` too. The gRPC mapping already gave
+    `internal`; Connect, which maps other resets to `unavailable` (`stream
+    reset`), maps NO_ERROR to `internal`, which also keeps the code 0.5.2
+    reported for a Connect stream ("Missing streaming terminal"), while a
+    Connect reset before the head moves from `unavailable` to `internal`. A
+    write behind unread response data still raises `stream closed`. Hold point
+    `read:frame`, after `read` applies a frame, orders the client's own reset
+    between consuming the end (gRPC trailers, or a Connect end-stream message
+    in DATA with END_STREAM) and the next poll: `write_spec.rb`'s two specs
+    for it fail deterministically without `RecvHalf::end_response` marking the
+    body done. With that change reverted, the three Connect specs the canary
+    caught fail on 1.13.1 too, though they depend on the reset landing before
+    the next poll. The write's `probe` loop has no hold point and stops on
+    `done` the same way.
   - (2026-12-14) Reread for hyper 1.13.1 and h2 0.4.21: on the client side
     hyper changes only `Incoming::poll_frame` (the NO_ERROR change above) and
-    lint-level signatures (its HTTP/1 server changes do not apply); `ClientTask::poll_dispatch`, `PipeToSendStream`, `PipeMap`,
-    the keepalive path and `handshake` are unchanged. h2's `FramedWrite`,
+    lint-level signatures (its HTTP/1 server changes do not apply);
+    `ClientTask::poll_dispatch`, `PipeToSendStream`, `PipeMap`, the keepalive
+    path and `handshake` are unchanged. h2's `FramedWrite`,
     `proto/settings.rs`, `frame/settings.rs`, `frame/go_away.rs`,
     `streams/send.rs` and `share.rs` are unchanged, and `Connection::poll2`
     still runs `poll_ready` before reading. New in h2 0.4.21: a received
@@ -489,13 +490,13 @@ stage and reset its stream.
     `recv_eof`); a remote GOAWAY with a code other than NO_ERROR, once no
     stream is left, replaces a later I/O error as the connection's failure
     (`remote_go_away_if_idle`), which `preface_failure` then reports as the
-    GOAWAY's code, as the tap's record already did; locally reset streams
-    are retained for 5 s (was 1 s), up to 8192 for hyper's client, which
-    sets no SETTINGS_MAX_CONCURRENT_STREAMS (was 50), and the oldest is
-    evicted rather than the newest dropped; each stream may receive one
-    empty DATA frame without END_STREAM outside the connection-wide limit of
-    100 empty frames, an allowance that nonempty DATA restores; and shrinking the initial
-    window queues WINDOW_UPDATEs. None of these adds a pipe exit or changes
+    GOAWAY's code, as the tap's record already did; locally reset streams are
+    retained for 5 s (was 1 s), up to 8192 for hyper's client, which sets no
+    SETTINGS_MAX_CONCURRENT_STREAMS (was 50), and the oldest is evicted rather
+    than the newest dropped; each stream may receive one empty DATA frame
+    without END_STREAM outside the connection-wide limit of 100 empty frames,
+    an allowance that nonempty DATA restores; and shrinking the initial window
+    queues WINDOW_UPDATEs. None of these adds a pipe exit or changes
     `send_data`'s errors, `is_end_stream` or `ensure_recv_open` for an open
     stream.
   - (2026-12-10) On a hyper or h2 update, also reread the preface verdict and

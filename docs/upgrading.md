@@ -24,12 +24,13 @@ The [changelog](../CHANGELOG.md) lists every change.
     (`HTTP transport failed: stream closed`).
 
   So a Connect call reset before its head, and core's client and bidi streams
-  whose write finds the reset, now report `internal` instead of
-  `unavailable`. Calls that read the response after the head keep the
-  `internal` code. A write that finds the reset behind response data nobody
-  has read yet still raises `stream closed`. The locked hyper 1.13.1
-  (hyperium/hyper#4296) reports a reset after the head to the transport. See
-  [errors](../gems/connectrpc-hyper/README.md#errors).
+  whose write finds the reset, now report `internal` instead of `unavailable`.
+  A Connect unary call that decoded a truncated body, and could return OK, now
+  raises `internal`. gRPC calls and Connect streams that read the response
+  after the head keep the `internal` code. A write that finds the reset behind
+  response data nobody has read yet still raises `stream closed`. The locked
+  hyper 1.13.1 (hyperium/hyper#4296) reports a reset after the head to the
+  transport. See [errors](../gems/connectrpc-hyper/README.md#errors).
 
 ## 0.5.2
 
