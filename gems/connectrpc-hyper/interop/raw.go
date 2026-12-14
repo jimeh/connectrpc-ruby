@@ -363,6 +363,8 @@ func (c *rawConn) script(stream uint32, grpc bool, tag string, steps []string) {
 				c.trailersOnly(stream, code)
 			case "window":
 				return c.framer.WriteWindowUpdate(stream, 1<<30)
+			case "reset":
+				return c.framer.WriteRSTStream(stream, http2.ErrCode(code))
 			}
 			return nil
 		})
@@ -426,6 +428,22 @@ func (c *rawConn) request(frame *http2.MetaHeadersFrame) {
 	case "reset-before":
 		code, _ := strconv.Atoi(argument)
 		_ = c.framer.WriteRSTStream(stream, http2.ErrCode(code))
+	case "status-reset":
+		// status-reset:<status>:<code> writes a head of the request's protocol
+		// with that status, an interim one included, then resets the stream.
+		status, code, _ := strings.Cut(argument, ":")
+		reset, _ := strconv.Atoi(code)
+		contentType := "application/connect+proto"
+		if grpc {
+			contentType = "application/grpc"
+		}
+		c.headers(stream, [][2]string{{":status", status}, {"content-type", contentType}}, false)
+		_ = c.framer.WriteRSTStream(stream, http2.ErrCode(reset))
+	case "overrun":
+		// More DATA than the Content-Length allows: a malformed response,
+		// which h2 resets itself.
+		c.headers(stream, append(head, [2]string{"content-length", "1"}), false)
+		_ = c.framer.WriteData(stream, false, replyMessage)
 	case "reset-on":
 		// reset-on:<gate>:<code> resets the stream without a response once
 		// "release <gate>" arrives, as grpc-go's server resets a call whose
@@ -496,12 +514,13 @@ func (c *rawConn) request(frame *http2.MetaHeadersFrame) {
 			emit("%s ended %s stream=%d", c.tag, scenario, stream)
 		}
 	case "script":
-		// script:<tag>:<step>,... writes the response step by step, never
-		// resetting the stream: a leading "noread" never reopens the stream's
-		// window; "gate" waits for "release <tag>.<n>", the stream's nth gate;
-		// "head", "reply" (one message), "status=<grpc code>" (as end-on-data's
-		// status, with END_STREAM), "trailers-only=<grpc code>" and "window"
-		// (reopens the stream's window by 1 GiB) write those frames. Each
+		// script:<tag>:<step>,... writes the response step by step, and resets
+		// the stream only where a step says so: a leading "noread" never
+		// reopens the stream's window; "gate" waits for "release <tag>.<n>",
+		// the stream's nth gate; "head", "reply" (one message), "status=<grpc
+		// code>" (as end-on-data's status, with END_STREAM),
+		// "trailers-only=<grpc code>", "window" (reopens the stream's window by
+		// 1 GiB) and "reset=<code>" (RST_STREAM) write those frames. Each
 		// written step is reported as "script <tag> <step>", and the request's
 		// END_STREAM as "request-end" with the request body's size.
 		tag, list, _ := strings.Cut(argument, ":")

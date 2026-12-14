@@ -161,7 +161,7 @@ module ConnectRPC
         end
         raise if e.is_a?(ConnectRPC::Error)
 
-        raise Error.new(:unavailable, Internal::ClientFailure.message("HTTP/2", e)), cause: e
+        raise (reset_error(operation, :internal) unless operation[:grpc]) || unavailable(e), cause: e
       ensure
         registration&.unregister
         # The call's one cleanup budget owns stopping a still-blocked task.
@@ -288,7 +288,7 @@ module ConnectRPC
           # the worker's delivered failure is.
           raise if e.is_a?(ConnectRPC::Error) || Internal.foreign_timeout?(e, (result if tag == :error))
 
-          raise Error.new(:unavailable, Internal::ClientFailure.message("HTTP/2", e)), cause: e
+          raise reset_error(operation, :unknown) || unavailable(e), cause: e
         ensure
           registration&.unregister
           begin
@@ -299,6 +299,16 @@ module ConnectRPC
             @progress.signal
           end
         end
+      end
+
+      def unavailable(error) = Error.new(:unavailable, Internal::ClientFailure.message("HTTP/2", error))
+
+      # The error for a peer reset that cut the Connect response short, or nil;
+      # see Internal::ConnectReset for `absent`.
+      def reset_error(operation, absent)
+        response = operation[:response]
+        reset = response&.stream&.peer_reset
+        Internal::ConnectReset.error(reset, status: response.status, absent: absent) if reset
       end
 
       def check_request!(request)
@@ -511,6 +521,7 @@ module ConnectRPC
           bytes << chunk
           raise Error.new(:resource_exhausted, "Response exceeds byte limit") if bytes.bytesize > limit
         end
+        response.stream.check_complete!
         raise Error.new(:internal, "Content-Length does not match response") if length && bytes.bytesize != length
 
         bytes

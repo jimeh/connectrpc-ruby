@@ -482,7 +482,7 @@ RSpec.describe "Streaming SDK context and native completion" do
             result = call.wait
             if late_failure
               expect(result).to be_a(ConnectRPC::Error)
-              expect(result.code).to eq("unavailable")
+              expect(result.code).to eq("internal")
             else
               expect(result).to be_nil
             end

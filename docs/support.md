@@ -420,8 +420,10 @@ Before 0.4.0 the bound was one second and applied even with a deadline;
 
 Two differences from the reference clients are deliberate. connect-go ignores
 an uncoded read error after a complete end-stream message. This client fails
-the call with the read's error, usually `unavailable`, because a terminal is
-only a candidate until its HTTP tail and transport cleanup succeed. connect-es
+the call with the read's error, because a terminal is only a candidate until its
+HTTP tail and transport cleanup succeed. That error is usually `unavailable`.
+Since 0.5.4, an HTTP/2 reset there has
+[its own code](../gems/connectrpc-async/README.md#connect-stream-resets). connect-es
 throws a remote error as soon as it reads the end-stream message. This client
 verifies the tail first, as connect-go does.
 

@@ -831,7 +831,8 @@ fn apply(
             }
         },
         Some(Err(error)) => {
-            let failure = recv.fault.failure(&error);
+            let status = recv.head.as_ref().map(|head| head.status);
+            let failure = recv.fault.failure(&error).after_head(status);
             recv.failed = Some(failure.clone());
             return Err(failure);
         }

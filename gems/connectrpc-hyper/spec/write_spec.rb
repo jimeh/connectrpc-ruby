@@ -147,7 +147,7 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
   describe "an exchange (Connect)" do
     it "raises a reset as the stream reset phrase" do
       exchange("end-on-data:reset:8", grpc: false) do |call|
-        expect(outcome(write_until_raised(call))).to eq(["unavailable", "HTTP transport failed: stream reset"])
+        expect(outcome(write_until_raised(call))).to eq(reset)
       end
     end
 

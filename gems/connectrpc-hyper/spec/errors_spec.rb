@@ -194,9 +194,152 @@ RSpec.describe "Transport failures" do
       end
     end
 
-    it "reports a Connect reset as unavailable" do
-      error = error_of { raw_call(peer["raw"], "reset-after:8", transport: hyper, protocol: :connect) }
-      expect([error.code, error.message]).to eq(["unavailable", "HTTP transport failed: stream reset"])
+    # connect-go 1.21.1's codes. Codes 5, 13 and 14 (unregistered) have none:
+    # the transport's own error stands before the head, and after it a unary
+    # call reports unknown and a stream internal. REFUSED_STREAM (7) keeps the
+    # transport's error throughout.
+    def connect_codes(unmapped)
+      mapped = { 8 => "canceled", 11 => "resource_exhausted", 12 => "permission_denied" }
+      (0..14).to_h do |code|
+        own = code == 7 || (unmapped.nil? && [5, 13, 14].include?(code))
+        next [code, ["unavailable", "HTTP transport failed: stream reset", code]] if own
+
+        name = [5, 13, 14].include?(code) ? unmapped : mapped.fetch(code, "internal")
+        [code, [name, "HTTP/2 stream reset", code]]
+      end
+    end
+
+    def connect_outcome(scenario, kind, transport)
+      client = core(peer["raw"], transport: transport, protocol: :connect)
+      options = { metadata: { "x-scenario" => scenario }, timeout: 5 }
+      error = error_of do
+        case kind
+        when :unary then client.call(HyperHelpers::RAW_UNARY, MSG.new, **options)
+        when :server
+          client.server_stream(HyperHelpers::RAW_SERVER_STREAM, MSG.new, **options) { |reader| values(reader) }
+        else
+          client.client_stream(HyperHelpers::RAW_CLIENT_STREAM, **options) { |writer| writer.send_message(MSG.new) }
+        end
+      end
+      error && [error.code, error.message, error.cause&.reset_code]
+    end
+
+    %i[unary server client].each do |kind|
+      { "before the head" => "reset-before:%d", "after the head" => "status-reset:200:%d",
+        "after an interim head" => "status-reset:103:%d" }.each do |phase, scenario|
+        it "reports each code #{phase} of a Connect #{kind} call" do
+          transport = hyper
+          unmapped = (kind == :unary ? "unknown" : "internal") if phase == "after the head"
+          outcomes = (0..14).to_h { |code| [code, connect_outcome(format(scenario, code), kind, transport)] }
+          expect(outcomes).to eq(connect_codes(unmapped))
+        end
+      end
+    end
+
+    # Core validates a stream's head itself, which may raise the same code
+    # first with no cause.
+    { 403 => "permission_denied", 503 => "unavailable" }.each do |status, code|
+      it "reports an HTTP #{status} head over any Connect reset after it" do
+        transport = hyper
+        outcomes = %i[unary server client].product([0, 2, 5, 7, 8]).map do |kind, reset|
+          connect_outcome("status-reset:#{status}:#{reset}", kind, transport).first(2)
+        end
+        expect(outcomes.uniq).to eq([[code, "HTTP #{status}"]])
+      end
+
+      it "keeps the reset as the cause of an exchange's HTTP #{status} error" do
+        observed = [0, 2, 7, 8].map do |reset|
+          connect_exchange("status-reset:#{status}:#{reset}") do |exchange|
+            expect(exchange.response_head(timeout: 5).status).to eq(status)
+            error = error_of { exchange.read(64, timeout: 5) }
+            [error.code, error.message, error.cause.reset_code]
+          end
+        end
+        expect(observed).to eq([0, 2, 7, 8].map { |reset| [code, "HTTP #{status}", reset] })
+      end
+    end
+
+    def connect_exchange(scenario, deadline: ConnectRPC::Deadline.new(5), transport: hyper, &)
+      headers = { "content-type" => ["application/connect+proto"], "x-scenario" => [scenario] }
+      request = ConnectRPC::StreamRequest.new(url: URI("#{peer['raw']}/raw.v1.Raw/Upload"), http_method: "POST",
+                                              headers: headers, deadline: deadline)
+      transport.open_stream(request, &)
+    end
+
+    # h2 resets a malformed response itself, so no server sent that code.
+    it "keeps unavailable for a Connect reset h2 made itself" do
+      unavailable = ["unavailable", "HTTP transport failed: stream reset", 1]
+      expect(connect_outcome("overrun", :unary, hyper)).to eq(unavailable)
+      error = connect_exchange("overrun") { |exchange| error_of { exchange.read(64, timeout: 5) } }
+      expect([error.code, error.message, error.cause.reset_code]).to eq(unavailable)
+    end
+
+    # The read parks under a 20-second native budget and the deadline's clock
+    # passes while the peer holds the reset, so only the reset can end the
+    # read well before that budget. The read's own error is checked, since the
+    # call's scope reports an expired deadline whatever its block raised.
+    it "reports an expired deadline over a Connect reset" do
+      now = 0.0
+      deadline = ConnectRPC::Deadline.new(20, clock: -> { now })
+      tag = "expired-#{rand(1 << 30)}"
+      error = nil
+      read = Thread.new do
+        error_of do
+          connect_exchange("reset-after-on:#{tag}:8", deadline: deadline) do |exchange|
+            exchange.response_head(timeout: 5)
+            error = error_of { exchange.read(64) }
+          end
+        end
+      end
+      wait_parked(read, "Exchange#read")
+      now = 20.0
+      peer.command("release #{tag}")
+      expect(read.join(5)).to be(read)
+      expect([error.code, error.message, error.cause]).to eq(["deadline_exceeded", "Deadline exceeded", nil])
+    end
+
+    # The unary call shares the connection, so its reply shows that the client
+    # has handled the reset before the exchange reads.
+    [2, 8].each do |code|
+      it "reads a whole Connect response that reset code #{code} followed" do
+        tag = "whole-#{rand(1 << 30)}"
+        from = peer.mark
+        transport = hyper
+        connect_exchange("script:#{tag}:head,reply,status=0,reset=#{code}", transport: transport) do |exchange|
+          expect(exchange.response_head(timeout: 5).status).to eq(200)
+          peer.wait_event(/\Araw script #{tag} reset=#{code}\z/, from: from, timeout: 4)
+          raw_call(peer["raw"], "ok", transport: transport, protocol: :connect)
+          expect(stats(transport).first).to eq(1)
+          bytes = +"".b
+          while (chunk = exchange.read(64, timeout: 5))
+            bytes << chunk
+          end
+          expect(bytes).to eq([0, 7].pack("CN") + MSG.encode(MSG.new(value: "reply")) + [2, 2, "{}"].pack("CNa*"))
+        end
+      end
+    end
+
+    # hyper's send side never learns a reset hidden behind unread response
+    # DATA, so the write raises the generic phrase, which core keeps; the
+    # reader of the exchange still gets the message, then the reset.
+    it "reports a write that found a Connect reset behind unread DATA as stream closed" do
+      closed = ["unavailable", "HTTP transport failed: stream closed"]
+      error = error_of do
+        core(peer["raw"], transport: hyper, protocol: :connect)
+          .client_stream(HyperHelpers::RAW_CLIENT_STREAM, metadata: { "x-scenario" => "end-on-data:data-reset:8" },
+                                                          timeout: 5) do |writer|
+          loop { writer.send_message(MSG.new) }
+        end
+      end
+      expect([error.code, error.message]).to eq(closed)
+      connect_exchange("end-on-data:data-reset:8") do |exchange|
+        error = error_of { loop { exchange.write([0, 0].pack("CN")) } }
+        expect([error.code, error.message]).to eq(closed)
+        exchange.response_head(timeout: 5)
+        expect(exchange.read(64, timeout: 5)).to eq([0, 7].pack("CN") + MSG.encode(MSG.new(value: "reply")))
+        error = error_of { exchange.read(64, timeout: 5) }
+        expect([error.code, error.message, error.cause.reset_code]).to eq(["canceled", "HTTP/2 stream reset", 8])
+      end
     end
 
     # A NO_ERROR reset before the response's end cuts it short, which

@@ -101,6 +101,26 @@ module ConnectRPC
         end
       end
 
+      # Connect's error for a peer RST_STREAM that cut a response short, as
+      # connect-go 1.21.1 reports it (wrapIfRSTError and its callers).
+      module ConnectReset
+        # REFUSED_STREAM keeps the transport's own `unavailable` error, as any
+        # code absent here does before the final response head.
+        CODES = { 0 => :internal, 1 => :internal, 2 => :internal, 3 => :internal, 4 => :internal, 6 => :internal,
+                  7 => nil, 8 => :canceled, 9 => :internal, 10 => :internal, 11 => :resource_exhausted,
+                  12 => :permission_denied }.freeze
+
+        # `status` is the final response head's, nil before it; `absent` is the
+        # code after that head for a reset not in CODES. Returns nil when the
+        # transport's own error stands.
+        def self.error(reset, status:, absent:)
+          return Error.new(Error::HTTP_FALLBACK.fetch(status, "unknown"), "HTTP #{status}") if status && status != 200
+
+          code = CODES.fetch(reset) { absent if status }
+          Error.new(code, "HTTP/2 stream reset") if code
+        end
+      end
+
       def self.now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
 
       def self.positive_integer(value, name)

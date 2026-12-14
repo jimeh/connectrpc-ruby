@@ -634,17 +634,32 @@ failure as `cause`:
 | `HTTP transport failed: ALPN negotiation failed` | Streaming call on an HTTP/1.1 TLS connection |
 | `HTTP transport failed: connection closed` | The connection closed, retired or received GOAWAY |
 | `HTTP transport failed: malformed response` | Protocol error |
-| `HTTP transport failed: stream reset` | A Connect stream reset by the server with a code other than `NO_ERROR` |
+| `HTTP transport failed: stream reset` | A Connect stream the server reset with `REFUSED_STREAM`, or before the response head with `STREAM_CLOSED`, `HTTP_1_1_REQUIRED` or an unregistered code. Also a stream hyper's HTTP/2 library reset itself, such as for a malformed response |
 | `HTTP transport failed: stream closed` | A streaming write after an HTTP/2 stream ended, when the transport cannot tell why, or after its response ended while the upload was open (below) |
 | `HTTP transport admission is closed` | A call after `close`, or one forced teardown ended after its own setup saw `close`, with no `cause` |
 
 A server `RST_STREAM` on a gRPC call maps as connectrpc-async does: codes 3
 and 11 to `resource_exhausted`, 7 to `unavailable`, 8 to `canceled`, 12 to
-`permission_denied` and anything else to `internal`. A server
-`RST_STREAM(NO_ERROR)` before the response's end raises `internal` with
-`HTTP/2 stream reset` on Connect calls too, as connect-go and grpc-go report
-it: the response was cut short. Deadlines and cancellation raise core's
-`deadline_exceeded` and `canceled` errors first.
+`permission_denied` and anything else to `internal`.
+
+Since 0.5.4, a Connect call whose response the server cuts short with
+`RST_STREAM` raises the code connect-go 1.21.1 uses, as connectrpc-async does.
+The message is `HTTP/2 stream reset`, and the native failure is the `cause`:
+
+| HTTP/2 error code | Connect code |
+| --- | --- |
+| 0 to 4, 6, 9 and 10 (`NO_ERROR`, `INTERNAL_ERROR` and others) | `internal` |
+| 7 `REFUSED_STREAM` | `unavailable`, with `HTTP transport failed: stream reset` |
+| 8 `CANCEL` | `canceled` |
+| 11 `ENHANCE_YOUR_CALM` | `resource_exhausted` |
+| 12 `INADEQUATE_SECURITY` | `permission_denied` |
+| 5 `STREAM_CLOSED`, 13 `HTTP_1_1_REQUIRED` and unregistered codes | `unavailable` with `HTTP transport failed: stream reset` before the response head; after it, `unknown` on unary calls and `internal` on streams |
+
+After a Connect response head whose status is not 200, any server reset raises
+the code of that status with the message `HTTP <status>`, such as
+`permission_denied` for 403. A response that ended with END_STREAM is complete,
+and a later reset does not change the result. Deadlines and cancellation raise
+core's `deadline_exceeded` and `canceled` errors first, on every protocol.
 
 A streaming `write` that starts after the server reset the stream, or ended
 its response and the stream, raises instead of discarding the message, as
@@ -687,19 +702,18 @@ while the response waits for it. Core writes at most 16 KiB at a time.
 
 hyper does not tell the request body why the stream ended, which limits this:
 
-- A gRPC reset behind unread response data, or one that arrives while another
+- A reset behind unread response data, or one that arrives while another
   thread reads the response after its head, makes the write raise
-  `stream closed`. Core then reports `unavailable` where connectrpc-async
-  reports the reset's mapped code. The reader still receives the reset.
+  `unavailable` with `stream closed`, on gRPC and Connect alike and whatever
+  the reset's code. Core's client or bidi stream then reports `unavailable`
+  where connectrpc-async reports the reset's mapped code. The reader still
+  receives the reset and its code.
 - Over HTTP/1.1 the write never waits for the response, since hyper also ends
   an upload its own framing finished while the response is pending: a request
   that declares a `Content-Length` once the body reached it (at once for a
   length of 0), and any upload on a reused HTTP/1.0 connection. Such a write
   also raises `connection closed`, although the connection may still be open.
   Core never sends `Content-Length` on a stream.
-- A Connect `RST_STREAM(NO_ERROR)` behind unread response data also makes
-  the write raise `stream closed`, so core's client or bidi stream reports
-  `unavailable` where the read reports `internal`.
 
 hyper reports an END_STREAM that arrives in the response HEADERS (a gRPC
 trailers-only response) at once, but one in DATA or trailers only as the

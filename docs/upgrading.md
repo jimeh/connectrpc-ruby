@@ -5,6 +5,62 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.4
+
+### Behavior changes
+
+- Connect calls on connectrpc-hyper and on the connectrpc-async HTTP/2 clients
+  (`Transport`, `ThreadedTransport` and `PerCallTransport`) now report a
+  server's `RST_STREAM` with the codes connect-go 1.21.1 uses. Before, every
+  code except `NO_ERROR` raised `unavailable`, and so did `NO_ERROR` before the
+  response head on connectrpc-async. A reset before the response's end
+  (END_STREAM) now raises:
+
+  | HTTP/2 error code | Connect code |
+  | --- | --- |
+  | `NO_ERROR`, `PROTOCOL_ERROR`, `INTERNAL_ERROR`, `FLOW_CONTROL_ERROR`, `SETTINGS_TIMEOUT`, `FRAME_SIZE_ERROR`, `COMPRESSION_ERROR`, `CONNECT_ERROR` | `internal` |
+  | `REFUSED_STREAM` | `unavailable`, as before |
+  | `CANCEL` | `canceled` |
+  | `ENHANCE_YOUR_CALM` | `resource_exhausted` |
+  | `INADEQUATE_SECURITY` | `permission_denied` |
+  | `STREAM_CLOSED`, `HTTP_1_1_REQUIRED` and unregistered codes | `unavailable` before the response head, as before. After it, `unknown` on unary calls and `internal` on streams |
+
+  The new errors say `HTTP/2 stream reset`, and their `cause` is still the
+  transport's own exception. Code that retries only on `unavailable` stops
+  retrying the resets that moved to another code. If your server or a proxy in
+  front of it resets streams it wants retried, such as with `INTERNAL_ERROR`
+  during a restart, add the new code to the retry condition for idempotent
+  methods. The single resend of a refused unary call, gRPC calls, GOAWAY and
+  connection failures are unchanged.
+- A reset after a response head whose status is not 200 now raises the code of
+  that status, with `HTTP <status>` as the message, whatever the reset's code:
+  `permission_denied` for 403 and `unavailable` for 503. On connectrpc-hyper
+  this replaces the `internal` that 0.5.3 raised for `NO_ERROR`. Other resets
+  raised `unavailable` on both gems.
+- connectrpc-async no longer returns a response that a reset cut short, or
+  emptied, as a success:
+  - A Connect unary response without `Content-Length` that the server cut short
+    with `RST_STREAM(NO_ERROR)` was decoded as if it were complete, and the call
+    could return OK with missing data. It now raises `internal`. A Connect
+    stream reset that way between its end-stream message and END_STREAM also
+    succeeded, and now raises `internal`.
+  - When the server ended its response with END_STREAM while the request was
+    still open and then reset the stream with a code other than `NO_ERROR`, the
+    client dropped the response bytes the caller had not read yet. A Connect
+    unary call could then return OK with an empty message, and a stream could
+    raise "Missing streaming terminal". The response is now read in full, and
+    the reset does not change the result.
+  - When the client itself reset the stream before END_STREAM because the server
+    sent a malformed frame, such as a `WINDOW_UPDATE` of 0, the call could also
+    return OK with missing data. It now raises `unavailable`.
+- On connectrpc-async, a Connect server-streaming call whose request is still
+  being sent when the server resets the stream with `NO_ERROR` now fails at that
+  write with `internal`, without the messages that had already arrived. Before,
+  the messages were delivered and the call then raised `internal`.
+
+See [connectrpc-hyper's errors](../gems/connectrpc-hyper/README.md#errors) and
+[connectrpc-async's stream resets](../gems/connectrpc-async/README.md#connect-stream-resets).
+
 ## 0.5.3
 
 ### Behavior changes

@@ -1,0 +1,758 @@
+# frozen_string_literal: true
+
+require_relative "support/half_open_peer"
+require_relative "support/per_call_helpers"
+require_relative "../../../spec/support/lifecycle_recorder"
+
+# A peer that answers with frames an example writes itself, and the codes
+# connect-go 1.21.1 reports for its resets.
+module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
+  include HalfOpenPeer
+
+  RESET = "HTTP/2 stream reset"
+  PROTOCOL_ERROR = "HTTP/2 transport failed: HTTP/2 protocol error"
+  MAPPED = { 0 => "internal", 1 => "internal", 2 => "internal", 3 => "internal", 4 => "internal", 6 => "internal",
+             8 => "canceled", 9 => "internal", 10 => "internal", 11 => "resource_exhausted",
+             12 => "permission_denied" }.transform_values { |code| [code, RESET] }.freeze
+  # REFUSED_STREAM; then STREAM_CLOSED, HTTP_1_1_REQUIRED and an unregistered
+  # code, which connect-go does not map.
+  REFUSED = { 7 => ["unavailable", "HTTP/2 transport failed"] }.freeze
+  BEFORE_HEAD = { **MAPPED, **REFUSED, **[5, 13, 14].to_h { |code| [code, ["unavailable", PROTOCOL_ERROR]] } }.freeze
+  AFTER_HEAD = { unary: "unknown", server: "internal", client: "internal", bidi: "internal" }.transform_values do |code|
+    { **MAPPED, **REFUSED, **[5, 13, 14].to_h { |reset| [reset, [code, RESET]] } }.freeze
+  end.freeze
+  METHODS = { unary: ConnectRPC::Method, server: ConnectRPC::ServerStreamMethod,
+              client: ConnectRPC::ClientStreamMethod, bidi: ConnectRPC::BidiStreamMethod }.freeze
+
+  def message(name) = AsyncHelpers::MESSAGE.new(name: name)
+  def reply = AsyncHelpers::MESSAGE.encode(message("reply"))
+  def complete_stream = half_open_envelope(0, reply) + half_open_envelope(2, "{}")
+
+  # Runs `steps` in the peer with each request, its stream and the code its
+  # x-reset header names. Without `wait_data: false` that is after the
+  # request's first DATA arrived, so its HEADERS flush returned.
+  def with_reset_peer(steps, settings: {}, wait_data: true)
+    peer = threaded_recording_peer(settings: settings) do |incoming|
+      incoming.body.read if wait_data
+      steps.call(incoming.stream, Array(incoming.headers["x-reset"]).first.to_i, incoming)
+    rescue Protocol::HTTP2::Error, IOError
+      nil
+    end
+    yield "http://127.0.0.1:#{peer.peer.port}", peer.peer
+  ensure
+    peer&.stop
+  end
+
+  # Writes a response head in the request's protocol.
+  def head(incoming, status: 200, flags: 0, **fields)
+    type = Array(incoming.headers["content-type"]).first
+    incoming.stream.send_headers([[":status", status.to_s], ["content-type", type],
+                                  *fields.map { |name, value| [name.to_s.tr("_", "-"), value.to_s] }], flags)
+  end
+
+  # Writes the block's frames in one flush, so the client's reader handles
+  # them all before the call resumes.
+  def in_one_write(stream)
+    framer = stream.connection.instance_variable_get(:@framer)
+    framer.define_singleton_method(:flush) { nil }
+    begin
+      yield
+    ensure
+      framer.singleton_class.remove_method(:flush)
+      framer.flush
+    end
+  end
+
+  def core_client(origin, transport, **)
+    ConnectRPC::Client.new(base_url: origin, transport: transport, binding: ConnectRPC::Bindings::GoogleProtobuf.new,
+                           **)
+  end
+
+  # One call of the kind, whose reset code the peer takes from its metadata;
+  # returns the names of the replies.
+  def invoke(client, kind, code, value: "x")
+    method = half_open_method(METHODS.fetch(kind))
+    options = { metadata: { "x-reset" => code.to_s }, timeout: 10 }
+    received = []
+    case kind
+    when :unary then received << client.call(method, message(value), **options).message.name
+    when :server
+      client.server_stream(method, message(value), **options) { |reader| reader.each { received << it.name } }
+    when :client then client.client_stream(method, **options) { |writer| writer.send_message(message(value)) }
+    else
+      client.bidi_stream(method, **options) do |duplex|
+        duplex.send_message(message(value))
+        duplex.each { received << it.name }
+      end
+    end
+    received
+  end
+
+  # The error a call of this kind raises for each code.
+  def resets(origin, transport, kind, codes)
+    client = core_client(origin, transport)
+    codes.to_h { |code| [code, error_of { invoke(client, kind, code) }] }
+  end
+
+  def error_of
+    result = yield
+    raise "Expected a ConnectRPC::Error, got #{result.inspect}"
+  rescue ConnectRPC::Error => e
+    e
+  end
+
+  def outcome(error) = [error.code, error.message]
+
+  # The HTTP/2 code on the error's cause chain.
+  def wire_code(error)
+    error = error.cause until error.nil? || error.is_a?(Protocol::HTTP2::StreamError)
+    error&.code
+  end
+
+  def stream_request(origin, path: "/half/stream", code: 0, deadline: nil, protocol: :connect)
+    ConnectRPC::StreamRequest.new(
+      url: URI("#{origin}#{path}"), http_method: "POST", deadline: deadline,
+      headers: { "content-type" => [HalfOpenPeer::CONTENT_TYPES.fetch(protocol)], "x-reset" => [code.to_s] }
+    )
+  end
+
+  def unary_request(origin, code: 0, **)
+    request("#{origin}/half/unary", headers: { "content-type" => ["application/proto"], "x-reset" => [code.to_s] }, **)
+  end
+
+  # A Transport to the peer inside a reactor.
+  def on_reactor(origin)
+    reactor do |task|
+      transport = ConnectRPC::Async::Transport.new(origin: origin)
+      yield transport, task
+    ensure
+      transport&.close(grace: 0)
+    end
+  end
+
+  # The same for each HTTP/2 client and the threads it runs calls on.
+  def on_client(name, origin, &)
+    case name
+    when :transport then on_reactor(origin, &)
+    when :threaded
+      transport = threaded(origin: origin)
+      begin
+        yield transport
+      ensure
+        transport.close(grace: 0)
+      end
+    when :per_call_threaded then yield per_call
+    else reactor { yield per_call }
+    end
+  end
+
+  def read_all(exchange)
+    bytes = +"".b
+    while (chunk = exchange.read(16_384))
+      bytes << chunk
+    end
+    bytes
+  end
+
+  # Wraps the client connection's socket; FrameGate options select the frame.
+  def wrap_client(transport, **)
+    resource = transport.instance_variable_get(:@resources).first
+    gate = FrameGate.new(resource.socket, **)
+    resource.connection.stream.instance_variable_set(:@io, gate)
+    gate
+  end
+
+  # Runs the block while a sibling stream's first DATA is held mid-write, so
+  # the sibling owns the connection's frame guard; its call then completes.
+  def holding_guard(transport, task, origin)
+    gate = wrap_client(transport, frame_type: Protocol::HTTP2::DataFrame::TYPE)
+    gate.armed = true
+    sibling = task.async(finished: false) do
+      transport.open_stream(stream_request(origin, path: "/half/sibling")) do |exchange|
+        exchange.write("sibling")
+        exchange.close_send
+        read_all(exchange)
+      end
+    end
+    gate.started.dequeue
+    yield
+  ensure
+    gate.release.enqueue(true)
+    expect(sibling.wait).to eq(complete_stream)
+  end
+
+  def answer_sibling(incoming)
+    incoming.body.join
+    head(incoming)
+    incoming.stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+  end
+end
+
+RSpec.describe "Connect calls reset by the peer" do
+  include PerCallHelpers
+  include ConnectResetPeer
+
+  def reset_at_once = ->(stream, code, _) { stream.send_reset_stream(code) }
+
+  # `status` heads carry no body.
+  def reset_after_head(status: 200)
+    lambda do |stream, code, incoming|
+      head(incoming, status: status)
+      stream.send_reset_stream(code)
+    end
+  end
+
+  def outcomes(errors) = errors.transform_values { |error| outcome(error) }
+  def wire_codes(errors) = errors.transform_values { |error| wire_code(error) }
+
+  %i[unary server].each do |kind|
+    it "reports each code before the head of a #{kind} call" do
+      with_reset_peer(reset_at_once) do |origin, _|
+        errors = on_reactor(origin) { |transport, _| resets(origin, transport, kind, 0..14) }
+        expect(outcomes(errors)).to eq(ConnectResetPeer::BEFORE_HEAD)
+        # An orderly or refused close carries no code before the head.
+        expect(wire_codes(errors)).to eq((0..14).to_h { |code| [code, (code unless [0, 7].include?(code))] })
+      end
+    end
+
+    it "reports each code after the head of a #{kind} call" do
+      with_reset_peer(reset_after_head) do |origin, _|
+        errors = on_reactor(origin) { |transport, _| resets(origin, transport, kind, 0..14) }
+        expect(outcomes(errors)).to eq(ConnectResetPeer::AFTER_HEAD.fetch(kind))
+        expect(wire_codes(errors)).to eq((0..14).to_h { |code| [code, (code unless code == 7)] })
+      end
+    end
+  end
+
+  { transport: %i[unary server client bidi], threaded: %i[unary server], per_call_threaded: %i[unary server],
+    per_call_inline: %i[unary server] }.each do |name, kinds|
+    it "reports resets on every kind of call the #{name} client makes" do
+      codes = [0, 2, 8, 5]
+      observed = [reset_at_once, reset_after_head].map do |steps|
+        with_reset_peer(steps) do |origin, _|
+          on_client(name, origin) do |transport|
+            kinds.to_h { |kind| [kind, outcomes(resets(origin, transport, kind, codes))] }
+          end
+        end
+      end
+      expected = [kinds.to_h { |kind| [kind, ConnectResetPeer::BEFORE_HEAD.slice(*codes)] },
+                  ConnectResetPeer::AFTER_HEAD.slice(*kinds).transform_values { |table| table.slice(*codes) }]
+      expect(observed).to eq(expected)
+    end
+  end
+
+  # NO_ERROR closes the body as if it had ended, so nothing but the recorded
+  # reset tells a cut response from a whole one. `missing` counts the bytes the
+  # Content-Length announces beyond the body, nil without that header.
+  {
+    "after the head" => [false, nil],
+    "after a whole message" => [true, nil],
+    "after a whole message with its Content-Length" => [true, 0],
+    "inside its Content-Length" => [true, 1]
+  }.each do |cut, (body, missing)|
+    it "fails a unary response a NO_ERROR reset cut #{cut}" do
+      steps = lambda do |stream, code, incoming|
+        fields = missing ? { content_length: reply.bytesize + missing } : {}
+        head(incoming, **fields)
+        stream.send_data(reply) if body
+        stream.send_reset_stream(code)
+      end
+      with_reset_peer(steps) do |origin, _|
+        error = on_reactor(origin) { |transport, _| resets(origin, transport, :unary, [0]).fetch(0) }
+        expect(outcome(error)).to eq(["internal", ConnectResetPeer::RESET])
+        # The short body failed by itself; otherwise the cause is the reset.
+        expect(error.cause).to be_a(missing == 1 ? EOFError : Protocol::HTTP2::StreamError)
+      end
+    end
+  end
+
+  {
+    "between messages" => ->(bytes) { bytes.byteslice(0, bytes.bytesize - 7) },
+    "inside an envelope" => ->(bytes) { bytes.byteslice(0, 8) },
+    "after the end-stream message" => ->(bytes) { bytes }
+  }.each do |cut, slice|
+    it "fails a server stream a NO_ERROR reset cut #{cut}" do
+      steps = lambda do |stream, code, incoming|
+        head(incoming)
+        stream.send_data(slice.call(complete_stream))
+        stream.send_reset_stream(code)
+      end
+      with_reset_peer(steps) do |origin, _|
+        error = on_reactor(origin) { |transport, _| resets(origin, transport, :server, [0]).fetch(0) }
+        expect([*outcome(error), wire_code(error)]).to eq(["internal", ConnectResetPeer::RESET, 0])
+      end
+    end
+  end
+
+  # A stream reset that protocol-http2 or async-http makes itself, for a frame
+  # it rejects, closes the body as if it had ended.
+  {
+    "a stream WINDOW_UPDATE of 0" => lambda do |stream|
+      frame = Protocol::HTTP2::WindowUpdateFrame.new(stream.id)
+      frame.pack(0)
+      stream.write_frame(frame)
+    end,
+    "a second, non-final HEADERS with a connection field" => lambda do |stream|
+      stream.send_headers([[":status", "200"], %w[connection close]])
+    end,
+    "trailers with a connection field" => lambda do |stream|
+      stream.send_headers([%w[connection close]], Protocol::HTTP2::END_STREAM)
+    end
+  }.each do |trigger, violate|
+    { "a unary call without a body" => [:unary, nil], "a unary call with a whole reply" => %i[unary reply],
+      "a server stream with its whole body" => %i[server complete_stream],
+      "a bidi stream with its whole body" => %i[bidi complete_stream] }.each do |call, (kind, body)|
+      it "fails #{call} that the client reset over #{trigger}" do
+        steps = lambda do |stream, _, incoming|
+          head(incoming)
+          stream.send_data(send(body)) if body
+          violate.call(stream)
+        end
+        with_reset_peer(steps) do |origin, _|
+          error = on_reactor(origin) { |transport, _| resets(origin, transport, kind, [0]).fetch(0) }
+          expect(outcome(error)).to eq(["unavailable", ConnectResetPeer::PROTOCOL_ERROR])
+        end
+      end
+    end
+  end
+
+  # The other ways a response can end, before a reset that follows. An interim
+  # head's content-type does not make the call a gRPC one.
+  {
+    "its head" => ["", ->(_, incoming) { head(incoming, flags: Protocol::HTTP2::END_STREAM) }],
+    "trailers" => ["reply", lambda do |stream, incoming|
+      head(incoming)
+      stream.send_data(reply)
+      stream.send_headers([%w[x-trailer 1]], Protocol::HTTP2::END_STREAM)
+    end],
+    "DATA after an interim gRPC head" => ["reply", lambda do |stream, incoming|
+      stream.send_headers([[":status", "103"], %w[content-type application/grpc]])
+      head(incoming)
+      stream.send_data(reply, Protocol::HTTP2::END_STREAM)
+    end]
+  }.each do |frame, (name, answer)|
+    it "returns a whole unary reply that ended with #{frame}" do
+      steps = lambda do |stream, code, incoming|
+        in_one_write(stream) do
+          instance_exec(stream, incoming, &answer)
+          stream.send_reset_stream(code)
+        end
+      end
+      with_reset_peer(steps, settings: { HalfOpenPeer::WINDOW => 16_384 }) do |origin, _|
+        on_reactor(origin) do |transport, _|
+          expect(invoke(core_client(origin, transport), :unary, 8, value: "x" * 65_536)).to eq([name])
+        end
+      end
+    end
+  end
+
+  # The last DATA frame's padding makes stream credit due, so the client's
+  # reader waits for the frame guard after the body's end woke the consumer.
+  it "reads a whole stream while credit for its last frame waits for the frame guard" do
+    window = 65_535
+    body = "x" * ((window / 4) - 100)
+    go = Thread::Queue.new
+    steps = lambda do |stream, _, incoming|
+      next answer_sibling(incoming) if incoming.path == "/half/sibling"
+
+      incoming.body.join
+      head(incoming)
+      stream.send_data(body)
+      go.pop
+      stream.send_data("", Protocol::HTTP2::END_STREAM, padding_size: 255)
+    end
+    with_reset_peer(steps) do |origin, _|
+      reactor do |task|
+        transport = ConnectRPC::Async::Transport.new(origin: origin, stream_receive_window: window,
+                                                     dynamic_receive_windows: false)
+        transport.open_stream(stream_request(origin)) do |exchange|
+          exchange.write("first")
+          exchange.close_send
+          received = exchange.read(body.bytesize)
+          received << exchange.read(body.bytesize) while received.bytesize < body.bytesize
+          stream = half_open_operation(transport).fetch(:response).stream
+          holding_guard(transport, task, origin) do
+            go << true
+            expect(exchange.read(1)).to be_nil
+            expect(guard_waiters(stream.connection)).to eq(1)
+          end
+          expect(received).to eq(body)
+        end
+      ensure
+        transport&.close(grace: 0)
+      end
+    end
+  end
+
+  # The upload is larger than the window the peer never reopens, so it is
+  # still open when the response ends and the reset follows it.
+  [0, 2, 8].each do |code|
+    it "returns a whole unary reply that reset code #{code} followed while the upload was open" do
+      steps = lambda do |stream, reset, incoming|
+        in_one_write(stream) do
+          head(incoming)
+          stream.send_data(reply, Protocol::HTTP2::END_STREAM)
+          stream.send_reset_stream(reset)
+        end
+      end
+      with_reset_peer(steps, settings: { HalfOpenPeer::WINDOW => 16_384 }) do |origin, _|
+        on_reactor(origin) do |transport, _|
+          client = core_client(origin, transport)
+          expect(invoke(client, :unary, code, value: "x" * 65_536)).to eq(["reply"])
+        end
+      end
+    end
+
+    it "reads a whole stream that reset code #{code} followed while the producer was open" do
+      steps = lambda do |stream, reset, incoming|
+        head(incoming)
+        stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+        stream.send_reset_stream(reset)
+      end
+      with_reset_peer(steps) do |origin, _|
+        on_reactor(origin) do |transport, task|
+          transport.open_stream(stream_request(origin, code: code)) do |exchange|
+            exchange.write("first")
+            stream = half_open_operation(transport).fetch(:response).stream
+            wait_until(task, "peer reset read") { stream.closed? }
+            expect(read_all(exchange)).to eq(complete_stream)
+            expect(exchange.finish).to be_nil
+          end
+        end
+      end
+    end
+
+    # The producer closed first, so its END_STREAM is committed and waits
+    # behind a sibling's frame with the DATA before it.
+    it "reads a whole stream that reset code #{code} followed while committed DATA waited for the frame guard" do
+      go = Thread::Queue.new
+      main_read = Thread::Queue.new
+      steps = lambda do |stream, reset, incoming|
+        next answer_sibling(incoming) if incoming.path == "/half/sibling"
+
+        main_read << true
+        go.pop
+        head(incoming)
+        stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+        stream.send_reset_stream(reset)
+      end
+      with_reset_peer(steps) do |origin, _|
+        on_reactor(origin) do |transport, task|
+          transport.open_stream(stream_request(origin, path: "/half/main", code: code)) do |exchange|
+            exchange.write("first")
+            main_read.pop
+            stream = half_open_operation(transport).fetch(:response).stream
+            holding_guard(transport, task, origin) do
+              exchange.write("second")
+              wait_until(task, "DATA waits for the guard") { guard_waiters(stream.connection) == 1 }
+              exchange.close_send
+              go << true
+              wait_until(task, "peer reset read") { stream.closed? }
+              expect(read_all(exchange)).to eq(complete_stream)
+              expect(exchange.finish).to be_nil
+            end
+          end
+        end
+      end
+    end
+
+    # protocol-http2 marks the stream half-closed (local) once that END_STREAM
+    # is flushed, although the response ended meanwhile.
+    it "reads a whole stream that reset code #{code} followed after its END_STREAM crossed the response's" do
+      go = Thread::Queue.new
+      steps = lambda do |stream, reset, incoming|
+        go.pop
+        head(incoming)
+        stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+        go.pop
+        frame = Protocol::HTTP2::ResetStreamFrame.new(stream.id)
+        frame.pack(reset)
+        stream.connection.write_frame(frame)
+      end
+      with_reset_peer(steps) do |origin, _|
+        on_reactor(origin) do |transport, task|
+          transport.open_stream(stream_request(origin, code: code)) do |exchange|
+            exchange.write("first")
+            stream = half_open_operation(transport).fetch(:response).stream
+            gate = wrap_client(transport, frame_type: Protocol::HTTP2::DataFrame::TYPE,
+                                          flags: Protocol::HTTP2::END_STREAM)
+            gate.armed = true
+            exchange.close_send
+            gate.started.dequeue
+            go << true
+            wait_until(task, "response end read") { stream.state == :half_closed_remote }
+            gate.release.enqueue(true)
+            wait_until(task, "END_STREAM flushed") { stream.state == :half_closed_local }
+            go << true
+            wait_until(task, "peer reset read") { stream.closed? }
+            expect(read_all(exchange)).to eq(complete_stream)
+          end
+        end
+      end
+    end
+  end
+
+  # The peer reopens no window: the first fragment is sent, the second waits
+  # for credit in the output, the third is queued and the fourth blocks.
+  {
+    "before the head" => [nil, { 2 => "internal", 8 => "canceled", 5 => "unavailable" }],
+    "after the head" => [200, { 0 => "internal", 8 => "canceled", 5 => "internal" }],
+    "after a 403 head" => [403, { 0 => "permission_denied", 2 => "permission_denied", 7 => "permission_denied" }]
+  }.each do |phase, (status, codes)|
+    it "reports a reset #{phase} from a blocked write, a later write and a read" do
+      go = Thread::Queue.new
+      steps = lambda do |stream, code, incoming|
+        go.pop
+        head(incoming, status: status) if status
+        stream.send_reset_stream(code)
+      end
+      with_reset_peer(steps, settings: { HalfOpenPeer::WINDOW => 16_384 }) do |origin, _|
+        on_reactor(origin) do |transport, task|
+          observed = codes.to_h do |code, _|
+            errors = transport.open_stream(stream_request(origin, code: code)) do |exchange|
+              body = exchange.instance_variable_get(:@body)
+              3.times { exchange.write("x" * 16_384) }
+              blocked = task.async(finished: false) { error_of { exchange.write("x" * 16_384) } }
+              wait_until(task, "write waits to queue") { body.instance_variable_get(:@changed).waiting? }
+              go << true
+              [blocked.wait, error_of { exchange.write("late") }, error_of { read_all(exchange) }]
+            end
+            [code, errors.map(&:code)]
+          end
+          expect(observed).to eq(codes.transform_values { |expected| [expected] * 3 })
+        end
+      end
+    end
+  end
+
+  it "counts an interim head as before the head" do
+    steps = lambda do |stream, code, _|
+      stream.send_headers([[":status", "103"]])
+      stream.send_reset_stream(code)
+    end
+    with_reset_peer(steps) do |origin, _|
+      errors = on_reactor(origin) { |transport, _| resets(origin, transport, :unary, [5, 8]) }
+      expect(outcomes(errors)).to eq(ConnectResetPeer::BEFORE_HEAD.slice(5, 8))
+    end
+  end
+
+  it "reports the second code when a refused unary call's retry is reset" do
+    attempts = [Protocol::HTTP2::Error::REFUSED_STREAM, Protocol::HTTP2::Error::CANCEL]
+    with_reset_peer(->(stream, *) { stream.send_reset_stream(attempts.shift) }) do |origin, peer|
+      error = on_reactor(origin) { |transport, _| resets(origin, transport, :unary, [0]).fetch(0) }
+      expect([*outcome(error), wire_code(error)]).to eq(["canceled", ConnectResetPeer::RESET, 8])
+      expect(peer.headers_frames.size).to eq(2)
+    end
+  end
+
+  { 403 => "permission_denied", 503 => "unavailable" }.each do |status, code|
+    %i[unary server].each do |kind|
+      it "reports a #{kind} call's HTTP #{status} head over any reset after it" do
+        with_reset_peer(reset_after_head(status: status)) do |origin, peer|
+          errors = on_reactor(origin) { |transport, _| resets(origin, transport, kind, [0, 2, 5, 7, 8]) }
+          expect(outcomes(errors).values.uniq).to eq([[code, "HTTP #{status}"]])
+          # A refusal after the head is not retried.
+          expect(peer.headers_frames.size).to eq(5)
+        end
+      end
+
+      it "reports a #{kind} call's HTTP #{status} head over a reset while the upload is open" do
+        with_reset_peer(reset_after_head(status: status), settings: { HalfOpenPeer::WINDOW => 16_384 }) do |origin, _|
+          on_reactor(origin) do |transport, _|
+            client = core_client(origin, transport)
+            observed = [0, 2, 8].map { |reset| outcome(error_of { invoke(client, kind, reset, value: "x" * 65_536) }) }
+            expect(observed).to eq([[code, "HTTP #{status}"]] * 3)
+          end
+        end
+      end
+    end
+  end
+
+  it "keeps the reset as the cause of the status error an exchange raises" do
+    with_reset_peer(reset_after_head(status: 403)) do |origin, _|
+      on_reactor(origin) do |transport, _|
+        observed = [0, 2, 8].map do |code|
+          transport.open_stream(stream_request(origin, code: code)) do |exchange|
+            exchange.write("first")
+            expect(exchange.response_head.status).to eq(403)
+            error = error_of { read_all(exchange) }
+            [*outcome(error), wire_code(error)]
+          end
+        end
+        expect(observed).to eq([0, 2, 8].map { |code| ["permission_denied", "HTTP 403", code] })
+      end
+    end
+  end
+
+  it "reports an expired deadline over a reset" do
+    now = 0
+    steps = lambda do |stream, code, _|
+      now = 100
+      stream.send_reset_stream(code)
+    end
+    with_reset_peer(steps) do |origin, _|
+      on_reactor(origin) do |transport, _|
+        now = 0
+        deadline = ConnectRPC::Deadline.new(50, clock: -> { now })
+        unary = error_of { transport.call(unary_request(origin, code: 8, body: "x", deadline: deadline)) }
+        now = 0
+        stream = error_of do
+          transport.open_stream(stream_request(origin, code: 8, deadline: deadline)) do |exchange|
+            exchange.write("first")
+            exchange.response_head
+          end
+        end
+        expect([unary, stream].map(&:code)).to eq(%w[deadline_exceeded deadline_exceeded])
+      end
+    end
+  end
+
+  it "reports a response over the limit before the reset that cut it" do
+    steps = lambda do |stream, code, incoming|
+      in_one_write(stream) do
+        head(incoming)
+        stream.send_data("x" * 100)
+        stream.send_reset_stream(code)
+      end
+    end
+    with_reset_peer(steps) do |origin, _|
+      error = on_reactor(origin) do |transport, _|
+        error_of { transport.call(unary_request(origin, body: "x", limit: 10)) }
+      end
+      expect(outcome(error)).to eq(["resource_exhausted", "Response exceeds byte limit"])
+    end
+  end
+
+  # A gRPC status that ended the response never outranked a later reset.
+  it "keeps gRPC's own codes, also for a reset after the response ended" do
+    ended = lambda do |stream, code, _|
+      half_open_response(stream, protocol: :grpc, message: reply, code: 0, reset_after: code)
+    end
+    { reset_at_once => { 3 => "resource_exhausted", 5 => "internal", 8 => "canceled" },
+      ended => { 2 => "internal", 8 => "canceled" } }.each do |steps, codes|
+      with_reset_peer(steps) do |origin, _|
+        on_reactor(origin) do |transport, task|
+          observed = codes.to_h do |code, _|
+            error = transport.open_grpc_stream(stream_request(origin, code: code, protocol: :grpc)) do |exchange|
+              exchange.write(half_open_envelope(0, "first"))
+              stream = half_open_operation(transport).fetch(:response).stream
+              wait_until(task, "peer reset read") { stream.closed? }
+              error_of { read_all(exchange) }
+            end
+            [code, outcome(error)]
+          end
+          expect(observed).to eq(codes.transform_values { |code| [code, ConnectResetPeer::RESET] })
+        end
+      end
+    end
+  end
+
+  # The request's end is committed while its DATA waits for the frame guard,
+  # so the response's end does not latch and the reset fails the pending read.
+  it "keeps the raw reset as a gRPC call's first failure after its response ended" do
+    recorder = LifecycleRecorder.new
+    go = Thread::Queue.new
+    steps = lambda do |stream, code, incoming|
+      next answer_sibling(incoming) if incoming.path == "/half/sibling"
+
+      head(incoming)
+      stream.send_data(half_open_envelope(0, reply))
+      go.pop
+      stream.send_headers([%w[grpc-status 0]], Protocol::HTTP2::END_STREAM)
+      stream.send_reset_stream(code)
+    end
+    with_reset_peer(steps) do |origin, _|
+      error = on_reactor(origin) do |transport, task|
+        client = core_client(origin, transport, protocol: :grpc, instrumentation: recorder.instrumentation)
+        error_of do
+          client.bidi_stream(half_open_method(ConnectRPC::BidiStreamMethod), metadata: { "x-reset" => "8" },
+                                                                             timeout: 10) do |duplex|
+            duplex.send_message(message("first"))
+            expect(duplex.receive.name).to eq("reply")
+            stream = half_open_operation(transport).fetch(:response).stream
+            holding_guard(transport, task, origin) do
+              duplex.send_message(message("second"))
+              wait_until(task, "DATA waits for the guard") { guard_waiters(stream.connection) == 1 }
+              duplex.close_send
+              go << true
+              wait_until(task, "peer reset read") { stream.closed? }
+              duplex.receive
+            end
+          end
+        end
+      end
+      expect(outcome(error)).to eq(["canceled", ConnectResetPeer::RESET])
+      recorder.await(:client)
+      recorded = recorder.completion(:client).outcome
+      expect([recorded.code, recorded.error.class]).to eq(["canceled", Protocol::HTTP2::StreamError])
+    end
+  end
+
+  # The abandoned upload resets the stream, which ends the waiting read's body.
+  # Its task fails with the abort's IOError by design, which #reactor rejects.
+  it "fails a read that waits when the caller abandons the stream as a closed scope" do
+    steps = lambda do |stream, _, incoming|
+      head(incoming)
+      stream.send_data(half_open_envelope(0, reply))
+    end
+    with_reset_peer(steps) do |origin, _|
+      error = nil
+      Async(finished: false) do |task|
+        transport = ConnectRPC::Async::Transport.new(origin: origin)
+        method = half_open_method(ConnectRPC::BidiStreamMethod)
+        core_client(origin, transport).bidi_stream(method, timeout: 10) do |duplex|
+          duplex.send_message(message("first"))
+          expect(duplex.receive.name).to eq("reply")
+          reading = task.async(finished: false) do
+            duplex.receive
+          rescue StandardError => e
+            e
+          end
+          wait_until(task, "read waits") { half_open_operation(transport).fetch(:tasks).any? }
+          duplex.abandon
+          error = reading.wait
+        end
+      ensure
+        transport&.close(grace: 0)
+      end.wait
+      expect(error).to be_a(ConnectRPC::StreamStateError)
+    end
+  end
+
+  it "reports the mapped error as the outcome and the raw failure as its first error" do
+    recorder = LifecycleRecorder.new
+    with_reset_peer(reset_after_head) do |origin, _|
+      raised = on_reactor(origin) do |transport, _|
+        client = core_client(origin, transport, instrumentation: recorder.instrumentation)
+        %i[unary server].map { |kind| error_of { invoke(client, kind, 8) } }
+      end
+      recorder.await(:client, 2)
+      raised.each_with_index do |error, index|
+        completion = recorder.completion(:client, index)
+        expect([completion.outcome.code, completion.outcome.normalized_error]).to eq(["canceled", error])
+        expect(completion.outcome.error).to be_a(Protocol::HTTP2::StreamError)
+      end
+    end
+  end
+
+  it "forgives the request write that a reset after the response's end failed" do
+    recorder = LifecycleRecorder.new
+    steps = lambda do |stream, code, incoming|
+      in_one_write(stream) do
+        head(incoming)
+        stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+        stream.send_reset_stream(code)
+      end
+    end
+    with_reset_peer(steps, settings: { HalfOpenPeer::WINDOW => 16_384 }) do |origin, _|
+      received = on_reactor(origin) do |transport, _|
+        client = core_client(origin, transport, instrumentation: recorder.instrumentation)
+        invoke(client, :server, 8, value: "x" * 200_000)
+      end
+      expect(received).to eq(["reply"])
+      recorder.await(:client)
+      completion = recorder.completion(:client)
+      expect([completion.outcome.code, completion.outcome.error]).to eq(["OK", nil])
+    end
+  end
+end

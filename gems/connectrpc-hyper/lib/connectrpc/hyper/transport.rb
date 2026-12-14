@@ -412,7 +412,7 @@ module ConnectRPC
         check_request!(request)
         native = driver
         with_cancel(request) do |cancel|
-          status, headers, body = Errors.native(request, grpc: false) do
+          status, headers, body = Errors.native(request, grpc: false, unary: true) do
             native.unary(request.http_method, request.url.to_s, fields(request.headers),
                          request.http_method == "GET" ? nil : request.body, request.response_limit,
                          request.deadline ? :connect : nil, request.deadline&.remaining, cancel,

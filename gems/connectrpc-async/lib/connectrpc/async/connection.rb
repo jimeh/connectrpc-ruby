@@ -710,10 +710,13 @@ module ConnectRPC
           data = frame.unpack
           if (input = @input)
             input.write(data) unless data.empty?
-            input.close_write if frame.end_stream?
             discarded = frame.length - data.bytesize
           else
             discarded = frame.length
+          end
+          if frame.end_stream?
+            data_ended
+            input&.close_write
           end
           # Receipt alone owes no stream credit, which counts only consumed or
           # discarded bytes. Reclaiming nothing would still send credit an
@@ -803,6 +806,10 @@ module ConnectRPC
         private
 
         def output_class = Output
+
+        # Called for an accepted DATA frame with END_STREAM, before its reader
+        # can see the body end. Only a client response stream records it.
+        def data_ended = nil
 
         # Signals processing when `signal` is truthy, then runs the step. A
         # listener's escape never skips the step, and is raised after it.
@@ -948,9 +955,28 @@ module ConnectRPC
       class ResponseStream < ::Async::HTTP::Protocol::HTTP2::Response::Stream
         include Stream
 
-        attr_reader :output_task
+        # `peer_reset` is the code of the RST_STREAM with which the peer cut
+        # the response short, nil without one.
+        attr_reader :output_task, :peer_reset
 
         def response_ended? = !!@response_ended
+
+        # Marks a gRPC call. A content-type the server sends also sets `grpc?`,
+        # even on a Connect call.
+        def grpc_mark!
+          @grpc_call = true
+          super
+        end
+
+        # A body cut short looks like one that ended when the peer reset the
+        # stream with NO_ERROR, or when async-http or protocol-http2 reset it
+        # for a frame it rejected. Only the peer's END_STREAM completes it.
+        def check_complete!
+          return if @response_complete
+          raise ::Protocol::HTTP2::StreamError.for(@peer_reset) if @peer_reset
+
+          raise ::Protocol::HTTP2::ProtocolError, "Response ended without END_STREAM"
+        end
 
         # Output unwinding on a retiring connection must not attempt another
         # write or reset on its closed socket. A cancelled upload means the
@@ -1060,9 +1086,19 @@ module ConnectRPC
         # A response that ended was fully received, so a close with an error,
         # as by connection retirement, keeps its unread bytes for the caller.
         def closed(error)
-          if @response_ended && (input = @input)
-            @input = nil
-            input.retire
+          detach_input if @response_ended
+          super
+        end
+
+        # A reset after the response's end leaves a Connect response complete,
+        # with its unread bytes; on gRPC a nonzero reset still fails the read.
+        # The latch decides instead of the state, because request HEADERS or
+        # an END_STREAM in flight at that end set half_closed_local afterwards.
+        def receive_reset_stream(frame)
+          if @response_complete
+            detach_input unless @grpc_call
+          elsif state != :idle
+            @peer_reset = frame.unpack
           end
           super
         end
@@ -1072,6 +1108,14 @@ module ConnectRPC
         def receive_initial_headers(headers, end_stream)
           @response_headers = true
           super
+          # Interim HEADERS set no headers; a rejected head closed the stream.
+          @response_complete = true if end_stream && self.headers && !closed?
+        end
+
+        # Rejected trailers raise before the end is recorded.
+        def receive_trailing_headers(headers, end_stream)
+          super
+          @response_complete = true if end_stream
         end
 
         def response_headers? = !!@response_headers
@@ -1079,6 +1123,15 @@ module ConnectRPC
         private
 
         def output_class = ClientOutput
+        def data_ended = @response_complete = true
+
+        # Detaches the ended body from the stream, so the stream's close
+        # leaves its unread bytes to the caller.
+        def detach_input
+          input = @input
+          @input = nil
+          input&.retire
+        end
 
         # Runs in the reader without yielding.
         def response_ended
