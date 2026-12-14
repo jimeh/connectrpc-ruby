@@ -248,6 +248,7 @@ module Bench
     end
 
     def check_connections
+      check_named_connections
       named = @entries.group_by(&:conn_id).transform_values(&:size)
       @connections.each do |connection|
         next if connection.calls == named.fetch(connection.id, 0)
@@ -257,6 +258,21 @@ module Bench
       end
       @healthy.each { |server| pooled? ? check_primed(server) : check_one_each(server) }
       (@by_server.keys - @healthy).each { |server| fail!("server side: faulty server #{server} accepted a connection") }
+    end
+
+    # Every ledger entry names a connection that its own server accepted. The
+    # rules below compare ids, so entries that share an unknown one, such as
+    # the 0 of a failed lookup, would satisfy them.
+    def check_named_connections
+      @entries.group_by(&:server).each do |server, entries|
+        entry = entries.find { |candidate| @by_id[candidate.conn_id]&.server != server }
+        next unless entry
+
+        owner = @by_id[entry.conn_id]&.server
+        named = owner ? "a connection of server #{owner}" : "connection #{entry.conn_id}, which no server accepted"
+        fail!("server side: server #{server} handled a call in " \
+              "#{broadcast_name(Fleet.broadcast_of(entry.call_id))} on #{named}")
+      end
     end
 
     # Every call used the one connection that completed the priming call.
@@ -360,11 +376,12 @@ module Bench
     def reconnect? = @workload == "reconnect"
 
     # Each cycle connects the next generation, counted from 1.
-    def generations = (1..(@cycles.size + 1)).to_a
+    def generations = @generations ||= (1..(@cycles.size + 1)).to_a
 
     def check
       check_cycles
       check_streams
+      check_cycle_evidence
       check_pushes
       check_messages("server side: the host queued", @deliveries)
       check_messages("the subscriber received", @receipts)
@@ -394,6 +411,36 @@ module Bench
       end
     end
 
+    # The times the reconnect figure rests on: a cycle connects when the last
+    # hello of its generation arrives, and everything its generation did lies
+    # between its start and its end.
+    def check_cycle_evidence
+      streams = @streams.group_by { |stream| stream["generation"] }
+      previous = 0
+      @cycles.each do |cycle|
+        generation, start, connected, finish = cycle.fetch_values("generation", "start", "connected", "end")
+        name = "the reconnect to generation #{generation}"
+        opened = streams.fetch(generation, [])
+        latest = opened.map { |stream| stream["hello"].to_i }.max
+        fail!("#{name} started #{previous - start} ns before the previous one ended") if start < previous
+        unless connected.between?(start, finish)
+          fail!("#{name} connected #{connected - start} ns after its start and ended #{finish - start} ns after it")
+        end
+        if connected != latest
+          fail!("#{name} connected at #{connected}, but its last hello arrived at #{latest.inspect}")
+        end
+        check_within(name, opened, start, finish)
+        previous = finish
+      end
+    end
+
+    def check_within(name, streams, start, finish)
+      stream = streams.find do |opened|
+        [*opened["dialed"], opened["hello"].to_i].any? { |at| !at.between?(start, finish) }
+      end
+      fail!("client #{stream['client']} dialed or had its hello outside #{name}") if stream
+    end
+
     # Cycles run back to back from the warm-up until the window ends.
     def check_cycle_times
       return fail!("no reconnect cycle started in the window") if cycles_in_window.empty?
@@ -402,7 +449,8 @@ module Bench
     end
 
     # Each generation has one stream per client on both sides, each on a
-    # connection of its own, and the last generation's streams all end well.
+    # connection of its own and a hello, and the last generation's streams all
+    # end well.
     def check_streams
       check_members("the subscriber opened", @streams.map { |stream| stream.fetch_values("client", "generation") })
       check_members("server side: the host registered", @registrations.map { |entry| entry.first(2) })
@@ -410,6 +458,7 @@ module Bench
         client = "client #{stream['client']}'s stream (generation #{stream['generation']})"
         fail!("#{client} dialed #{stream['dialed'].size} connections, expected 1") if
           stream["dialed"].size != 1
+        fail!("#{client} has no hello") if stream["hello"].to_i.zero?
         next if stream["ended"] || stream["generation"] != generations.last
 
         fail!("#{client} did not read a successful end of stream")
@@ -467,8 +516,13 @@ module Bench
       actual = records.group_by { |record| [record.client, record.generation] }
       members = generations.flat_map { |generation| (0...@servers).map { |client| [client, generation] } }
       (members | actual.keys).each do |client, generation|
-        expected = client < @servers ? expected_messages(client, generation) : []
         got = actual.fetch([client, generation], []).map(&:push)
+        unless client < @servers && generations.include?(generation)
+          next fail!("#{who} push #{got.first} for client #{client} (generation #{generation}), " \
+                     "which is not in the fleet")
+        end
+
+        expected = expected_messages(client, generation)
         next if got == expected
 
         difference(who, "client #{client}", got, expected)

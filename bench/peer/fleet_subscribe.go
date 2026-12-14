@@ -71,6 +71,7 @@ type heldStream struct {
 	dropped atomic.Bool
 	read    atomic.Bool
 
+	// mu also guards transport, which hold releases with conns.
 	mu       sync.Mutex
 	conns    []net.Conn
 	dialed   []uint64
@@ -107,9 +108,11 @@ type Subscriber struct {
 	cycles []cycle
 
 	openConns atomic.Int64
-	failOnce  sync.Once
-	failure   string
-	failed    chan struct{}
+	// ending is set before the host is asked to end the streams.
+	ending   atomic.Bool
+	failOnce sync.Once
+	failure  string
+	failed   chan struct{}
 }
 
 func NewSubscriber(config SubscribeConfig) (*Subscriber, error) {
@@ -215,19 +218,31 @@ func (s *Subscriber) request(client, generation int) *connect.Request[pb.Message
 	return request
 }
 
-// hold opens the stream and reads it to its end. A stream that fails, other
-// than by its own drop, fails the run.
+// hold opens the stream and reads it to its end. A stream that fails, or that
+// the host ends before it was asked to, fails the run, unless its own drop
+// ended it. What the stream held is released then, since a reconnect run keeps
+// every generation's streams until it writes their records.
 func (s *Subscriber) hold(stream *heldStream, wave *wave) {
 	defer close(stream.done)
 	err := s.receive(stream, wave)
+	early := err == nil && !s.ending.Load()
 	stream.mu.Lock()
 	stream.ended = err == nil
 	greeted := stream.hello != 0
+	transport, conns := stream.transport, stream.conns
+	stream.transport, stream.conns = nil, nil
 	stream.mu.Unlock()
 	if greeted {
 		s.count(stream.client, -1)
 	}
-	stream.transport.CloseIdleConnections()
+	transport.CloseIdleConnections()
+	// A connection that was not idle yet would outlive its transport.
+	for _, conn := range conns {
+		_ = conn.Close()
+	}
+	if early {
+		err = errors.New("the host ended the stream before it was asked to")
+	}
 	if err != nil && !stream.dropped.Load() {
 		s.fail("client %d (generation %d): %v", stream.client, stream.generation, err)
 	}
@@ -295,8 +310,9 @@ func (s *Subscriber) count(client, change int) {
 
 // Connect opens the next generation, dropping each client's stream of the
 // previous one just before it dials again, and waits for every hello. It
-// returns when the last client decoded its own.
-func (s *Subscriber) Connect() (uint64, error) {
+// returns when it started, just before the first drop and with the generation
+// already built, and when the last client decoded its hello.
+func (s *Subscriber) Connect() (started, connected uint64, err error) {
 	clients := s.config.Servers
 	if s.config.Plant == "missing_stream" {
 		clients--
@@ -312,6 +328,7 @@ func (s *Subscriber) Connect() (uint64, error) {
 	}
 	s.waves = append(s.waves, next)
 	s.mu.Unlock()
+	started = monotonic()
 	for client, stream := range next.streams {
 		go func() {
 			if previous != nil {
@@ -322,13 +339,12 @@ func (s *Subscriber) Connect() (uint64, error) {
 	}
 	if !s.wait(next.greeted, connectTimeout) {
 		s.fail("%d of %d clients connected within %s", next.hellos.Load(), clients, connectTimeout)
-		return 0, errors.New(s.failure)
+		return 0, 0, errors.New(s.failure)
 	}
-	var last uint64
 	for _, stream := range next.streams {
-		last = max(last, stream.hello)
+		connected = max(connected, stream.hello)
 	}
-	return last, nil
+	return started, connected, nil
 }
 
 // wait is false on a timeout or once the run has failed.
@@ -360,8 +376,7 @@ func (s *Subscriber) steer(command string, generation int) error {
 // generation with one broadcast. It reports whether every client got it; a
 // missing one is reconciliation's to name.
 func (s *Subscriber) Cycle() bool {
-	started := monotonic()
-	connected, err := s.Connect()
+	started, connected, err := s.Connect()
 	if err != nil {
 		return false
 	}
@@ -388,6 +403,7 @@ func (s *Subscriber) Run(schedule Schedule) {
 // End has the host finish its pushes and end every stream, and waits until
 // the last generation has read its end.
 func (s *Subscriber) End() {
+	s.ending.Store(true)
 	if err := s.steer("end", len(s.waves)); err != nil {
 		s.fail("%v", err)
 		return
@@ -458,7 +474,7 @@ func subscribe(control *Control, commands <-chan Command) error {
 			}
 			quiescent, _ = statusKB("VmRSS")
 			event := map[string]any{"event": "prepared", "environment": goEnvironment()}
-			if _, err := subscriber.Connect(); err != nil {
+			if _, _, err := subscriber.Connect(); err != nil {
 				event["failure"] = map[string]any{"check": "stream", "message": err.Error()}
 			}
 			control.Emit(event)

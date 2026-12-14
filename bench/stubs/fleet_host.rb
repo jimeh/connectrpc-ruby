@@ -10,8 +10,9 @@
 # client, stray sends a push to a client it does not target,
 # trailing_duplicate repeats the last push after it, early records one push
 # later than it was made, no_confirm skips the confirming broadcasts, slow
-# holds the first client's messages for 150 ms, and no_traffic ignores the
-# keepalive.
+# holds the first client's messages for 150 ms, no_traffic ignores the
+# keepalive, and foreign_generation records the first client's messages again
+# under a generation that does not exist.
 require "socket"
 require_relative "../../lib/connectrpc"
 require_relative "../lib/fleet_host_side"
@@ -128,6 +129,7 @@ module Bench
 
       # Holds the first client's message of one push until after the next.
       def deliver(registration, id, shared)
+        Fleet.pack_delivery(@deliveries, id, 0, 0, 2) if plant?("foreign_generation") && registration.client.zero?
         return super unless @reorder && registration.client.zero?
         return @held_back = [registration, id, shared] if id == @reorder
 

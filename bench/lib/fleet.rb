@@ -2,6 +2,7 @@
 
 require "json"
 require "socket"
+require_relative "control"
 require_relative "ledger"
 
 module Bench
@@ -25,8 +26,8 @@ module Bench
     # hyper's default connect_timeout, which these runs keep.
     CONNECT_TIMEOUT_S = 10.0
     KEEPALIVE_S = 10.0
-    BROADCAST_SLOT_NS = 1_000_000_000
-    ONE_SLOT_NS = 10_000_000
+    # The interval between a held workload's scheduled pushes.
+    SLOT_NS = { "broadcast" => 1_000_000_000, "one" => 10_000_000 }.freeze
     # Both must cover twice the largest fleet, since a reconnecting client's
     # old stream can still be counted while its new one opens.
     HOST_LIMITS = { "max_requests" => 4096, "max_connections" => 4096 }.freeze
@@ -63,7 +64,7 @@ module Bench
                      "call_timeout_s" => scenario.fault ? FAULT_TIMEOUT_S : CALL_TIMEOUT_S,
                      "connect_timeout_s" => CONNECT_TIMEOUT_S)
       else
-        common.merge("slot_ns" => { "broadcast" => BROADCAST_SLOT_NS, "one" => ONE_SLOT_NS }[scenario.workload],
+        common.merge("slot_ns" => SLOT_NS[scenario.workload],
                      "keepalive_s" => entry.keepalive, **HOST_LIMITS)
       end
     end
@@ -145,11 +146,16 @@ module Bench
         end
     end
 
-    # An idle run's window must hold a round of keepalive PINGs.
+    # An idle run's window must hold a round of keepalive PINGs, and a window
+    # of scheduled pushes at least one of them.
     def window_refusal(fleet, window)
-      return unless fleet.workload == "idle" && window <= KEEPALIVE_S
-
-      "a window of #{window} s holds no round of PINGs at #{KEEPALIVE_S} s"
+      if fleet.workload == "idle"
+        "a window of #{window} s holds no round of PINGs at #{KEEPALIVE_S} s" if window <= KEEPALIVE_S
+      elsif (interval = SLOT_NS[fleet.workload])
+        schedule = Schedule.new(warmup_start: 0, window_start: 0, window_end: (window * 1e9).round)
+        "a window of #{window} s holds no push, the first is due after #{interval / 2e9} s" if
+          slots(schedule, interval).empty?
+      end
     end
   end
 end

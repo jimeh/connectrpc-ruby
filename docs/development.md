@@ -1501,7 +1501,8 @@ groups a Ruby host pushes to held streams opened by a Go subscriber
 (`connectrpc-bench-peer subscribe`). Completion and reconnect times are per
 broadcast or cycle, and lower is better. Each group has its own warm-up and
 window, which `--warmup` and `--window` override; the idle groups need a window
-longer than their 10 s PING interval. `--variant` also takes the entry ids
+longer than their 10 s PING interval, and the broadcast and one-client push
+groups one that holds a scheduled push. `--variant` also takes the entry ids
 `--list` prints, such as `hyper-warm-t32`. A run fails unless every server or
 client got every message exactly once, and the failure names the server or
 client. A selection the machine's open-file or listen-queue limits cannot hold

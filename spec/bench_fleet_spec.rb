@@ -182,14 +182,30 @@ RSpec.describe "Fleet benchmarks" do
                                                      /the priming never called server 0/],
       "a cold call on a reused connection" => [{ state: "cold", client: { "stub_plant" => "reuse" } },
                                                /server 0 accepted 1 connection\(s\) for \d+ cold call/],
-      "an idle fleet that loses a connection" => [{ server: "drop_connection", workload: "idle" },
-                                                  /19 open connections at .* expected 20/]
+      "calls on another server's connection" => [{ server: "foreign_connection" },
+                                                 /server 0 handled a call in .* on a connection of server 1/]
     }.each do |plant, (options, expected)|
       it "fails #{plant} and names it" do
         result = direct(**options)
         expect(result["status"]).to eq("failed")
         expect(message(result)).to match(expected)
       end
+    end
+
+    %w[warm cold per-call idle].each do |state|
+      it "fails a server whose calls name no known connection (#{state})" do
+        result = direct(server: "unknown_connection", **(state == "idle" ? { workload: "idle" } : { state: state }))
+        expect(message(result))
+          .to match(/server side: server 0 handled a call in .* on connection 0, which no server accepted/)
+      end
+    end
+
+    it "fails an idle fleet that loses a connection and names it" do
+      result = direct(server: "drop_connection", workload: "idle")
+      expect(result["status"]).to eq("failed")
+      expect(result.dig("reconcile", "failures"))
+        .to include(/server side: 19 open connections at .* expected 20/,
+                    "server 2 lost its connection before the window ended")
     end
 
     it "names the connection that completed no priming call beside the missing call" do
@@ -239,6 +255,14 @@ RSpec.describe "Fleet benchmarks" do
                                                       /the host published no push \d+/, "stub fleet host"],
       "a duplicate after the last push" => ["broadcast", { "stub_plant" => "trailing_duplicate" }, nil,
                                             /the host queued push \d+ for client 0 more than once/, "stub fleet host"],
+      "pushes queued again under an unknown generation" => [
+        "broadcast", { "stub_plant" => "foreign_generation" }, nil,
+        /the host queued push 1 for client 0 \(generation 2\), which is not in the fleet/, "stub fleet host"
+      ],
+      "pushes received again under an unknown generation" => [
+        "broadcast", {}, "foreign_generation",
+        /the subscriber received push 1 for client 0 \(generation 2\), which is not in the fleet/, "stub subscriber"
+      ],
       "a confirming broadcast one client misses" => ["reconnect", { "plant" => "miss" }, nil,
                                                      /the host queued no push \d+ for client 0/, "stub fleet host"]
     }.each do |plant, (workload, host, subscriber, expected, side)|
@@ -258,6 +282,7 @@ RSpec.describe "Fleet benchmarks" do
                                                                /opened no stream for client 1/],
       "a second connection for one stream" => ["broadcast", "shared_dial",
                                                /client 0's stream \(generation 1\) dialed 2 connections/],
+      "a stream without a hello" => ["idle", "no_hello", /client 0's stream \(generation 1\) has no hello/],
       "an idle fleet that loses a connection" => ["idle", "drop_stream", /client 2's stream .* did not read/]
     }.each do |plant, (workload, subscriber, expected)|
       it "fails #{plant} and names it" do
@@ -310,6 +335,17 @@ RSpec.describe "Fleet benchmarks" do
     it "fails a reconnect cycle without its confirming broadcast" do
       expect(message(held("reconnect", host: { "stub_plant" => "no_confirm" })))
         .to match(/the reconnect to generation 2 has no confirming broadcast/)
+    end
+
+    {
+      "early_connected" => /\Athe reconnect to generation 2 connected -1000000 ns after its start/,
+      "late_connected" => /\Athe reconnect to generation \d+ connected at \d+, but its last hello arrived at \d+/,
+      "overlap" => /\Athe reconnect to generation \d+ started 1 ns before the previous one ended/,
+      "early_dial" => /\Aclient 5 dialed or had its hello outside the reconnect to generation \d+/
+    }.each do |plant, expected|
+      it "fails a reconnect whose times do not hold together (#{plant})" do
+        expect(message(held("reconnect", subscriber: plant))).to match(expected)
+      end
     end
   end
 
@@ -392,6 +428,13 @@ RSpec.describe "Fleet benchmarks" do
       expect(refusals.call("push-broadcast-n500", somaxconn: 128)).to eq([])
       expect(refusals.call("push-idle-n100", window: 10.0)).to match([/holds no round of PINGs/])
       expect(refusals.call("push-idle-n100")).to eq([])
+      # Slots fall half an interval into the window, which excludes its end.
+      expect(refusals.call("push-broadcast-n100", window: 0.5))
+        .to eq(["push-broadcast-n100: a window of 0.5 s holds no push, the first is due after 0.5 s"])
+      expect(refusals.call("push-one-n100", window: 0.005))
+        .to eq(["push-one-n100: a window of 0.005 s holds no push, the first is due after 0.005 s"])
+      expect(refusals.call("push-broadcast-n100", window: 0.6)).to eq([])
+      expect(refusals.call("push-one-n100", window: 0.006)).to eq([])
       expect(refusals.call("warm-connect-1k-c8", nofile_soft: 1)).to eq([])
     end
   end

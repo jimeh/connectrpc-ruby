@@ -10,12 +10,14 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"time"
+	"weak"
 
 	"connectrpc.com/connect"
 	pb "github.com/jimeh/connectrpc-ruby/interop/grpc/gen"
@@ -184,18 +186,28 @@ func (h *testHost) unary(_ context.Context, request *connect.Request[pb.Message]
 	}
 	h.mu.Lock()
 	defer h.mu.Unlock()
-	for _, pushes := range h.streams {
+	for stream, pushes := range h.streams {
 		if request.Header().Get(controlHeader) == "confirm" {
 			pushes <- id >> 32
 		} else {
 			close(pushes)
+			delete(h.streams, stream)
 		}
 	}
 	return connect.NewResponse(request.Msg), nil
 }
 
-func TestReconnectClosesAndReopensEveryStream(t *testing.T) {
-	const clients = 5
+// end finishes one stream as a handler that returns does.
+func (h *testHost) end(id uint64) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	close(h.streams[id])
+	delete(h.streams, id)
+}
+
+// connectFleet connects a subscriber's first generation to a testHost.
+func connectFleet(t *testing.T, clients int) (*testHost, *Subscriber) {
+	t.Helper()
 	ca, cert, key := certificates(t)
 	pattern, _ := NewPattern(64)
 	host := &testHost{pattern: pattern, streams: map[uint64]chan uint64{}}
@@ -211,18 +223,59 @@ func TestReconnectClosesAndReopensEveryStream(t *testing.T) {
 	server.EnableHTTP2 = true
 	server.TLS = &tls.Config{Certificates: []tls.Certificate{certificate}}
 	server.StartTLS()
-	defer server.Close()
-
-	work := t.TempDir()
+	t.Cleanup(server.Close)
 	subscriber, err := NewSubscriber(SubscribeConfig{
-		Origin: server.URL, Servers: clients, Workload: "reconnect", Payload: 64, Work: work, CAFile: ca,
+		Origin: server.URL, Servers: clients, Workload: "reconnect", Payload: 64, Work: t.TempDir(), CAFile: ca,
 	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := subscriber.Connect(); err != nil {
+	// The server's Close waits for open streams, also after a failed test.
+	t.Cleanup(subscriber.End)
+	if _, _, err := subscriber.Connect(); err != nil {
 		t.Fatal(err)
 	}
+	return host, subscriber
+}
+
+func TestAStreamTheHostEndsUnaskedFailsTheRun(t *testing.T) {
+	host, subscriber := connectFleet(t, 3)
+	host.end(1<<32 | 2)
+	select {
+	case <-subscriber.failed:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the subscriber took the end for a success")
+	}
+	if !strings.HasPrefix(subscriber.failure, "client 1 (generation 1): the host ended the stream before") {
+		t.Errorf("failure %q", subscriber.failure)
+	}
+}
+
+func TestAReconnectReleasesTheOldTransports(t *testing.T) {
+	_, subscriber := connectFleet(t, 2)
+	old := []weak.Pointer[http.Transport]{}
+	for _, stream := range subscriber.waves[0].streams {
+		stream.mu.Lock()
+		old = append(old, weak.Make(stream.transport))
+		stream.mu.Unlock()
+	}
+	if !subscriber.Cycle() {
+		t.Fatalf("the cycle was not confirmed: %s", subscriber.failure)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for client, transport := range old {
+		// The connection's goroutines hold the transport until they have ended.
+		for runtime.GC(); transport.Value() != nil; runtime.GC() {
+			if time.Now().After(deadline) {
+				t.Fatalf("client %d's old transport is still reachable", client)
+			}
+		}
+	}
+}
+
+func TestReconnectClosesAndReopensEveryStream(t *testing.T) {
+	const clients = 5
+	host, subscriber := connectFleet(t, clients)
 	if !subscriber.Cycle() {
 		t.Fatalf("the cycle was not confirmed: %s", subscriber.failure)
 	}
@@ -255,7 +308,7 @@ func TestReconnectClosesAndReopensEveryStream(t *testing.T) {
 	if last.Generation != 2 || last.Start > last.Connected || last.Connected > last.End {
 		t.Errorf("cycle %+v", last)
 	}
-	if info, err := os.Stat(filepath.Join(work, "client.receipts")); err != nil || info.Size() != 24*clients {
+	if info, err := os.Stat(filepath.Join(subscriber.config.Work, "client.receipts")); err != nil || info.Size() != 24*clients {
 		t.Errorf("receipts file: %v, %v", info, err)
 	}
 }

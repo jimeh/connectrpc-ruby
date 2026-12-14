@@ -8,7 +8,12 @@
 # Plants (config "stub_plant"): missing_stream and extra_stream open one
 # stream too few or too many, double_stream opens the second client's as the
 # first's, lose leaves one receipt out, drop_stream closes one connection in
-# the window, and shared_dial reports a second dial for one stream.
+# the window, and shared_dial reports a second dial for one stream. The rest
+# falsify what it writes: foreign_generation repeats the first client's
+# receipts under a generation that does not exist, no_hello leaves out one
+# stream's hello, early_connected and late_connected move when each cycle's
+# last client connected, overlap starts the last cycle before the previous
+# one ended, and early_dial dials one stream before its cycle started.
 require "json"
 require "socket"
 require_relative "../lib/control"
@@ -168,16 +173,30 @@ module Bench
         socket&.close
       end
 
+      def falsify(rows)
+        last = @cycles.last
+        case @plant
+        when "foreign_generation"
+          @receipts.concat(@receipts.select { |receipt| receipt[2].zero? }.map { |receipt| [*receipt.first(3), 2] })
+        when "no_hello" then rows.first[:hello] = 0
+        when "early_connected" then @cycles.each { |cycle| cycle["connected"] = cycle["start"] - 1_000_000 }
+        when "late_connected" then last["connected"] = last["end"]
+        when "overlap" then last["start"] = @cycles[-2]["end"] - 1
+        when "early_dial" then rows.last[:dialed] = [last["start"] - 1]
+        end
+      end
+
       def finish
         @cycler&.join
         control("end", @cycles.size + 1)
         @streams.each { |stream| stream.reader.join }
-        work = @config.fetch("work")
-        File.binwrite(File.join(work, Fleet::RECEIPTS_FILE),
-                      @receipts.each_with_object(+"".b) { |receipt, buffer| Fleet.pack_delivery(buffer, *receipt) })
         rows = @streams.map do |stream|
           stream.to_h.slice(:client, :generation, :dialed, :hello, :ended, :read_in_window)
         end
+        falsify(rows)
+        work = @config.fetch("work")
+        File.binwrite(File.join(work, Fleet::RECEIPTS_FILE),
+                      @receipts.each_with_object(+"".b) { |receipt, buffer| Fleet.pack_delivery(buffer, *receipt) })
         File.write(File.join(work, Fleet::STREAMS_FILE), JSON.generate(rows))
         File.write(File.join(work, Fleet::CYCLES_FILE), JSON.generate(@cycles))
         @control.emit("event" => "record", "receipts" => @receipts.size, **@meter.record(@receipts.size))

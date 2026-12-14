@@ -8,7 +8,10 @@
 # Plants (config "stub_plant"): wrong_server records one call under another
 # server's index, faulty_answers and faulty_refuses replace the faulty
 # servers with ones that answer or refuse, healthy_fails answers one call
-# with an error, and drop_connection closes one connection in the window.
+# with an error, unknown_connection records the first server's calls without
+# their connection, as a failed lookup does, foreign_connection records them
+# on the second server's, and drop_connection closes one connection before
+# the first sample.
 require "json"
 require "socket"
 require_relative "../lib/control"
@@ -123,19 +126,33 @@ module Bench
       def schedule(schedule)
         @schedule = schedule
         @meter = Meter.new(schedule, gauges: -> { { "open_connections" => open_count, "open_files" => 0 } })
-        Thread.new { drop_connection } if @plant == "drop_connection"
+        drop_connection if @plant == "drop_connection"
         @control.emit("event" => "scheduled", "quiescent_rss_kb" => @meter.quiescent)
       end
 
       def open_count = @lock.synchronize { @conns.count { |conn| conn.closed.zero? } }
 
       def drop_connection
-        Bench.sleep_until(@schedule.window_start)
-        @conns.find { |conn| conn.server == 2 }.socket.shutdown
+        dropped = @conns.find { |conn| conn.server == 2 }
+        dropped.socket.shutdown
+        @lock.synchronize { dropped.closed = Bench.now }
+      end
+
+      # Moves the first server's calls to the given connection, or to none.
+      def attribute_to(owner)
+        @conns.each { |conn| conn.calls = 0 if conn.server.zero? }
+        @entries.each do |entry|
+          next unless entry[3].zero?
+
+          entry[1] = owner ? owner.id : 0
+          owner.calls += 1 if owner
+        end
       end
 
       def finish
         @accepting.each(&:close)
+        attribute_to(nil) if @plant == "unknown_connection"
+        attribute_to(@conns.find { |conn| conn.server == 1 }) if @plant == "foreign_connection"
         connections = @conns.map do |conn|
           conn.to_h.except(:socket).transform_keys(&:to_s).merge("remote_port" => 0)
         end
