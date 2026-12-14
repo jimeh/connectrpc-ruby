@@ -568,6 +568,9 @@ impl CallState {
                 return Err(self.ended(send).await);
             }
         }
+        // Spec hold point: armed with a zero bound, it counts the writes that
+        // found no end yet and go on to queue their bytes.
+        self.core.holds.block("write:queueing");
         let tx = send.tx.as_ref().expect("checked above");
         // A closed channel means hyper dropped the request body: the stream
         // ended or was reset, or its connection ended. A stranded request's
@@ -583,7 +586,7 @@ impl CallState {
             return Err(self.ended(send).await);
         }
         // Spec hold point: armed with a zero bound, it counts the writes that
-        // queued their bytes, which now return however the stream ends.
+        // queued their bytes, which now return when the response ends.
         self.core.holds.block("write:queued");
         let tx = send.tx.as_ref().expect("a write holds its sender");
         tokio::select! {

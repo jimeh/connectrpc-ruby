@@ -246,9 +246,12 @@ RSpec.describe "Interrupts" do
         )
         outcome = Queue.new
         written = 0
+        transport = hyper
+        native_driver = driver(transport)
+        native_driver.hold("write:queued", 0)
         writer_thread = Thread.new do
           Thread.current.report_on_exception = false
-          hyper.open_grpc_stream(request) do |exchange|
+          transport.open_grpc_stream(request) do |exchange|
             # A masked raise lands only once the peer has every message and
             # the call has ended, so both wakes see the whole sequence.
             Thread.handle_interrupt(Object => :never) do
@@ -267,6 +270,8 @@ RSpec.describe "Interrupts" do
         end
         # The peer reads nothing until released, so the third write blocks.
         peer.wait_event(/static cs-gate-start #{tag}/, from: from)
+        # A third write woken before it queued its message could not repeat it.
+        wait_until("the third write queued") { native_driver.reached("write:queued") == messages }
         entered = blocked_write(writer_thread, -> { written })
         resumed = native.resumed_waits
         wake.call(writer_thread)
@@ -281,6 +286,8 @@ RSpec.describe "Interrupts" do
         received = peer.since(from).grep(/static cs-recv \d+ #{payload}\z/).map { |event| event.split[2] }
         expect(received).to eq(Array.new(messages, &:to_s))
         expect(result).to eq(name == "Thread#wakeup" ? :completed : "masked")
+      ensure
+        native_driver&.release("write:queued")
       end
     end
   end

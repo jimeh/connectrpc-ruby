@@ -495,16 +495,18 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
     end
 
     # Waits until two writes returned and the third queued its bytes and waits
-    # for window. A parked write alone may not have queued yet.
+    # for window. A parked write alone may not have queued yet. The point is
+    # then released, as later waits skip their first poll while one is armed.
     def wait_window_spent(thread)
       wait_until("the third write queued") { @native_driver.reached("write:queued") == 3 }
+      @native_driver.release("write:queued")
       wait_parked(thread, "Exchange#write")
     end
 
     def script(tag, steps) = "script:#{tag}:#{steps}"
     def tag = @tag ||= "half-open-#{rand(1 << 30)}"
 
-    after { @native_driver&.release("write:queued") }
+    after { %w[write:queued write:queueing].each { |point| @native_driver&.release(point) } }
 
     { grpc: true, connect: false }.each do |protocol, grpc|
       it "resets the stream once a status ended it, then reads the status (#{protocol})" do
@@ -661,13 +663,16 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
         wait_window_spent(thread)
         thread.raise(RuntimeError, "interrupted")
         expect(thread.value.message).to eq("interrupted")
+        @native_driver.hold("write:queueing", 0)
         waiting = Thread.new do
           Thread.current.report_on_exception = false
           call.write(envelope)
         rescue ConnectRPC::Error => e
           e
         end
-        wait_parked(waiting, "Exchange#write")
+        # Past its check for an end that already arrived, so only its wait to
+        # queue can notice this one.
+        wait_until("the write waiting to queue") { @native_driver.reached("write:queueing") == 1 }
         stream = request_of(scenario, from)
         peer.command("release #{tag}.1")
         expect(outcome(waiting.value)).to eq(closed)

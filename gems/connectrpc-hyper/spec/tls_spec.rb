@@ -132,7 +132,7 @@ RSpec.describe "TLS parity" do
     let(:closed) { ["unavailable", "HTTP transport failed: connection closed"] }
     let(:rejected) { ["unavailable", "HTTP transport failed: TLS error"] }
 
-    after { %w[request:strand retry:unsent].each { |point| @native_driver&.release(point) } }
+    after { %w[request:strand retry:unsent write:queued].each { |point| @native_driver&.release(point) } }
 
     def raw_transport(**)
       transport = hyper(**)
