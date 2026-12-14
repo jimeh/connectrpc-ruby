@@ -259,11 +259,11 @@ RSpec.describe "Transport failures" do
       end
     end
 
-    def connect_exchange(scenario, deadline: ConnectRPC::Deadline.new(5), &)
+    def connect_exchange(scenario, deadline: ConnectRPC::Deadline.new(5), transport: hyper, &)
       headers = { "content-type" => ["application/connect+proto"], "x-scenario" => [scenario] }
       request = ConnectRPC::StreamRequest.new(url: URI("#{peer['raw']}/raw.v1.Raw/Upload"), http_method: "POST",
                                               headers: headers, deadline: deadline)
-      hyper.open_stream(request, &)
+      transport.open_stream(request, &)
     end
 
     # h2 resets a malformed response itself, so no server sent that code.
@@ -274,19 +274,49 @@ RSpec.describe "Transport failures" do
       expect([error.code, error.message, error.cause.reset_code]).to eq(unavailable)
     end
 
+    # The read parks under a 20-second native budget and the deadline's clock
+    # passes while the peer holds the reset, so only the reset can end the
+    # read well before that budget. The read's own error is checked, since the
+    # call's scope reports an expired deadline whatever its block raised.
     it "reports an expired deadline over a Connect reset" do
-      now = 0
-      deadline = ConnectRPC::Deadline.new(5, clock: -> { now })
-      tag = "expired-#{object_id}"
-      error = error_of do
-        connect_exchange("reset-after-on:#{tag}:8", deadline: deadline) do |exchange|
-          exchange.response_head(timeout: 5)
-          now = 10
-          peer.command("release #{tag}")
-          exchange.read(64, timeout: 5)
+      now = 0.0
+      deadline = ConnectRPC::Deadline.new(20, clock: -> { now })
+      tag = "expired-#{rand(1 << 30)}"
+      error = nil
+      read = Thread.new do
+        error_of do
+          connect_exchange("reset-after-on:#{tag}:8", deadline: deadline) do |exchange|
+            exchange.response_head(timeout: 5)
+            error = error_of { exchange.read(64) }
+          end
         end
       end
-      expect([error.code, error.cause]).to eq(["deadline_exceeded", nil])
+      wait_parked(read, "Exchange#read")
+      now = 20.0
+      peer.command("release #{tag}")
+      expect(read.join(5)).to be(read)
+      expect([error.code, error.message, error.cause]).to eq(["deadline_exceeded", "Deadline exceeded", nil])
+    end
+
+    # The unary call shares the connection, so its reply shows that the client
+    # has handled the reset before the exchange reads.
+    [2, 8].each do |code|
+      it "reads a whole Connect response that reset code #{code} followed" do
+        tag = "whole-#{rand(1 << 30)}"
+        from = peer.mark
+        transport = hyper
+        connect_exchange("script:#{tag}:head,reply,status=0,reset=#{code}", transport: transport) do |exchange|
+          expect(exchange.response_head(timeout: 5).status).to eq(200)
+          peer.wait_event(/\Araw script #{tag} reset=#{code}\z/, from: from, timeout: 4)
+          raw_call(peer["raw"], "ok", transport: transport, protocol: :connect)
+          expect(stats(transport).first).to eq(1)
+          bytes = +"".b
+          while (chunk = exchange.read(64, timeout: 5))
+            bytes << chunk
+          end
+          expect(bytes).to eq([0, 7].pack("CN") + MSG.encode(MSG.new(value: "reply")) + [2, 2, "{}"].pack("CNa*"))
+        end
+      end
     end
 
     # hyper's send side never learns a reset hidden behind unread response

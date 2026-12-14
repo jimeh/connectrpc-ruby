@@ -422,7 +422,8 @@ and its differences from connect-go and connect-es. Before 0.4.0 the bound was
 one second and applied with a deadline too
 ([#102](https://github.com/jimeh/connectrpc-ruby/issues/102)).
 
-An incidental send I/O failure permits terminal-only recovery of at most 262,144
+An incidental send failure, which is an `unavailable` error or a plain I/O error
+from the transport's write, permits terminal-only recovery of at most 262,144
 additional wire body bytes in one absolute 100 ms, including response headers,
 buffered remainders, prefixes, skipped data, terminal tail and transport finish.
 Recovery skips data incrementally without decoding or inflating it. It cannot
@@ -445,19 +446,24 @@ read's own failure. A server that never answers therefore fails the call with
 100 ms, and a call without a deadline waits as long as any response read does.
 grpc-go 1.85.0 (`clientStreamWrapper.SendMsg` in `stream.go`) and connect-go
 1.21.1 (`callUnary` and `CallServerStream` in `client.go`) also let the
-response decide for these calls. Only a send failure is forgiven: an encoding
-or message-size failure, a nil request, cancellation and the deadline still end
-the call. If closing the send side then raises the write's failure again, or
-an I/O error or `unavailable` caused by it, core forgives that too; any other
-close failure ends the call, since the half-close may not have reached the
-server. Instrumentation outcomes leave out the forgiven failures and their
-causes, so when the response decides, observers classify the call by it; a
-close failure that ends the call is reported as such. That includes the raw
-transport failure behind a write error when the transport makes it the error's
-cause, as connectrpc-hyper and connectrpc-async do, even if the transport
-recorded it before core's write. A failure recorded independently, such as one
-from another fiber during the send, still counts, unless the transport raised
-the write error while handling it, which makes it the error's implicit cause.
+response decide for these calls. Only a send failure is forgiven: an encoding or
+message-size failure, a nil request, cancellation and the deadline still end the
+call. So does a write that fails with a code other than `unavailable`. Since
+0.5.4, a Connect write over HTTP/2 that finds a server's `RST_STREAM` fails with
+[that reset's code](../gems/connectrpc-async/README.md#connect-stream-resets),
+and any code but `unavailable` ends the call. On connectrpc-async, messages that
+had already arrived are then not delivered. If closing the send side then raises
+the write's failure again, or an I/O error or `unavailable` caused by it, core
+forgives that too; any other close failure ends the call, since the half-close
+may not have reached the server. Instrumentation outcomes leave out the forgiven
+failures and their causes, so when the response decides, observers classify the
+call by it; a close failure that ends the call is reported as such. That
+includes the raw transport failure behind a write error when the transport makes
+it the error's cause, as connectrpc-hyper and connectrpc-async do, even if the
+transport recorded it before core's write. A failure recorded independently,
+such as one from another fiber during the send, still counts, unless the
+transport raised the write error while handling it, which makes it the error's
+implicit cause.
 
 ## Bounds and protocol
 
@@ -573,7 +579,8 @@ send the bytes that processing has already prepared.
 
 A successful response reaches HTTP EOF, the end of its HTTP stream, only after
 the original processor task has completed. If cleanup fails late, the host
-aborts the response instead, which resets the stream on HTTP/2. Admission is the
+aborts the response instead. On HTTP/2 that resets the stream with
+`INTERNAL_ERROR`, which a Connect client reports as `internal`. Admission is the
 slot the host reserves for each accepted request. A request holds its admission,
 and a graceful drain waits for it, through processing, the wire tail (sending
 the rest of the response on the wire) and cleanup.

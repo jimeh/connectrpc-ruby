@@ -50,6 +50,9 @@ The [changelog](../CHANGELOG.md) lists every change.
     unary call could then return OK with an empty message, and a stream could
     raise "Missing streaming terminal". The response is now read in full, and
     the reset does not change the result.
+  - When the client itself reset the stream before END_STREAM because the server
+    sent a malformed frame, such as a `WINDOW_UPDATE` of 0, the call could also
+    return OK with missing data. It now raises `unavailable`.
 - On connectrpc-async, a Connect server-streaming call whose request is still
   being sent when the server resets the stream with `NO_ERROR` now fails at that
   write with `internal`, without the messages that had already arrived. Before,
