@@ -2,6 +2,6 @@
 
 module ConnectRPC
   module Hyper
-    VERSION = "0.5.3" # x-release-please-version
+    VERSION = "0.5.4" # x-release-please-version
   end
 end

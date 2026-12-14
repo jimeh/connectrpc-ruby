@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.4](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.3...v0.5.4) (2026-12-14)
+
+
+### Bug Fixes
+
+* report Connect stream resets with connect-go's codes ([#311](https://github.com/jimeh/connectrpc-ruby/issues/311)) ([40ff74c](https://github.com/jimeh/connectrpc-ruby/commit/40ff74c5a1121092c8b4c57515f079813ff6134e))
+
 ## [0.5.3](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.2...v0.5.3) (2026-12-14)
 
 
