@@ -53,15 +53,20 @@ class Appliance
     @hub.subscribe(request, timeout: nil) do |commands|
       # Only an accepted call has this header. A hub that fails every call must
       # not reset the delay.
-      if (position = commands.headers["push-position"])
-        # The hub never refuses 0. An appliance that went on asking for 0 until
-        # its first command could miss some in a hub restart without knowing.
-        @last_id = Integer(position.first)
-        say "subscribed after #{@last_id}"
-        @delay = FIRST_DELAY
-      end
+      position, = commands.headers["push-position"]
+      accepted(Integer(position)) if position
       commands.each { |command| apply(command) }
     end
+  end
+
+  def accepted(position)
+    say "subscribed after #{position}"
+    load_state(position) if @last_id.zero?
+    # Adopted even before the first command. The hub never refuses 0, so an
+    # appliance that went on asking for 0 could miss commands in a hub restart
+    # without knowing.
+    @last_id = position
+    @delay = FIRST_DELAY
   end
 
   def apply(command)
@@ -69,12 +74,20 @@ class Appliance
     @last_id = command.id
   end
 
+  # Without a position, the hub's log does not reach back to the beginning. A
+  # real appliance loads its complete state from the central service here. It has
+  # to do that after the hub accepted the call: then every command published
+  # since the load began also arrives on this call, or the call fails with
+  # out_of_range and the appliance starts over. A state loaded before the call
+  # could be older than the log, and the gap would go unnoticed. Some commands
+  # may already be part of the state, so applying has to be safe to repeat.
+  def load_state(position)
+    say "loads its complete state, then continues after #{position}"
+  end
+
   # The hub no longer has the commands that followed the last one applied here,
-  # so going on would skip them silently. A real appliance loads its complete
-  # state from the central service at this point. It then starts over at 0, which
-  # replays what the hub still holds. Commands published during the load are not
-  # lost that way, but some may already be part of that state, so applying has
-  # to be safe to repeat.
+  # so going on would skip them silently. Giving up the position makes the next
+  # accepted call load the complete state.
   def resynchronize
     say "must resynchronize: it may have missed commands after #{@last_id}"
     @last_id = 0
