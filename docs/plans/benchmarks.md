@@ -828,8 +828,10 @@ renders `summary.md` from it, also after a failed or hung run, with a
 
 **Committed baselines.** Each phase PR commits its baseline run's
 `results.jsonl` and `summary.md` under
-`bench/results/<YYYY-MM-DD>-<label>/`. The PR body quotes the summary and the
-findings section (D8). Ad hoc runs stay in `vendor/bench/`.
+`bench/results/<YYYY-MM-DD>-<label>/`, with its findings (D8) in
+`findings.md`. Evidence runs the findings cite, such as demonstrations and
+component measurements, go in sibling directories. The PR body quotes the
+summary and the findings section. Other ad hoc runs stay in `vendor/bench/`.
 
 Alternatives:
 

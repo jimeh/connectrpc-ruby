@@ -20,10 +20,10 @@ Server-side skew stayed within about 6 ms, except at the start of the Falcon
 c8 group's window, where it reached 103 ms on both Rubies.
 
 Per D6 and D8, only the 28 predeclared five-round primary comparisons carry
-findings. All 28 have non-overlapping ranges. If the comparisons are
-independent and each pair's runs are exchangeable, the chance of at least one
-chance difference among 28 is about 20%, and at most about 22% by the union
-bound (D6). Every other difference below is exploratory. Each can only
+findings. All 28 have non-overlapping ranges. Assuming exchangeable runs,
+the chance of at least one chance difference among 28 is about 20% if the
+comparisons are independent, and at most about 22% by the union bound either
+way (D6). Every other difference below is exploratory. Each can only
 propose a primary comparison for a later run.
 
 ## Finding 1: hyper `:pooled` against `ThreadedTransport`, warm 1 KiB
@@ -54,35 +54,39 @@ concurrency 8 and 64 on Connect, and 418-551% on gRPC.
 
 Exploratory observations from the same runs:
 
-- On Connect, `ThreadedTransport` throughput at concurrency 64 was 1.7-2.9% below
-  concurrency 8 on both Rubies. On gRPC it rose from 8 to 64: by 9% on Ruby
-  3.4.12 (604 to 660 calls/s) and by 15% on Ruby 4.0.9 (615 to 707).
+- On Connect, `ThreadedTransport`'s median throughput at concurrency 64 was
+  1.7-2.9% below its median at concurrency 8, but only on Ruby 4.0.9
+  plaintext did the ranges not overlap; the other three are within the
+  observed spread. On gRPC it rose from 8 to 64 with non-overlapping ranges in
+  all four: by 9% on Ruby 3.4.12 (604 to 660 calls/s plaintext, 581 to 633
+  TLS) and by 14-15% on Ruby 4.0.9 (615 to 707 plaintext, 589 to 672 TLS).
 - In every one of these cells, the `ThreadedTransport` client process used
-  0.89-1.04 CPU, though it was pinned to two CPUs. The Go server used
-  0.15-0.39 CPU. On Connect, the server never had more than 3 calls in flight
-  in a per-second sample, while the client kept 8 or 64 outstanding. On gRPC
-  at concurrency 64, it held up to 54. hyper `:pooled`'s client used 1.54 CPU
-  at Connect concurrency 8 on Ruby 3.4.12.
-- `ThreadedTransport` spent 0.68-2.25 ms of client CPU per call. That is
-  3.1-3.5 times hyper's on Connect and 3.6-5.5 times on gRPC. The two are
-  compared as whole variants (D4), so these runs say nothing about which part
-  of the call path the CPU went to.
+  0.89-1.04 CPU in individual runs (cell medians 0.96-1.04), though it was
+  pinned to two CPUs. The Go server used 0.15-0.39 CPU in individual runs. On
+  Connect, the server never had more than 3 calls in flight in a per-second
+  sample, while the client kept 8 or 64 outstanding. On gRPC at concurrency
+  64, it held up to 54. hyper `:pooled`'s client used 1.54 CPU (median) at
+  Connect concurrency 8 on Ruby 3.4.12.
+- `ThreadedTransport`'s cell medians were 0.68-2.25 ms of client CPU per call
+  (0.67-2.32 ms in individual runs). By cell median, that is 3.1-3.5 times
+  hyper's on Connect and 3.6-5.5 times on gRPC. The two are compared as whole
+  variants (D4), so these runs say nothing about which part of the call path
+  the CPU went to.
 - Under CPU contention, with four CPU-bound Ruby threads in the client
   (`contention-connect-16b-c1-tsdefault`, 16 B, 3 rounds), the
-  `ThreadedTransport` p50 was 1,216 ms and hyper's 405 ms. With
-  `RUBY_THREAD_TIMESLICE=10` they were 121 ms and 40 ms. The earlier spike
+  `ThreadedTransport` p50 was 1,216 ms on Ruby 3.4.12 (1,214 ms on 4.0.9) and
+  hyper's 405 ms on both. With `RUBY_THREAD_TIMESLICE=10` they were 121 ms and
+  40 ms on both. The earlier spike
   measured 1.2 s for the prototype and explained it as about 12 GVL waits per
   call (`docs/plans/threaded-transport.md:115-133`). These runs do not count
   waits.
-- With YJIT, `ThreadedTransport` reached 2,242 Connect calls/s at concurrency 8
-  on Ruby 3.4.12 (`yjit-connect-1k-c8`, a different group, so the figure is not
-  paired with the table above).
 
 What it suggests:
 
-- A documented result. In these groups, hyper `:pooled` completed 2.5 to 6.5
-  times as many calls per second as `ThreadedTransport` on both Rubies,
-  plaintext and TLS. It is the choice for throughput.
+- A documented limit. In these groups, `ThreadedTransport` completed 15-40%
+  as many calls per second as hyper `:pooled` (hyper completed 2.5 to 6.5
+  times as many), on both Rubies, plaintext and TLS, with YJIT off. hyper `:pooled` is the choice for
+  throughput.
 - Proposals, each its own issue since phase 1 changes no library code:
   - a direct measurement of `ThreadedTransport`'s per-call path, counting
     thread handoffs, reactor wake-ups and GVL waits per call, to find where
@@ -134,11 +138,12 @@ tools corroborate each other.
 
 What it suggests:
 
-- A documented result. On a 16-byte echo whose handler does no work, the
-  parked watcher from #279 costs 5.6-6.6% of Falcon's server CPU per call.
-  These runs do not measure the share for a handler that does real work. The
-  watcher gives HTTP/1.1 disconnect detection, so this proposes no change to
-  it. Phase 2's findings propose whether to retire `falcon:bench:http1` (see
+- A documented limit, with no change proposed. On the harness's 16-byte
+  echo, which checks the request and builds the response but does no
+  application work, the parked watcher from #279 raises Falcon's server CPU
+  per call by 5.6-6.6%. These runs do not measure the effect for a handler
+  that does application work. The watcher gives HTTP/1.1 disconnect
+  detection. Phase 2's findings propose whether to retire `falcon:bench:http1` (see
   the plan's "Existing tasks").
 
 ## Other exploratory observations
@@ -198,10 +203,11 @@ revision after the baseline.
 
 - `demo-stream-limit`: the Go server allows 4 concurrent streams and holds
   each response for 20 ms. `ThreadedTransport` at concurrency 16 reached 177
-  calls/s, against a ceiling of 200, on 1 connection. In 25 of the 30
-  per-second samples, the Go server had 4 calls in flight and the client's
-  `pending_calls` was 12, the other calls waiting for stream capacity. In the
-  other 5 samples, `pending_calls` was 8.
+  calls/s, against a ceiling of 200, on 1 connection. The Go server had 4
+  calls in flight in 25 of its 30 per-second samples, and never more. The
+  client's `pending_calls`, the calls waiting for stream capacity, was 12 in
+  25 of its 30 samples and 8 in the other 5. Paired by time, 24 samples show
+  both 4 in flight and 12 pending.
 - `demo-one-connection`: `ThreadedTransport` and hyper `:pooled` at
   concurrency 8. Each used 1 client connection, the Go server accepted 1, and
   the client's `pending_calls` stayed at 0.
@@ -212,8 +218,9 @@ Every pooled run outside the first-call groups opened no connection inside
 its measurement window. First-call runs have no measurement window; each
 started 20 processes, and the server accepted 20 connections per run. In the
 Falcon c8 group, the Go driver's dial records show 8-9 connections per run,
-all opened during warm-up. The Go reference in the same group, pooled
-HTTP/1.1 from Go's `net/http`, accepted 8-11. Both dial concurrently while
-the pool fills, and the pool closes the extra idle connections. Ruby clients
+none inside the measurement window. The Go reference in the same group,
+pooled HTTP/1.1 from Go's `net/http`, accepted 8-11. The records do not show
+why more than 8 opened; concurrent dials while the pool fills is the likely
+cause, but it is an inference. Ruby clients
 use server-side evidence. That evidence cannot detect a swap between two
 overlapping per-call calls (contract R1).
