@@ -55,6 +55,9 @@ type ServeConfig struct {
 	Plant           string `json:"plant"`
 	ResponseDelayMS int    `json:"response_delay_ms"`
 	DrainMS         int    `json:"drain_ms"`
+	// Fleet makes the server note when it checked each request's message and
+	// which connections received bytes in the window (fleet_server.go).
+	Fleet bool `json:"-"`
 }
 
 // connRecord is one accepted socket, identified for its whole lifetime by its
@@ -65,6 +68,8 @@ type connRecord struct {
 	Closed     atomic.Uint64
 	RemotePort int
 	Calls      atomic.Uint64
+	// ReadInWindow is kept only by a fleet's servers.
+	ReadInWindow atomic.Bool
 }
 
 // trackingListener wraps the TCP listener below TLS, so connect-go (net/http)
@@ -89,6 +94,14 @@ func (l *trackingListener) Accept() (net.Conn, error) {
 	return l.server.track(conn), nil
 }
 
+func (c *trackedConn) Read(buffer []byte) (int, error) {
+	count, err := c.Conn.Read(buffer)
+	if window := c.server.window.Load(); window != nil && count > 0 && window.InWindow(monotonic()) {
+		c.record.ReadInWindow.Store(true)
+	}
+	return count, err
+}
+
 func (c *trackedConn) Close() error {
 	c.once.Do(func() { c.server.untrack(c) })
 	return c.Conn.Close()
@@ -107,6 +120,8 @@ type Server struct {
 
 	inflight  atomic.Int64
 	openConns atomic.Int64
+	// window is set only in a fleet, once its schedule is known.
+	window atomic.Pointer[Schedule]
 
 	http *http.Server
 	grpc *grpc.Server
@@ -228,6 +243,9 @@ func (s *Server) respond(ctx context.Context, current *call, sizeHeaderValue str
 	if err != nil {
 		current.entry.Outcome = ledgerBadInput
 		return nil, fmt.Errorf("request payload check failed: %w", err)
+	}
+	if s.config.Fleet {
+		current.entry.Checked = monotonic()
 	}
 	payload := in.Payload
 	switch s.config.Plant {
@@ -498,6 +516,7 @@ func (s *Server) connectionsLocked() []map[string]any {
 		records = append(records, map[string]any{
 			"id": record.ID, "accepted": record.Accepted, "closed": record.Closed.Load(),
 			"remote_port": record.RemotePort, "calls": record.Calls.Load(),
+			"read_in_window": record.ReadInWindow.Load(),
 		})
 	}
 	return records

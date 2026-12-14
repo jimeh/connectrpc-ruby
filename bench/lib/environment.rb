@@ -118,9 +118,18 @@ module Bench
         "governor" => read("/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor"),
         "smt" => read("/sys/devices/system/cpu/smt/active"),
         "memory_kb" => meminfo("MemTotal"), "kernel" => read("/proc/sys/kernel/osrelease"),
-        "load_average" => load_average,
+        "load_average" => load_average, "limits" => limits,
         "settings" => settings
       }
+    end
+
+    # What bounds a fleet run's descriptors, accept queues and dials (D10).
+    def limits
+      soft, hard = Process.getrlimit(:NOFILE)
+      { "nofile_soft" => soft, "nofile_hard" => hard, "ruby_somaxconn" => Socket::SOMAXCONN,
+        "somaxconn" => read("/proc/sys/net/core/somaxconn")&.to_i,
+        "tcp_max_syn_backlog" => read("/proc/sys/net/ipv4/tcp_max_syn_backlog")&.to_i,
+        "ephemeral_ports" => read("/proc/sys/net/ipv4/ip_local_port_range")&.split&.map(&:to_i) }
     end
 
     def load_average = (read("/proc/loadavg") || "").split.first(3).map(&:to_f)

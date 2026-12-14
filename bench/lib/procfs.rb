@@ -40,6 +40,16 @@ module Bench
       false
     end
 
+    # Open file descriptors. Linux 6.2 and later give the count as the
+    # directory's size; a listing, which an older kernel needs, can wait for
+    # the GVL many times on a busy host.
+    def open_files
+      count = File.stat("/proc/self/fd").size
+      count.positive? ? count : Dir.children("/proc/self/fd").size - 1
+    rescue SystemCallError, IOError
+      nil
+    end
+
     def thread_cpu = Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID)
 
     # CPU seconds of every thread of this process. Unlike a /proc read, it

@@ -1064,7 +1064,8 @@ Three connection states:
   timer starts and closed after it stops. hyper builds its TLS configuration
   in the first dial, so that cost is inside the broadcast. The process is
   warm: hyper's runtime has started and the code is loaded.
-- *Per call.* `connections: :per_call`.
+- *Per call.* `connections: :per_call`. The client is primed here too, so a
+  fault run's first broadcast does not carry one-off start-up work.
 
 Cold is proved per call, as D3 proves a per-call connection: the server saw
 the connection accepted between that call's start and end, and it carried only
@@ -1132,10 +1133,11 @@ one message on each queue. This is the design the guide describes.
   difference needs no synchronization, and a negative one fails the run. It
   covers waking the stream's fiber, encoding, TLS, HTTP/2 framing, loopback
   and Go's decoding. It leaves out a message broker and the network.
-- *Schedule.* Pushes have absolute slots from the window's start. The publisher
-  shares the host's reactor, so it can run late. It then publishes late and
-  never skips a slot. Latency runs from the actual publication, and the
-  lateness against the slot is reported beside it.
+- *Schedule.* Pushes have absolute slots from the window's start, half an
+  interval off the whole seconds at which the sides sample themselves. The
+  publisher shares the host's reactor, so it can run late. It then publishes
+  late and never skips a slot. Latency runs from the actual publication, and
+  the lateness against the slot is reported beside it.
 - *Broadcast.* One message to every client, one slot a second. It completes
   when the last client has decoded it, and a run reports the median over its
   slots. A broadcast that starts before the previous one completed fails the

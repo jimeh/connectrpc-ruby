@@ -94,3 +94,17 @@ func statusField(field string) string {
 func resetPeak() bool {
 	return os.WriteFile("/proc/self/clear_refs", []byte("5"), 0) == nil
 }
+
+// openFiles counts this process's open descriptors, or is nil where /proc is
+// unavailable. Linux 6.2 and later give the count as the directory's size;
+// before that it is listed, without the descriptor the listing holds.
+func openFiles() any {
+	if info, err := os.Stat("/proc/self/fd"); err == nil && info.Size() > 0 {
+		return int(info.Size())
+	}
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return nil
+	}
+	return len(entries) - 1
+}

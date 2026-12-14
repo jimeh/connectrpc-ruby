@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "json"
+require_relative "fleet_summary"
 require_relative "histogram"
 require_relative "matrix"
 
@@ -13,8 +14,11 @@ module Bench
   # primary group's comparison with fewer than five rounds is exploratory
   # and carries no finding. Go references appear only under "Go
   # references", without a verdict. Each Ruby gets its own section and
-  # primary comparisons; results from different Rubies never merge.
+  # primary comparisons; results from different Rubies never merge. The fleet
+  # groups' tables and metrics are in bench/lib/fleet_summary.rb.
   class Summary
+    include FleetSummary
+
     CLAIM_ROUNDS = 3
     PRIMARY_ROUNDS = 5
     P99_CALLS = 1_000
@@ -57,6 +61,7 @@ module Bench
         line
         primary
         results
+        idle_memory
         references
         attribution
         connections
@@ -115,6 +120,7 @@ module Bench
            "pinning #{(settings['pinning'] || {}).map { |role, cpus| "#{role} #{cpus}" }.join(', ')}")
       line("- Warm-up #{settings['warmup_s']} s, window #{settings['window_s']} s, drain #{settings['drain_s']} s; " \
            "rounds #{settings['rounds']} (primary #{settings['primary_rounds']}); seed #{settings['seed']}")
+      fleet_limits
       status = @supervisor ? @supervisor["status"] : "incomplete (no supervisor record)"
       status = "#{status} (#{@supervisor['reason']})" if @supervisor&.dig("reason")
       groups = @by_ruby.values.flatten.count { |record| record["type"] == "group" }
@@ -198,7 +204,7 @@ module Bench
       line
       line("This run made #{counts.values.sum} primary comparison(s) across #{@rubies.size} Ruby version(s) " \
            "(#{counts.map { |ruby, count| "#{ruby}: #{count}" }.join('; ')}); phase 1 plans 28 and phase 2 plans 24 " \
-           "across both Rubies. " \
+           "across both Rubies#{', and the fleet groups 10' if fleet?}. " \
            "Each Ruby's section lists its own; results from different Rubies never merge.")
       line
     end
@@ -219,9 +225,13 @@ module Bench
       line
     end
 
-    def primary_metric(group) = SERVER_KINDS.include?(group["kind"]) ? :server_cpu : :throughput
+    def primary_metric(group)
+      FLEET_PRIMARY.fetch(group["kind"]) { SERVER_KINDS.include?(group["kind"]) ? :server_cpu : :throughput }
+    end
 
     def metric_values(group, entry, metric)
+      return fleet_times(passed(group, entry), metric.to_s) if FLEET_METRICS.key?(metric)
+
       passed(group, entry).map do |run|
         metric == :server_cpu ? cpu_per_thousand(run, "server") : throughput(run)
       end
@@ -233,17 +243,24 @@ module Bench
       a, b = pair.map { |entry| stats(metric_values(group, entry, metric)) }
       unit, digits = metric_unit(metric)
       [group, metric_name(metric), "#{pair[0]} #{spread(a, unit, digits)}", "#{pair[1]} #{spread(b, unit, digits)}",
-       verdict(group, pair, a, b, primary: true)]
+       verdict(group, pair, a, b, primary: true, time: FLEET_METRICS.key?(metric))]
     end
 
-    def metric_name(metric) = metric == :server_cpu ? "server CPU per 1,000 calls" : "throughput"
+    def metric_name(metric)
+      FLEET_METRICS.fetch(metric) { metric == :server_cpu ? "server CPU per 1,000 calls" : "throughput" }
+    end
 
-    def metric_unit(metric) = metric == :server_cpu ? [" CPU s/1000 calls", 4] : [" calls/s", 0]
+    def metric_unit(metric)
+      return [" ms", 1] if FLEET_METRICS.key?(metric)
+
+      metric == :server_cpu ? [" CPU s/1000 calls", 4] : [" calls/s", 0]
+    end
 
     # D6's rule: no claim from a failed or incomplete group or below three
     # rounds, and a primary group's comparison below five rounds is
-    # exploratory, with no finding.
-    def verdict(group, pair, first, second, primary:)
+    # exploratory, with no finding. time: the metric is a time, so the
+    # verdict names the lower variant.
+    def verdict(group, pair, first, second, primary:, time: false)
       return "no claim: the group failed or is incomplete" unless complete?(group)
       return "no claim: fewer than #{CLAIM_ROUNDS} rounds" if rounds(group) < CLAIM_ROUNDS
       return "no claim: missing runs" unless first && second && [first, second].all? { |s| s["n"] == rounds(group) }
@@ -252,12 +269,19 @@ module Bench
       end
 
       if first["max"] < second["min"] || second["max"] < first["min"]
+        return lower_verdict(pair, first["median"], second["median"]) if time
+
         higher = first["median"] > second["median"] ? pair[0] : pair[1]
         ratio = ([first["median"], second["median"]].max / [first["median"], second["median"]].min) - 1
         format("ranges do not overlap: %<higher>s higher by %<pct>.1f%% (medians)", higher: higher, pct: ratio * 100)
       else
         "within the observed spread"
       end
+    end
+
+    def lower_verdict(pair, first, second)
+      lower, share = first < second ? [pair[0], first / second] : [pair[1], second / first]
+      format("ranges do not overlap: %<lower>s lower by %<pct>.1f%% (medians)", lower: lower, pct: (1 - share) * 100)
     end
 
     # ---- per-group results -----------------------------------------------
@@ -278,7 +302,10 @@ module Bench
         case group["kind"]
         when "open" then open_results(group)
         when "first_call" then first_call_results(group)
-        else host_group?(group) ? host_results(group) : closed_results(group)
+        else
+          if fleet_group?(group) then fleet_results(group)
+          else host_group?(group) ? host_results(group) : closed_results(group)
+          end
         end
         position_table(group)
         line
@@ -644,6 +671,10 @@ module Bench
       line(SWAP_NOTE)
       line
       line(DRIVER_NOTE)
+      line
+      return unless fleet?
+
+      line(FLEET_NOTE)
       line
     end
 

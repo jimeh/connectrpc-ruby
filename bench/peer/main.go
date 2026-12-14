@@ -1,10 +1,12 @@
 // The benchmark harness's fixed Go peer (docs/plans/benchmarks.md, D2). It
 // holds the other side constant while a Ruby side is measured:
 //
-//	peer serve   connect-go or grpc-go Peer server with a per-request ledger
-//	peer load    connect-go unary closed-loop driver (Go references, Ruby hosts)
+//	peer serve      connect-go or grpc-go Peer server with a per-request ledger
+//	peer load       connect-go unary closed-loop driver (Go references, Ruby hosts)
+//	peer fleet      many connect-go Peer servers, some of them faulty (D10)
+//	peer subscribe  many connect-go clients, each holding one stream (D10)
 //
-// Both speak the control protocol on stdin and stdout (control.go) under
+// All speak the control protocol on stdin and stdout (control.go) under
 // scripts/bench.rb, which starts each in its own process group.
 package main
 
@@ -23,7 +25,7 @@ func jsonUnmarshal(data []byte, target any) error {
 
 func main() {
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: peer serve|load")
+		fmt.Fprintln(os.Stderr, "usage: peer serve|load|fleet|subscribe")
 		os.Exit(2)
 	}
 	control := &Control{out: os.Stdout}
@@ -34,6 +36,10 @@ func main() {
 		err = serve(control, commands)
 	case "load":
 		err = load(control, commands)
+	case "fleet":
+		err = fleet(control, commands)
+	case "subscribe":
+		err = subscribe(control, commands)
 	default:
 		err = fmt.Errorf("unknown mode %q", os.Args[1])
 	}

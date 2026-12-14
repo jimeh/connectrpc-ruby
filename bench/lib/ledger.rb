@@ -15,7 +15,10 @@ module Bench
     ENTRY_FORMAT = "Q<Q<Q<Q<L<L<L<L<"
     ENTRY_SIZE = 48
 
-    OUTCOMES = { completed: 1, rejected: 2, timed_out: 3, expired_in_queue: 4, unavailable: 5, failed: 6 }.freeze
+    # :refused and :connect_timed_out name the cause of an unavailable call,
+    # which only the fleet client tells apart (bench/lib/fleet_client_side.rb).
+    OUTCOMES = { completed: 1, rejected: 2, timed_out: 3, expired_in_queue: 4, unavailable: 5, failed: 6,
+                 refused: 7, connect_timed_out: 8 }.freeze
     OUTCOME_NAMES = OUTCOMES.invert.freeze
     # :unfinished marks a request still running when the server took its
     # snapshot (bench/peer/server.go Finish).

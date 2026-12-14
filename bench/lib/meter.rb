@@ -26,12 +26,13 @@ module Bench
 
     # gauges: -> Hash for each sample. counters: -> Hash of the side's own
     # counters, read at both boundaries inside the resource bracket.
-    def initialize(schedule, gauges:, counters: nil)
+    # quiescent: an RSS the side read earlier, before its fleet connected.
+    def initialize(schedule, gauges:, counters: nil, quiescent: nil)
       @schedule = schedule
       @gauges = gauges
       @counters = counters
       @samples = []
-      @quiescent = Procfs.status_kb("VmRSS")
+      @quiescent = quiescent || Procfs.status_kb("VmRSS")
       @thread = Thread.new { run }
     end
 

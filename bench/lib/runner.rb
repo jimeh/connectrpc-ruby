@@ -3,6 +3,7 @@
 require "fileutils"
 require "json"
 require_relative "environment"
+require_relative "fleet_executor"
 require_relative "histogram"
 require_relative "ledger"
 require_relative "matrix"
@@ -46,6 +47,8 @@ module Bench
     # settings: the run-level settings record. work_root: where per-run work
     # directories go, by default vendor/bench/.work/<results directory name>
     # beside the results directory.
+    # fleet_timing: the warm-up and window to use in every fleet group (D10)
+    # in place of its own.
     # SIGTERM interrupts a run like SIGINT. The trap queues the Interrupt on
     # the main thread rather than raising from the handler, so it waits out
     # the supervisor's Thread.handle_interrupt sections (spawn through
@@ -55,13 +58,15 @@ module Bench
     end
 
     def initialize(groups:, sides:, out:, settings:, timing: Timing.default, seed: 1, rounds: 3, primary_rounds: 5,
-                   first_call_processes: FIRST_CALL_PROCESSES, log: $stderr, environment: nil, work_root: nil)
+                   first_call_processes: FIRST_CALL_PROCESSES, log: $stderr, environment: nil, work_root: nil,
+                   fleet_timing: {})
       @groups = order_groups(groups)
       @rubies = sides.is_a?(Hash) ? sides : { RUBY_VERSION => sides }
       @out = out
       @work_root = work_root || File.join(File.dirname(out), ".work", File.basename(out))
       @settings = settings
       @timing = timing
+      @fleet_timing = fleet_timing
       @seed = seed
       @rounds = rounds
       @primary_rounds = primary_rounds
@@ -211,6 +216,10 @@ module Bench
                    server, client = sides.first_call(group, entry, work)
                    FirstCallExecutor.new(processes: @first_call_processes, id: id, work: work, server: server,
                                          client: client, timing: @timing, reconcile: reconcile)
+                 elsif group.fleet
+                   server, client = sides.run(group, entry, work: work, loop_config: loop_config)
+                   FleetExecutor.new(parameters: Fleet.parameters(group.fleet, entry), id: id, work: work,
+                                     server: server, client: client, timing: timing_for(group))
                  else
                    server, client = sides.run(group, entry, work: work, loop_config: loop_config)
                    RunExecutor.new(id: id, work: work, server: server, client: client, timing: @timing,
@@ -218,6 +227,11 @@ module Bench
                  end
       executor.execute
       executor.result
+    end
+
+    # A fleet group has its own warm-up and window (D10).
+    def timing_for(group)
+      @timing.with(**group.fleet.to_h.slice(:warmup, :window), **@fleet_timing)
     end
 
     def reconcile(group, entry, schedule, work)
@@ -234,6 +248,7 @@ module Bench
                          "group_kind" => group.kind.to_s, "protocol" => group.protocol, "payload" => group.payload,
                          "concurrency" => group.concurrency, "loop" => group.loop.to_s, "rule" => group.rule.to_s,
                          "yjit" => group.yjit, "timeslice" => group.timeslice, "loop_config" => loop_config)
+      run["fleet"] = Fleet.parameters(group.fleet, entry) if group.fleet
       run.merge!(result.slice("status", "failure", "failures", "schedule", "reconcile", "elapsed_s", "survivors"))
       run["prepared"] = result.select { |key, _| key.start_with?("prepared_") }
       run["quiescent_rss_kb"] = result.select { |key, _| key.start_with?("quiescent_rss_kb_") }
@@ -253,8 +268,14 @@ module Bench
     def progress(group, entry, round, position, result)
       detail = result["failure"] ? " #{result['failure']['side']}: #{result['failure']['message']}" : ""
       throughput = result.dig("sides", "client", "throughput")
-      rate = throughput ? format(" %.0f calls/s", throughput) : ""
+      rate = throughput ? format(" %.0f calls/s", throughput) : fleet_progress(result)
       "Ruby #{@ruby} #{group.id} round #{round} position #{position} #{entry.id}: #{result['status']}#{rate}#{detail}"
+    end
+
+    def fleet_progress(result)
+      figures = result.dig("reconcile", "figures") || {}
+      name = %w[completion reconnect].find { |key| figures[key] }
+      name ? format(" #{name} %.1f ms", figures[name]["median"] / 1e6) : ""
     end
 
     # Open loop runs at a fraction of the slowest plaintext Ruby variant's

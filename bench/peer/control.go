@@ -262,6 +262,9 @@ type CallRecord struct {
 type LedgerEntry struct {
 	CallID, ConnID, Received, Done       uint64
 	HTTP, Outcome, ReqEncoding, Encoding uint32
+	// Checked is when a fleet's server had decoded and checked the request's
+	// message. Only a fleet's ledger writes it (fleet_server.go).
+	Checked uint64
 }
 
 func encodingCode(name string) uint32 {
