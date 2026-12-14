@@ -167,7 +167,8 @@ class PushExamples
     @relay.target = @port
     appliance.wait_for_line(/^a1 must resynchronize: .* after #{position}$/, DELIVERY_TIMEOUT)
     # Only the new hub's answer has this position, so the load came after it.
-    appliance.wait_for_line(/^a1 loads its complete state, then continues after (?!#{position}$)\d+$/, DELIVERY_TIMEOUT)
+    resumed = appliance.wait_for_line(/^a1 subscribed after (?!#{position}$)(\d+)$/, DELIVERY_TIMEOUT)[1]
+    appliance.wait_for_line(/^a1 loads its complete state, then continues after #{resumed}$/, EVIDENCE_TIMEOUT)
     stop(appliance, "INT", "a1 stopped")
     stop(@hub, "INT", "hub server stopped")
     passed "an appliance that received no command resynchronizes after a hub restart"

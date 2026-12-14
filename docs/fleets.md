@@ -273,11 +273,12 @@ restart, with each appliance's last acknowledged ID, and decide how long to keep
 them. The example hub keeps the last commands in memory only. When an appliance
 asks for more than it has, it answers `out_of_range`, and the appliance has to
 fetch the full state instead of missing messages silently. A real service needs
-that path too, and its order matters: open the stream first, then fetch the
-state, then apply what the stream delivers. Messages published between a fetch
-and a later subscription could already have left the log. For the same reason
-the hub tells an appliance its position when it accepts the stream, because an
-appliance that kept asking from the beginning would never be refused.
+that path too, and its order matters: open the stream, wait until the service
+accepts it, fetch the state, then apply what the stream delivers. Messages
+published between a fetch and a later subscription could already have left the
+log. For the same reason the hub tells an appliance its position when
+it accepts the stream, because an appliance that kept asking from the beginning
+would never be refused.
 
 **Routing between processes.** A stream lives in one process. With several hub
 processes, or a web application that decides what to push, a message has to
