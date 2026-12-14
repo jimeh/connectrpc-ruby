@@ -8,7 +8,7 @@ driver was pinned to CPUs 1-2 and the Ruby host to CPUs 3-4. The coordinator
 confirmed that no other build, test or benchmark of this project ran during
 the window. The host's resident services still ran. A load probe took the
 one-minute load average every minute, from the start of the baseline to the end
-of the component run: median 2.33, 95th percentile 3.09 and maximum 3.91 over
+of the component run: median 2.3, 95th percentile 3.1 and maximum 3.9 over
 338 samples, including the benchmark's own load. The probe's log is not
 committed.
 
@@ -58,7 +58,23 @@ Exploratory observations from the same runs:
   route. On Ruby 4.0.9 they cover 0.423-0.508 against 0.330-0.337. In the
   three-round 64 KiB group at concurrency 64, one Ruby 4.0.9 run used 1.012 and
   the other two 0.626 and 0.638. The size of the concurrency 64 difference is
-  therefore less certain than its direction, and the cause is not known.
+  therefore less certain than its direction.
+- In some fallback runs the process's memory grew steadily through the window.
+  The clearest is the run at 1.012: its RSS rose every second, from 608 to
+  1,330 MiB, while the other two rounds peaked at 215 and 236 MiB. That growth
+  is about 84 KiB for each call it completed, with 64 KiB messages. It
+  continued through six major GCs, and the process ended with 2.0 million live
+  heap slots against about 0.2 million. GC took 0.27 ms per call against 0.05.
+  In the 1 MiB group at concurrency 8 on Ruby 4.0.9, one round rose from 267 to
+  1,395 MiB, dropped to 455 and rose again to 1,483. The two slowest Ruby
+  3.4.12 runs at 1 KiB and concurrency 64 peaked at 216 and 235 MiB, against
+  62-69 MiB in the other three.
+- RSS grew by more than 50 MiB inside the window in 14 of the fallback's 144
+  runs, 5 of `falcon-h1`'s 144 (all at 1 MiB), 2 of `falcon-h2`'s 264 and none
+  of `async-host`'s 264. The records do not show what holds the memory or
+  whether it is released after the load stops. Growth does not explain all of
+  the spread: on Ruby 4.0.9 at 1 KiB and concurrency 64, the slowest plaintext
+  run had the lowest peak RSS.
 - The fallback allocates 67-78 more objects per call in the warm 1 KiB groups
   (for example 649 against 571 at concurrency 1 on Ruby 3.4.12).
 - The other payloads, the fresh-connection groups and the YJIT groups show the
@@ -69,9 +85,12 @@ What it suggests:
 - A documented limit. Serving RPCs on Falcon's native route costs less server
   CPU than mounting `ConnectRPC::Rack` as the fallback application. The Falcon
   README could say so where it describes `rack_app`.
-- A proposal: a direct measurement of the fallback path at concurrency 64,
-  recording CPU and GC time per second of a run, to find what varies between
-  runs.
+- A proposal, ahead of the others here: an investigation of the fallback's
+  memory growth under sustained load, at 64 KiB with concurrency 64 and at
+  1 MiB with concurrency 8 on Ruby 4.0.9. It should run longer than this
+  baseline's 15 s of load, record what keeps the objects alive, and check
+  whether the memory is released when the load stops. It also needs to cover
+  `falcon-h2`, which grew in two runs.
 
 ## Finding 2: Falcon over HTTP/1.1 against HTTP/2
 
@@ -91,8 +110,9 @@ of them.
 
 In all 12 comparisons HTTP/2 uses more server CPU per call: 59-65% more at
 concurrency 1 and 8, and 68-81% more at concurrency 64. This compares two whole
-pairings. The HTTP version, the number of connections and the driver's framing
-all differ, so the difference is not attributed to anything narrower.
+pairings. The HTTP version and the driver's framing differ, and at concurrency 8
+and 64 so does the number of connections, so the difference is not attributed to
+anything narrower.
 
 Exploratory observations from the same runs:
 
@@ -146,12 +166,13 @@ their runs are not paired and the range rule does not apply.
 - **Native gRPC against Connect on the same HTTP/2 host.** gRPC used more CPU
   per call in every size. For `falcon-h2` at concurrency 1 on Ruby 3.4.12 it
   was 1.04 against 0.71 at 1 KiB, and 13.5 against 4.08 at 1 MiB, with 7,464
-  against 1,649 objects allocated per call. Proposed: a direct measurement of
-  the native gRPC message path at 1 MiB, where the gap is largest.
+  against 1,649 objects allocated per call. Proposed: a primary
+  comparison of gRPC against Connect on the same HTTP/2 host at 1 MiB, in one
+  interleaved group, on server CPU per 1,000 calls.
 - **Fresh connections.** At 1 KiB and concurrency 1 on Ruby 3.4.12, one
   connection per call cost `falcon-h1` 0.76 and `falcon-h2` 1.56 in plaintext,
   and 1.34 and 2.21 with TLS. The plaintext warm groups used 0.44 and 0.71.
-- **TLS.** On warm connections TLS added 4-12% where the ranges did not
+- **TLS.** On warm connections TLS added 3-12% where the ranges did not
   overlap. They overlapped for `falcon-h1-rack` at concurrency 64 on both
   Rubies and for both gRPC hosts at concurrency 64 on Ruby 3.4.12. On fresh
   connections it added 29-78%.
@@ -183,8 +204,8 @@ result. Times are thread CPU time per operation.
 | core server gRPC | 140 | 139 | 154 | 394 |
 | host checker | 2 | 2 | 2 | 2 |
 
-The host checker runs on every request in every host, so its cost is in every
-host figure above, the same for each side of a comparison.
+Every host runs the same request check on the same payload pattern, so every
+host figure above includes that work.
 
 ## gRPC-Web demonstration
 
@@ -218,8 +239,9 @@ the gRPC-Web measurements, so it carries no comparison.
 ## Retiring `falcon:bench:http1`
 
 The plan asks phase 2 to propose whether to keep the script. The proposal is to
-retire it, in its own issue and pull request. Everything it measures is now a
-harness group, with a checked response, server CPU and an environment record:
+retire it, in its own issue and pull request. The harness now covers the same
+modes at its own concurrencies (1, 8 and 64), with a checked response, server
+CPU and an environment record:
 
 | Script | Harness |
 | --- | --- |
@@ -230,8 +252,14 @@ harness group, with a checked response, server CPU and an environment record:
 
 For a quick check, `mise run bench -- --rounds 1 --warmup 1 --window 2
 --variant falcon-h1 host-connect-16b-c1` takes the script's place. Retiring it
-gives up a second, independent HTTP/1.1 client that needs no Go build. Phase 1
-used that client to corroborate the watcher ablation, and both tools agreed.
+gives up three things:
+
+- a second, independent HTTP/1.1 client that needs no Go build, which phase 1
+  used to corroborate the watcher ablation;
+- arbitrary connection counts (the script defaults to 1 and 4);
+- the watcher ablation on the Rack fallback, `--fallback --no-watcher`, which
+  no harness group runs.
+
 `docs/plans/http1-disconnect.md` would keep its recorded numbers as history.
 
 ## What this baseline does not cover
