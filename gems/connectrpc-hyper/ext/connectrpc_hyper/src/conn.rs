@@ -663,7 +663,7 @@ fn preface_failure(hooks: &Hooks, wire: &Wire, fault: &TlsFault) -> Failure {
 
 /// Runs hyper's connection future as a tracked task that fires `closed` once
 /// the future is gone, however the task ends. The future's failure goes to
-/// `hooks`: hyper 1.13.0's HTTP/2 `ClientTask` fails with
+/// `hooks`: hyper 1.13.1's HTTP/2 `ClientTask` fails with
 /// `crate::error::TimedOut` as its source when keepalive timed out
 /// (`proto/h2/ping.rs` `KeepAliveTimedOut`, checked first in
 /// `ClientTask::poll_dispatch`), which `hyper::Error::is_timeout` reports.

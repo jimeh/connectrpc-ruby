@@ -537,6 +537,9 @@ impl CallState {
             let body = recv.body.as_mut().expect("body after head");
             let frame = body.frame().await;
             apply(recv, frame)?;
+            // Spec hold point between consuming a frame and the next poll,
+            // where the reset that ending the upload sends can land.
+            self.core.holds.reach("read:frame").await;
         }
     }
 
@@ -791,9 +794,9 @@ const PROBE_POLLS: usize = 8;
 /// frame that carried END_STREAM (its bytes stay buffered) end the
 /// response. h2 reports the end of DATA only once nothing, not even
 /// trailers, is left queued, so an HTTP/2 body that ended here has no frame
-/// left to read (`RecvHalf::end_response`). hyper up to 1.13.0 also reads a
-/// peer's RST_STREAM(NO_ERROR) as the end, after which its pipe already
-/// dropped the upload.
+/// left to read (`RecvHalf::end_response`). A peer's RST_STREAM(NO_ERROR)
+/// before the end is a body error, as hyper passes it on since 1.13.1
+/// (hyperium/hyper#4296).
 fn apply(
     recv: &mut RecvHalf,
     frame: Option<Result<Frame<Bytes>, hyper::Error>>,

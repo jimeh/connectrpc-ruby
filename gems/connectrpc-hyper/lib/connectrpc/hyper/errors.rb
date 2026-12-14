@@ -35,9 +35,14 @@ module ConnectRPC
         proxy_scheme: "unsupported proxy scheme", proxy_address: "invalid proxy address",
         proxy_cgi: "proxy refused in CGI environment"
       }.freeze
-      # The Async transport's mapping of server RST_STREAM codes for gRPC.
-      GRPC_RESET = { 3 => :resource_exhausted, 7 => :unavailable, 8 => :canceled, 11 => :resource_exhausted,
-                     12 => :permission_denied }.freeze
+      # The Async transport's mapping of server RST_STREAM codes for gRPC;
+      # any other code is internal.
+      GRPC_RESET = Hash.new(:internal).merge!(3 => :resource_exhausted, 7 => :unavailable, 8 => :canceled,
+                                              11 => :resource_exhausted, 12 => :permission_denied).freeze
+      # The Connect resets that do not raise the transport's `stream reset`:
+      # a NO_ERROR reset before the response's end cut it short, which
+      # connect-go reports as internal on every protocol.
+      CONNECT_RESET = { 0 => :internal }.freeze
 
       # A proxy the call must not use, raised before any socket opens.
       def self.proxy(kind) = Native::Failure.new(PHRASES.fetch(kind), kind, nil, nil)
@@ -55,9 +60,8 @@ module ConnectRPC
         when :response_limit then raise Error.new(:resource_exhausted, "Response exceeds byte limit"), cause: nil
         when :field_limit then raise Error.new(:resource_exhausted, "gRPC field block exceeds byte limit"), cause: nil
         when :reset
-          if grpc
-            raise Error.new(GRPC_RESET.fetch(failure.reset_code, :internal), "HTTP/2 stream reset"), cause: failure
-          end
+          code = (grpc ? GRPC_RESET : CONNECT_RESET)[failure.reset_code]
+          raise Error.new(code, "HTTP/2 stream reset"), cause: failure if code
         end
         raise transport(failure.kind), cause: failure
       end
