@@ -390,9 +390,17 @@ module Bench
              "Driver CPU per 1,000 calls", "Host allocations per call", "Host peak sampled RSS", "Host VmHWM",
              "Host checker cost"], rows)
       line
-      line("Note: throughput and latency are the Go driver's; a host request counts as served once its " \
-           "handler has built the response message, before the host encodes and writes it.")
+      line("Note: throughput and latency are the Go driver's; #{completion_boundary(group)}.")
       host_gauges(group)
+    end
+
+    # When the host records counted a request as served, as they state it.
+    def completion_boundary(group)
+      runs = @runs.select { |run| run["group"] == group["group"] && run["kind"] != "reference" }
+      stated = runs.filter_map { |run| side(run, "server")&.dig("boundaries", "completion") }.uniq
+      return "the host records do not state when a request counts as served" if stated.empty?
+
+      "a host request counts as served at #{stated.join('; or at ')}"
     end
 
     def peak_rss(run, role) = side(run, role)&.dig("samples")&.map { |sample| sample["rss_kb"] }&.compact&.max

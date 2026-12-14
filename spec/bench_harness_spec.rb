@@ -2059,6 +2059,11 @@ RSpec.describe "Benchmark harness" do
                   "threaded, threaded+tls, hyper-per-call, hyper-per-call+tls, per-call, per-call+tls"])
       end
 
+      it "builds no side when nothing is planted, so a missing Ruby stays the bundle check's to report" do
+        groups = [Bench::Matrix.find("host-connect-1k-c8")]
+        expect(Bench::Sides.new(ruby: "9.9.9").unplanted(groups)).to eq([])
+      end
+
       it "rejects such a selection on the command line before anything starts" do
         arguments = %w[--rounds 1 --warmup 0.1 --window 0.1 --label spec-plant --plant server=corrupt
                        falcon-h1-16b-c1 host-grpc-16b-c1]
@@ -2123,6 +2128,19 @@ RSpec.describe "Benchmark harness" do
         expect(attribution).not_to include("falcon-h2")
         expect(summary).to include("Host CPU per 1,000 calls", "phase 1 plans 28 and phase 2 plans 24")
         expect(summary).not_to include("Planted run")
+      end
+
+      it "states the completion boundary the host records carry, so an earlier run re-renders with its own" do
+        path = File.join(dir, "results.jsonl")
+        render
+        older = "handler completion, before the host writes the response"
+        lines = File.readlines(path).map do |line|
+          record = JSON.parse(line)
+          record["boundaries"] = { "completion" => older } if record["type"] == "side" && record["role"] == "server"
+          "#{JSON.generate(record)}\n"
+        end
+        File.write(path, lines.join)
+        expect(Bench::Summary.render(path)).to include("a host request counts as served at #{older}.")
       end
 
       it "marks a planted run and lists every failure of a failed run" do

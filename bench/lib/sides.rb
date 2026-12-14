@@ -156,6 +156,8 @@ module Bench
     # One line per selected group and requested plant that some of the
     # group's runs would not receive, judged from the sides those runs start.
     def unplanted(groups)
+      return [] if @plants.empty?
+
       groups.flat_map do |group|
         planted = group.entries.to_h { |entry| [entry.id, planted_roles(group, entry)] }
         @plants.filter_map do |role, kind|
