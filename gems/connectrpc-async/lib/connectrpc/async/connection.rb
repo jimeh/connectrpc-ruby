@@ -961,6 +961,13 @@ module ConnectRPC
 
         def response_ended? = !!@response_ended
 
+        # Marks a gRPC call. A content-type the server sends also sets `grpc?`,
+        # even on a Connect call.
+        def grpc_mark!
+          @grpc_call = true
+          super
+        end
+
         # A body cut short looks like one that ended when the peer reset the
         # stream with NO_ERROR, or when async-http or protocol-http2 reset it
         # for a frame it rejected. Only the peer's END_STREAM completes it.
@@ -1089,7 +1096,7 @@ module ConnectRPC
         # an END_STREAM in flight at that end set half_closed_local afterwards.
         def receive_reset_stream(frame)
           if @response_complete
-            detach_input unless grpc?
+            detach_input unless @grpc_call
           elsif state != :idle
             @peer_reset = frame.unpack
           end

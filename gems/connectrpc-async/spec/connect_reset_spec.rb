@@ -294,6 +294,9 @@ RSpec.describe "Connect calls reset by the peer" do
     end,
     "a second, non-final HEADERS with a connection field" => lambda do |stream|
       stream.send_headers([[":status", "200"], %w[connection close]])
+    end,
+    "trailers with a connection field" => lambda do |stream|
+      stream.send_headers([%w[connection close]], Protocol::HTTP2::END_STREAM)
     end
   }.each do |trigger, violate|
     { "a unary call without a body" => [:unary, nil], "a unary call with a whole reply" => %i[unary reply],
@@ -313,13 +316,19 @@ RSpec.describe "Connect calls reset by the peer" do
     end
   end
 
-  # The other frames that can end a response, before a reset that follows.
+  # The other ways a response can end, before a reset that follows. An interim
+  # head's content-type does not make the call a gRPC one.
   {
     "its head" => ["", ->(_, incoming) { head(incoming, flags: Protocol::HTTP2::END_STREAM) }],
     "trailers" => ["reply", lambda do |stream, incoming|
       head(incoming)
       stream.send_data(reply)
       stream.send_headers([%w[x-trailer 1]], Protocol::HTTP2::END_STREAM)
+    end],
+    "DATA after an interim gRPC head" => ["reply", lambda do |stream, incoming|
+      stream.send_headers([[":status", "103"], %w[content-type application/grpc]])
+      head(incoming)
+      stream.send_data(reply, Protocol::HTTP2::END_STREAM)
     end]
   }.each do |frame, (name, answer)|
     it "returns a whole unary reply that ended with #{frame}" do
@@ -676,6 +685,37 @@ RSpec.describe "Connect calls reset by the peer" do
       recorder.await(:client)
       recorded = recorder.completion(:client).outcome
       expect([recorded.code, recorded.error.class]).to eq(["canceled", Protocol::HTTP2::StreamError])
+    end
+  end
+
+  # The abandoned upload resets the stream, which ends the waiting read's body.
+  # Its task fails with the abort's IOError by design, which #reactor rejects.
+  it "fails a read that waits when the caller abandons the stream as a closed scope" do
+    steps = lambda do |stream, _, incoming|
+      head(incoming)
+      stream.send_data(half_open_envelope(0, reply))
+    end
+    with_reset_peer(steps) do |origin, _|
+      error = nil
+      Async(finished: false) do |task|
+        transport = ConnectRPC::Async::Transport.new(origin: origin)
+        method = half_open_method(ConnectRPC::BidiStreamMethod)
+        core_client(origin, transport).bidi_stream(method, timeout: 10) do |duplex|
+          duplex.send_message(message("first"))
+          expect(duplex.receive.name).to eq("reply")
+          reading = task.async(finished: false) do
+            duplex.receive
+          rescue StandardError => e
+            e
+          end
+          wait_until(task, "read waits") { half_open_operation(transport).fetch(:tasks).any? }
+          duplex.abandon
+          error = reading.wait
+        end
+      ensure
+        transport&.close(grace: 0)
+      end.wait
+      expect(error).to be_a(ConnectRPC::StreamStateError)
     end
   end
 

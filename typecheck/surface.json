@@ -190,6 +190,7 @@
     "ConnectRPC::Async::Internal::ResponseStream#data_ended": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ResponseStream#detach_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ResponseStream#finish_output": {"kind":"method","visibility":"public","parameters":"error = nil","classification":"internal"},
+    "ConnectRPC::Async::Internal::ResponseStream#grpc_mark!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ResponseStream#open!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ResponseStream#output_class": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ResponseStream#output_task": {"kind":"attribute","visibility":"public","classification":"internal"},

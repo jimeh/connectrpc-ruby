@@ -268,7 +268,8 @@ module ConnectRPC
           response_head(timeout: timeout)
           perform(timeout: timeout) do
             bytes = @input.read(length)
-            @response.stream.check_complete! unless bytes || @operation[:grpc]
+            # An abort resets the stream, which ends the body of a waiting read.
+            @response.stream.check_complete! unless bytes || @aborted || @operation[:grpc]
             bytes
           end
         end
@@ -293,6 +294,7 @@ module ConnectRPC
         end
 
         def abort
+          @aborted = true
           @body.close(IOError.new("Stream abandoned"))
           nil
         end
