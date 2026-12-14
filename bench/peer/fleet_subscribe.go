@@ -67,16 +67,16 @@ type heldStream struct {
 	generation int
 	transport  *http.Transport
 	done       chan struct{}
-	// dropped is set before the fleet closes the connection on purpose.
-	dropped atomic.Bool
-	read    atomic.Bool
+	read       atomic.Bool
 
 	// mu also guards transport, which hold releases with conns.
-	mu       sync.Mutex
-	conns    []net.Conn
-	dialed   []uint64
-	hello    uint64
-	ended    bool
+	mu     sync.Mutex
+	conns  []net.Conn
+	dialed []uint64
+	hello  uint64
+	ended  bool
+	// dropped is set before the fleet closes the connection on purpose.
+	dropped  bool
 	receipts []receipt
 }
 
@@ -200,9 +200,9 @@ func (s *Subscriber) newStream(client, generation int) *heldStream {
 
 // drop closes the stream's TCP connection without a word to the host.
 func (h *heldStream) drop() {
-	h.dropped.Store(true)
 	h.mu.Lock()
 	defer h.mu.Unlock()
+	h.dropped = true
 	for _, conn := range h.conns {
 		_ = conn.Close()
 	}
@@ -218,16 +218,21 @@ func (s *Subscriber) request(client, generation int) *connect.Request[pb.Message
 	return request
 }
 
-// hold opens the stream and reads it to its end. A stream that fails, or that
-// the host ends before it was asked to, fails the run, unless its own drop
-// ended it. What the stream held is released then, since a reconnect run keeps
-// every generation's streams until it writes their records.
+// hold opens the stream and reads it to its end. A stream that the host ends
+// before it was asked to fails the run, and so does one that fails other than
+// by its own drop, which cannot end it well. What the stream held is released
+// then, since a reconnect run keeps every generation's streams until it writes
+// their records.
 func (s *Subscriber) hold(stream *heldStream, wave *wave) {
 	defer close(stream.done)
 	err := s.receive(stream, wave)
-	early := err == nil && !s.ending.Load()
+	if err == nil && !s.ending.Load() {
+		s.fail("client %d (generation %d): the host ended the stream before it was asked to", stream.client,
+			stream.generation)
+	}
 	stream.mu.Lock()
 	stream.ended = err == nil
+	dropped := stream.dropped // A drop from here on did not end this stream.
 	greeted := stream.hello != 0
 	transport, conns := stream.transport, stream.conns
 	stream.transport, stream.conns = nil, nil
@@ -240,10 +245,7 @@ func (s *Subscriber) hold(stream *heldStream, wave *wave) {
 	for _, conn := range conns {
 		_ = conn.Close()
 	}
-	if early {
-		err = errors.New("the host ended the stream before it was asked to")
-	}
-	if err != nil && !stream.dropped.Load() {
+	if err != nil && !dropped {
 		s.fail("client %d (generation %d): %v", stream.client, stream.generation, err)
 	}
 }

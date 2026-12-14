@@ -240,6 +240,11 @@ func connectFleet(t *testing.T, clients int) (*testHost, *Subscriber) {
 
 func TestAStreamTheHostEndsUnaskedFailsTheRun(t *testing.T) {
 	host, subscriber := connectFleet(t, 3)
+	// A reconnect that drops the stream after its end must not excuse it.
+	ended := subscriber.waves[0].streams[1]
+	ended.mu.Lock()
+	ended.dropped = true
+	ended.mu.Unlock()
 	host.end(1<<32 | 2)
 	select {
 	case <-subscriber.failed:
@@ -298,9 +303,9 @@ func TestReconnectClosesAndReopensEveryStream(t *testing.T) {
 	}
 	for index, wave := range subscriber.waves {
 		for _, stream := range wave.streams {
-			if len(stream.dialed) != 1 || stream.hello == 0 || stream.ended != (index == 1) || stream.dropped.Load() != (index == 0) {
+			if len(stream.dialed) != 1 || stream.hello == 0 || stream.ended != (index == 1) || stream.dropped != (index == 0) {
 				t.Errorf("client %d generation %d: dialed %d, hello %d, ended %v, dropped %v", stream.client,
-					stream.generation, len(stream.dialed), stream.hello, stream.ended, stream.dropped.Load())
+					stream.generation, len(stream.dialed), stream.hello, stream.ended, stream.dropped)
 			}
 		}
 	}

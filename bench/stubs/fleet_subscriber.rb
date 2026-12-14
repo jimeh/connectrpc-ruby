@@ -13,7 +13,10 @@
 # receipts under a generation that does not exist, no_hello leaves out one
 # stream's hello, early_connected and late_connected move when each cycle's
 # last client connected, overlap starts the last cycle before the previous
-# one ended, and early_dial dials one stream before its cycle started.
+# one ended, early_dial dials one stream before its cycle started, late_dial
+# dials one after its hello, late_hello moves one hello past the confirming
+# broadcast, late_receipt receives that broadcast after its cycle, and
+# early_end ends one stream that a reconnect dropped.
 require "json"
 require "socket"
 require_relative "../lib/control"
@@ -183,6 +186,10 @@ module Bench
         when "late_connected" then last["connected"] = last["end"]
         when "overlap" then last["start"] = @cycles[-2]["end"] - 1
         when "early_dial" then rows.last[:dialed] = [last["start"] - 1]
+        when "late_dial" then rows.last[:dialed] = [rows.last[:hello] + 1]
+        when "late_hello" then rows.last[:hello] = last["connected"] = last["end"]
+        when "late_receipt" then @receipts.last[1] = last["end"] + 1
+        when "early_end" then rows.first[:ended] = true
         end
       end
 

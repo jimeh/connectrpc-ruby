@@ -412,8 +412,9 @@ module Bench
     end
 
     # The times the reconnect figure rests on: a cycle connects when the last
-    # hello of its generation arrives, and everything its generation did lies
-    # between its start and its end.
+    # hello of its generation arrives, everything its generation did lies
+    # between its start and its end, and its confirming broadcast comes between
+    # the last hello and the end.
     def check_cycle_evidence
       streams = @streams.group_by { |stream| stream["generation"] }
       previous = 0
@@ -430,6 +431,7 @@ module Bench
           fail!("#{name} connected at #{connected}, but its last hello arrived at #{latest.inspect}")
         end
         check_within(name, opened, start, finish)
+        check_confirmation(name, generation, connected, finish)
         previous = finish
       end
     end
@@ -441,6 +443,15 @@ module Bench
       fail!("client #{stream['client']} dialed or had its hello outside #{name}") if stream
     end
 
+    def check_confirmation(name, generation, connected, finish)
+      published = @published.dig(generation, "at")
+      if published && !published.between?(connected, finish)
+        fail!("server side: #{name} was confirmed #{published - connected} ns after its last hello")
+      end
+      late = received.fetch(generation, []).find { |receipt| receipt.at > finish }
+      fail!("client #{late.client} received the confirming broadcast after #{name} had ended") if late
+    end
+
     # Cycles run back to back from the warm-up until the window ends.
     def check_cycle_times
       return fail!("no reconnect cycle started in the window") if cycles_in_window.empty?
@@ -449,8 +460,8 @@ module Bench
     end
 
     # Each generation has one stream per client on both sides, each on a
-    # connection of its own and a hello, and the last generation's streams all
-    # end well.
+    # connection of its own and a hello after its dial. The last generation's
+    # streams all end well, and a reconnect dropped every other one before that.
     def check_streams
       check_members("the subscriber opened", @streams.map { |stream| stream.fetch_values("client", "generation") })
       check_members("server side: the host registered", @registrations.map { |entry| entry.first(2) })
@@ -459,9 +470,14 @@ module Bench
         fail!("#{client} dialed #{stream['dialed'].size} connections, expected 1") if
           stream["dialed"].size != 1
         fail!("#{client} has no hello") if stream["hello"].to_i.zero?
-        next if stream["ended"] || stream["generation"] != generations.last
-
-        fail!("#{client} did not read a successful end of stream")
+        if stream["hello"].to_i.positive? && stream["dialed"].any? { |at| at > stream["hello"] }
+          fail!("#{client} had its hello before it dialed")
+        end
+        if stream["generation"] == generations.last
+          fail!("#{client} did not read a successful end of stream") unless stream["ended"]
+        elsif stream["ended"]
+          fail!("#{client} ended before the reconnect dropped it")
+        end
       end
     end
 

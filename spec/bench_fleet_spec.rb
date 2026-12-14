@@ -341,7 +341,11 @@ RSpec.describe "Fleet benchmarks" do
       "early_connected" => /\Athe reconnect to generation 2 connected -1000000 ns after its start/,
       "late_connected" => /\Athe reconnect to generation \d+ connected at \d+, but its last hello arrived at \d+/,
       "overlap" => /\Athe reconnect to generation \d+ started 1 ns before the previous one ended/,
-      "early_dial" => /\Aclient 5 dialed or had its hello outside the reconnect to generation \d+/
+      "early_dial" => /\Aclient 5 dialed or had its hello outside the reconnect to generation \d+/,
+      "late_dial" => /\Aclient 5's stream \(generation \d+\) had its hello before it dialed/,
+      "late_hello" => /\Aserver side: the reconnect to generation \d+ was confirmed -\d+ ns after its last hello/,
+      "late_receipt" => /\Aclient \d received the confirming broadcast after the reconnect to generation \d+ had ended/,
+      "early_end" => /\Aclient 0's stream \(generation 1\) ended before the reconnect dropped it/
     }.each do |plant, expected|
       it "fails a reconnect whose times do not hold together (#{plant})" do
         expect(message(held("reconnect", subscriber: plant))).to match(expected)
