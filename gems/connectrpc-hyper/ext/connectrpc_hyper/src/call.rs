@@ -582,6 +582,9 @@ impl CallState {
         if !queued {
             return Err(self.ended(send).await);
         }
+        // Spec hold point: armed with a zero bound, it counts the writes that
+        // queued their bytes, which now return however the stream ends.
+        self.core.holds.block("write:queued");
         let tx = send.tx.as_ref().expect("a write holds its sender");
         tokio::select! {
             _ = tx.reserve() => {}

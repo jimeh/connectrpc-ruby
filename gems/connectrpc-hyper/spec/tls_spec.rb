@@ -190,7 +190,7 @@ RSpec.describe "TLS parity" do
     # A later write fails with that failure (#193).
     it "returns a writer blocked on a stranded stream, then fails a later write and the head" do
       transport = raw_transport
-      @native_driver.hold("request:strand", 0)
+      %w[request:strand write:queued].each { |point| @native_driver.hold(point, 0) }
       request = ConnectRPC::StreamRequest.new(
         url: URI("#{peer['raw_goaway']}/raw.v1.Raw/Upload"), http_method: "POST",
         headers: { "content-type" => ["application/grpc"], "te" => ["trailers"] }, deadline: ConnectRPC::Deadline.new(5)
@@ -208,6 +208,8 @@ RSpec.describe "TLS parity" do
         end
       end
       wait_until("the request stranded") { @native_driver.reached("request:strand") == 1 }
+      # A write that had not queued its bytes yet would raise instead.
+      wait_until("the write queued") { @native_driver.reached("write:queued") == 1 }
       wait_parked(call, "Exchange#write")
       peer.command("raw-corrupt rawgo")
       expect(wrote.pop(timeout: 10)).to eq(:returned)
