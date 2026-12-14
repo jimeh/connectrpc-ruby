@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.3](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.2...v0.5.3) (2026-12-14)
+
+
+### Bug Fixes
+
+* **hyper:** move the lock to hyper 1.13.1 and report NO_ERROR resets as internal ([#303](https://github.com/jimeh/connectrpc-ruby/issues/303)) ([0514198](https://github.com/jimeh/connectrpc-ruby/commit/05141981afb1a9bcc33cb59d7d2f566ccd500637))
+
 ## [0.5.2](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.1...v0.5.2) (2026-12-11)
 
 
