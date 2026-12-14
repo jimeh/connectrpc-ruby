@@ -6,12 +6,12 @@
 //!   frames) and reads only the 9-byte frame headers and a GOAWAY's last
 //!   stream id. It records the lowest last stream id the peer's GOAWAYs name
 //!   and the highest client stream id whose HEADERS frame header h2 offered
-//!   to the socket, written or not. h2 0.4.20's `FramedWrite` encodes frames
+//!   to the socket, written or not. h2 0.4.21's `FramedWrite` encodes frames
 //!   into one buffer and offers all of it (DATA payloads aside) on each write
 //!   attempt, which follows every encode in the same poll, so a HEADERS frame
 //!   is offered before it can be written.
 //! - A request body's first `size_hint` call takes the connection's next
-//!   stream index. In hyper 1.13.0 (`proto/h2/client.rs`,
+//!   stream index. In hyper 1.13.1 (`proto/h2/client.rs`,
 //!   `ClientTask::poll_dispatch`) the dispatch task pops requests in order,
 //!   skips one whose caller has gone, then calls `size_hint` exactly once
 //!   and, in the same synchronous poll, h2's `send_request`. That consumes
@@ -36,7 +36,7 @@
 //! The tap also records that the server started HTTP/2 (its first non-ACK
 //! SETTINGS frame, RFC 9113 3.4), a conservative signal for the retries, and
 //! the readiness verdict a dial waits for (`acked`): the first SETTINGS ACK
-//! the client offers to the socket. h2 0.4.20 buffers that ACK only after it
+//! the client offers to the socket. h2 0.4.21 buffers that ACK only after it
 //! decoded and validated the server's SETTINGS (`frame/settings.rs`
 //! `Settings::load` rejects a nonzero stream id, bad lengths and bad
 //! values), stored it (`proto/settings.rs` `recv_settings`) and, in

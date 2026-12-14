@@ -182,7 +182,7 @@ RSpec.describe "Transport failures" do
 
   describe "server RST_STREAM", :interop do
     { 3 => "resource_exhausted", 7 => "unavailable", 8 => "canceled", 11 => "resource_exhausted",
-      12 => "permission_denied", 2 => "internal", 1 => "internal" }.each do |code, mapped|
+      12 => "permission_denied", 2 => "internal", 1 => "internal", 0 => "internal" }.each do |code, mapped|
       it "maps gRPC reset code #{code} to #{mapped}" do
         error = error_of do
           metadata = { "x-scenario" => "reset-after:#{code}" }
@@ -197,6 +197,22 @@ RSpec.describe "Transport failures" do
     it "reports a Connect reset as unavailable" do
       error = error_of { raw_call(peer["raw"], "reset-after:8", transport: hyper, protocol: :connect) }
       expect([error.code, error.message]).to eq(["unavailable", "HTTP transport failed: stream reset"])
+    end
+
+    # A NO_ERROR reset before the end-stream message truncates the stream,
+    # which connect-go reports as internal.
+    it "reports a Connect NO_ERROR reset after a message as internal" do
+      received = []
+      metadata = { "x-scenario" => "end-on-data:data-reset:0" }
+      error = error_of do
+        client = core(peer["raw"], transport: hyper, protocol: :connect)
+        request = MSG.new(value: "x")
+        client.server_stream(HyperHelpers::RAW_SERVER_STREAM, request, metadata: metadata, timeout: 5) do |reader|
+          reader.each { |message| received << message.value }
+        end
+      end
+      expect([received, error.code, error.message, error.cause&.reset_code])
+        .to eq([["reply"], "internal", "HTTP/2 stream reset", 0])
     end
   end
 end

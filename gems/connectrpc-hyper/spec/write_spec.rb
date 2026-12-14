@@ -9,6 +9,7 @@
 # deadline_exceeded.
 RSpec.describe "Streaming writes after the stream ended", :interop do
   def reset = ["canceled", "HTTP/2 stream reset"]
+  def no_error_reset = ["internal", "HTTP/2 stream reset"]
   def closed = ["unavailable", "HTTP transport failed: stream closed"]
   # Message{value: "reply"} in the raw peer's 5-byte envelope.
   def reply = [0, 7].pack("CN") + MSG.encode(MSG.new(value: "reply"))
@@ -99,6 +100,17 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
       end
     end
 
+    # A peer RST_STREAM(NO_ERROR) before the status truncates the response,
+    # which grpc-go reports as internal.
+    it "raises a NO_ERROR reset after the head as internal, which the body then reports" do
+      exchange("end-on-data:head-reset:0") do |call|
+        error = write_until_raised(call)
+        expect([*outcome(error), error.cause&.reset_code]).to eq([*no_error_reset, 0])
+        expect(call.response_head(timeout: 5).status).to eq(200)
+        expect(outcome(read_all(call).last)).to eq(no_error_reset)
+      end
+    end
+
     it "raises stream closed after a status and RST_STREAM(NO_ERROR), then reads the status" do
       exchange("end-on-data:status:5") do |call|
         expect(outcome(write_until_raised(call))).to eq(closed)
@@ -120,12 +132,14 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
     # hyper's send side never learns the reset's code, and the response body
     # holds unread DATA ahead of the reset, so the write raises the generic
     # phrase; the body still reports the reset after the message.
-    it "raises stream closed for a reset behind unread response DATA, which the body then reports" do
-      exchange("end-on-data:data-reset:8") do |call|
-        expect(outcome(write_until_raised(call))).to eq(closed)
-        call.response_head(timeout: 5)
-        bytes, error = read_all(call)
-        expect([bytes, outcome(error)]).to eq([reply, reset])
+    { 8 => :reset, 0 => :no_error_reset }.each do |code, expected|
+      it "raises stream closed for a reset (#{code}) behind unread response DATA, which the body then reports" do
+        exchange("end-on-data:data-reset:#{code}") do |call|
+          expect(outcome(write_until_raised(call))).to eq(closed)
+          call.response_head(timeout: 5)
+          bytes, error = read_all(call)
+          expect([bytes, outcome(error)]).to eq([reply, public_send(expected)])
+        end
       end
     end
   end
@@ -134,6 +148,24 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
     it "raises a reset as the stream reset phrase" do
       exchange("end-on-data:reset:8", grpc: false) do |call|
         expect(outcome(write_until_raised(call))).to eq(["unavailable", "HTTP transport failed: stream reset"])
+      end
+    end
+
+    # connect-go reports a NO_ERROR reset before the end as internal.
+    it "raises a NO_ERROR reset after the head as internal, which the body then reports" do
+      exchange("end-on-data:head-reset:0", grpc: false) do |call|
+        expect(outcome(write_until_raised(call))).to eq(no_error_reset)
+        expect(call.response_head(timeout: 5).status).to eq(200)
+        expect(outcome(read_all(call).last)).to eq(no_error_reset)
+      end
+    end
+
+    it "reads the message ahead of a NO_ERROR reset, then raises internal" do
+      exchange("end-on-data:data-reset:0", grpc: false) do |call|
+        expect(outcome(write_until_raised(call))).to eq(closed)
+        call.response_head(timeout: 5)
+        bytes, error = read_all(call)
+        expect([bytes, outcome(error)]).to eq([reply, no_error_reset])
       end
     end
 
@@ -190,6 +222,14 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
       it "stops writing and reports a gRPC #{mode} as its code" do
         result, writes = upload("end-on-data:#{mode}:8", protocol: :grpc)
         expect(result).to eq(reset)
+        expect(writes).to be < writes_cap / 10
+      end
+    end
+
+    %i[grpc connect].each do |protocol|
+      it "stops writing and reports a NO_ERROR reset after the head as internal (#{protocol})" do
+        result, writes = upload("end-on-data:head-reset:0", protocol: protocol)
+        expect(result).to eq(no_error_reset)
         expect(writes).to be < writes_cap / 10
       end
     end
@@ -541,6 +581,36 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
       end
       expect_reused(transport, stream, from)
       expect(reset_codes(stream, from)).to eq(["0"])
+    end
+
+    # The trailers end the body, so the read never polls it again: the
+    # client's RST_STREAM(NO_ERROR), which ending the upload sends, lands
+    # while the read is held after consuming the trailers (hold point
+    # `read:frame`), and hyper since 1.13.1 would report it to a later poll.
+    it "reads the trailers' end when the client's reset lands before the next poll" do
+      transport = hyper
+      native_driver = driver(transport)
+      from = peer.mark
+      scenario = script(tag, "head,gate,status=0")
+      stream = nil
+      exchange(scenario, transport: transport) do |call|
+        call.write(envelope)
+        stream = request_of(scenario, from)
+        expect(call.response_head(timeout: 5).status).to eq(200)
+        native_driver.hold("read:frame", 10)
+        reader = Thread.new { read_all(call) }
+        peer.command("release #{tag}.1")
+        wait_until("the read held after the trailers") { native_driver.reached("read:frame") == 1 }
+        wait_reset(stream, from)
+        native_driver.release("read:frame")
+        expect(reader.value).to eq(grpc_end)
+        expect(call.response_trailers["grpc-status"]).to eq(["0"])
+        call.finish(timeout: 5)
+      end
+      expect_reused(transport, stream, from)
+      expect(reset_codes(stream, from)).to eq(["0"])
+    ensure
+      native_driver&.release("read:frame")
     end
 
     # Nobody reads: the waiting write observes the end itself. hyper does
