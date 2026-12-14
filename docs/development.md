@@ -1462,7 +1462,8 @@ exploratory and carries no finding.
 
 `phase1` takes several hours with the default windows, so use short
 `--warmup`/`--window` values and `--rounds 1` for smoke runs. Committed
-baselines belong in `bench/results/`; pass one with `--baseline` to list
+baselines belong in `bench/results/<YYYY-MM-DD>-<label>/`, with the phase's
+D8 findings in `findings.md` beside them; pass one with `--baseline` to list
 version drift.
 
 `spec/bench_harness_spec.rb` is the harness self-test. It drives the real
