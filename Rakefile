@@ -24,7 +24,7 @@ RSpec::Core::RakeTask.new(:test)
 desc "Parse every maintained Ruby source, spec, script, gemspec, and Rakefile"
 task :syntax do
   files = FileList["lib/**/*.rb", "spec/**/*.rb", "scripts/**/*.rb", "examples/**/*.rb", "conformance/**/*.rb",
-                   "browser/**/*.rb",
+                   "browser/**/*.rb", "bench/**/*.rb",
                    "gems/connectrpc-on-rails/lib/**/*.rb", "gems/connectrpc-on-rails/spec/**/*.rb",
                    "gems/connectrpc-on-rails/*.gemspec", "gems/connectrpc-on-rails/Gemfile",
                    "gems/connectrpc-on-rails/Appraisals",

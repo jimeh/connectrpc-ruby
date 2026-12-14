@@ -17,6 +17,15 @@ env = { GOTOOLCHAIN = "local", GOWORK = "off", GOFLAGS = "-mod=readonly", GOMODC
 dir = "{{config_root}}/interop"
 run = ["ruby {{config_root}}/scripts/ci_runtime.rb interop", "go mod download"]
 
+# setup-go provides Go, so this validates it in bench:peer's context (tools,
+# env and dir match mise.toml's bench:peer) instead of installing it.
+[tasks."bench:toolchain:go"]
+description = "Validate the action-provided Go 1.27.3 for the benchmark peer"
+tools.go = "1.27.3"
+dir = "{{config_root}}/bench/peer"
+env = { GOTOOLCHAIN = "local", GOWORK = "off", GOFLAGS = "-mod=readonly", GOMODCACHE = "{{config_root}}/vendor/interop/mod", GOCACHE = "{{config_root}}/vendor/bench/go/build" }
+run = "ruby {{config_root}}/scripts/ci_runtime.rb bench"
+
 [tasks."browser:reference:setup"]
 description = "Validate action-provided Go and build the audited gRPC-Web text reference"
 tools.go = "1.27.3"

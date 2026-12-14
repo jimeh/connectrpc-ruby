@@ -606,9 +606,14 @@ Per run and per side:
   a pooled variant's calls all use connections that were ready before the
   window, on the declared HTTP version, and the window opens none. A
   per-call variant's calls each use the connection that was opened for that
-  call, after it started, and that no other call used; phase 1 shows the
-  match, for example by pairing the client's local port with the port the
-  Go server accepted. A churn cell reports its
+  call, after it started, and that no other call used. The evidence differs
+  by side, and each run record names it. The Go driver, the Go references
+  and the self-test stubs pair the client's local port with the port the Go
+  server accepted (`port-paired`). Ruby clients use server-side assignment
+  (`server-side`): the connection the ledger recorded for the call carried
+  only that call and was accepted between the call's start and end. That
+  cannot detect two overlapping per-call Ruby calls that swap connections,
+  and the summary says so. A churn cell reports its
   connections opened instead. A call that ended before reaching the wire,
   such as an immediate rejection or an open-loop call that timed out before
   dispatch, records no connection and is counted by its outcome; a call
@@ -970,7 +975,7 @@ added to a package's `scripts/run.rb` is development tooling.
 | Order is counterbalanced | Over five rounds of the phase 1 warm 1 KiB group (four Ruby entries, two variants in plaintext and TLS, and two Go references), each entry takes each position as equally often as five allows, each member of each primary pair runs before the other in as many rounds as five allows (3 to 2 either way, for the plaintext and the TLS pair alike), the records carry each run's position, and the same seed gives the same order. |
 | References stay references | A stub variant planted above, at and below its Go reference gets the same treatment in each case: no verdict about which side limited it and no suppressed comparison; a group missing a reference renders with it marked missing; references appear only under "Go references". |
 | Window counters are right | `spec/bench_harness_spec.rb` for Ruby sides and `bench/peer/` Go tests for Go sides: a stub completes a known number of calls before, inside and after marked window boundaries, and the side reports only the calls inside. |
-| Connections are counted and assigned | `bench/peer/` Go tests: a client that opens a known number of connections is counted exactly by the connect-go and grpc-go servers' accept counts and by the driver's dial count, and each call's recorded connection matches the one that carried it. In the self-test, a closed-loop full-reuse stub that opens a connection fails; a per-call stub that reuses a connection fails even when the totals match, and so does one that uses a connection opened during warm-up, or two overlapping calls that each use the connection opened for the other; a pooled variant in a fresh-connection group passes when it opens none; an open-loop immediate rejection with no connection record passes the connection check, and an on-wire call without one fails. |
+| Connections are counted and assigned | `bench/peer/` Go tests: a client that opens a known number of connections is counted exactly by the connect-go and grpc-go servers' accept counts and by the driver's dial count, and each call's recorded connection matches the one that carried it. In the self-test, a closed-loop full-reuse stub that opens a connection fails; a per-call stub that reuses a connection fails even when the totals match, and so does one that uses a connection opened during warm-up, or two overlapping calls that each use the connection opened for the other (port-paired evidence; a Ruby client's server-side evidence cannot detect that swap); a pooled variant in a fresh-connection group passes when it opens none; an open-loop immediate rejection with no connection record passes the connection check, and an on-wire call without one fails. |
 | Concurrency is observed | Phase 1 local evidence: with a Go server stream limit below the concurrency, `ThreadedTransport` calls wait and the gauges show it, and an HTTP/2 run shows its calls on one connection. Phase 5 repeats it with `HTTP1Transport` leases all held. |
 | Attribution stays declared | A stub group with a planted difference between `PerCallTransport` and `NetHTTP` stubs renders no attribution; the hyper connection-mode pair renders a labelled connection-mode difference only when both run in one group and pass D6's rule. |
 | The ablation took effect | In phase 1, the shared instrumentation's watcher-start count is nonzero for every unpatched run and zero for every patched run, through both tools. |

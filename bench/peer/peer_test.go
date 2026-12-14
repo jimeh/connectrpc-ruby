@@ -1,0 +1,426 @@
+package main
+
+import (
+	"bytes"
+	"compress/gzip"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/pem"
+	"fmt"
+	"math/big"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"connectrpc.com/connect"
+	pb "github.com/jimeh/connectrpc-ruby/interop/grpc/gen"
+	"google.golang.org/protobuf/proto"
+)
+
+// certificates writes a CA and a 127.0.0.1 server certificate, as the
+// supervisor generates for TLS runs.
+func certificates(t *testing.T) (string, string, string) {
+	t.Helper()
+	directory := t.TempDir()
+	caKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	ca := &x509.Certificate{
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "bench CA"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign,
+	}
+	caDER, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	serverKey, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	leaf := &x509.Certificate{
+		SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "127.0.0.1"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour),
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")}, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+		KeyUsage: x509.KeyUsageDigitalSignature,
+	}
+	caCertificate, _ := x509.ParseCertificate(caDER)
+	leafDER, err := x509.CreateCertificate(rand.Reader, leaf, caCertificate, &serverKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, _ := x509.MarshalECPrivateKey(serverKey)
+	write := func(name, kind string, der []byte) string {
+		path := filepath.Join(directory, name)
+		if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: kind, Bytes: der}), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	return write("ca.pem", "CERTIFICATE", caDER), write("server.pem", "CERTIFICATE", leafDER),
+		write("server.key", "EC PRIVATE KEY", keyDER)
+}
+
+type topology struct {
+	protocol, http string
+	tls            bool
+}
+
+func (topology topology) String() string {
+	security := "plaintext"
+	if topology.tls {
+		security = "tls"
+	}
+	return fmt.Sprintf("%s-http%s-%s", topology.protocol, topology.http, security)
+}
+
+type runResult struct {
+	record  map[string]any
+	calls   []CallRecord
+	ledger  []LedgerEntry
+	conns   []map[string]any
+	dials   []dialRecord
+	server  *Server
+	windows Schedule
+}
+
+// runPair drives a real server with the real driver for a short schedule.
+func runPair(t *testing.T, top topology, connections string, concurrency int, plant string) runResult {
+	t.Helper()
+	ca, cert, key := certificates(t)
+	directory := t.TempDir()
+	server, err := StartServer(ServeConfig{
+		Protocol: top.protocol, TLS: top.tls, CertFile: cert, KeyFile: key,
+		LedgerPath: filepath.Join(directory, "ledger.bin"), Plant: plant,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	driver, err := NewDriver(LoadConfig{
+		Origin: server.Origin(), Protocol: top.protocol, HTTP: top.http, TLS: top.tls, CAFile: ca,
+		Connections: connections, Concurrency: concurrency, Payload: 64, CallTimeoutS: 5,
+		RecordsPath: filepath.Join(directory, "calls.bin"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := monotonic()
+	schedule := Schedule{WarmupStart: now + 20e6, WindowStart: now + 120e6, WindowEnd: now + 320e6}
+	meter := NewMeter(schedule, driver.Gauges)
+	go meter.Run()
+	record := driver.Run(schedule, meter)
+	return runResult{
+		record: record, calls: readCalls(t, filepath.Join(directory, "calls.bin")), ledger: server.Ledger(),
+		conns: server.Connections(), dials: record["dials"].([]dialRecord), server: server, windows: schedule,
+	}
+}
+
+func readCalls(t *testing.T, path string) []CallRecord {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(data)%40 != 0 {
+		t.Fatalf("call file holds %d bytes, not whole 40-byte records", len(data))
+	}
+	calls := make([]CallRecord, 0, len(data)/40)
+	for offset := 0; offset < len(data); offset += 40 {
+		chunk := data[offset:]
+		calls = append(calls, CallRecord{
+			CallID: binary.LittleEndian.Uint64(chunk), Intended: binary.LittleEndian.Uint64(chunk[8:]),
+			Start: binary.LittleEndian.Uint64(chunk[16:]), End: binary.LittleEndian.Uint64(chunk[24:]),
+			Port: binary.LittleEndian.Uint32(chunk[32:]), Outcome: binary.LittleEndian.Uint32(chunk[36:]),
+		})
+	}
+	return calls
+}
+
+// checkAssignment pairs every call with its connection three ways: the
+// ledger's connection id for the call id, the server's accepted remote port,
+// and the driver's dial record and GotConn local port.
+func checkAssignment(t *testing.T, result runResult, expectedHTTP int) map[uint64]int {
+	t.Helper()
+	if failure, ok := result.record["failure"]; ok {
+		t.Fatalf("run failed: %v", failure)
+	}
+	if len(result.conns) != len(result.dials) {
+		t.Fatalf("server accepted %d connections, driver dialed %d", len(result.conns), len(result.dials))
+	}
+	byID := map[uint64]map[string]any{}
+	accepted := map[int]bool{}
+	for _, conn := range result.conns {
+		byID[conn["id"].(uint64)] = conn
+		accepted[conn["remote_port"].(int)] = true
+	}
+	for _, dial := range result.dials {
+		if !accepted[dial.Port] {
+			t.Errorf("dial from port %d has no accepted connection", dial.Port)
+		}
+	}
+	ledger := map[uint64]LedgerEntry{}
+	for _, entry := range result.ledger {
+		ledger[entry.CallID] = entry
+	}
+	perConn := map[uint64]int{}
+	for _, call := range result.calls {
+		entry, ok := ledger[call.CallID]
+		if !ok {
+			t.Fatalf("call %d has no ledger entry", call.CallID)
+		}
+		conn := byID[entry.ConnID]
+		if conn == nil {
+			t.Fatalf("call %d reached the server without a connection record", call.CallID)
+		}
+		if conn["remote_port"].(int) != int(call.Port) {
+			t.Errorf("call %d: server connection port %v, client port %d", call.CallID, conn["remote_port"], call.Port)
+		}
+		if int(entry.HTTP) != expectedHTTP || entry.ReqEncoding != encodingNone || entry.Encoding != encodingNone {
+			t.Errorf("call %d: HTTP/%d encodings %d/%d", call.CallID, entry.HTTP, entry.ReqEncoding, entry.Encoding)
+		}
+		perConn[entry.ConnID]++
+	}
+	if len(ledger) != len(result.calls) {
+		t.Errorf("ledger holds %d calls, driver made %d", len(ledger), len(result.calls))
+	}
+	for id, count := range perConn {
+		if uint64(count) != byID[id]["calls"].(uint64) {
+			t.Errorf("connection %d carried %d calls by ledger, %v by its counter", id, count, byID[id]["calls"])
+		}
+	}
+	return map[uint64]int{0: len(result.conns)}
+}
+
+var topologies = []topology{
+	{"connect", "1.1", false}, {"connect", "2", false}, {"connect", "1.1", true}, {"connect", "2", true},
+	{"grpc", "2", false}, {"grpc", "2", true},
+}
+
+func httpMajor(top topology) int {
+	if top.http == "1.1" {
+		return 1
+	}
+	return 2
+}
+
+func TestPooledConnectionsAreCountedAndAssigned(t *testing.T) {
+	for _, top := range topologies {
+		t.Run(top.String(), func(t *testing.T) {
+			// One worker opens exactly one connection, and four workers share
+			// one HTTP/2 connection. Four HTTP/1.1 workers open at least four:
+			// net/http keeps a dial it started for a request that an idle
+			// connection served first, so only the totals must agree.
+			for _, concurrency := range []int{1, 4} {
+				result := runPair(t, top, "pooled", concurrency, "")
+				counts := checkAssignment(t, result, httpMajor(top))
+				if top.http == "1.1" && concurrency > 1 {
+					if counts[0] < concurrency {
+						t.Errorf("concurrency %d opened %d connections", concurrency, counts[0])
+					}
+				} else if counts[0] != 1 {
+					t.Errorf("concurrency %d opened %d connections, expected 1", concurrency, counts[0])
+				}
+				if len(result.calls) < concurrency {
+					t.Errorf("only %d calls", len(result.calls))
+				}
+			}
+		})
+	}
+}
+
+func TestPerCallConnectionsCarryExactlyTheirCall(t *testing.T) {
+	for _, top := range topologies {
+		t.Run(top.String(), func(t *testing.T) {
+			result := runPair(t, top, "per_call", 2, "")
+			counts := checkAssignment(t, result, httpMajor(top))
+			if counts[0] != len(result.calls) {
+				t.Fatalf("%d calls opened %d connections", len(result.calls), counts[0])
+			}
+			for _, conn := range result.conns {
+				if conn["calls"].(uint64) != 1 {
+					t.Errorf("connection %v carried %v calls", conn["id"], conn["calls"])
+				}
+			}
+		})
+	}
+}
+
+func TestWindowCountsOnlyCallsInsideTheBoundaries(t *testing.T) {
+	result := runPair(t, topology{"connect", "2", false}, "pooled", 2, "")
+	var inside uint64
+	for _, call := range result.calls {
+		if result.windows.InWindow(call.End) {
+			inside++
+		}
+	}
+	if completed := result.record["completed"].(uint64); completed != inside || inside == 0 {
+		t.Errorf("driver counted %d window calls, records show %d", completed, inside)
+	}
+	before, after := 0, 0
+	for _, call := range result.calls {
+		switch result.windows.Phase(call.End) {
+		case phaseWarmup:
+			before++
+		case phaseAfter:
+			after++
+		}
+	}
+	if before == 0 || after == 0 {
+		t.Errorf("expected calls on both sides of the window, got %d before and %d after", before, after)
+	}
+	// The server counts by its own done times on the same boundaries.
+	served := countWindow(result.ledger, result.windows)
+	if served == 0 || served > inside+2 || inside > served+2 {
+		t.Errorf("server counted %d window requests, driver %d", served, inside)
+	}
+	if got := countWindow(result.ledger, Schedule{0, 0, 1}); got != 0 {
+		t.Errorf("an empty window counted %d requests", got)
+	}
+}
+
+// ---------- planted failures ----------
+
+func expectFailure(t *testing.T, record map[string]any, fragment string) {
+	t.Helper()
+	failure, ok := record["failure"].(map[string]any)
+	if !ok {
+		t.Fatalf("expected a failure containing %q, the run passed", fragment)
+	}
+	if message := failure["message"].(string); !strings.Contains(message, fragment) {
+		t.Fatalf("failure %q does not mention %q", message, fragment)
+	}
+}
+
+func TestPlantedServerFailuresFailTheRun(t *testing.T) {
+	for _, protocol := range []string{"connect", "grpc"} {
+		top := topology{protocol, "2", false}
+		expectFailure(t, runPair(t, top, "pooled", 1, "corrupt").record, "payload byte")
+		expectFailure(t, runPair(t, top, "pooled", 1, "status").record, "call failed")
+		// The restored control passes.
+		checkAssignment(t, runPair(t, top, "pooled", 1, ""), 2)
+	}
+}
+
+// rawDriver drives a hand-written handler that breaks the protocol.
+func rawDriver(t *testing.T, protocol string, handler http.HandlerFunc) map[string]any {
+	t.Helper()
+	server := httptest.NewUnstartedServer(handler)
+	server.EnableHTTP2 = true
+	protocols := new(http.Protocols)
+	protocols.SetHTTP1(true)
+	protocols.SetUnencryptedHTTP2(true)
+	server.Config.Protocols = protocols
+	server.Start()
+	defer server.Close()
+	driver, err := NewDriver(LoadConfig{
+		Origin: server.URL, Protocol: protocol, HTTP: "2", Connections: "pooled", Concurrency: 1, Payload: 64,
+		CallTimeoutS: 5, RecordsPath: filepath.Join(t.TempDir(), "calls.bin"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := monotonic()
+	schedule := Schedule{now + 10e6, now + 20e6, now + 60e6}
+	meter := NewMeter(schedule, driver.Gauges)
+	go meter.Run()
+	return driver.Run(schedule, meter)
+}
+
+func echo(t *testing.T, request *http.Request, grpcFraming bool) []byte {
+	t.Helper()
+	body := new(bytes.Buffer)
+	_, _ = body.ReadFrom(request.Body)
+	data := body.Bytes()
+	if grpcFraming {
+		data = data[5:]
+	}
+	in := &pb.Message{}
+	if err := proto.Unmarshal(data, in); err != nil {
+		t.Error(err)
+	}
+	out, _ := proto.Marshal(in)
+	return out
+}
+
+func TestUnexpectedGzipFailsTheRun(t *testing.T) {
+	record := rawDriver(t, "connect", func(writer http.ResponseWriter, request *http.Request) {
+		message := echo(t, request, false)
+		compressed := new(bytes.Buffer)
+		zipper := gzip.NewWriter(compressed)
+		_, _ = zipper.Write(message)
+		_ = zipper.Close()
+		writer.Header().Set("Content-Type", "application/proto")
+		writer.Header().Set("Content-Encoding", "gzip")
+		_, _ = writer.Write(compressed.Bytes())
+	})
+	expectFailure(t, record, "gzip")
+	// connect-go already rejects the encoding it was told not to accept; the
+	// driver's own wire check also fails a decoded response that arrived
+	// gzipped or on the wrong HTTP version.
+	driver, err := NewDriver(LoadConfig{Protocol: "connect", HTTP: "2", Connections: "per_call", Concurrency: 1, Payload: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := connect.NewResponse(&pb.Message{Payload: driver.pattern.Fill(nil, 9, 0)})
+	if err := driver.check(9, &callInfo{proto: 2}, response, nil); err != nil {
+		t.Fatalf("restored control: %v", err)
+	}
+	if err := driver.check(9, &callInfo{proto: 2, encoding: "gzip"}, response, nil); err == nil ||
+		!strings.Contains(err.Error(), "response encoding") {
+		t.Errorf("a gzip response passed the wire check: %v", err)
+	}
+	if err := driver.check(9, &callInfo{proto: 1}, response, nil); err == nil {
+		t.Error("an HTTP/1.1 response passed an HTTP/2 scenario")
+	}
+}
+
+func TestMissingGRPCStatusFailsTheRun(t *testing.T) {
+	frame := func(message []byte) []byte {
+		header := make([]byte, 5)
+		binary.BigEndian.PutUint32(header[1:], uint32(len(message)))
+		return append(header, message...)
+	}
+	record := rawDriver(t, "grpc", func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/grpc")
+		_, _ = writer.Write(frame(echo(t, request, true)))
+	})
+	expectFailure(t, record, "call failed")
+	// The restored control: the same handler with grpc-status 0 passes.
+	record = rawDriver(t, "grpc", func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/grpc")
+		writer.Header().Set("Trailer", "Grpc-Status")
+		_, _ = writer.Write(frame(echo(t, request, true)))
+		writer.Header().Set("Grpc-Status", "0")
+	})
+	if failure, ok := record["failure"]; ok {
+		t.Fatalf("restored control failed: %v", failure)
+	}
+}
+
+func TestPayloadChecksCompareContentAndStreamLength(t *testing.T) {
+	pattern, _ := NewPattern(1024)
+	good := pattern.Fill(nil, 7, 0)
+	if err := pattern.Check(7, 0, good); err != nil {
+		t.Fatalf("restored control: %v", err)
+	}
+	corrupt := append([]byte(nil), good...)
+	corrupt[600] ^= 1
+	if err := pattern.Check(7, 0, corrupt); err == nil || !strings.Contains(err.Error(), "byte 600") {
+		t.Errorf("same-length corruption passed: %v", err)
+	}
+	if err := pattern.Check(8, 0, good); err == nil {
+		t.Error("a payload for another call passed")
+	}
+	stream := [][]byte{pattern.Fill(nil, 7, 0), pattern.Fill(nil, 7, 1), pattern.Fill(nil, 7, 2)}
+	if err := pattern.CheckStream(7, 3, stream); err != nil {
+		t.Fatalf("restored stream control: %v", err)
+	}
+	if err := pattern.CheckStream(7, 3, stream[:2]); err == nil || !strings.Contains(err.Error(), "2 messages") {
+		t.Errorf("short stream passed: %v", err)
+	}
+}

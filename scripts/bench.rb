@@ -1,0 +1,133 @@
+# frozen_string_literal: true
+
+# The benchmark supervisor (docs/plans/benchmarks.md; docs/development.md,
+# "Benchmarks"). Examples:
+#
+#   mise run bench -- --list
+#   mise run bench -- warm-connect-1k-c8 --rounds 1 --label smoke
+#   mise run bench -- primary --cpus client=1-2,server=3-4 --machine desk
+#   mise run bench -- --render vendor/bench/20261214T120000-smoke
+#
+# Every run writes vendor/bench/<timestamp>-<label>/results.jsonl and renders
+# summary.md from it, also after a failed, hung or interrupted run. The exit
+# status is non-zero when any run failed.
+require "optparse"
+require "tmpdir"
+require_relative "../bench/lib/certificates"
+require_relative "../bench/lib/environment"
+require_relative "../bench/lib/matrix"
+require_relative "../bench/lib/runner"
+require_relative "../bench/lib/sides"
+require_relative "../bench/lib/summary"
+
+options = { rounds: nil, primary_rounds: nil, cpus: {}, yjit: false, ruby: RUBY_VERSION, label: "adhoc",
+            machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil }
+parser = OptionParser.new do |opts|
+  opts.banner = "Usage: mise run bench -- [options] SCENARIO..."
+  opts.separator "SCENARIO is a group id or shell pattern, `primary` or `phase1`; see --list."
+  opts.on("--list", "Print the phase 1 matrix and exit") { options[:list] = true }
+  opts.on("--variant LIST", Array, "Only these Ruby variants (and the references their topologies need)") do |list|
+    options[:variants] = list
+  end
+  opts.on("--rounds N", Integer, "Rounds for every group (default 3, primary groups 5)") do |n|
+    options[:rounds] = n
+  end
+  opts.on("--primary-rounds N", Integer, "Rounds for primary groups (default 5)") { |n| options[:primary_rounds] = n }
+  opts.on("--cpus LIST", Array, "taskset CPU lists per role: client=1-2,server=3,driver=4") do |list|
+    list.each do |pair|
+      role, cpus = pair.split("=", 2)
+      raise OptionParser::InvalidArgument, pair unless %w[client server driver].include?(role) && cpus
+
+      options[:cpus][role.to_sym] = cpus.tr(";", ",")
+    end
+  end
+  opts.on("--yjit", "Run every Ruby side with YJIT on") { options[:yjit] = true }
+  opts.on("--ruby VERSION", "Ruby for every Ruby side (default: this Ruby)") { |v| options[:ruby] = v }
+  opts.on("--label LABEL", /\A[\w.-]+\z/, "Results directory label") { |v| options[:label] = v }
+  opts.on("--machine NAME", "Machine label recorded with the results") { |v| options[:machine] = v }
+  opts.on("--seed N", Integer, "Order seed (default 1)") { |n| options[:seed] = n }
+  opts.on("--warmup SECONDS", Float, "Warm-up per run (default 5)") { |v| options[:timing][:warmup] = v }
+  opts.on("--window SECONDS", Float, "Measurement window per run (default 10)") { |v| options[:timing][:window] = v }
+  opts.on("--drain SECONDS", Float, "Drain budget after the window (default 35)") { |v| options[:timing][:drain] = v }
+  opts.on("--baseline DIR", "List version drift against a committed baseline directory") do |dir|
+    options[:baseline] = File.join(dir, "results.jsonl")
+  end
+  opts.on("--render DIR", "Render DIR/summary.md from its results.jsonl and exit") { |dir| options[:render] = dir }
+end
+scenarios = parser.parse!(ARGV)
+
+if options[:list]
+  puts Bench::Matrix.list
+  exit
+end
+
+if options[:render]
+  File.write(File.join(options[:render], "summary.md"),
+             Bench::Summary.render(File.join(options[:render], "results.jsonl"), baseline: options[:baseline]))
+  puts "Rendered #{File.join(options[:render], 'summary.md')}"
+  exit
+end
+
+abort parser.help if scenarios.empty?
+
+def filter_variants(groups, variants)
+  return groups unless variants
+
+  groups.filter_map do |group|
+    ruby = group.ruby_entries.select { |entry| variants.include?(entry.variant) || entry.kind == :server }
+    next if ruby.empty?
+
+    topologies = ruby.map(&:topology)
+    references = group.references.select { |entry| topologies.include?(entry.topology) }
+    ids = ruby.map(&:id)
+    group.with(entries: ruby + references, pairs: group.pairs.select { |pair| pair.all? { |id| ids.include?(id) } })
+  end
+end
+
+begin
+  groups = filter_variants(Bench::Matrix.select(scenarios), options[:variants])
+rescue ArgumentError => e
+  abort e.message
+end
+abort "No group keeps a Ruby variant after --variant" if groups.empty?
+groups = groups.map { |group| group.with(yjit: true) } if options[:yjit]
+
+timing = Bench::Timing.default.with(**options[:timing])
+rounds = options[:rounds] || 3
+primary_rounds = options[:primary_rounds] || options[:rounds] || 5
+stamp = Time.now.utc.strftime("%Y%m%dT%H%M%SZ")
+out = File.join(Bench::ROOT, "vendor/bench", "#{stamp}-#{options[:label]}")
+
+Dir.mktmpdir("connectrpc-bench-") do |tmp|
+  sides = Bench::Sides.new(ruby: options[:ruby], cpus: options[:cpus], certificates: Bench::Certificates.write(tmp),
+                           yjit: options[:yjit])
+  begin
+    missing = sides.missing(groups)
+  rescue ArgumentError => e
+    abort e.message
+  end
+  abort "Cannot start:\n  #{missing.join("\n  ")}" unless missing.empty?
+
+  settings = {
+    "label" => options[:label], "machine" => options[:machine], "scenarios" => scenarios,
+    "groups" => groups.map(&:id), "variants" => options[:variants], "ruby" => options[:ruby],
+    "yjit" => options[:yjit], "seed" => options[:seed], "rounds" => rounds, "primary_rounds" => primary_rounds,
+    "warmup_s" => timing.warmup, "window_s" => timing.window, "drain_s" => timing.drain,
+    "cleanup_s" => timing.cleanup, "pinning" => sides.pinning,
+    "first_call_processes" => Bench::Runner::FIRST_CALL_PROCESSES
+  }
+  runner = Bench::Runner.new(groups: groups, sides: sides, out: out, settings: settings, timing: timing,
+                             seed: options[:seed], rounds: rounds, primary_rounds: primary_rounds)
+  warn "Writing #{out}"
+  begin
+    runner.run
+  rescue Interrupt
+    warn "Interrupted; rendering what ran"
+  ensure
+    if File.exist?(runner.results_path)
+      File.write(File.join(out, "summary.md"), Bench::Summary.render(runner.results_path, baseline: options[:baseline]))
+      warn "Summary: #{File.join(out, 'summary.md')}"
+    end
+  end
+  exit(runner.status == "passed" ? 0 : 1)
+end

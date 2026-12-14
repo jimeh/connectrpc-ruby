@@ -58,6 +58,7 @@ Mise owns setup ordering and verification composition.
 | `mise run fuzz` | Run only the seeded [property tests](#property-tests); accepts spec paths and RSpec options. |
 | `mise run fuzz:campaign` | Run the non-gating [fuzz campaign](#fuzz-campaign): every property test with a random recorded seed and 100 times the case count, supervised, without coverage. |
 | `mise run lint:workflows` | Run actionlint and offline zizmor. |
+| `mise run bench -- --list` | List the non-gating [benchmark](#benchmarks) matrix; `mise run bench -- GROUP` measures one group. |
 | `mise run ci:scope -- BASE HEAD` | Print the CI jobs and lowest-allowed leaves a commit range selects, with each file's class; see [scoped jobs](ci.md#scoped-jobs). In CI it reads the event range instead. |
 | `mise run ci:result` | CI only: decide the aggregate `CI result` check from `NEEDS` and the run's job list. |
 | `mise run ci:alert` | Open, comment on or close the alert issue of the scheduled workflow that ran `RUN_ID`, matching its newest scheduled run; `ALERT_DRY_RUN=1` previews. See [scheduled run alerts](ci.md#scheduled-run-alerts). |
@@ -1358,6 +1359,49 @@ leak in every warmup in small real
 campaigns, and requires each to fail at its intended check. Only the poll that
 detects a planted leak is shortened. Another control requires teardown to run
 every cleanup after a failing one and report the first error.
+
+## Benchmarks
+
+The benchmark harness implements phase 1 of the
+[benchmark plan](plans/benchmarks.md). It is non-gating: CI runs its
+self-test and the Go peer's tests, never a measurement.
+
+```sh
+mise run bench -- --list                       # groups, kinds and run counts
+mise run bench -- warm-connect-1k-c8           # one group, 3 rounds
+mise run bench -- primary                      # the primary comparisons
+mise run bench -- --rounds 1 --warmup 1 --window 2 'warm-*'
+mise run bench -- --ruby 4.0.9 --yjit warm-connect-1k-c8
+mise run bench -- --cpus client=0-1,server=2-3,driver=4-5 phase1
+mise run bench -- --render vendor/bench/<dir>  # rerender summary.md
+mise run bench:components                      # in-process component costs
+mise run falcon:bench:http1 -- --no-watcher    # HTTP/1 watcher ablation
+```
+
+`bench` builds the Go peer through `bench:peer`, which pins the same Go,
+connect-go, grpc-go and protobuf versions as `interop/`, shares its module
+cache and builds into `vendor/bench/go/`. The Ruby sides need the bundles of
+the packages a selection uses: `setup`, `async:setup`, `hyper:setup` and
+`falcon:setup`, with `MISE_RUBY_VERSION=4.0.9` for `--ruby 4.0.9`. The
+harness checks these before starting and names the task for anything
+missing.
+
+Each invocation writes `vendor/bench/<UTC timestamp>-<label>/`: the
+`results.jsonl` records (run environment, every run, side and process
+environment, group, calibration and supervisor records) and a rendered
+`summary.md`. Records carry no hostname, user name or absolute path. The
+command exits 1 when any run fails; the summary still lists the passed runs
+and every failure with its side. `phase1` takes several hours with the default
+windows, so use short `--warmup`/`--window` values and `--rounds 1` for smoke
+runs. Committed baselines belong in `bench/results/`; pass one with
+`--baseline` to list version drift.
+
+`spec/bench_harness_spec.rb` is the harness self-test. It drives the real
+supervisor against stub sides that plant wire, control-protocol, connection
+and timing faults, and requires each to fail with the right side and kind. It
+runs in the ordinary `test` task in about a minute. `bench:peer` runs the Go
+peer's own tests, which count and assign connections against the real
+connect-go and grpc-go servers.
 
 ## Official browser development
 
