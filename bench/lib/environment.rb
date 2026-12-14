@@ -43,9 +43,12 @@ module Bench
       /(?<![[:alnum:]_])#{Regexp.escape(secret)}(?![[:alnum:]_])/
     end
 
+    # Sanitizes every string value. Hash keys stay as they are: they are the
+    # harness's fixed schema ("gc", "go") or names of gems, crates, modules
+    # and variables, and a short user name must not rename or merge them.
     def deep(value)
       case value
-      when Hash then value.to_h { |key, entry| [deep(key), deep(entry)] }
+      when Hash then value.transform_values { |entry| deep(entry) }
       when Array then value.map { |entry| deep(entry) }
       when String then text(value)
       else value

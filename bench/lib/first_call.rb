@@ -14,7 +14,9 @@ module Bench
   # constructed, and stops when the first call returns, before its check. So
   # it covers construction, the first dial and handshake, and the call; it
   # leaves out interpreter boot and requires, which the record reports apart.
-  # A failure before or during the call fails the run.
+  # A failure before or during the call fails the run, and so does a client
+  # configured with encodings other than the scenario's (Check.encodings,
+  # which the measured side applies too).
   module FirstCall
     module_function
 
@@ -46,10 +48,13 @@ module Bench
       end
       event.merge!("elapsed_ns" => finished - started, "outcome" => outcome.to_s,
                    "rss_kb" => Procfs.status_kb("VmRSS"))
-      event["encodings"] = adapter.encodings if adapter.respond_to?(:encodings)
+      event["encodings"] = adapter.encodings
       File.binwrite(config.fetch("records_path"),
                     Ledger.pack_call(+"".b, id, started, started, finished, port, outcome))
       event["failure"] = { "check" => "first call", "message" => "#{outcome}: #{failure}" } if failure
+      if (mismatch = Check.encodings(event["encodings"]))
+        event["failure"] ||= { "check" => "encoding", "message" => mismatch }
+      end
       adapter.close
       event
     rescue StandardError => e

@@ -32,8 +32,7 @@ module Bench
     # A cohort call whose dispatch trails its intended start by more than
     # this is a late start.
     LATE_NS = 1_000_000
-    # Every scenario in phase 1 sends and accepts identity only (D1).
-    ENCODINGS = { "send" => "identity", "accept" => ["identity"] }.freeze
+    ENCODINGS = Check::ENCODINGS
     CONTENTION_SLICE = 100_000
     OpenTally = Struct.new(:latency, :late, :outcomes, :achieved)
 
@@ -77,13 +76,10 @@ module Bench
       @control.emit(event)
     end
 
-    # Contract R8: the client's configured encodings must be the scenario's
-    # identity; the server's ledger checks what crossed the wire.
     def encoding_check(event)
-      return if @encodings == ENCODINGS
+      return unless (mismatch = Check.encodings(@encodings))
 
-      fail_run("encoding", "the client is configured with #{@encodings.inspect}, the scenario expects " \
-                           "#{ENCODINGS.inspect}")
+      fail_run("encoding", mismatch)
       event["failure"] ||= @failure
     end
 

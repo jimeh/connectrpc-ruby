@@ -193,10 +193,12 @@ module Bench
     # A StandardError outside the executor (building the sides, say) fails
     # this run, naming the supervisor, and the next run goes ahead.
     def guarded_execute(group, entry, work, loop_config)
+      started = Bench.now
       execute(group, entry, work, loop_config)
     rescue StandardError => e
       { "status" => "failed", "failure" => { "side" => "supervisor", "kind" => "error",
-                                             "message" => "#{e.class}: #{e.message}" } }
+                                             "message" => "#{e.class}: #{e.message}" },
+        "elapsed_s" => elapsed(started) }
     end
 
     def execute(group, entry, work, loop_config)

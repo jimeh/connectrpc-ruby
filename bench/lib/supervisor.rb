@@ -308,13 +308,18 @@ module Bench
     end
 
     def stop_all
-      survivors = @sides.reject { |_role, side| side.stop(@timing.cleanup) }.values.map(&:name)
-      return if survivors.empty?
+      record_survivors(@sides.reject { |_role, side| side.stop(@timing.cleanup) }.values.map(&:name))
+    end
 
-      @result["survivors"] = survivors
+    # Sides with a process that survived the cleanup budget; the first fails
+    # a run that had passed.
+    def record_survivors(names)
+      return if names.empty?
+
+      @result["survivors"] = (@result.fetch("survivors", []) + names).uniq
       return unless @result["status"] == "passed"
 
-      fail_run(survivors.first, "cleanup", "a process of its group survived the cleanup budget")
+      fail_run(names.first, "cleanup", "a process of its group survived the cleanup budget")
     end
 
     def logs
@@ -330,7 +335,8 @@ module Bench
   # processes in turn, each timing only its first call at the boundary
   # bench/lib/first_call.rb defines. A process that fails before or during
   # its first call fails the run, and so do processes that loaded different
-  # versions. Each distinct process environment is recorded with its count.
+  # versions and a process whose group survives its stop. Each distinct
+  # process environment is recorded with its count.
   class FirstCallExecutor < RunExecutor
     def initialize(processes:, **)
       @processes = processes
@@ -344,7 +350,6 @@ module Bench
       environments = []
       timings = Array.new(@processes) { |index| first_call(index, server["origin"], environments) }
       @result["sides"]["client"] = { "first_calls" => timings }
-      @sides.delete(:client)
       record_environments(environments)
       collect(:server, deadline(@timing.prepare))
       @sides[:server].finish(deadline(@timing.cleanup))
@@ -356,14 +361,26 @@ module Bench
       config = spec.config.merge("origin" => origin, "call_id" => index + 1,
                                  "records_path" => File.join(@work, "first-#{index}.calls"))
       side = SideProcess.new(spec.with(name: "#{spec.name} process #{index + 1}", config: config), @work)
-      @sides[:client] = side
+      role = :"client_#{index + 1}"
+      @sides[role] = side
       side.start
       side.send_command("cmd" => "prepare", "config" => config)
       reply = side.expect("first_call", deadline(@timing.prepare))
       environments << reply["environment"]
       side.finish(deadline(@timing.cleanup))
-      side.stop(@timing.cleanup)
+      release(role)
       reply.except("event", "environment")
+    end
+
+    # Stops a finished first-call process and unregisters it once no
+    # process of its group is left. One that survives the cleanup budget
+    # fails the run and stays registered, so the final cleanup stops it
+    # again.
+    def release(role)
+      side = @sides.fetch(role)
+      return @sides.delete(role) if side.stop(@timing.cleanup)
+
+      record_survivors([side.name])
     end
 
     # Each distinct environment (apart from its pid) once, as "client",

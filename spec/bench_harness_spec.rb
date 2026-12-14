@@ -619,7 +619,7 @@ RSpec.describe "Benchmark harness" do
       require_relative "../bench/ruby/adapter"
     end
 
-    it "builds its call deadline from the absolute expiry after the request is prepared" do
+    it "gives its call deadline exactly the call's absolute expiry, whatever the delay before it is built" do
       client = Bench::RubyClient.new("net-http")
       client.load({})
       message = Connectrpc::Grpcinterop::V1::Message
@@ -633,18 +633,16 @@ RSpec.describe "Benchmark harness" do
                                           body: body)
       end
       client.build({ "origin" => "http://127.0.0.1:1", "protocol" => "connect" }, transport: transport)
-      # A slow request preparation: the budget must not grow by its length.
-      allow(message).to receive(:new).and_wrap_original do |original, **fields|
-        sleep(0.05)
-        original.call(**fields)
-      end
       expiry = Bench.now + 2_000_000_000
+      # Every harness clock read in the call returns a time 50 ms old, as if
+      # the thread was descheduled for 50 ms between a read and its use, so a
+      # budget computed from a read would grow by that much.
+      allow(Bench).to receive(:now).and_wrap_original do |original|
+        original.call - 50_000_000
+      end
       expect(client.call(1, "x" * 16, timeout_s: nil, expiry_ns: expiry)).to eq("x" * 16)
-      # The Deadline reads the clock once more as it is built: its expiry is
-      # never earlier, and later only by that gap, far below the 50 ms of
-      # preparation a budget taken before it would add.
-      expect(seen.monotonic_expiry * 1e9).to be >= expiry - 1_000
-      expect(seen.monotonic_expiry * 1e9).to be < expiry + 1_000_000
+      expect(seen.monotonic_expiry).to eq(expiry / 1e9)
+      expect((seen.monotonic_expiry * 1e9).round).to eq(expiry)
       expect(client.encodings).to eq(Bench::ClientSide::ENCODINGS)
     end
   end
@@ -656,16 +654,17 @@ RSpec.describe "Benchmark harness" do
       result, calls, schedule = stub(server: { "pause_at_s" => 0.55, "pause_s" => 0.2 },
                                      client: { "concurrency" => 8 })
       expect(result["status"]).to eq("passed"), result.inspect
-      inside = calls.count { |call| call.outcome == :completed && schedule.in_window?(call.finish) }
+      inside = calls.select { |call| call.outcome == :completed && schedule.in_window?(call.finish) }
       held_ids = result.dig("sides", "server", "held")
       straddling = calls.select { |call| schedule.in_window?(call.start) && call.finish >= schedule.window_end }
       expect(straddling.size).to eq(8)
       expect(straddling.map(&:id) - held_ids).to eq([])
-      expect(result.dig("sides", "client", "completed")).to eq(inside)
-      # Counting by start would also take in the held calls, each longer
-      # than every call that completed in the window.
-      expect(result.dig("sides", "client", "histogram", "max"))
-        .to be < straddling.map { |call| call.finish - call.start }.min
+      expect(result.dig("sides", "client", "completed")).to eq(inside.size)
+      # The histogram holds exactly the calls that completed in the window:
+      # counting by start would also take in the held calls.
+      histogram = result.dig("sides", "client", "histogram")
+      expect(histogram["count"]).to eq(inside.size)
+      expect(histogram["max"]).to eq(inside.map { |call| call.finish - call.start }.max)
     end
 
     it "divide resource counters by the calls completed between the reads, even when a read runs late" do
@@ -822,6 +821,30 @@ RSpec.describe "Benchmark harness" do
         expect(reconcile([call(1, :completed)], [unfinished], connections)["failures"])
           .to include("call 1 completed but the server recorded unfinished")
       end
+
+      # The supervisor names the server for a first failure that starts
+      # "server side", and the client for any other.
+      let(:one_connection) { [{ "id" => 1, "accepted" => 151, "remote_port" => 1, "calls" => 1 }] }
+
+      it "fails two client records with one call id, naming the client" do
+        result = reconcile([call(1, :completed), call(1, :timed_out)], [entry(1, 1)], one_connection)
+        expect(result["status"]).to eq("failed")
+        expect(result["failures"].first).to eq("client side: call 1 has 2 call records")
+      end
+
+      it "fails a call that expired in the queue but reached the server, naming the client" do
+        result = reconcile([call(1, :expired_in_queue)], [entry(1, 1)], one_connection)
+        expect(result["status"]).to eq("failed")
+        expect(result["failures"].first)
+          .to eq("client side: call 1 expired in the queue before dispatch, but the server received it")
+      end
+
+      it "fails an unsuccessful call whose request failed the server's check, naming the server" do
+        rejected = entry(1, 1).with(outcome: :bad_request)
+        result = reconcile([call(1, :timed_out)], [rejected], one_connection)
+        expect(result["status"]).to eq("failed")
+        expect(result["failures"].first).to eq("server side: call 1 failed the server's request check (bad_request)")
+      end
     end
   end
 
@@ -888,6 +911,34 @@ RSpec.describe "Benchmark harness" do
       expect(failure_of(result)["message"]).to include("gems stub-drift")
       expect(result["environments"].keys).to include("client", "client_2")
       expect(result["environments"].values_at("client", "client_2").map { |env| env["processes"] }.sort).to eq([1, 2])
+    end
+
+    it "fails the run when a first-call process's group survives its stop, and stops it again at cleanup" do
+      stops = Hash.new(0)
+      # Process 2's first stop reports a survivor after really stopping it,
+      # as a group that outlived its cleanup budget would.
+      allow(Bench::SideProcess).to receive(:new).and_wrap_original do |build, *args|
+        build.call(*args).tap do |side|
+          allow(side).to receive(:stop).and_wrap_original do |stop, *budget|
+            stops[side.name] += 1
+            stopped = stop.call(*budget)
+            side.name.end_with?("process 2") && stops[side.name] == 1 ? false : stopped
+          end
+        end
+      end
+      result = first_calls(3)
+      expect(result["status"]).to eq("failed")
+      expect(failure_of(result)).to include("side" => "stub client process 2", "kind" => "cleanup")
+      expect(result["survivors"]).to eq(["stub client process 2"])
+      expect(stops).to include("stub client process 2" => 2, "stub client process 1" => 1,
+                               "stub client process 3" => 1)
+    end
+
+    it "fails the run when a first-call process reports an encoding other than the scenario's identity" do
+      result = first_calls(2, "send_encoding" => "gzip")
+      expect(result["status"]).to eq("failed")
+      expect(failure_of(result)).to include("side" => "stub client process 1", "kind" => "check")
+      expect(failure_of(result)["message"]).to include("encoding check failed", '"send" => "gzip"')
     end
   end
 
@@ -1068,6 +1119,43 @@ RSpec.describe "Benchmark harness" do
       expect(summary).to include("Ruby first elapsed:", "Ruby second elapsed:")
     end
 
+    it "summarizes a group whose sides cannot be built for any entry, listing each failure" do
+      hook = ->(_group, entry) { raise ArgumentError, "no sides for #{entry.id}" }
+      group = Bench::Matrix.group(id: "stub-group", kind: :warm, protocol: "connect", payload: "16b", concurrency: 1,
+                                  entries: [Bench::Matrix.ruby_entry("hyper-pooled", false),
+                                            Bench::Matrix.ruby_entry("threaded", false)])
+      runner = Bench::Runner.new(groups: [group], sides: BenchHarnessSpec::StubSides.new(hook: hook), out: out,
+                                 settings: {}, timing: BenchHarnessSpec::TIMING, rounds: 1, log: nil)
+      runner.run
+      runs = records_of(runner).select { |record| record["type"] == "run" }
+      expect(runs.map { |run| run["status"] }).to eq(%w[failed failed])
+      expect(runs.map { |run| run["elapsed_s"] }).to all(be_a(Float))
+      summary = Bench::Summary.render(runner.results_path)
+      %w[hyper-pooled threaded].each do |id|
+        expect(summary).to include("- stub-group #{id} round 1: failed; supervisor (error): ArgumentError: no sides " \
+                                   "for #{id}")
+      end
+      expect(summary).to match(/^\| \S+ \| stub-group \| [\d.]+ s \| [\d.]+ s \|$/)
+      # A run record without timing renders as missing rather than failing.
+      untimed = File.join(work, "untimed.jsonl")
+      File.write(untimed, records_of(runner).map { |record| "#{JSON.generate(record.except('elapsed_s'))}\n" }.join)
+      expect(Bench::Summary.render(untimed)).to match(/^\| \S+ \| stub-group \| [\d.]+ s \| - \|$/)
+    end
+
+    it "keeps the GC and Go version fields when the user name is gc or go, redacting it from values" do
+      record = { "gc" => { "deltas" => { "count" => 3 } }, "go" => "go1.25.3", "gomaxprocs" => 2,
+                 "logs" => { "client" => "panic in gc/main.go by go" } }
+      token = ->(name) { /(?<![[:alnum:]_])#{name}(?![[:alnum:]_])/ }
+      %w[gc go].each do |name|
+        allow(Bench::Sanitize).to receive(:secrets).and_return([name])
+        cleaned = Bench::Sanitize.deep(record)
+        expect(cleaned.except("logs")).to eq(record.except("logs")), name
+        expect(cleaned["logs"].keys).to eq(["client"])
+        expect(cleaned.dig("logs", "client")).not_to match(token.call(name))
+        expect(cleaned.dig("logs", "client")).to include("<redacted>")
+      end
+    end
+
     it "rewrites the repository, home, host and user names out of text" do
       text = "#{root}/bench/x.rb #{Dir.home}/y /opt/a/b/c #{Socket.gethostname}"
       cleaned = Bench::Sanitize.text(text)
@@ -1233,6 +1321,20 @@ RSpec.describe "Benchmark harness" do
       expect(summary).not_to include("| 4.0.9 | async |")
     end
 
+    it "lists a changed Ruby runtime description under the same requested Ruby as drift" do
+      baseline = File.join(dir, "baseline.jsonl")
+      process = lambda do |description|
+        { "type" => "process_environment", "ruby" => "3.4.12",
+          "environment" => { "package" => "async", "ruby" => description, "gems" => { "async" => "2.0.0" } } }
+      end
+      before = "ruby 3.4.12 (2026-01-01 revision aaaaaaaaaa) +PRISM [x86_64-linux]"
+      after = "ruby 3.4.12 (2026-03-01 revision bbbbbbbbbb) +PRISM [x86_64-linux]"
+      File.write(baseline, "#{JSON.generate(process.call(before))}\n")
+      summary = render([environment, process.call(after)], baseline: baseline)
+      expect(summary).to include("| 3.4.12 | async | ruby | #{before} | #{after} |")
+      expect(summary).not_to include("| gem async |")
+    end
+
     it "lists failed calibration runs and the reason with the failures" do
       records = [environment, group_record("o", kind: "open", status: "failed",
                                                 failure: "calibration from w failed: threaded failed"),
@@ -1363,7 +1465,8 @@ RSpec.describe "Benchmark harness" do
     end
 
     # The phase 1 matrix as docs/plans/benchmarks.md D1 and D6 state it:
-    # group => [Ruby entries, Go references, primary pairs, references from].
+    # group => [kind, Ruby entries, Go references, primary pairs, references
+    # from].
     def pooled = %w[hyper-pooled threaded]
 
     def with_tls(variants) = variants.flat_map { |variant| [variant, "#{variant}+tls"] }
@@ -1372,9 +1475,9 @@ RSpec.describe "Benchmark harness" do
       cells = %w[16b 1k 64k].product([1, 8, 64]) + [["1m", 1], ["1m", 8]]
       cells.to_h do |payload, concurrency|
         id = "warm-#{protocol}-#{payload}-c#{concurrency}"
-        next [id, [pooled, %w[go:h2-plain-pooled], [], nil]] unless payload == "1k"
+        next [id, [:warm, pooled, %w[go:h2-plain-pooled], [], nil]] unless payload == "1k"
 
-        [id, [with_tls(pooled), %w[go:h2-plain-pooled go:h2-tls-pooled],
+        [id, [:warm, with_tls(pooled), %w[go:h2-plain-pooled go:h2-tls-pooled],
               [%w[hyper-pooled threaded], %w[hyper-pooled+tls threaded+tls]], nil]]
       end
     end
@@ -1383,11 +1486,12 @@ RSpec.describe "Benchmark harness" do
       net_http = protocol == "connect" ? %w[net-http] : []
       references = %w[go:h2-plain-per-call go:h2-tls-per-call go:h2-plain-pooled go:h2-tls-pooled]
       references += %w[go:h1-plain-per-call go:h1-tls-per-call] unless net_http.empty?
-      groups = { "first-call-#{protocol}" => [with_tls(%w[hyper-pooled threaded hyper-per-call per-call] + net_http),
+      groups = { "first-call-#{protocol}" => [:first_call,
+                                              with_tls(%w[hyper-pooled threaded hyper-per-call per-call] + net_http),
                                               [], [], nil] }
       [1, 8].each do |concurrency|
         groups["fresh-#{protocol}-1k-c#{concurrency}"] =
-          [with_tls(%w[hyper-per-call per-call hyper-pooled] + net_http), references, [], nil]
+          [:fresh, with_tls(%w[hyper-per-call per-call hyper-pooled] + net_http), references, [], nil]
       end
       groups
     end
@@ -1396,28 +1500,30 @@ RSpec.describe "Benchmark harness" do
       groups = {}
       %w[connect grpc].each do |protocol|
         groups.merge!(warm_inventory(protocol), cold_inventory(protocol))
-        [25, 50, 75].each { |rate| groups["open-#{protocol}-1k-r#{rate}"] = [pooled, [], [], nil] }
+        [25, 50, 75].each { |rate| groups["open-#{protocol}-1k-r#{rate}"] = [:open, pooled, [], [], nil] }
         [1, 8].each do |concurrency|
-          groups["yjit-#{protocol}-1k-c#{concurrency}"] = [pooled, [], [], "warm-#{protocol}-1k-c#{concurrency}"]
+          groups["yjit-#{protocol}-1k-c#{concurrency}"] =
+            [:yjit, pooled, [], [], "warm-#{protocol}-1k-c#{concurrency}"]
         end
       end
       [1, 8].product(%w[tsdefault ts10]).each do |concurrency, slice|
-        groups["contention-connect-16b-c#{concurrency}-#{slice}"] = [pooled, [], [], nil]
+        groups["contention-connect-16b-c#{concurrency}-#{slice}"] = [:contention, pooled, [], [], nil]
       end
       [1, 8].each do |concurrency|
-        groups["falcon-h1-16b-c#{concurrency}"] = [%w[falcon-native falcon-native-no-watcher], %w[go:h1-plain-pooled],
-                                                   [%w[falcon-native falcon-native-no-watcher]], nil]
+        groups["falcon-h1-16b-c#{concurrency}"] = [:falcon, %w[falcon-native falcon-native-no-watcher],
+                                                   %w[go:h1-plain-pooled], [%w[falcon-native falcon-native-no-watcher]],
+                                                   nil]
       end
       groups
     end
 
     it "lists the exact phase 1 inventory" do
       matrix = Bench::Matrix.phase1.to_h do |group|
-        [group.id, [group.ruby_entries.map(&:id).sort, group.references.map(&:id).sort, group.pairs,
+        [group.id, [group.kind, group.ruby_entries.map(&:id).sort, group.references.map(&:id).sort, group.pairs,
                     group.reference_from]]
       end
-      expected = plan_inventory.transform_values do |ruby, references, pairs, from|
-        [ruby.sort, references.sort, pairs, from]
+      expected = plan_inventory.transform_values do |kind, ruby, references, pairs, from|
+        [kind, ruby.sort, references.sort, pairs, from]
       end
       expect(matrix.keys).to match_array(expected.keys)
       expected.each { |id, value| expect(matrix.fetch(id)).to eq(value), id }
@@ -1426,7 +1532,14 @@ RSpec.describe "Benchmark harness" do
                                      %w[falcon-h1-16b-c1 falcon-h1-16b-c8])
       expect(Bench::Matrix.phase1.reject(&:primary).map(&:pairs)).to all(eq([]))
       inventory = Bench::Matrix.inventory
-      planned = expected.values.sum { |ruby, references, _, _| ruby.size + references.size }
+      planned = expected.values.sum { |_, ruby, references, _, _| ruby.size + references.size }
+      per_kind = expected.values.group_by(&:first).transform_values do |groups|
+        [groups.size, groups.sum { |group| group[1].size }, groups.sum { |group| group[2].size }]
+      end
+      expect(per_kind).to eq(warm: [22, 56, 28], open: [6, 12, 0], contention: [4, 8, 0], yjit: [4, 8, 0],
+                             falcon: [2, 4, 2], first_call: [2, 18, 0], fresh: [4, 28, 20])
+      expect(inventory["kinds"].transform_values { |kind| kind.values_at("groups", "runs", "references") })
+        .to eq(per_kind)
       expect(inventory["runs_per_round"]).to eq(planned)
       expect(inventory["runs_per_round"]).to eq(184)
       expect(inventory["references"]).to eq(50)

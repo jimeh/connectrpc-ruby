@@ -59,18 +59,30 @@ module Bench
                                          encoding: SEND_ENCODING, accept_encoding: ACCEPT_ENCODING)
     end
 
+    # A Deadline that expires exactly at expiry_ns (CLOCK_MONOTONIC
+    # nanoseconds) on the Deadline's shared default clock, so transports
+    # still read it through #monotonic_expiry. Deadline.new adds a budget to
+    # its own clock read, and a thread switch between computing that budget
+    # and the read would extend it. This sets the expiry as
+    # Deadline.expired does, so it depends on Deadline's internals: the
+    # private MONOTONIC clock constant and the @clock and @expires_at
+    # (seconds) instance variables.
+    def self.deadline_at(expiry_ns)
+      deadline = ::ConnectRPC::Deadline.allocate
+      deadline.instance_variable_set(:@clock, ::ConnectRPC::Deadline.const_get(:MONOTONIC))
+      deadline.instance_variable_set(:@expires_at, expiry_ns / 1e9)
+      deadline
+    end
+
     # A closed-loop call has a per-call timeout. An open-loop call has its
-    # absolute expiry (CLOCK_MONOTONIC nanoseconds, the clock the Deadline's
-    # default clock reads) and no timeout; its Deadline takes the budget
-    # left at the last moment before the call, after the request is built,
-    # so preparation and scheduling delay never extend it. The Deadline
-    # reads the clock once more as it is built, which can add only the time
-    # between two adjacent clock reads.
+    # absolute expiry and no timeout; its Deadline expires at exactly that
+    # expiry and reads no clock as it is built, so neither request
+    # preparation nor scheduling delay extends it.
     def call(id, buffer, timeout_s:, expiry_ns:)
       metadata = { "bench-call" => id.to_s, "bench-size" => buffer.bytesize.to_s }
       request = @message.new(payload: buffer)
       response = if expiry_ns
-                   deadline = ::ConnectRPC::Deadline.new((expiry_ns - Bench.now) / 1e9)
+                   deadline = self.class.deadline_at(expiry_ns)
                    @client.call(@method, request, metadata: metadata, timeout: nil, deadline: deadline)
                  else
                    @client.call(@method, request, metadata: metadata, timeout: timeout_s)

@@ -586,8 +586,10 @@ module Bench
     end
 
     # Component versions keyed by [Ruby, package, component], each a sorted
-    # set, so two processes of one key that disagree both show. The Go
-    # peer's sides are keyed under the Ruby whose runs they served.
+    # set, so two processes of one key that disagree both show. The runtime
+    # description (RUBY_DESCRIPTION) is a component, so a rebuilt Ruby of
+    # the requested version shows. The Go peer's sides are keyed under the
+    # Ruby whose runs they served.
     def versions(records)
       sets = Hash.new { |hash, key| hash[key] = [] }
       records.select { |record| record["type"] == "process_environment" }.each do |record|
@@ -595,6 +597,7 @@ module Bench
         ruby = record["ruby"] || "unknown"
         package = env["package"] || (env["go"] ? "go peer" : "unknown")
         add = ->(component, version) { sets[[ruby, package, component]] |= [version.to_s] }
+        add.call("ruby", env["ruby"]) if env["ruby"]
         (env["gems"] || {}).each { |name, version| add.call("gem #{name}", version) }
         (env["hyper_crates"] || {}).each { |name, version| add.call("crate #{name}", version) }
         (env["modules"] || {}).each { |name, version| add.call("go module #{name}", version) }
@@ -633,9 +636,9 @@ module Bench
       rows = @rubies.flat_map do |ruby|
         scope(ruby)
         @groups.map do |group|
-          runs = @runs.select { |run| run["group"] == group["group"] }
+          per_run = stats(@runs.select { |run| run["group"] == group["group"] }.map { |run| run["elapsed_s"] })
           [ruby, group["group"], format("%.1f s", group["elapsed_s"].to_f),
-           runs.empty? ? "-" : format("%.1f s", stats(runs.map { |run| run["elapsed_s"] })["median"])]
+           per_run ? format("%.1f s", per_run["median"]) : "-"]
         end
       end
       table(["Ruby", "Group", "Elapsed", "Median per run"], rows)

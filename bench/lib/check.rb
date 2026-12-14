@@ -12,8 +12,19 @@ module Bench
     # (gems/connectrpc-async/lib/connectrpc/async/threaded_transport.rb and
     # connection_manager.rb); any other unavailable error is reported apart.
     ADMISSION_FULL = "HTTP/2 transport admission is full"
+    # Every scenario in phase 1 sends and accepts identity only (D1).
+    ENCODINGS = { "send" => "identity", "accept" => ["identity"] }.freeze
 
     module_function
+
+    # Contract R8: a Ruby client's configured encodings (its adapter's
+    # #encodings) must be the scenario's identity; the server's ledger
+    # checks what crossed the wire.
+    def encodings(configured)
+      return if configured == ENCODINGS
+
+      "the client is configured with #{configured.inspect}, the scenario expects #{ENCODINGS.inspect}"
+    end
 
     def payload(pattern, call_id, message, got, expected = nil)
       return "response carried no payload" unless got.is_a?(String)

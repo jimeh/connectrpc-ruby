@@ -22,6 +22,8 @@ module Bench
     LEDGER_FILE = "server.ledger"
     CONNECTIONS_FILE = "server.connections.json"
     DIALS_FILE = "client.dials.json"
+    # Server outcomes that record a failed request check (plan D2).
+    CHECK_FAILURES = %i[bad_request no_call_id].freeze
 
     Connection = Data.define(:id, :accepted, :closed, :remote_port, :calls)
 
@@ -131,8 +133,12 @@ module Bench
     # Every entry is checked, not only one per call id. No phase 1 variant
     # resends a request the server received (hyper's GOAWAY retries cover
     # only requests the server never processed), so a call id the ledger
-    # holds twice is unexplained and fails. Returns the known calls' entries.
+    # holds twice is unexplained and fails; so does a call id with more than
+    # one client record. Returns the known calls' entries.
     def check_ledger
+      @calls.group_by(&:id).each do |id, records|
+        fail!("client side: call #{id} has #{records.size} call records") if records.size > 1
+      end
       by_id = @entries.group_by(&:call_id)
       unnamed = by_id.delete(0)
       fail!("the server received #{unnamed.size} request(s) without a call id") if unnamed
@@ -154,8 +160,16 @@ module Bench
       entries.each { |entry| check_entry(call, entry) }
     end
 
+    # A call that expired in the queue was never dispatched, so a server
+    # entry for it contradicts the client's record. A failed server check
+    # fails the run whatever the client's outcome.
     def check_entry(call, entry)
-      if call.outcome == :completed && entry.outcome != :ok
+      if call.outcome == :expired_in_queue
+        fail!("client side: call #{call.id} expired in the queue before dispatch, but the server received it")
+      end
+      if CHECK_FAILURES.include?(entry.outcome)
+        fail!("server side: call #{call.id} failed the server's request check (#{entry.outcome})")
+      elsif call.outcome == :completed && entry.outcome != :ok
         fail!("call #{call.id} completed but the server recorded #{entry.outcome}")
       end
       conn = @by_id[entry.conn_id]
