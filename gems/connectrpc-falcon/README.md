@@ -132,7 +132,9 @@ Before 0.3.0 a full worker accepted the peer and closed it. Idle connections
 hold their slot until `idle_timeout` (default 60 seconds); the
 [Async guide](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#host) explains that trade-off for
 long-lived gRPC clients. The cap bounds resources and is not denial-of-service
-protection; limit connections per client in a proxy.
+protection; limit connections per client in a proxy. To hold a stream for each of
+hundreds of clients, see
+[Pushing messages to many servers](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/fleets.md).
 
 Since 0.3.0, accept errors follow the
 [Async Host policy](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#accept-errors): `EMFILE`,

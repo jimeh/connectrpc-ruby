@@ -73,7 +73,8 @@ Mise owns setup ordering and verification composition.
 | `mise run example` | Run a typed ephemeral localhost Rack/NetHTTP example in both codecs. |
 | `mise run example:server -- NAME [--mtls]` | Serve a [runnable example](../examples/README.md) server until Ctrl-C; `PORT` overrides 8080. `--mtls` (Async, Falcon) requires client certificates. |
 | `mise run example:client -- NAME [RPC [ARGS...]]` | Call the running example server; `--list` prints servers, clients, RPCs and options. |
-| `mise run example:verify` | Run every supported example pairing and representative refusals on ephemeral ports. |
+| `mise run example:push -- NAME [ARGS...]` | Run a [push example](../examples/README.md#push-to-a-fleet): `hub` with `appliance ID [URL]`, or `direct-appliance` with `direct MESSAGE URL...`. |
+| `mise run example:verify` | Run every supported example pairing, the push examples and representative refusals on ephemeral ports. |
 | `mise run fixture:build` | Rebuild the shared descriptor fixture from its explicit Ruby schema builder. |
 | `mise run fixture:check` | Compare the checked-in descriptor bytes to the builder. |
 | `mise run setup:interop` | Install task-local Go 1.27.3 and download checksum-locked modules. |

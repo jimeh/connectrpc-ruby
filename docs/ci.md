@@ -765,7 +765,8 @@ runs every supported client, RPC and option combination against it plus
 representative refusals, and stops it with INT or TERM. The Async and Falcon
 servers then run again with `--mtls` and generated throwaway certificates for a
 representative set of calls, and renew those certificates to check that each
-server presents the new one without a restart. Every client and
+server presents the new one without a restart. The push examples run last, except
+the direct sender: it needs the Rust extension, so `hyper:test` runs it. Every client and
 server process has a bounded deadline with TERM then KILL escalation. The
 setup-ruby cache covers the root `vendor/bundle`; the selected Rails 8.1 lane
 installs its remaining gems into that path on each run. An explicit cache keyed

@@ -49,10 +49,10 @@ Dir.mktmpdir("generation-") do |temporary|
   system("protoc", "-I", File.join(root, "spec/fixtures"), "--ruby_out=#{echo_output}",
          "--connectrpc-ruby_out=#{echo_output}", "--plugin=protoc-gen-connectrpc-ruby=#{plugin}",
          "echo.proto", exception: true)
-  # The runnable examples share one checked-in demo schema and its official output.
+  # The runnable examples' checked-in schemas and their official output.
   system("protoc", "-I", File.join(root, "examples/proto"), "--ruby_out=#{demo_output}",
          "--connectrpc-ruby_out=#{demo_output}", "--plugin=protoc-gen-connectrpc-ruby=#{plugin}",
-         "demo/v1/demo.proto", exception: true)
+         "demo/v1/demo.proto", "push/v1/push.proto", exception: true)
   system("protoc", "-I", File.join(health, "proto"), "--ruby_out=#{health_output}", "--rbs_out=#{health_output}",
          "--connectrpc-ruby_out=rbs=true:#{health_output}", "--plugin=protoc-gen-connectrpc-ruby=#{plugin}",
          health_schema, exception: true)
@@ -113,6 +113,6 @@ Dir.mktmpdir("generation-") do |temporary|
     system(RbConfig.ruby, "-I", load_path, File.join(root, "scripts/generated_integration.rb"), exception: true)
   end
   puts "protoc 36.2 / Buf 1.75.0 glue parity: #{files.grep(/_connect\.rb\z/).size} files"
-  puts "Both official message outputs loaded; official echo: 2 files; runnable demo: 2 files; " \
+  puts "Both official message outputs loaded; official echo: 2 files; runnable examples: 4 files; " \
        "health: 2 Ruby files and 2 signatures from schema SHA256 #{health_digest}"
 end

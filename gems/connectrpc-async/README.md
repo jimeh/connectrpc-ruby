@@ -733,6 +733,10 @@ peer that never sends its ClientHello or connection preface holds a slot for
 `handshake_timeout`, and idle connections hold theirs until `idle_timeout`.
 Limit connections per client in a proxy in front of the Host.
 
+A Host that holds one stream for each of hundreds of clients needs higher
+`max_connections` and `max_requests`; see
+[Pushing messages to many servers](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/fleets.md).
+
 ### Stream admission
 
 `max_requests` caps the requests admitted across the whole host. Since 0.3.0,

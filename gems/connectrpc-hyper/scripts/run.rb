@@ -24,6 +24,7 @@ arguments = case command
             when "setup" then ["exec", "ruby", "scripts/compile.rb"]
             when "install" then ["install"]
             when "floors" then ["exec", "ruby", File.join(root, "scripts/dependency_floors.rb")]
+            when "exec" then ["exec", *ARGV]
             when "test" then ["exec", "rspec", *ARGV]
             when "check" then ["exec", "ruby", "scripts/check.rb"]
             when "build", "package", "interop", "cross" then ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
@@ -32,9 +33,9 @@ arguments = case command
             # A benchmark side (docs/plans/benchmarks.md); stdout carries only
             # its control events, so no banner.
             when "bench" then ["exec", "ruby", File.join(root, "bench/ruby/#{ARGV.shift}.rb"), *ARGV]
-            else abort "Usage: run.rb install|setup|floors|test|check|build|package|interop|cross|smoke|bench"
+            else abort "Usage: run.rb install|setup|floors|test|check|build|package|interop|cross|smoke|bench|exec"
             end
-unless command == "bench"
+unless %w[exec bench].include?(command)
   puts "Hyper package; Ruby #{RUBY_VERSION}; Bundler 4.0.23; Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
 end
 $stdout.flush

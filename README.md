@@ -271,6 +271,7 @@ version, browse the repository at its tag, such as
 | --- | --- |
 | [Unary RPC](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/unary.md) | Code generation, manual declarations, GET, gzip, metadata, errors, limits, deadlines, cancellation and instrumentation |
 | [Streaming](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md) | Server, client and bidirectional streaming, completion policy and bounds |
+| [Pushing to many servers](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/fleets.md) | Sending messages to hundreds of servers by direct calls or held streams: choosing, settings and what the application provides |
 | [Native gRPC](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md) | gRPC clients and servers on the Async and Falcon HTTP/2 hosts |
 | [gRPC-Web](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc-web.md) | Server-side gRPC-Web, CORS and browser clients |
 | [Signatures (RBS)](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/rbs.md) | Shipped RBS signatures, generated `.rbs` files and Steep setup |

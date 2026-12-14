@@ -1259,11 +1259,14 @@ stream, Falcon HTTP/1.1 and the Rack and Rails hosts, the Async pooled clients,
 plaintext, and sustained streams that carry steady traffic.
 
 **The guide.** `docs/fleets.md` explains both designs to readers with and
-without direct access to their servers. Its examples live in
-`examples/push/`: `direct.rb` (hyper), and `hub.rb` with `appliance.rb`
-(Async). `example:verify` runs the held-stream pair, including a dropped
-connection and replay. The hyper package's specs run `direct.rb` against real
-TLS servers, since the `examples` CI job has no Rust toolchain.
+without direct access to their servers. Its examples live in `examples/push/`:
+`direct_sender.rb` (hyper) with `direct_appliance.rb`, and `stream_hub.rb` with
+`stream_appliance.rb` (Async). The hub replays from a log instead of queueing
+messages per stream, which the measured host does; both wake one fiber per
+stream and send the same message. `example:verify` runs the held-stream pair,
+including a dropped connection and replay. The hyper package's specs run
+`direct_sender.rb` against TLS servers, since the `examples` CI job has no Rust
+toolchain.
 
 ## Existing tasks
 
@@ -1357,7 +1360,7 @@ added to a package's `scripts/run.rb` is development tooling.
 | A fleet has the intended connections and streams (D10) | The self-test: an extra connection to one server, a warm run that dials in its window, a warm connection that never completed a priming call, a cold call on a reused connection, N - 1 streams, an extra stream, one client holding two streams while another has none, and an idle fleet that loses a connection each fail. Against the real sides, a planted extra connection and a missing stream fail. The Go tests drive the fleet modes with connect-go: calls land on the right server index, a refusing port refuses, a silent port times out a dial, the per-connection read count sees a PING, and a reconnect closes and reopens every stream. |
 | Fleet timing is right (D10) | The self-test: a broadcast that starts in the window and ends after it is counted, one that overlaps the previous held broadcast fails, a late publisher reports its lateness and skips no slot, a receipt before its publication fails, a late cleanup of an old generation leaves the new one registered, and a reconnect cycle without its confirming broadcast fails. |
 | Fleet results render and select (D10) | The exact fleet inventory, its per-entry settings and its 10 primary comparisons match this plan; a summary renders from a fixture of recorded fleet runs, including idle runs without calls, and a group with a failed run yields no comparison. |
-| The guide's examples run (D10) | `example:verify` runs the held pair with several appliances, drops a connection and checks the replay; a hyper spec runs `direct.rb` against healthy and refusing TLS servers. |
+| The guide's examples run (D10) | `example:verify` runs the held pair with several appliances, drops a connection and checks the replay; a hyper spec runs `direct_sender.rb` against healthy and refusing TLS servers; a root spec requires the guide's Ruby excerpts to match the example files. |
 | Runner pickup | RSpec output names the self-test examples; `mise run bench -- --list` prints the phase 1, phase 2 and fleet scenarios. |
 | CI selection | `spec/ci_scope_spec.rb` covers the `bench/` rule: a change only under `bench/` selects `static`, `specs` and `interop`. A phase branch that also changes `scripts/`, `mise.toml` or workflows selects more, which is expected. |
 | This plan | Every cited range read against its claim; links and anchors resolve. |

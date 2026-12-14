@@ -173,6 +173,9 @@ grpc-go channel:
   Unless the final GOAWAY's lower last stream id has already arrived by then,
   it fails `unavailable` (`HTTP transport failed: connection closed`).
 
+For calls to hundreds of origins, see
+[Pushing messages to many servers](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/fleets.md).
+
 `connections: :per_call` dials a fresh connection for every call and closes it
 afterwards. With `http2: false`, each call dials its own connection, in
 parallel, as Go's `net/http` dials them, since one HTTP/1.1 connection serves

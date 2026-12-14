@@ -7,13 +7,17 @@ module DemoExample
   # example server. It reads PORT and the --mtls flag, issues the demo
   # certificates for --mtls, prints the ready line, writes the state file clients
   # use to find the server, and turns Ctrl-C or TERM into a shutdown.
+  #
+  # The servers in examples/push pass demo: false. The demo clients cannot call
+  # them, so they write no state file and take no --mtls.
   class Launch
-    def self.serve(name, &) = new(name, ARGV).serve(&)
+    def self.serve(name, demo: true, &) = new(name, ARGV, demo: demo).serve(&)
 
     attr_reader :port
 
-    def initialize(name, argv)
+    def initialize(name, argv, demo: true)
       @name = name
+      @demo = demo
       @port = DemoExample.port(ENV.fetch("PORT", DEFAULT_PORT.to_s), 0..65_535) ||
               abort("PORT=#{ENV.fetch('PORT')} is not a port number from 0 to 65535 (PORT=0 picks a free one).")
       @mtls = mtls_flag(argv)
@@ -38,7 +42,7 @@ module DemoExample
     end
 
     def ready(url)
-      State.write(server: @name, url: url)
+      State.write(server: @name, url: url) if @demo
       puts "#{@name} server listening on #{url} (Ctrl-C to stop)"
     end
 
@@ -69,6 +73,7 @@ module DemoExample
     def mtls_flag(argv)
       return false if argv.empty?
 
+      abort "Usage: mise run example:push -- #{@name}" unless @demo
       abort "Usage: mise run example:server -- #{@name} [--mtls]" unless argv == ["--mtls"]
       return true if MTLS_SERVERS.include?(@name)
 
