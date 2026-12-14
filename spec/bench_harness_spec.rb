@@ -1262,6 +1262,20 @@ RSpec.describe "Benchmark harness" do
       expect(render(one_group)[/## Attribution.*?## Connection evidence/m]).to include("(none)")
     end
 
+    it "renders no attribution for a first-call group, which D4 reports as a whole" do
+      records = [environment, group_record("first-call-connect", kind: "first_call", rounds: 3)]
+      first_calls = Array.new(20) { { "elapsed_ns" => 5_000_000, "require_ns" => 1_000_000 } }
+      (1..3).each do |round|
+        %w[threaded threaded+tls].each do |entry|
+          run, side = run_records("first-call-connect", entry, round, 20)
+          records << run << side.merge("first_calls" => first_calls)
+        end
+      end
+      attribution = render(records)[/## Attribution.*?## Connection evidence/m]
+      expect(attribution).not_to include("first-call-connect")
+      expect(attribution).to include("(none)")
+    end
+
     it "claims a primary difference only from five complete, non-overlapping rounds" do
       pair = [%w[hyper-pooled threaded]]
       cases = {

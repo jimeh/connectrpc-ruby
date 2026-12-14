@@ -506,11 +506,12 @@ module Bench
 
     # Only D4's declared pairs: a variant's plaintext against its TLS runs in
     # one group, and hyper :per_call against :pooled in the fresh-connection
-    # groups. Every other pairing is compared as whole variants.
+    # groups. Every other pairing is compared as whole variants, and a first
+    # call in a new process is reported as a whole (D4), with no pair.
     def attribution
       line("### Attribution (declared pairs only)")
       line
-      rows = @groups.flat_map do |group|
+      rows = @groups.reject { |group| group["kind"] == "first_call" }.flat_map do |group|
         entries = ruby_entries(group)
         pairs = entries.select { |entry| entry.end_with?("+tls") }.map { |tls| [tls.delete_suffix("+tls"), tls, "TLS"] }
         if group["kind"] == "fresh"
