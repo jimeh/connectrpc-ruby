@@ -2,6 +2,6 @@
 
 module ConnectRPC
   class Rack
-    VERSION = "0.5.2" # x-release-please-version
+    VERSION = "0.5.3" # x-release-please-version
   end
 end
