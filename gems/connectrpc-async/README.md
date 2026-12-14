@@ -262,7 +262,9 @@ end.wait
   protocol error`; an unclassified failure has no reason. Messages never
   include the origin, addresses or certificate details. `HTTP1Transport` uses
   the same reasons with `HTTP/1`, plus `malformed response`. Since 0.3.0, a
-  proxy hop adds the fixed [proxy](#proxies) reasons.
+  proxy hop adds the fixed [proxy](#proxies) reasons. A server's `RST_STREAM`
+  has its own codes: see [Connect stream resets](#connect-stream-resets) and the
+  [gRPC guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md).
 - No redirects or HTTP/1 fallback.
 - The transport carries opaque encoded bytes; core owns compression and
   negotiation.
@@ -271,6 +273,35 @@ end.wait
 reconnection, backoff, GOAWAY replacement, admission, rerouting of unsent calls
 and the single resend of a refused Connect unary call. For TLS options, see
 [TLS and client authentication](#tls-and-client-authentication).
+
+### Connect stream resets
+
+Since 0.5.4, a Connect call whose response the server cuts short with
+`RST_STREAM` raises the code connect-go 1.21.1 uses, with the message
+`HTTP/2 stream reset`. Before that, every reset except some `NO_ERROR` ones
+raised `unavailable`.
+
+| HTTP/2 error code | Connect code |
+| --- | --- |
+| 0 to 4, 6, 9 and 10 (`NO_ERROR`, `INTERNAL_ERROR` and others) | `internal` |
+| 7 `REFUSED_STREAM` | `unavailable`, with the transport's message |
+| 8 `CANCEL` | `canceled` |
+| 11 `ENHANCE_YOUR_CALM` | `resource_exhausted` |
+| 12 `INADEQUATE_SECURITY` | `permission_denied` |
+| 5 `STREAM_CLOSED`, 13 `HTTP_1_1_REQUIRED` and unregistered codes | `unavailable` with the transport's message before the response head; after it, `unknown` on unary calls and `internal` on streams |
+
+- After a response head whose status is not 200, any reset raises the code of
+  that status with the message `HTTP <status>`, such as `permission_denied` for
+  403.
+- Cancellation, an expired deadline and an enclosing Async `with_timeout` win
+  over the reset. The `cause` is the original exception.
+- A response that ended with END_STREAM is complete. A later reset neither
+  changes the result nor drops response bytes the caller has not read.
+- A write that finds the reset raises the same code. Core's client and bidi
+  streams report it, and so does a server-streaming call whose request is still
+  being sent, unless the code is `unavailable`. Messages that arrived before
+  such a reset are then not delivered, and a reset with a code other than
+  `NO_ERROR` always drops the response bytes not read yet.
 
 ### Safe unary GET
 
@@ -497,7 +528,8 @@ body is still open and does not reset the stream, the client resets it with
 `RST_STREAM(NO_ERROR)`, as grpc-go's client does. This applies to every HTTP/2
 client stream, Connect and gRPC alike, and to unary uploads. The upload stops at
 the next frame boundary, a later or blocked write raises `unavailable`, and the
-response's messages and status stay readable. Core then reports the server's
+response's messages and status stay readable, also when the server resets the
+stream after that END_STREAM. Core then reports the server's
 error status. A client or bidi stream keeps a failed write's `unavailable` over
 an OK status; a gRPC unary or server-streaming call, whose request core writes
 itself, reports the response's outcome, so a server that answered OK before it
@@ -1156,7 +1188,8 @@ nil or finite positive seconds, `keepalive` is nil or a `Keepalive`, and
   refused stream's output within the [cleanup allowance](#cleanup-allowance), then goes back
   through ordinary acquisition with the same admission and deadline, so it may
   reuse a healthy connection or wait for capacity. A second refusal, or a
-  refused output frame that stays stuck, fails the call with `unavailable`.
+  refused output frame that stays stuck, fails the call with `unavailable`. Any
+  other reset of the resent call raises [its own code](#connect-stream-resets).
 - Native gRPC unary calls and all streams are never resent. Otherwise, once
   request HEADERS start, a failed call is never resent; only a separate later
   call reconnects.

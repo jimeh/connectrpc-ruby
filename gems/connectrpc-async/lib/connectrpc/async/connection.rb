@@ -948,9 +948,16 @@ module ConnectRPC
       class ResponseStream < ::Async::HTTP::Protocol::HTTP2::Response::Stream
         include Stream
 
-        attr_reader :output_task
+        # `peer_reset` is the code of the RST_STREAM with which the peer cut
+        # the response short, nil without one.
+        attr_reader :output_task, :peer_reset
 
         def response_ended? = !!@response_ended
+
+        # A body cut short by NO_ERROR looks like one that ended.
+        def check_complete!
+          raise ::Protocol::HTTP2::StreamError.for(@peer_reset) if @peer_reset
+        end
 
         # Output unwinding on a retiring connection must not attempt another
         # write or reset on its closed socket. A cancelled upload means the
@@ -1060,9 +1067,18 @@ module ConnectRPC
         # A response that ended was fully received, so a close with an error,
         # as by connection retirement, keeps its unread bytes for the caller.
         def closed(error)
-          if @response_ended && (input = @input)
-            @input = nil
-            input.retire
+          detach_input if @response_ended
+          super
+        end
+
+        # A reset after the response's end leaves the response complete, with
+        # its unread bytes. The latch is needed beside the state: a request
+        # END_STREAM in flight at that end sets half_closed_local afterwards.
+        def receive_reset_stream(frame)
+          if @response_complete || state == :half_closed_remote
+            detach_input
+          elsif state != :idle
+            @peer_reset = frame.unpack
           end
           super
         end
@@ -1080,8 +1096,17 @@ module ConnectRPC
 
         def output_class = ClientOutput
 
+        # Detaches the ended body from the stream, so the stream's close
+        # leaves its unread bytes to the caller.
+        def detach_input
+          input = @input
+          @input = nil
+          input&.retire
+        end
+
         # Runs in the reader without yielding.
         def response_ended
+          @response_complete = true
           output = @output
           return if !output || output.committed?
 

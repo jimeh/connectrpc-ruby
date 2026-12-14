@@ -56,6 +56,8 @@ fn failure_error(ruby: &Ruby, failure: Failure) -> Error {
         ruby.to_symbol(failure.kind),
         failure.reset,
         failure.errno,
+        failure.status,
+        failure.remote,
     );
     match class.new_instance(args) {
         Ok(exception) => exception.into(),

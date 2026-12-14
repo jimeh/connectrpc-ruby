@@ -76,8 +76,8 @@ RSpec.describe "Response start and request end on Async hosts and transports" do
           duplex.receive
         end
       end
-      expect(failures).to eq(["unavailable"])
-      expect(code).to eq("unavailable")
+      expect(failures).to eq(["internal"])
+      expect(code).to eq("internal")
       recorder.await(:client)
       expect(recorder.squeezed(:client)).to eq([[:start], [:sent], [:request_ended], [:processing], [:finished]])
       expect(recorder.offsets_valid?).to be(true)

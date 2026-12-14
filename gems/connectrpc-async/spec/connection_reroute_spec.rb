@@ -284,7 +284,8 @@ RSpec.describe "HTTP/2 no replay of possibly delivered requests" do
                 else
                   request("#{origin}/probe", body: "x" * 4096)
                 end
-        expect { transport.call(probe) }.to unavailable_error
+        code = failure == :reset ? "internal" : "unavailable"
+        expect { transport.call(probe) }.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq(code) }
         expect(peer.headers_frames.size).to eq(1)
         expect(peer.requests.size).to eq(1)
         expect(attempt_outcomes(events)).to eq([:ready])

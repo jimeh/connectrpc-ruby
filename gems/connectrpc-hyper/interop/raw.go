@@ -426,6 +426,22 @@ func (c *rawConn) request(frame *http2.MetaHeadersFrame) {
 	case "reset-before":
 		code, _ := strconv.Atoi(argument)
 		_ = c.framer.WriteRSTStream(stream, http2.ErrCode(code))
+	case "status-reset":
+		// status-reset:<status>:<code> writes a head of the request's protocol
+		// with that status, an interim one included, then resets the stream.
+		status, code, _ := strings.Cut(argument, ":")
+		reset, _ := strconv.Atoi(code)
+		contentType := "application/connect+proto"
+		if grpc {
+			contentType = "application/grpc"
+		}
+		c.headers(stream, [][2]string{{":status", status}, {"content-type", contentType}}, false)
+		_ = c.framer.WriteRSTStream(stream, http2.ErrCode(reset))
+	case "overrun":
+		// More DATA than the Content-Length allows: a malformed response,
+		// which h2 resets itself.
+		c.headers(stream, append(head, [2]string{"content-length", "1"}), false)
+		_ = c.framer.WriteData(stream, false, replyMessage)
 	case "reset-on":
 		// reset-on:<gate>:<code> resets the stream without a response once
 		// "release <gate>" arrives, as grpc-go's server resets a call whose

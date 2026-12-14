@@ -427,7 +427,8 @@ RSpec.describe "HTTP/2 refused Connect unary retry" do
           expect([output.finished?, lease_usage(transport)]).to eq([false, 1])
           gate.release.enqueue(true)
         end
-        expect { call.wait }.to unavailable_error
+        expected = name == :cancel ? "canceled" : "unavailable"
+        expect { call.wait }.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq(expected) }
         # The call failed reading the body, after the header wait returned.
         expect(current.fetch(:response).stream.response_headers?).to be(true)
         expect([resource.finished?, output.finished?]).to eq([!released, true])

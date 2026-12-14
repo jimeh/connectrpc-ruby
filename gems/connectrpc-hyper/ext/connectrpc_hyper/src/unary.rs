@@ -97,9 +97,10 @@ pub async fn unary(
                 "response exceeds byte limit",
             ));
         }
+        let status = parts.status.as_u16();
         let mut body = BytesMut::new();
         while let Some(frame) = incoming.frame().await {
-            let frame = frame.map_err(|error| lease.failure(&error))?;
+            let frame = frame.map_err(|error| lease.failure(&error).after_head(Some(status)))?;
             if let Ok(data) = frame.into_data() {
                 if body.len() + data.len() > limit {
                     return Err(Failure::new(
@@ -112,7 +113,7 @@ pub async fn unary(
         }
         core.release_h1(&mut lease);
         return Ok(Unary {
-            status: parts.status.as_u16(),
+            status,
             headers: parts.headers,
             body: body.freeze(),
         });

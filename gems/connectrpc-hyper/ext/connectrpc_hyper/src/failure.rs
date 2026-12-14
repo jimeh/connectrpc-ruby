@@ -12,6 +12,10 @@ pub struct Failure {
     /// or fails the connection with, which can reach a call before h2 writes
     /// its own frame.
     pub reset: Option<u32>,
+    /// Whether the peer sent that code, rather than h2 itself.
+    pub remote: bool,
+    /// The final response head's HTTP status, if the response's body failed.
+    pub status: Option<u16>,
     pub errno: Option<i32>,
 }
 
@@ -21,16 +25,16 @@ impl Failure {
             kind,
             detail: detail.into(),
             reset: None,
+            remote: false,
+            status: None,
             errno: None,
         }
     }
 
     pub fn io(kind: &'static str, error: &std::io::Error) -> Self {
         Self {
-            kind,
-            detail: error.kind().to_string(),
-            reset: None,
             errno: error.raw_os_error().map(ruby_errno),
+            ..Self::new(kind, error.kind().to_string())
         }
     }
 
@@ -80,10 +84,9 @@ impl Failure {
     /// `from_hyper` reports one h2 surfaced.
     pub fn go_away(code: u32) -> Self {
         Self {
-            kind: "goaway",
-            detail: format!("HTTP/2 goaway {code}"),
             reset: Some(code),
-            errno: None,
+            remote: true,
+            ..Self::new("goaway", format!("HTTP/2 goaway {code}"))
         }
     }
 
@@ -112,11 +115,11 @@ impl Failure {
             if let Some(h2e) = inner.downcast_ref::<h2::Error>() {
                 if let Some(reason) = h2e.reason() {
                     let kind = if h2e.is_reset() { "reset" } else { "goaway" };
+                    let code = u32::from(reason);
                     return Self {
-                        kind,
-                        detail: format!("HTTP/2 {kind} {}", u32::from(reason)),
-                        reset: Some(u32::from(reason)),
-                        errno: None,
+                        reset: Some(code),
+                        remote: h2e.is_remote(),
+                        ..Self::new(kind, format!("HTTP/2 {kind} {code}"))
                     };
                 }
                 if let Some(io) = h2e.get_io() {
@@ -133,6 +136,11 @@ impl Failure {
         } else {
             Self::closed()
         }
+    }
+
+    /// The failure of a response body whose head carried `status`.
+    pub fn after_head(self, status: Option<u16>) -> Self {
+        Self { status, ..self }
     }
 
     /// A stream the server refused before processing it (RFC 9113 8.7):

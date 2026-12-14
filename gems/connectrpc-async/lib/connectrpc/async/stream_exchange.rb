@@ -266,7 +266,11 @@ module ConnectRPC
 
         def read(length, timeout: nil)
           response_head(timeout: timeout)
-          perform(timeout: timeout) { @input.read(length) }
+          perform(timeout: timeout) do
+            bytes = @input.read(length)
+            @response.stream.check_complete! unless bytes || @operation[:grpc]
+            bytes
+          end
         end
 
         def write(bytes)
