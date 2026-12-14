@@ -2,6 +2,7 @@
 
 require "json"
 require_relative "histogram"
+require_relative "matrix"
 
 module Bench
   # Renders summary.md from a results.jsonl (docs/plans/benchmarks.md, D3,
@@ -24,6 +25,12 @@ module Bench
     SWAP_NOTE = "Server-side evidence cannot detect a swap between two overlapping per-call calls, since a " \
                 "Ruby client cannot report its local port (contract R1)."
     HYPER_NOTE = "hyper's native (Rust) memory appears only in RSS; GC and allocation counters do not see it."
+    DRIVER_NOTE = "Driver-side evidence (the Falcon and host groups) builds connections from the Go driver's " \
+                  "dials, each per-call dial naming its call; host groups also check the host's lifetime request " \
+                  "total against the driver's on-wire calls. It never reads the host's accepts (contract R5)."
+    HOST_KINDS = %w[host_warm host_fresh host_yjit].freeze
+    # Group kinds measured on the server side, so on server CPU per 1,000 calls.
+    SERVER_KINDS = ["falcon", *HOST_KINDS].freeze
 
     def self.render(path, baseline: nil) = new(path, baseline: baseline).render
 
@@ -89,6 +96,11 @@ module Bench
       settings = env["settings"] || {}
       line("# Benchmark summary")
       line
+      plants = (settings["plants"] || {}).map { |role, kind| "#{role}=#{kind}" }
+      unless plants.empty?
+        line("**Planted run, not a baseline:** #{plants.join(', ')} injects a fault on purpose (self-test).")
+        line
+      end
       line("- Label: #{settings['label'] || 'unlabelled'}; machine: #{env['machine'] || 'unnamed'}")
       line("- Revision: #{env['revision']}#{' (dirty tree)' if env['dirty']}")
       if env["dirty"] != false
@@ -132,8 +144,8 @@ module Bench
     end
 
     # Ruby clients and the Go driver report the client role; the Falcon
-    # group's measured side is the server.
-    def measured_role(run) = run["kind"] == "server" ? "server" : "client"
+    # group's and the hosts' measured side is the server.
+    def measured_role(run) = %w[server host].include?(run["kind"]) ? "server" : "client"
 
     def throughput(run)
       client = side(run, "client")
@@ -185,7 +197,8 @@ module Bench
       line("## Primary comparisons")
       line
       line("This run made #{counts.values.sum} primary comparison(s) across #{@rubies.size} Ruby version(s) " \
-           "(#{counts.map { |ruby, count| "#{ruby}: #{count}" }.join('; ')}); phase 1 plans 28 across both Rubies. " \
+           "(#{counts.map { |ruby, count| "#{ruby}: #{count}" }.join('; ')}); phase 1 plans 28 and phase 2 plans 24 " \
+           "across both Rubies. " \
            "Each Ruby's section lists its own; results from different Rubies never merge.")
       line
     end
@@ -206,7 +219,7 @@ module Bench
       line
     end
 
-    def primary_metric(group) = group["kind"] == "falcon" ? :server_cpu : :throughput
+    def primary_metric(group) = SERVER_KINDS.include?(group["kind"]) ? :server_cpu : :throughput
 
     def metric_values(group, entry, metric)
       passed(group, entry).map do |run|
@@ -218,11 +231,14 @@ module Bench
       group = record["group"]
       metric = primary_metric(record)
       a, b = pair.map { |entry| stats(metric_values(group, entry, metric)) }
-      unit, digits = metric == :server_cpu ? [" CPU s/1000 calls", 4] : [" calls/s", 0]
-      [group, metric == :server_cpu ? "server CPU per 1,000 calls" : "throughput",
-       "#{pair[0]} #{spread(a, unit, digits)}", "#{pair[1]} #{spread(b, unit, digits)}",
+      unit, digits = metric_unit(metric)
+      [group, metric_name(metric), "#{pair[0]} #{spread(a, unit, digits)}", "#{pair[1]} #{spread(b, unit, digits)}",
        verdict(group, pair, a, b, primary: true)]
     end
+
+    def metric_name(metric) = metric == :server_cpu ? "server CPU per 1,000 calls" : "throughput"
+
+    def metric_unit(metric) = metric == :server_cpu ? [" CPU s/1000 calls", 4] : [" calls/s", 0]
 
     # D6's rule: no claim from a failed or incomplete group or below three
     # rounds, and a primary group's comparison below five rounds is
@@ -262,7 +278,7 @@ module Bench
         case group["kind"]
         when "open" then open_results(group)
         when "first_call" then first_call_results(group)
-        else closed_results(group)
+        else host_group?(group) ? host_results(group) : closed_results(group)
         end
         position_table(group)
         line
@@ -272,6 +288,12 @@ module Bench
     def ruby_entries(group)
       runs = @runs.select { |run| run["group"] == group["group"] && run["kind"] != "reference" }
       runs.map { |run| run["entry"] }.uniq
+    end
+
+    # A phase 2 host group, or a demonstration whose Ruby runs are hosts.
+    def host_group?(group)
+      HOST_KINDS.include?(group["kind"]) ||
+        @runs.any? { |run| run["group"] == group["group"] && run["kind"] == "host" }
     end
 
     # The quantiles and the slowest call ("max") per run, as stats across
@@ -343,6 +365,67 @@ module Bench
     def checker(runs)
       costs = runs.map { |run| run.dig("prepared", "prepared_client", "checker", "ns_per_check") }
       costs.compact.empty? ? "-" : "#{spread(stats(costs), ' ns')} per call"
+    end
+
+    # Phase 2 host groups: the Go driver's window counts and latency, the
+    # host's resources per call, the driver's CPU, and the host checker's
+    # own cost, which every host result includes.
+    def host_results(group)
+      rows = ruby_entries(group).map do |entry|
+        runs = passed(group["group"], entry)
+        latency = percentiles(runs)
+        row = [entry, "#{runs.size}/#{runs_for(group['group'], entry).size}",
+               spread(stats(runs.map { |run| side(run, "client")&.dig("completed") })),
+               spread(stats(runs.map { |run| throughput(run) }), "/s")]
+        row.concat(LATENCY_COLUMNS.map { |name| micros(latency[name]) })
+        row << spread(stats(runs.map { |run| cpu_per_thousand(run, "server") }), " s", 4)
+        row << spread(stats(runs.map { |run| cpu_per_thousand(run, "client") }), " s", 4)
+        row << spread(stats(runs.map { |run| side(run, "server")&.dig("gc", "per_call", "total_allocated_objects") }),
+                      "", 1)
+        row << spread(stats(runs.map { |run| peak_rss(run, "server") }), " kB")
+        row << hwm(runs, "server")
+        row << host_checker(runs)
+      end
+      table(["Entry", "Passed", "Completed in window", "Throughput", *LATENCY_COLUMNS, "Host CPU per 1,000 calls",
+             "Driver CPU per 1,000 calls", "Host allocations per call", "Host peak sampled RSS", "Host VmHWM",
+             "Host checker cost"], rows)
+      line
+      line("Note: throughput and latency are the Go driver's; #{completion_boundary(group)}.")
+      host_gauges(group)
+    end
+
+    # When the host records counted a request as served, as they state it.
+    def completion_boundary(group)
+      runs = @runs.select { |run| run["group"] == group["group"] && run["kind"] != "reference" }
+      stated = runs.filter_map { |run| side(run, "server")&.dig("boundaries", "completion") }.uniq
+      return "the host records do not state when a request counts as served" if stated.empty?
+
+      "a host request counts as served at #{stated.join('; or at ')}"
+    end
+
+    def peak_rss(run, role) = side(run, role)&.dig("samples")&.map { |sample| sample["rss_kb"] }&.compact&.max
+
+    def host_checker(runs)
+      costs = runs.map { |run| run.dig("prepared", "prepared_server", "checker", "ns_per_check") }
+      costs.compact.empty? ? "-" : "#{spread(stats(costs), ' ns')} per call"
+    end
+
+    # The host's handler executions in flight against the Go driver's
+    # outstanding calls and open connections.
+    def host_gauges(group)
+      rows = ruby_entries(group).flat_map do |entry|
+        passed(group["group"], entry).map do |run|
+          client = side(run, "client")&.fetch("samples", []) || []
+          server = side(run, "server")&.fetch("samples", []) || []
+          max = ->(samples, key) { samples.map { |sample| sample[key] }.grep(Numeric).max || "unknown" }
+          [entry, run["round"], max.call(server, "inflight"), max.call(client, "outstanding"),
+           max.call(client, "open_connections")]
+        end
+      end
+      line
+      line("Concurrency observed (maximum per-second sample):")
+      line
+      table(["Entry", "Round", "Host handlers in flight", "Driver outstanding calls", "Driver open connections"], rows)
     end
 
     def watcher(runs)
@@ -505,28 +588,43 @@ module Bench
     # ---- attribution --------------------------------------------------------
 
     # Only D4's declared pairs: a variant's plaintext against its TLS runs in
-    # one group, and hyper :per_call against :pooled in the fresh-connection
-    # groups. Every other pairing is compared as whole variants, and a first
-    # call in a new process is reported as a whole (D4), with no pair.
+    # one group, hyper :per_call against :pooled in the fresh-connection
+    # groups, and a host's native route against its Rack fallback in the
+    # host groups. Every other pairing is compared as whole variants (HTTP/1.1
+    # against HTTP/2 included), and a first call in a new process is reported
+    # as a whole (D4), with no pair. Host groups' pairs use the group's
+    # primary metric, server CPU per 1,000 calls.
     def attribution
       line("### Attribution (declared pairs only)")
       line
       rows = @groups.reject { |group| group["kind"] == "first_call" }.flat_map do |group|
         entries = ruby_entries(group)
-        pairs = entries.select { |entry| entry.end_with?("+tls") }.map { |tls| [tls.delete_suffix("+tls"), tls, "TLS"] }
-        if group["kind"] == "fresh"
-          pairs += [["hyper-pooled", "hyper-per-call", "connection mode"],
-                    ["hyper-pooled+tls", "hyper-per-call+tls", "connection mode"]]
-        end
-        pairs.select { |a, b, _| entries.include?(a) && entries.include?(b) }.map do |a, b, kind|
-          first, second = [a, b].map { |entry| stats(metric_values(group["group"], entry, :throughput)) }
+        metric = HOST_KINDS.include?(group["kind"]) ? primary_metric(group) : :throughput
+        unit, digits = metric == :server_cpu ? metric_unit(metric) : ["/s", 0]
+        attribution_pairs(group, entries).map do |a, b, kind|
+          first, second = [a, b].map { |entry| stats(metric_values(group["group"], entry, metric)) }
           verdict = verdict(group["group"], [a, b], first, second, primary: group["primary"])
           verdict = "#{kind} difference: #{verdict}" if verdict.start_with?("ranges do not overlap")
-          [group["group"], kind, "#{a} #{spread(first, '/s')}", "#{b} #{spread(second, '/s')}", verdict]
+          [group["group"], kind, "#{a} #{spread(first, unit, digits)}", "#{b} #{spread(second, unit, digits)}",
+           verdict]
         end
       end
       table(%w[Group Pair A B Result], rows)
       line
+      line("Host groups attribute on server CPU per 1,000 calls (CPU s/1000 calls); their other metrics are " \
+           "exploratory. HTTP/1.1 against HTTP/2 is a whole-pairing comparison, never attributed to a narrower " \
+           "component.")
+      line
+    end
+
+    def attribution_pairs(group, entries)
+      pairs = entries.select { |entry| entry.end_with?("+tls") }.map { |tls| [tls.delete_suffix("+tls"), tls, "TLS"] }
+      if group["kind"] == "fresh"
+        pairs += [["hyper-pooled", "hyper-per-call", "connection mode"],
+                  ["hyper-pooled+tls", "hyper-per-call+tls", "connection mode"]]
+      end
+      pairs += Matrix::EXECUTION_PATH.map { |a, b| [a, b, "execution path"] } if HOST_KINDS.include?(group["kind"])
+      pairs.select { |a, b, _| entries.include?(a) && entries.include?(b) }
     end
 
     # ---- connection evidence ---------------------------------------------
@@ -545,6 +643,8 @@ module Bench
       line
       line(SWAP_NOTE)
       line
+      line(DRIVER_NOTE)
+      line
     end
 
     # Failed runs, calibration runs included, and failed calibrations with
@@ -560,6 +660,9 @@ module Bench
         purpose = run["purpose"] ? " (#{run['purpose']})" : ""
         line("- #{run['group']} #{run['entry']} round #{run['round']}#{purpose}: #{run['status']}; " \
              "#{failure['side']} (#{failure['kind']}): #{failure['message']}")
+        Array(run["failures"]).reject { |other| other == failure }.each do |other|
+          line("  - also #{other['side']} (#{other['kind']}): #{other['message']}")
+        end
         line("  - survivors: #{run['survivors'].join(', ')}") if run["survivors"]
       end
       calibrations.each do |record|

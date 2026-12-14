@@ -91,7 +91,7 @@ type runResult struct {
 }
 
 // runPair drives a real server with the real driver for a short schedule.
-func runPair(t *testing.T, top topology, connections string, concurrency int, plant string) runResult {
+func runPair(t *testing.T, top topology, connections string, concurrency int, plant string, driverPlant ...string) runResult {
 	t.Helper()
 	ca, cert, key := certificates(t)
 	directory := t.TempDir()
@@ -106,7 +106,7 @@ func runPair(t *testing.T, top topology, connections string, concurrency int, pl
 	driver, err := NewDriver(LoadConfig{
 		Origin: server.Origin(), Protocol: top.protocol, HTTP: top.http, TLS: top.tls, CAFile: ca,
 		Connections: connections, Concurrency: concurrency, Payload: 64, CallTimeoutS: 5,
-		RecordsPath: filepath.Join(directory, "calls.bin"),
+		RecordsPath: filepath.Join(directory, "calls.bin"), Plant: strings.Join(driverPlant, ""),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -201,6 +201,7 @@ func checkAssignment(t *testing.T, result runResult, expectedHTTP int) map[uint6
 var topologies = []topology{
 	{"connect", "1.1", false}, {"connect", "2", false}, {"connect", "1.1", true}, {"connect", "2", true},
 	{"grpc", "2", false}, {"grpc", "2", true},
+	{"grpc_web", "1.1", false}, {"grpc_web", "2", false}, {"grpc_web", "2", true},
 }
 
 func httpMajor(top topology) int {
@@ -248,7 +249,142 @@ func TestPerCallConnectionsCarryExactlyTheirCall(t *testing.T) {
 					t.Errorf("connection %v carried %v calls", conn["id"], conn["calls"])
 				}
 			}
+			// Each dial names the call whose transport dialed it, and that
+			// call's GotConn port is the dial's port.
+			ports := map[uint64]uint32{}
+			for _, call := range result.calls {
+				ports[call.CallID] = call.Port
+			}
+			for _, dial := range result.dials {
+				port, ok := ports[dial.Call]
+				if !ok || int(port) != dial.Port {
+					t.Errorf("dial %d names call %d (port %d), which used port %d", dial.ID, dial.Call, dial.Port, port)
+				}
+			}
 		})
+	}
+}
+
+func TestPooledDialsNameNoCallAndOpenConnectionsAreCounted(t *testing.T) {
+	result := runPair(t, topology{"connect", "2", false}, "pooled", 2, "")
+	checkAssignment(t, result, 2)
+	for _, dial := range result.dials {
+		if dial.Call != 0 {
+			t.Errorf("pooled dial %d names call %d", dial.ID, dial.Call)
+		}
+	}
+	// The pooled transport keeps its one connection open, so a sample taken
+	// after the first call ended, and so after the dial, counts it.
+	// TestOpenConnectionGaugeFollowsADialAndItsClose drives the gauge itself.
+	samples := result.record["samples"].([]map[string]any)
+	if len(samples) == 0 {
+		t.Fatal("the meter took no samples")
+	}
+	dialed := result.calls[0].End
+	for _, call := range result.calls {
+		dialed = min(dialed, call.End)
+	}
+	for _, sample := range samples {
+		if at := sample["at"].(uint64); at > dialed && sample["open_connections"].(int64) != 1 {
+			t.Errorf("sample %v counts %v open connections, expected 1", at, sample["open_connections"])
+		}
+	}
+}
+
+// closeSignal reports a connection's Close, after the wrapped Close returns.
+type closeSignal struct {
+	net.Conn
+	closed chan<- struct{}
+}
+
+func (c closeSignal) Close() error {
+	err := c.Conn.Close()
+	c.closed <- struct{}{}
+	return err
+}
+
+// The open-connections gauge counts a connection from its dial to its first
+// Close: a completed call proves the dial, and the transport's own Close of
+// the idle connection is observed before the gauge must read zero.
+func TestOpenConnectionGaugeFollowsADialAndItsClose(t *testing.T) {
+	for _, version := range []string{"1.1", "2"} {
+		t.Run("HTTP/"+version, func(t *testing.T) {
+			server, err := StartServer(ServeConfig{Protocol: "connect"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			driver, err := NewDriver(LoadConfig{
+				Origin: server.Origin(), Protocol: "connect", HTTP: version, Connections: "per_call", Concurrency: 1,
+				Payload: 64, CallTimeoutS: 5,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := func() int64 { return driver.Gauges()["open_connections"].(int64) }
+			if got := open(); got != 0 {
+				t.Fatalf("gauge is %d before any dial, expected 0", got)
+			}
+			const id = 1
+			transport := driver.newTransport(id)
+			dial := transport.DialContext
+			// Buffered past any repeated Close, so a Close never blocks.
+			closed := make(chan struct{}, 8)
+			var conn net.Conn
+			transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				dialed, err := dial(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				conn = closeSignal{dialed, closed}
+				return conn, nil
+			}
+			buffer := make([]byte, 64)
+			if _, err := driver.call(id, driver.pattern.Fill(buffer, id, 0), driver.newClient(transport)); err != nil {
+				t.Fatal(err)
+			}
+			if got := open(); got != 1 || len(driver.Dials()) != 1 {
+				t.Fatalf("gauge is %d after %d dial(s), expected 1 after 1", got, len(driver.Dials()))
+			}
+			// An HTTP/1.1 connection returns to the pool just after its call
+			// ends, so the close is asked for until it is seen.
+			deadline := time.After(5 * time.Second)
+			for waiting := true; waiting; {
+				transport.CloseIdleConnections()
+				select {
+				case <-closed:
+					waiting = false
+				case <-deadline:
+					t.Fatalf("the transport did not close its idle connection; gauge is %d", open())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if got := open(); got != 0 {
+				t.Fatalf("gauge is %d after the connection closed, expected 0", got)
+			}
+			// A repeated Close must not count twice.
+			_ = conn.Close()
+			if got := open(); got != 0 {
+				t.Fatalf("gauge is %d after a second Close, expected 0", got)
+			}
+		})
+	}
+}
+
+// An HTTP/1.1 pool dials at most one connection per worker. net/http races
+// a new dial against a connection being returned, so an uncapped pool can
+// end its warm-up with a spare connection that first carries a call in the
+// window and fails the full-reuse rule. The race is timing-dependent, so the
+// test repeats the startup that provokes it.
+func TestHTTP1PoolDialsAtMostOneConnectionPerWorker(t *testing.T) {
+	for attempt := 1; attempt <= 12; attempt++ {
+		result := runPair(t, topology{"connect", "1.1", false}, "pooled", 8, "")
+		if failure, ok := result.record["failure"]; ok {
+			t.Fatalf("attempt %d: run failed: %v", attempt, failure)
+		}
+		if len(result.dials) > 8 {
+			t.Fatalf("attempt %d: 8 workers dialed %d connections", attempt, len(result.dials))
+		}
 	}
 }
 
@@ -318,6 +454,29 @@ func TestPlantedServerFailuresFailTheRun(t *testing.T) {
 		expectFailure(t, runPair(t, top, "pooled", 1, "status").record, "call failed")
 		// The restored control passes.
 		checkAssignment(t, runPair(t, top, "pooled", 1, ""), 2)
+	}
+}
+
+func TestDriverPlantsFailTheRun(t *testing.T) {
+	for _, protocol := range []string{"connect", "grpc", "grpc_web"} {
+		top := topology{protocol, "2", false}
+		// The server's request check rejects a same-length corruption.
+		result := runPair(t, top, "pooled", 1, "", "corrupt_request")
+		expectFailure(t, result.record, "call failed")
+		if len(result.ledger) == 0 || result.ledger[0].Outcome != ledgerBadInput {
+			t.Errorf("%s: the server did not record the corrupt request as bad input: %v", protocol, result.ledger)
+		}
+		// The driver's own outgoing-request check fails a gzip request, and
+		// the server's ledger records the encoding it received.
+		result = runPair(t, top, "pooled", 1, "", "gzip_request")
+		expectFailure(t, result.record, `request encoding "gzip"`)
+		if len(result.ledger) == 0 || result.ledger[0].ReqEncoding != encodingGzip {
+			t.Errorf("%s: the server ledger does not record a gzip request: %v", protocol, result.ledger)
+		}
+	}
+	if _, err := NewDriver(LoadConfig{Protocol: "connect", Connections: "pooled", Concurrency: 1, Payload: 64,
+		Plant: "nonsense"}); err == nil {
+		t.Error("an unknown driver plant was accepted")
 	}
 }
 
@@ -414,6 +573,47 @@ func TestMissingGRPCStatusFailsTheRun(t *testing.T) {
 	})
 	if failure, ok := record["failure"]; ok {
 		t.Fatalf("restored control failed: %v", failure)
+	}
+}
+
+// webFrame is one gRPC-Web body frame: a flag byte, a big-endian length and
+// the data; flag 0x80 marks the trailer frame.
+func webFrame(flag byte, data []byte) []byte {
+	header := make([]byte, 5)
+	header[0] = flag
+	binary.BigEndian.PutUint32(header[1:], uint32(len(data)))
+	return append(header, data...)
+}
+
+func TestGRPCWebSuccessNeedsAZeroStatusTrailerFrame(t *testing.T) {
+	handler := func(trailer string) http.HandlerFunc {
+		return func(writer http.ResponseWriter, request *http.Request) {
+			writer.Header().Set("Content-Type", grpcWebMedia)
+			body := webFrame(0, echo(t, request, true))
+			if trailer != "" {
+				body = append(body, webFrame(0x80, []byte(trailer))...)
+			}
+			_, _ = writer.Write(body)
+		}
+	}
+	if record := rawDriver(t, "grpc_web", handler("grpc-status: 0\r\n")); record["failure"] != nil {
+		t.Fatalf("a valid trailer frame failed: %v", record["failure"])
+	}
+	expectFailure(t, rawDriver(t, "grpc_web", handler("")), "call failed")
+	expectFailure(t, rawDriver(t, "grpc_web", handler("grpc-status: 13\r\ngrpc-message: boom\r\n")), "call failed")
+	// The driver also requires the binary gRPC-Web media type.
+	driver, err := NewDriver(LoadConfig{Protocol: "grpc_web", HTTP: "2", Connections: "per_call", Concurrency: 1,
+		Payload: 64})
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := connect.NewResponse(&pb.Message{Payload: driver.pattern.Fill(nil, 3, 0)})
+	if err := driver.check(3, &callInfo{proto: 2, contentType: grpcWebMedia}, response, nil); err != nil {
+		t.Fatalf("restored control: %v", err)
+	}
+	if err := driver.check(3, &callInfo{proto: 2, contentType: "application/grpc-web-text"}, response, nil); err == nil ||
+		!strings.Contains(err.Error(), "content type") {
+		t.Errorf("a gRPC-Web text response passed: %v", err)
 	}
 }
 

@@ -34,8 +34,9 @@ const (
 	sizeHeader = "Bench-Size"
 )
 
-// ServeConfig selects one listener: connect-go (HTTP/1.1 and HTTP/2, h2c in
-// plaintext, ALPN over TLS) or grpc-go (HTTP/2). Plant deliberately breaks
+// ServeConfig selects one listener: connect-go for "connect" and "grpc_web"
+// (HTTP/1.1 and HTTP/2, h2c in plaintext, ALPN over TLS; connect-go handlers
+// serve gRPC-Web as well as Connect) or grpc-go for "grpc" (HTTP/2). Plant deliberately breaks
 // responses for the Go tests: "corrupt" flips a payload byte and "status"
 // fails every call. ResponseDelayMS holds each call before its response, so
 // the "Concurrency is observed" demonstration keeps streams open at the
@@ -255,8 +256,8 @@ func (s *Server) respond(ctx context.Context, current *call, sizeHeaderValue str
 
 type callKey struct{}
 
-// recordingWriter captures the response's status and content encoding as
-// written to the wire.
+// recordingWriter captures the response's status and encoding (Connect's
+// Content-Encoding or gRPC-Web's Grpc-Encoding) as written to the wire.
 type recordingWriter struct {
 	http.ResponseWriter
 	status  int
@@ -268,7 +269,7 @@ func (w *recordingWriter) WriteHeader(code int) {
 	if !w.written {
 		w.written = true
 		w.status = code
-		w.current.entry.Encoding = encodingCode(w.Header().Get("Content-Encoding"))
+		w.current.entry.Encoding = encodingCode(wireEncoding(w.Header()))
 	}
 	w.ResponseWriter.WriteHeader(code)
 }
@@ -303,7 +304,7 @@ func (s *Server) connectHandler() http.Handler {
 		}, options...)
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		current := s.begin(request.RemoteAddr, request.ProtoMajor, request.Header.Get(callHeader))
-		current.entry.ReqEncoding = encodingCode(request.Header.Get("Content-Encoding"))
+		current.entry.ReqEncoding = encodingCode(wireEncoding(request.Header))
 		s.publish(current)
 		recorder := &recordingWriter{ResponseWriter: writer, current: current}
 		unary.ServeHTTP(recorder, request.WithContext(context.WithValue(request.Context(), callKey{}, current)))
@@ -422,7 +423,7 @@ func StartServer(config ServeConfig) (*Server, error) {
 		}
 	}
 	switch config.Protocol {
-	case "connect":
+	case "connect", "grpc_web":
 		protocols := new(http.Protocols)
 		protocols.SetHTTP1(true)
 		if config.TLS {

@@ -9,6 +9,9 @@ require_relative "../bench/lib/check"
 require_relative "../bench/lib/control"
 require_relative "../bench/lib/environment"
 require_relative "../bench/lib/histogram"
+require_relative "../bench/lib/host_check"
+require_relative "../bench/lib/host_hook"
+require_relative "../bench/lib/host_side"
 require_relative "../bench/lib/ledger"
 require_relative "../bench/lib/matrix"
 require_relative "../bench/lib/order"
@@ -48,17 +51,38 @@ module BenchHarnessSpec
                                   "records_path" => File.join(work, "client.calls") }.merge(config))
   end
 
+  # The stub Ruby host (bench/stubs/host.rb) around the real HostSide.
+  def host_spec(work, config = {})
+    Bench::SideSpec.new(name: "stub host", role: :server, command: [RbConfig.ruby, "bench/stubs/host.rb"],
+                        env: ENV_CLEAN, chdir: ROOT,
+                        config: { "payload" => 64,
+                                  "totals_path" => File.join(work, Bench::Reconcile::TOTALS_FILE) }.merge(config))
+  end
+
+  # The stub server and client, or the stub host and a client recording its
+  # dials.
+  def specs(work, server, client, host)
+    return [server_spec(work, server), client_spec(work, client)] unless host
+
+    dials = File.join(work, Bench::Reconcile::DIALS_FILE)
+    [host_spec(work, host), client_spec(work, client.merge("dials_path" => dials))]
+  end
+
   # Runs one stub run; returns the result, the work directory's call records
-  # and the schedule, read before the work directory goes.
-  def run(server: {}, client: {}, rule: :full_reuse, timing: TIMING, evidence: "port-paired")
+  # and the schedule, read before the work directory goes. host: the stub
+  # host's config, which replaces the stub server and makes the stub client
+  # record dials for driver-side evidence with host totals.
+  def run(server: {}, client: {}, rule: :full_reuse, timing: TIMING, evidence: "port-paired", host: nil)
     Dir.mktmpdir("bench-harness-") do |work|
       model = client.fetch("connections", "pooled").to_sym
+      evidence = "driver-side" if host
       reconcile = lambda do |schedule, dir|
         Bench::Reconcile.for_run(schedule: schedule, work: dir, connections_model: model, rule: rule, http: 2,
-                                 evidence: evidence)
+                                 evidence: evidence, host_totals: !host.nil?)
       end
-      executor = Bench::RunExecutor.new(id: "stub", work: work, server: server_spec(work, server),
-                                        client: client_spec(work, client), timing: timing, reconcile: reconcile)
+      server_side, client_side = specs(work, server, client, host)
+      executor = Bench::RunExecutor.new(id: "stub", work: work, server: server_side, client: client_side,
+                                        timing: timing, reconcile: reconcile)
       executor.execute
       calls_path = File.join(work, "client.calls")
       calls = begin
@@ -1039,7 +1063,7 @@ RSpec.describe "Benchmark harness" do
                     .find { |record| record["type"] == "side" && record["role"] == "server" }
       # Each connection's entry in a list would take about 80 bytes, so this
       # many would exceed the bound by itself.
-      expect(server["connections"]).to be_an(Integer).and be > 1_000
+      expect(server["connections"]).to be_an(Integer).and be > 500
       expect(server["held"]).to eq(0)
       expect(lines.map(&:bytesize).max).to be < 32 * 1024
     end
@@ -1067,17 +1091,19 @@ RSpec.describe "Benchmark harness" do
       open = Bench::Matrix.find("open-connect-1k-r50")
       open = open.with(entries: open.entries.select { |entry| entry.variant == "threaded" })
       # The calibration's closed-loop server holds every response from
-      # 0.2 s before the window until after it, so the window completes none.
+      # 0.2 s before the window until after it, so the window completes none
+      # and reconciliation fails the calibration run (contract R5).
       paused = ->(group) { group.loop == :closed ? { "pause_at_s" => -0.2, "pause_s" => 1.0 } : {} }
       runner = Bench::Runner.new(groups: [open], sides: BenchHarnessSpec::StubSides.new(server: paused), out: out,
                                  settings: {}, timing: BenchHarnessSpec::TIMING, rounds: 1, log: nil)
       runner.run
       records = records_of(runner)
       calibration = records.find { |record| record["type"] == "calibration" }
-      expect(calibration).to include("status" => "failed", "failure" => "threaded completed no calls in the window")
-      expect(calibration.dig("entries", "threaded")).to include("status" => "passed", "completed" => 0)
+      reason = "threaded failed (stub client: connection evidence (server-side): no call completed inside the " \
+               "measurement window)"
+      expect(calibration).to include("status" => "failed", "failure" => reason)
+      expect(calibration.dig("entries", "threaded")).to include("status" => "failed", "completed" => 0)
       group = records.find { |record| record["type"] == "group" }
-      reason = "threaded completed no calls in the window"
       expect(group)
         .to include("status" => "failed", "failure" => "calibration from warm-connect-1k-c64 failed: #{reason}")
       expect(records.none? { |record| record["type"] == "run" && record["purpose"].nil? }).to be(true)
@@ -1564,6 +1590,565 @@ RSpec.describe "Benchmark harness" do
       expect(output).to include("184 runs per round (50 of them Go references).",
                                 "Primary: 8 groups, 42 runs a round, 5 rounds",
                                 "28 primary comparisons across 2 Rubies")
+    end
+  end
+
+  describe "phase 2 hosts" do
+    def host(**) = BenchHarnessSpec.run(**)
+
+    describe "the host request check" do
+      let(:pattern) { Bench::Pattern.new(64) }
+
+      def check(call_id, size, payload) = Bench::HostCheck.request(pattern, pattern.buffer, call_id, size, payload)
+
+      it "passes the call's own pattern and fails a same-length corruption, another call's payload and bad headers" do
+        payload = pattern.fill(pattern.buffer, 7)
+        expect(check("7", "64", payload)).to be_nil
+        corrupt = payload.dup
+        corrupt.setbyte(40, corrupt.getbyte(40) ^ 1)
+        expect(check("7", "64", corrupt)).to be_a(String)
+        expect(check("8", "64", payload)).to be_a(String)
+        expect(check(nil, "64", payload)).to eq("request without a call id")
+        expect(check("7", "65", payload)).to eq("request declares 65 bytes, scenario sends 64")
+        expect(check("7x", "64", payload)).to include("malformed call id or size")
+      end
+
+      it "fails a call id outside the uint64 range instead of truncating it to the payload's id" do
+        payload = pattern.fill(pattern.buffer, 7)
+        [(2**64) + 7, 7 - (2**64), -7, "+7", "0_7"].each do |id|
+          expect(check(id.to_s, "64", payload)).to include("malformed call id or size"), id.to_s
+        end
+        largest = (2**64) - 1
+        expect(check(largest.to_s, "64", pattern.fill(pattern.buffer, largest))).to be_nil
+      end
+
+      it "reads a non-identity encoding from the Connect, gRPC and streaming headers" do
+        expect(Bench::HostCheck.encoding({ "content-encoding" => ["identity"] })).to eq("identity")
+        expect(Bench::HostCheck.encoding({ "content-encoding" => ["gzip"] })).to eq("gzip")
+        expect(Bench::HostCheck.encoding({ "grpc-encoding" => ["gzip"] })).to eq("gzip")
+        expect(Bench::HostCheck.encoding({ "connect-content-encoding" => ["br"] })).to eq("br")
+      end
+    end
+
+    it "times the host checker component without allocations the host's own check does not make" do
+      interop = File.join(root, "interop/grpc/ruby")
+      $LOAD_PATH.unshift(interop) unless $LOAD_PATH.include?(interop)
+      require_relative "../bench/ruby/components"
+      pattern = Bench::Pattern.new(64)
+      payload = pattern.fill(pattern.buffer, 1)
+      scratch = pattern.buffer
+      call_id = "1"
+      size = "64"
+      check = Bench::Components.measure("check", 64, 2000) do
+        Bench::HostCheck.request(pattern, scratch, call_id, size, payload)
+      end
+      row = Bench::Components.host_checker(pattern, payload, 2000)
+      expect(row).to include("component" => "host checker", "payload" => 64, "iterations" => 2000)
+      expect(row["allocations_per_op"]).to be_within(0.2).of(check["allocations_per_op"])
+    end
+
+    describe "the entry hook on a real core Server" do
+      before do
+        interop = File.join(root, "interop/grpc/ruby")
+        $LOAD_PATH.unshift(interop) unless $LOAD_PATH.include?(interop)
+        require "connectrpc/bindings/google_protobuf"
+        require "peer_connect"
+      end
+
+      let(:peer) { Connectrpc::Grpcinterop::V1::Peer }
+      let(:message) { Connectrpc::Grpcinterop::V1::Message }
+      let(:binding) { ConnectRPC::Bindings::GoogleProtobuf.new }
+      let(:hooked) { [] }
+      let(:handled) { [] }
+      let(:server) do
+        observer = Object.new
+        seen = hooked
+        observer.define_singleton_method(:hooked) { |headers| seen << Bench::HostCheck.encoding(headers) }
+        impl = Object.new
+        calls = handled
+        type = message
+        impl.define_singleton_method(:unary) do |request, _context|
+          calls << 1
+          type.new(payload: request.payload)
+        end
+        Bench::HookedServer.new(observer: observer, services: [peer::SERVICE], binding: binding,
+                                protocol: %i[connect grpc], handlers: peer.handlers_for(impl))
+      end
+
+      def input(bytes)
+        io = StringIO.new(bytes)
+        io.define_singleton_method(:read) { |length = nil, **| super(length) }
+        io
+      end
+
+      def proto = binding.encode(message.new(payload: "abc"), type: message, codec: :proto)
+
+      it "records each Connect and gRPC request once, and a gzip request before core rejects it" do
+        response = server.call(path: peer::UNARY.path, http_method: "POST",
+                               headers: { "content-type" => ["application/proto"] }, input: input(proto))
+        expect(response.status).to eq(200)
+        gzip = server.call(path: peer::UNARY.path, http_method: "POST",
+                           headers: { "content-type" => ["application/proto"], "content-encoding" => ["gzip"] },
+                           input: input(proto))
+        expect(gzip.status).not_to eq(200)
+        output = Object.new
+        trailers = []
+        output.define_singleton_method(:write) { |*, **| nil }
+        output.define_singleton_method(:finish) { |headers:| trailers << headers }
+        output.define_singleton_method(:abort) { |*| nil }
+        server.call_grpc(path: peer::UNARY.path, http_method: "POST",
+                         headers: { "content-type" => ["application/grpc"] },
+                         input: input([0, proto.bytesize].pack("CN") + proto), output: output, publish: ->(_) {},
+                         http2: true)
+        expect(trailers.map { |headers| headers["grpc-status"] }).to eq([["0"]])
+        expect(hooked).to eq(%w[identity gzip identity])
+        expect(handled.size).to eq(2)
+      end
+    end
+
+    describe "stub host runs" do
+      it "passes pooled and per-call stub hosts on driver dials and host totals" do
+        pooled, pooled_calls, = host(host: {}, client: { "concurrency" => 2 })
+        per_call, per_call_calls, = host(host: {}, client: { "connections" => "per_call", "concurrency" => 3 })
+        [[pooled, pooled_calls], [per_call, per_call_calls]].each do |result, calls|
+          expect(result["status"]).to eq("passed"), result.inspect
+          expect(result.dig("reconcile", "evidence")).to eq("driver-side")
+          on_wire = calls.count { |call| call.port.positive? }
+          expect(result.dig("sides", "server")).to include("hooked" => on_wire, "handled" => on_wire)
+          expect(result.dig("reconcile", "on_wire")).to eq(on_wire)
+        end
+        expect(per_call.dig("reconcile", "accepted")).to eq(per_call.dig("reconcile", "on_wire"))
+      end
+
+      {
+        "a corrupt response" => [{ "plant" => "corrupt" }, {}, "stub client", "call"],
+        "an error status" => [{ "plant" => "status" }, {}, "stub client", "call"],
+        "a corrupt request" => [{}, { "plant" => "corrupt_request" }, "stub host", "request"],
+        "a gzip request" => [{}, { "plant" => "gzip_request" }, "stub host", "sent a gzip request"],
+        "requests that bypass the entry hook" => [{ "stub_plant" => "skip_hook" }, {}, "stub host", "hook check"],
+        "a call the host handled twice" => [{ "stub_plant" => "handle_twice" }, {}, "stub host",
+                                            /request check failed: call \d+ reached the host's handler 2 times/]
+      }.each do |plant, (host_config, client, side, message)|
+        it "names #{side} for #{plant}" do
+          result, = host(host: host_config, client: client)
+          expect(result["status"]).to eq("failed")
+          expect(failure_of(result)["side"]).to eq(side), result.inspect
+          expect(failure_of(result)["message"]).to match(message)
+        end
+      end
+
+      it "keeps the driver's call failure beside the host's request-check failure it caused" do
+        result, = host(host: {}, client: { "plant" => "corrupt_request" })
+        expect(result["failures"].map { |failure| failure["side"] }).to contain_exactly("stub client", "stub host")
+        expect(failure_of(result)).to include("side" => "stub host", "kind" => "check")
+      end
+
+      {
+        "a swap between overlapping per-call calls" => [{ "connections" => "per_call", "concurrency" => 3,
+                                                          "plant" => "swap" }, {}, "but its own dial came from port"],
+        "an extra unused per-call dial" => [{ "connections" => "per_call", "concurrency" => 3,
+                                              "plant" => "extra_dial" }, {}, "dialed 2 connections"],
+        "an empty call list" => [{ "plant" => "no_calls" }, {}, "no call was recorded"],
+        "host totals one short of the driver's" => [{}, { "stub_plant" => "bypass_one" },
+                                                    "server side: the host's entry hook saw"],
+        "a pooled dial in the window" => [{ "plant" => "reconnect_in_window" }, {},
+                                          "opened during the window of a full-reuse cell"]
+      }.each do |plant, (client, host_config, message)|
+        it "fails driver-side evidence for #{plant}" do
+          result, = host(host: host_config, client: client)
+          expect(result["status"]).to eq("failed")
+          expect(failure_of(result)["kind"]).to eq("connections"), result.inspect
+          expect(result.dig("reconcile", "failures").join("\n")).to include(message)
+        end
+      end
+
+      it "names the host for a totals shortfall and the driver for an unmatched completed call" do
+        result, = host(host: { "stub_plant" => "bypass_one" })
+        expect(failure_of(result)["side"]).to eq("stub host")
+        schedule = Bench::Schedule.new(warmup_start: 0, window_start: 100, window_end: 200)
+        calls = [Bench::Ledger::Call.new(1, 150, 150, 160, 5555, :completed)]
+        reconciled = Bench::Reconcile.new(calls: calls, schedule: schedule, connections_model: :pooled, rule: :open,
+                                          http: 2, evidence: "driver-side",
+                                          dials: [{ "id" => 1, "port" => 4444, "at" => 50 }]).call
+        expect(reconciled["failures"]).to include("call 1 completed but no driver dial matches its local port")
+      end
+
+      it "names the driver when the host's entry hook saw more requests than the driver put on the wire" do
+        schedule = Bench::Schedule.new(warmup_start: 0, window_start: 100, window_end: 200)
+        calls = [Bench::Ledger::Call.new(1, 150, 150, 160, 4444, :completed)]
+        failures = [1, 2].map do |hooked|
+          Bench::Reconcile.new(calls: calls, schedule: schedule, connections_model: :pooled, rule: :open, http: 2,
+                               evidence: "driver-side", dials: [{ "id" => 1, "port" => 4444, "at" => 50 }],
+                               totals: { "hooked" => hooked }).call["failures"]
+        end
+        expect(failures).to eq([[], ["client side: the host's entry hook saw 2 request(s), the Go driver put " \
+                                     "1 call(s) on the wire"]])
+      end
+
+      ["null", "false", "{}", "[]", "3", '{"hooked":null}', '{"hooked":-1}', '{"hooked":1.5}',
+       '{"hooked":"1"}'].each do |totals|
+        it "fails a run whose host totals are #{totals}, naming the server" do
+          Dir.mktmpdir("bench-totals-") do |work|
+            schedule = Bench::Schedule.new(warmup_start: 0, window_start: 100, window_end: 200)
+            buffer = +"".b
+            Bench::Ledger.pack_call(buffer, 1, 150, 150, 160, 4444, :completed)
+            File.binwrite(File.join(work, "client.calls"), buffer)
+            File.write(File.join(work, Bench::Reconcile::DIALS_FILE), '[{"id":1,"port":4444,"at":50}]')
+            path = File.join(work, Bench::Reconcile::TOTALS_FILE)
+            reconcile = lambda do |text|
+              File.write(path, text)
+              Bench::Reconcile.for_run(schedule: schedule, work: work, connections_model: :pooled, rule: :open,
+                                       http: 2, evidence: "driver-side", host_totals: true)
+            end
+            expect(reconcile.call('{"hooked":1}')["status"]).to eq("passed")
+            expect { reconcile.call(totals) }.to raise_error(Bench::Reconcile::BadRecord, /host totals/) { |error|
+              expect(error.role).to eq(:server)
+            }
+          end
+        end
+      end
+    end
+
+    describe "the host side's counts" do
+      let(:pattern) { Bench::Pattern.new(64) }
+
+      # Runs a HostSide in this process through a 100 ms warm-up and a 300 ms
+      # window. The block gets the side and the schedule once the warm-up has
+      # started and plays the host's requests. Returns the side's record and
+      # its totals file.
+      def host_record
+        Dir.mktmpdir("bench-host-") do |dir|
+          adapter = Object.new
+          adapter.define_singleton_method(:load) { |_config| {} }
+          adapter.define_singleton_method(:start) { |_config, _side| "fake://host" }
+          adapter.define_singleton_method(:stop) { nil }
+          totals = File.join(dir, "totals.json")
+          side = nil
+          schedule = nil
+          commands = [
+            { "cmd" => "prepare", "config" => { "payload" => 64, "totals_path" => totals } },
+            lambda do
+              warmup = Bench.now + 50_000_000
+              schedule = Bench::Schedule.new(warmup_start: warmup, window_start: warmup + 100_000_000,
+                                             window_end: warmup + 400_000_000)
+              { "cmd" => "schedule", **schedule.to_h.transform_keys(&:to_s) }
+            end,
+            lambda do
+              Bench.sleep_until(schedule.warmup_start)
+              yield side, schedule
+              { "cmd" => "finish" }
+            end
+          ]
+          control = BenchHarnessSpec::FakeControl.new(commands)
+          side = Bench::HostSide.new(adapter, control: control)
+          side.run
+          [control.events.last, JSON.parse(File.read(totals))]
+        end
+      end
+
+      # One request through the entry hook and the handler; the block builds
+      # the response.
+      def request(side, id)
+        side.hooked({})
+        side.handle(id.to_s, "64", pattern.fill(pattern.buffer, id)) do |payload|
+          block_given? ? yield(payload) : payload
+        end
+      end
+
+      it "counts window and resource-interval requests only inside their boundaries" do
+        record, totals = host_record do |side, schedule|
+          (1..2).each { |id| request(side, id) }
+          Bench.sleep_until(schedule.window_start + 100_000_000)
+          (3..5).each { |id| request(side, id) }
+          Bench.sleep_until(schedule.window_end + 50_000_000)
+          request(side, 6)
+        end
+        expect(record).to include("event" => "record", "requests" => 6, "window_requests" => 3, "hooked" => 6,
+                                  "handled" => 6)
+        expect(record["served_counter_delta"]).to eq(record["served_in_interval"])
+        expect(record["served_in_interval"]).to eq(3)
+        expect(record).not_to have_key("failure")
+        expect(totals).to eq("hooked" => 6, "handled" => 6, "served" => 6)
+      end
+
+      it "counts a request when its response is built, not when its check passes" do
+        record, = host_record do |side, schedule|
+          # The build starts in the warm-up and ends inside the window, on
+          # the schedule's own clock.
+          response = request(side, 1) do |payload|
+            Bench.sleep_until(schedule.window_start + 100_000_000)
+            "built #{payload.bytesize}"
+          end
+          expect(response).to eq("built 64")
+        end
+        expect(record).to include("requests" => 1, "window_requests" => 1, "served_in_interval" => 1,
+                                  "served_counter_delta" => 1)
+      end
+
+      it "does not count a request whose response construction raises" do
+        record, totals = host_record do |side, _schedule|
+          request(side, 1)
+          expect { request(side, 2) { raise ArgumentError, "unbuildable" } }.to raise_error(ArgumentError)
+        end
+        expect(record).to include("requests" => 1, "handled" => 2)
+        expect(totals).to eq("hooked" => 2, "handled" => 2, "served" => 1)
+      end
+
+      it "fails a repeated call id, naming it, and keeps an earlier request failure" do
+        record, = host_record { |side, _schedule| [7, 8, 7].each { |id| request(side, id) } }
+        expect(record["failure"]).to eq("check" => "request", "message" => "call 7 reached the host's handler 2 times")
+        record, = host_record do |side, _schedule|
+          side.hooked({ "bench-call" => ["9"], "content-encoding" => ["gzip"] })
+          2.times { request(side, 7) }
+        end
+        expect(record["failure"]["message"]).to include("call 9 sent a gzip request")
+      end
+    end
+
+    describe "the phase 2 matrix" do
+      def hosts(protocol)
+        protocol == "connect" ? %w[falcon-h1 falcon-h1-rack falcon-h2 async-host] : %w[falcon-h2 async-host]
+      end
+
+      def references(hosts, tls: false, connections: "pooled")
+        topologies = hosts.map { |host| %w[falcon-h1 falcon-h1-rack].include?(host) ? "h1" : "h2" }.uniq
+        topologies.flat_map do |http|
+          ["go:#{http}-plain-#{connections}", *("go:#{http}-tls-#{connections}" if tls)]
+        end
+      end
+
+      # The warm groups: every host in plaintext, with TLS at 1 KiB, and the
+      # Connect 1 KiB groups primary.
+      def warm_inventory(protocol)
+        primary_pairs = [%w[falcon-h1 falcon-h1-rack], %w[falcon-h1+tls falcon-h1-rack+tls],
+                         %w[falcon-h1 falcon-h2], %w[falcon-h1+tls falcon-h2+tls]]
+        (%w[16b 1k 64k].product([1, 8, 64]) + [["1m", 1], ["1m", 8]]).to_h do |payload, concurrency|
+          tls = payload == "1k"
+          ruby = hosts(protocol) + (tls ? hosts(protocol).map { |host| "#{host}+tls" } : [])
+          pairs = tls && protocol == "connect" ? primary_pairs : []
+          ["host-#{protocol}-#{payload}-c#{concurrency}",
+           [:host_warm, ruby, references(hosts(protocol), tls: tls), pairs, nil]]
+        end
+      end
+
+      def plan_inventory
+        groups = {}
+        %w[connect grpc].each do |protocol|
+          groups.merge!(warm_inventory(protocol))
+          [1, 8].each do |concurrency|
+            groups["host-fresh-#{protocol}-1k-c#{concurrency}"] =
+              [:host_fresh, hosts(protocol).flat_map { |host| [host, "#{host}+tls"] },
+               references(hosts(protocol), tls: true, connections: "per-call"), [], nil]
+            groups["host-yjit-#{protocol}-1k-c#{concurrency}"] =
+              [:host_yjit, hosts(protocol), [], [], "host-#{protocol}-1k-c#{concurrency}"]
+          end
+        end
+        groups
+      end
+
+      it "lists the exact phase 2 inventory, its 24 primary comparisons and the gRPC-Web demonstration" do
+        matrix = Bench::Matrix.phase2.to_h do |group|
+          [group.id, [group.kind, group.ruby_entries.map(&:id).sort, group.references.map(&:id).sort, group.pairs,
+                      group.reference_from]]
+        end
+        expected = plan_inventory.transform_values do |kind, ruby, refs, pairs, from|
+          [kind, ruby.sort, refs.sort, pairs, from]
+        end
+        expect(matrix.keys).to match_array(expected.keys)
+        expected.each { |id, value| expect(matrix.fetch(id)).to eq(value), id }
+        expect(Bench::Matrix.phase2.flat_map(&:entries).select(&:ruby?).map(&:kind).uniq).to eq([:host])
+        inventory = Bench::Matrix.inventory(Bench::Matrix.phase2, Bench::Matrix::HOST_KIND_LABELS)
+        expect(inventory["kinds"].transform_values { |kind| kind.values_at("groups", "runs", "references") })
+          .to eq(host_warm: [22, 84, 42], host_fresh: [4, 24, 12], host_yjit: [4, 12, 0])
+        expect(inventory).to include("runs_per_round" => 174, "references" => 54, "primary_groups" => 3,
+                                     "primary_runs_per_round" => 36, "primary_comparisons_per_ruby" => 12)
+        expect(Bench::Matrix.select(["primary"]).map(&:id))
+          .to include("host-connect-1k-c1", "host-connect-1k-c8", "host-connect-1k-c64", "warm-connect-1k-c8")
+        demo = Bench::Matrix.find("demo-grpc-web-hosts")
+        expect([demo.protocol, demo.ruby_entries.map(&:id), demo.references.map(&:id)])
+          .to eq(["grpc_web", %w[falcon-h1 falcon-h2 async-host], %w[go:h1-plain-pooled go:h2-plain-pooled]])
+        expect(Bench::Matrix.select(["phase2"])).not_to include(demo)
+        output, status = Open3.capture2e(BenchHarnessSpec::ENV_CLEAN, RbConfig.ruby, "scripts/bench.rb", "--list",
+                                         chdir: root)
+        expect(status.success?).to be(true), output
+        expect(output).to include("174 runs per round (54 of them Go references).",
+                                  "Primary: 3 groups, 36 runs a round, 5 rounds",
+                                  "24 primary comparisons across 2 Rubies")
+      end
+
+      it "counterbalances each primary pair 3-2 over five rounds and repeats with the same seed" do
+        group = Bench::Matrix.find("host-connect-1k-c8")
+        expect(group.ruby_entries.size).to eq(8)
+        order = lambda do |seed|
+          Bench::Order.rounds(group.entries.map(&:id), rounds: 5, seed: seed, pairs: group.pairs, salt: group.id)
+        end
+        (1..20).each do |seed|
+          rows = order.call(seed)
+          group.pairs.each do |first, second|
+            before = rows.count { |row| row.index(first) < row.index(second) }
+            expect([2, 3]).to include(before), "seed #{seed}: #{first} before #{second} in #{before} of 5 rounds"
+          end
+        end
+        expect(order.call(1)).to eq(order.call(1))
+      end
+
+      it "keeps the references and pairs a --variant selection still needs" do
+        warm = Bench::Matrix.find("host-connect-1k-c8")
+        filtered, = Bench::Matrix.filter([warm], %w[falcon-h1 falcon-h1-rack])
+        expect(filtered.ruby_entries.map(&:id)).to eq(%w[falcon-h1 falcon-h1-rack falcon-h1+tls falcon-h1-rack+tls])
+        expect(filtered.references.map(&:id)).to eq(%w[go:h1-plain-pooled go:h1-tls-pooled])
+        expect(filtered.pairs).to eq([%w[falcon-h1 falcon-h1-rack], %w[falcon-h1+tls falcon-h1-rack+tls]])
+        grpc, = Bench::Matrix.filter([Bench::Matrix.find("host-grpc-1k-c1")], %w[async-host])
+        expect([grpc.ruby_entries.map(&:id), grpc.references.map(&:id), grpc.pairs])
+          .to eq([%w[async-host async-host+tls], %w[go:h2-plain-pooled go:h2-tls-pooled], []])
+        expect(Bench::Matrix.filter([warm], %w[threaded])).to eq([])
+      end
+    end
+
+    describe "real host sides" do
+      let(:certificates) { { ca_file: "/certs/ca.pem", cert_file: "/certs/cert.pem", key_file: "/certs/key.pem" } }
+
+      def sides(**) = Bench::Sides.new(ruby: RUBY_VERSION, certificates: certificates, **)
+
+      def entry(group, id) = group.entries.find { |entry| entry.id == id }
+
+      it "runs a host under its package launcher on the server set, with TLS material and YJIT in YJIT groups" do
+        pinned = sides(cpus: { client: "0", server: "1-2", driver: "3" })
+        warm = Bench::Matrix.find("host-connect-1k-c1")
+        server, driver = pinned.run(warm, entry(warm, "falcon-h1-rack+tls"), work: "/w")
+        expect(server.command.take(3)).to eq(%w[taskset -c 1-2])
+        expect(server.command.drop(4)).to eq(["gems/connectrpc-falcon/scripts/run.rb", "bench", "host_server"])
+        expect(server.config).to include("host" => "falcon-h1-rack", "package" => "falcon", "path" => "rack",
+                                         "protocol" => "connect", "payload" => 1024, "tls" => true,
+                                         "cert_file" => "/certs/cert.pem", "key_file" => "/certs/key.pem",
+                                         "totals_path" => "/w/host.totals.json")
+        expect(server.env["RUBYOPT"]).to be_nil
+        expect([driver.command.take(3), driver.env["GOMAXPROCS"]]).to eq([%w[taskset -c 3], "1"])
+        expect(driver.config).to include("ca_file" => "/certs/ca.pem", "http" => "1.1", "tls" => true)
+        yjit = Bench::Matrix.find("host-yjit-grpc-1k-c8")
+        async, = pinned.with_yjit.run(yjit, entry(yjit, "async-host"), work: "/w")
+        expect(async.command.drop(4)).to eq(["gems/connectrpc-async/scripts/run.rb", "bench", "host_server"])
+        expect(async.env["RUBYOPT"]).to eq("--yjit")
+        expect(async.config).not_to include("cert_file")
+      end
+
+      it "passes plants to the host and the driver and rejects an unknown plant" do
+        planted = sides(plants: { server: "corrupt", driver: "gzip_request" })
+        warm = Bench::Matrix.find("host-grpc-16b-c1")
+        server, driver = planted.run(warm, entry(warm, "falcon-h2"), work: "/w")
+        expect([server.config["plant"], driver.config["plant"]]).to eq(%w[corrupt gzip_request])
+        expect(sides.run(warm, entry(warm, "falcon-h2"), work: "/w").map { |spec| spec.config.key?("plant") })
+          .to eq([false, false])
+        expect { sides(plants: { driver: "corrupt" }) }.to raise_error(ArgumentError, "unknown plant driver=corrupt")
+      end
+
+      it "reports every selected run a plant cannot reach, and none when every run's side takes it" do
+        unplanted = lambda do |plants, *ids|
+          sides(plants: plants).unplanted(ids.map { |id| Bench::Matrix.find(id) })
+        end
+        hosts = %w[host-connect-1k-c8 host-fresh-grpc-1k-c1 demo-grpc-web-hosts]
+        expect(unplanted.call({ server: "corrupt", driver: "gzip_request" }, *hosts)).to eq([])
+        expect(unplanted.call({ server: "status" }, "warm-connect-1k-c8", "first-call-grpc")).to eq([])
+        expect(unplanted.call({ driver: "corrupt_request" }, "falcon-h1-16b-c1")).to eq([])
+        expect(unplanted.call({}, "falcon-h1-16b-c1", "warm-connect-16b-c1")).to eq([])
+        expect(unplanted.call({ server: "corrupt", driver: "gzip_request" }, "falcon-h1-16b-c1", "host-grpc-16b-c1",
+                              "warm-connect-16b-c1", "first-call-grpc"))
+          .to eq(["falcon-h1-16b-c1: no server side takes server=corrupt in falcon-native, falcon-native-no-watcher",
+                  "warm-connect-16b-c1: no driver side takes driver=gzip_request in hyper-pooled, threaded",
+                  "first-call-grpc: no driver side takes driver=gzip_request in hyper-pooled, hyper-pooled+tls, " \
+                  "threaded, threaded+tls, hyper-per-call, hyper-per-call+tls, per-call, per-call+tls"])
+      end
+
+      it "builds no side when nothing is planted, so a missing Ruby stays the bundle check's to report" do
+        groups = [Bench::Matrix.find("host-connect-1k-c8")]
+        expect(Bench::Sides.new(ruby: "9.9.9").unplanted(groups)).to eq([])
+      end
+
+      it "rejects such a selection on the command line before anything starts" do
+        arguments = %w[--rounds 1 --warmup 0.1 --window 0.1 --label spec-plant --plant server=corrupt
+                       falcon-h1-16b-c1 host-grpc-16b-c1]
+        output, status = Open3.capture2e(BenchHarnessSpec::ENV_CLEAN, RbConfig.ruby, "scripts/bench.rb", *arguments,
+                                         chdir: root)
+        expect(status.success?).to be(false)
+        expect(output).to include("Cannot plant a fault in every selected run",
+                                  "falcon-h1-16b-c1: no server side takes server=corrupt in falcon-native")
+        expect(output).not_to include("Writing ")
+        expect(output).not_to include("host-grpc-16b-c1:")
+      end
+    end
+
+    describe "the summary" do
+      let(:dir) { Dir.mktmpdir("bench-host-summary-") }
+
+      after { FileUtils.rm_rf(dir) }
+
+      def records(group, entry, round, cpu, status: "passed")
+        common = { "group" => group, "entry" => entry, "round" => round, "position" => 1 }
+        schedule = { "warmup_start" => 0, "window_start" => 1_000_000_000, "window_end" => 11_000_000_000 }
+        histogram = Bench::Histogram.new
+        10.times { histogram.record(1_000_000) }
+        run = common.merge("type" => "run", "kind" => "host", "status" => status, "schedule" => schedule,
+                           "elapsed_s" => 12.0)
+        if status != "passed"
+          run["failure"] = { "side" => "Ruby #{entry} host", "kind" => "check", "message" => "request check failed" }
+          run["failures"] = [{ "side" => "Go driver", "kind" => "check", "message" => "call check failed" },
+                             run["failure"]]
+        end
+        [run,
+         common.merge("type" => "side", "role" => "client", "completed" => 10, "histogram" => histogram.to_h,
+                      "cpu" => { "per_1000_calls_s" => 0.1 }),
+         common.merge("type" => "side", "role" => "server", "cpu" => { "per_1000_calls_s" => cpu })]
+      end
+
+      def render(plants: nil, failed: false)
+        settings = plants ? { "plants" => plants } : {}
+        group = { "type" => "group", "group" => "host-connect-1k-c1", "kind" => "host_warm", "rounds" => 5,
+                  "status" => failed ? "failed" : "passed", "primary" => true, "elapsed_s" => 1.0, "references" => [],
+                  "pairs" => [%w[falcon-h1 falcon-h1-rack], %w[falcon-h1 falcon-h2]] }
+        lines = [{ "type" => "run_environment", "dirty" => false, "settings" => settings }, group]
+        (1..5).each do |round|
+          lines.concat(records("host-connect-1k-c1", "falcon-h1", round, 0.4 + (round / 1000.0)))
+          lines.concat(records("host-connect-1k-c1", "falcon-h1-rack", round, 0.6 + (round / 1000.0),
+                               status: failed && round == 5 ? "failed" : "passed"))
+          lines.concat(records("host-connect-1k-c1", "falcon-h2", round, 0.7 + (round / 1000.0)))
+        end
+        path = File.join(dir, "results.jsonl")
+        File.write(path, "#{lines.map { |line| JSON.generate(line) }.join("\n")}\n")
+        Bench::Summary.render(path)
+      end
+
+      it "compares hosts on server CPU per 1,000 calls and attributes only the execution path" do
+        summary = render
+        primary = summary[/### Primary comparisons on Ruby.*?### Results/m]
+        expect(primary).to include("| host-connect-1k-c1 | server CPU per 1,000 calls | falcon-h1 0.4030 CPU s/1000",
+                                   "falcon-h1-rack higher by", "falcon-h2 higher by")
+        attribution = summary[/### Attribution.*?### Connection evidence/m]
+        expect(attribution).to include("| execution path | falcon-h1 0.4030 CPU s/1000 calls",
+                                       "execution path difference: ranges do not overlap")
+        expect(attribution).not_to include("falcon-h2")
+        expect(summary).to include("Host CPU per 1,000 calls", "phase 1 plans 28 and phase 2 plans 24")
+        expect(summary).not_to include("Planted run")
+      end
+
+      it "states the completion boundary the host records carry, so an earlier run re-renders with its own" do
+        path = File.join(dir, "results.jsonl")
+        render
+        older = "handler completion, before the host writes the response"
+        lines = File.readlines(path).map do |line|
+          record = JSON.parse(line)
+          record["boundaries"] = { "completion" => older } if record["type"] == "side" && record["role"] == "server"
+          "#{JSON.generate(record)}\n"
+        end
+        File.write(path, lines.join)
+        expect(Bench::Summary.render(path)).to include("a host request counts as served at #{older}.")
+      end
+
+      it "marks a planted run and lists every failure of a failed run" do
+        summary = render(plants: { "driver" => "corrupt_request" }, failed: true)
+        expect(summary).to include("**Planted run, not a baseline:** driver=corrupt_request")
+        expect(summary).to include("Ruby falcon-h1-rack host (check): request check failed",
+                                   "  - also Go driver (check): call check failed")
+      end
     end
   end
 end

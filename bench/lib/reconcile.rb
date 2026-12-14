@@ -15,13 +15,19 @@ module Bench
   # requires every on-wire call to report the local port that the server's
   # connection came from; "server-side" (Ruby clients, which cannot see their
   # port) relies on the ledger alone, so a swap between two overlapping
-  # per-call calls is not detectable; "driver-side" (the Falcon group, whose
-  # Ruby host keeps no ledger) builds connections from the Go driver's dials.
+  # per-call calls is not detectable; "driver-side" (Ruby hosts, which keep
+  # no ledger) builds connections from the Go driver's dials, each per-call
+  # dial naming the call whose transport dialed it, and checks the host's
+  # lifetime request total against the driver's on-wire calls.
+  #
+  # Every run that measures a window must complete at least one call inside
+  # it (for_run requires this whenever the run has a schedule).
   class Reconcile
     EVIDENCE = %w[port-paired server-side driver-side].freeze
     LEDGER_FILE = "server.ledger"
     CONNECTIONS_FILE = "server.connections.json"
     DIALS_FILE = "client.dials.json"
+    TOTALS_FILE = "host.totals.json"
     # Server outcomes that record a failed request check (plan D2).
     CHECK_FAILURES = %i[bad_request no_call_id].freeze
 
@@ -41,14 +47,16 @@ module Bench
 
     # Reconciles one run from its work directory: every *.calls file, and
     # the server's ledger and connection records, or for driver-side
-    # evidence the Go driver's dials. Unreadable output raises BadRecord
-    # naming the side that wrote it.
-    def self.for_run(schedule:, work:, connections_model:, rule:, http:, evidence:)
+    # evidence the Go driver's dials and, with host_totals, the host's
+    # lifetime totals. Unreadable output raises BadRecord naming the side
+    # that wrote it.
+    def self.for_run(schedule:, work:, connections_model:, rule:, http:, evidence:, host_totals: false)
       calls = read(:client) { Dir.glob(File.join(work, "*.calls")).flat_map { |path| Ledger.read_calls(path) } }
       options = { calls: calls, schedule: schedule, connections_model: connections_model, rule: rule, http: http,
                   evidence: evidence }
       if evidence == "driver-side"
         options[:dials] = read(:client) { JSON.parse(File.read(File.join(work, DIALS_FILE))) }
+        options[:totals] = read(:server) { host_totals(File.join(work, TOTALS_FILE)) } if host_totals
       else
         ledger = File.join(work, LEDGER_FILE)
         connections = File.join(work, CONNECTIONS_FILE)
@@ -57,13 +65,23 @@ module Bench
           File.exist?(connections) ? JSON.parse(File.read(connections)).map { |hash| connection(hash) } : []
         end
       end
-      new(**options).call
+      new(**options, window_required: !schedule.nil?).call
     end
 
     def self.read(role)
       yield
     rescue ArgumentError, KeyError, TypeError, NoMatchingPatternError, JSON::ParserError, SystemCallError => e
       raise BadRecord.new(role, "unreadable output: #{e.class}: #{e.message}")
+    end
+
+    # The host's lifetime totals, which must carry the entry hook's request
+    # count for check_host_totals to mean anything.
+    def self.host_totals(path)
+      totals = JSON.parse(File.read(path))
+      hooked = totals["hooked"] if totals.is_a?(Hash)
+      return totals if hooked.is_a?(Integer) && !hooked.negative?
+
+      raise ArgumentError, "host totals must be an object with an integer \"hooked\" of at least 0"
     end
 
     def self.connection(hash)
@@ -75,8 +93,11 @@ module Bench
     # with dials for driver-side evidence. connections: Connection records
     # or their hashes. connections_model: :pooled or :per_call. rule:
     # :full_reuse, :open or :exempt. http: the declared HTTP major version.
+    # dials: the Go driver's dial hashes ("id", "port", "at" and, for a
+    # per-call dial, "call"). totals: the host's lifetime totals ("hooked").
+    # window_required: fail unless a call completed inside the window.
     def initialize(calls:, schedule:, connections_model:, rule:, http:, evidence:, entries: nil, connections: [],
-                   dials: nil, encoding: "identity")
+                   dials: nil, encoding: "identity", totals: nil, window_required: false)
       raise ArgumentError, "unknown evidence #{evidence.inspect}" unless EVIDENCE.include?(evidence)
 
       @calls = calls
@@ -86,6 +107,8 @@ module Bench
       @http = http
       @encoding = encoding
       @evidence = evidence
+      @totals = totals
+      @window_required = window_required
       @failures = []
       if evidence == "driver-side"
         @connections, @entries = driver_side(dials)
@@ -97,8 +120,11 @@ module Bench
     end
 
     def call
+      check_window if @window_required
+      check_dials if @dial_calls
       ledger = check_ledger
       check_totals unless @evidence == "driver-side"
+      check_host_totals if @totals
       check_rule(ledger) unless @rule == :exempt
       { "evidence" => @evidence, "status" => @failures.empty? ? "passed" : "failed",
         "failures" => @failures.first(20), "failure_count" => @failures.size,
@@ -110,25 +136,86 @@ module Bench
 
     private
 
-    # The Go driver's dials become connections; each call joins the dial
-    # with its local port that preceded it.
+    # The Go driver's dials become connections. A pooled call joins the dial
+    # with its local port that preceded it; a per-call call joins the dial
+    # its own transport made, which check_dials pairs with the call's
+    # GotConn port, so two overlapping calls that swap connections fail.
     def driver_side(dials)
       dials = Array(dials).map do |dial|
-        [Integer(dial.fetch("id")), Integer(dial.fetch("port")), Integer(dial.fetch("at"))]
+        [Integer(dial.fetch("id")), Integer(dial.fetch("port")), Integer(dial.fetch("at")),
+         Integer(dial.fetch("call", 0))]
       end
-      by_port = dials.group_by { |_id, port, _at| port }
+      @dial_calls = dials.group_by(&:last) if @model == :per_call
+      by_port = dials.group_by { |_id, port, _at, _call| port }
       entries = @calls.filter_map do |call|
-        dial = by_port.fetch(call.port, []).select { |_id, _port, at| at <= call.finish }.max_by(&:last)
+        next if call.port.zero?
+
+        dial = if @dial_calls
+                 own = @dial_calls.fetch(call.id, [])
+                 own.first if own.size == 1
+               else
+                 earlier = by_port.fetch(call.port, []).select { |_id, _port, at, _call| at <= call.finish }
+                 earlier.max_by { |_id, _port, at, _call| at }
+               end
         next unless dial
 
         Ledger::Entry.new(call.id, dial[0], call.start, call.finish, @http,
                           call.outcome == :completed ? :ok : :error, "identity", "identity")
       end
       counts = entries.group_by(&:conn_id).transform_values(&:size)
-      [dials.map { |id, port, at| Connection.new(id, at, 0, port, counts.fetch(id, 0)) }, entries]
+      [dials.map { |id, port, at, _call| Connection.new(id, at, 0, port, counts.fetch(id, 0)) }, entries]
     end
 
     def fail!(message) = @failures << message
+
+    # A run that measures a window must have recorded calls and completed
+    # at least one inside the window.
+    def check_window
+      return fail!("no call was recorded") if @calls.empty?
+      return if @calls.any? { |call| call.outcome == :completed && @schedule.in_window?(call.finish) }
+
+      fail!("no call completed inside the measurement window")
+    end
+
+    # Per-call driver-side evidence: each dial names the call whose
+    # transport made it, each call dialed exactly one connection, and an
+    # on-wire call's GotConn port is its own dial's port.
+    def check_dials
+      known = @calls.to_h { |call| [call.id, call] }
+      @dial_calls.each do |call_id, dials|
+        if call_id.zero?
+          dials.each { |dial| fail!("client side: per-call dial #{dial[0]} names no call") }
+        elsif !known.key?(call_id)
+          fail!("client side: dial #{dials.first[0]} names call #{call_id}, which the driver never recorded")
+        elsif dials.size > 1
+          fail!("client side: call #{call_id} dialed #{dials.size} connections; a per-call call dials one")
+        end
+      end
+      @calls.each do |call|
+        own = @dial_calls.fetch(call.id, [])
+        next unless own.size == 1
+
+        port = own.first[1]
+        if call.port.zero?
+          fail!("client side: dial #{own.first[0]} for call #{call.id} carried no call")
+        elsif call.port != port
+          fail!("client side: call #{call.id} used local port #{call.port}, but its own dial came from port #{port}")
+        end
+      end
+    end
+
+    # The host's entry hook saw exactly the calls the Go driver put on the
+    # wire (those with a connection, by their GotConn port); a mismatch
+    # names the side that is short.
+    def check_host_totals
+      hooked = @totals.fetch("hooked")
+      on_wire = @calls.count { |call| call.port.positive? }
+      return if hooked == on_wire
+
+      side = hooked < on_wire ? "server side" : "client side"
+      fail!("#{side}: the host's entry hook saw #{hooked} request(s), the Go driver put #{on_wire} call(s) on " \
+            "the wire")
+    end
 
     # Every entry is checked, not only one per call id. No phase 1 variant
     # resends a request the server received (hyper's GOAWAY retries cover
@@ -154,8 +241,12 @@ module Bench
 
     def check_call(call, entries)
       if entries.nil?
-        fail!("call #{call.id} completed but the server ledger has no entry for it") if call.outcome == :completed
-        return
+        return unless call.outcome == :completed
+
+        return fail!("call #{call.id} completed but the server ledger has no entry for it") unless
+          @evidence == "driver-side"
+
+        return fail!("call #{call.id} completed but no driver dial matches its local port")
       end
       entries.each { |entry| check_entry(call, entry) }
     end

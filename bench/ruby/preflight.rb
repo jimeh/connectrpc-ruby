@@ -12,7 +12,9 @@ case ARGV.fetch(0)
 when "core" then require "connectrpc/transports/net_http"
 when "async" then require "connectrpc/async"
 when "hyper" then require "connectrpc/hyper"
-when "falcon" then require "connectrpc/falcon"
+when "falcon"
+  require "connectrpc/falcon"
+  require "connectrpc/rack" # The falcon-h1-rack host's fallback.
 else abort "unknown package #{ARGV[0]}"
 end
 puts "ok #{RUBY_VERSION} #{ARGV[0]}"
