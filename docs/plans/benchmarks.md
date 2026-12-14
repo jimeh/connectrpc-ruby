@@ -9,7 +9,9 @@ phase below ships as its own PR. File and line references are to `167e1f6`
 unless they name another revision. Upstream references are connect-go v1.21.1
 and grpc-go v1.85.0, the versions the repository's Go peers pin
 (`interop/go.mod:6`, `interop/grpc/go.mod:7`), and Go 1.27.3
-(`interop/go.mod:3`).
+(`interop/go.mod:3`). D10 was added later, with
+[#309](https://github.com/jimeh/connectrpc-ruby/issues/309), against
+`45b48ef8`.
 
 ## Objective
 
@@ -265,7 +267,8 @@ comparison stays inside one group (D4).
 | 4 | Portable hosts: Connect unary and gRPC-Web unary | Rack and Rails on Puma; native Falcon as reference | Cost of the Rack and Rails paths against native |
 | 5 | Reactor and HTTP/1.1 clients, and client and bidi streaming | One fiber per call in one reactor: Async `Transport`, `HTTP1Transport`. One thread per call: hyper with `http2: false`. Client and bidi streams: hyper from threads, Async `Transport` from fibers; Async `Host` and Falcon HTTP/2 serving them. HTTP/1.1 client and server streams: `HTTP1Transport` against Falcon HTTP/1.1 | The cost of the existing client and bidi streaming paths, as evidence for #71; fiber application guidance |
 | 6 | gRPC-Web server streaming, binary | Async `Host`, Falcon HTTP/1.1 and HTTP/2 | Browser-facing hosts |
-| 7 | Resource scenarios: idle connections, sustained streams | Every host; pooled clients | Memory per connection and per stream |
+| 7 | Resource scenarios: idle connections, sustained streams | Every host; pooled clients, except the cells rank 8 covers (D10) | Memory per connection and per stream |
+| 8 | Pushing to a fleet of 100, 500 and 1,000 servers (D10) | Direct calls: hyper `:pooled` and `:per_call` from 8, 32 and 64 threads. Held server streams: Async `Host`, Falcon HTTP/2 | Guidance for applications that push to many servers ([#309](https://github.com/jimeh/connectrpc-ruby/issues/309)) |
 
 Rank 1 comes first because it is the open recommendation in #21 and its
 variants exist on every supported Ruby. Rank 2 follows because the watcher
@@ -273,7 +276,9 @@ cost is the one measured regression this repository has accepted; phase 1
 already measures that cost with one rank 2 group, Falcon HTTP/1.1 Connect
 unary with and without the watcher, so both decisions have evidence from the
 first phase. Ranks 3 to 7
-add shapes and hosts in order of how many users they reach. A hyper variant
+add shapes and hosts in order of how many users they reach. Rank 8 was added
+later for #309 and ships before ranks 3 to 7, which it does not depend on. A
+hyper variant
 never runs inside a reactor, because a call there blocks every sibling fiber
 (`gems/connectrpc-hyper/README.md:470-474`).
 
@@ -791,7 +796,7 @@ only what core sees, so they serve later investigations, not the baseline.
   frame sizes, flow control and batching shape all three. Two Ruby variants
   against the same fixed peer compare as pairings.
 - **Go references.** Every closed-loop group, except the first-call, CPU
-  contention and YJIT groups, carries a Go-to-Go reference run for each wire
+  contention, YJIT and fleet (D10) groups, carries a Go-to-Go reference run for each wire
   topology its variants use: HTTP version, connection security, and pooled
   or per-call connections. A reference has the same protocol, payload,
   concurrency and CPU pinning as the Ruby variants. First-call runs time a
@@ -893,6 +898,8 @@ Connect 1 KiB warm host groups (concurrency 1, 8 and 64), on server CPU per
   HTTP/2 guidance, a comparison of whole pairings that is never attributed
   to a narrower component.
 
+The fleet phase makes 10 across both Rubies, which D10 lists.
+
 Results compare only within one results directory, since a machine's speed
 drifts between sessions as #279 observed.
 
@@ -987,6 +994,206 @@ from #35 and #21; no phase changes library code to act on its own findings.
   counts, Puma clustered mode) and gRPC-Web text, until a decision needs them.
 - Comparisons across machines or with other implementations.
 
+### D10. Fleet scenarios: pushing to hundreds of servers
+
+[#309](https://github.com/jimeh/connectrpc-ruby/issues/309) asks what it costs
+one Ruby process to push messages to hundreds of separate servers. Two designs
+do that, and they run in different places:
+
+- **Direct calls.** The central service is the client. One connectrpc-hyper
+  `Transport` makes one unary call to each server.
+- **Held streams.** The central service is the host. Each server holds one
+  server-streaming call open, and the host pushes messages down it.
+
+The runs describe each design. No comparison crosses them, because which one
+fits depends first on whether the central service can reach the servers.
+
+**Common shape.** Connect with protobuf, TLS, 1 KiB messages, YJIT off, one
+Ruby process under test on its own CPU set, and a Go peer for the whole fleet
+on another. The fleet size N is 100, 500 or 1,000. A group holds one N, so
+variants compare within one fleet size. Every fleet run raises no library
+default except those listed below, and the records carry each value.
+
+**How N servers are simulated.**
+
+- *Direct.* One Go process listens on one ephemeral 127.0.0.1 port per server.
+  hyper pools by origin, which includes the port, so each port is its own
+  pool. One leaf certificate naming 127.0.0.1 serves every port, since a
+  certificate does not name a port. The peer records every connection and call
+  with the index of the server that accepted it. Its connection table is keyed
+  by both ends of the socket, because a client's source port can repeat across
+  destination ports.
+- *Held.* One Go process holds N streams, each on its own `http.Transport` and
+  so on its own TLS connection, without session resumption.
+- *Limits.* Each side holds at most about N descriptors beyond a base of
+  roughly 200, and the supervisor refuses a fleet run when the soft
+  `RLIMIT_NOFILE` is below 2N + 512. Per-call runs reuse ephemeral ports
+  across destinations, so N destinations do not share one range of about
+  28,000. A held mass reconnect sends N handshakes to one listener at once,
+  which needs an accept backlog of at least N: the hosts listen with
+  `SOMAXCONN`, so the kernel's `net.core.somaxconn` decides. The environment
+  record gains `RLIMIT_NOFILE`, `somaxconn`, `tcp_max_syn_backlog` and the
+  ephemeral port range, and a run below N on `somaxconn` is refused too.
+
+Feasibility probes on the baseline machine on 2026-12-14 held 1,000 streams on
+each host and 1,000 pooled connections in hyper without an error. They ran
+beside other work and are not results.
+
+**Direct broadcasts.** K calling threads, already started, take servers from
+one queue. A broadcast starts just before the first server is queued and
+completes when the last of its N calls has ended, with success or an error.
+Broadcasts run back to back. A run reports the median, minimum and maximum
+completion time of the broadcasts that started in its window, and lets the
+last one finish in the drain, so a slow broadcast is never left out. It also
+reports the per-call latency histogram, and in fault runs the time of the last
+delivery to a healthy server.
+
+- *Pooled, warm:* every healthy server has its connection before the window.
+- *Pooled, cold:* each broadcast uses a new `Transport`, built before its
+  timer starts and closed after it stops. The process is warm: hyper's runtime
+  has started and the code is loaded.
+- *Per call:* `connections: :per_call`.
+
+*Cold is proved per call*, as D3 proves a per-call connection: the server saw
+the connection accepted between that call's start and end, and it carried only
+that call. *Warm is proved per server:* one connection each, accepted before
+the window, and none opened during it.
+
+**Faulty servers.** Every 20th server, so 5%, is replaced by a faulty one for
+the whole run. Both kinds stay on loopback and need no privileges:
+
+- *Refusing:* the port is bound and never listens, so the kernel answers each
+  connection attempt with a reset and no other process can take the port.
+- *Not answering:* the port listens with a backlog of 0, and the peer fills its
+  accept queue with one connection it never accepts. Linux then drops further
+  SYNs, as a network drops them when a host is off. Accepting the connection
+  and never answering was the alternative. To a call without a connection both
+  end at the same deadline, and the full queue is the usual failure of an
+  appliance that is powered off.
+
+Every call in a fault run has a 1 s deadline. The expected outcome of a call to
+a refusing server is `unavailable`, and to a silent one `deadline_exceeded`. A
+pooled call may also end as `unavailable` there: hyper shares one dial per
+origin, a call's deadline ends only its own wait, and a later call that joins
+the dial ends when the dial reaches `connect_timeout` (10 s). The probes saw
+both. Healthy servers keep their warm connections in the pooled variant. With
+F silent servers and K threads, the threads spend about F / K seconds waiting
+in total, so completion in this scenario follows from the deadline, the thread
+count and how the faulty servers fall, more than from the library.
+
+**Held pushes.** The handler registers its client, sends one hello message and
+then waits on a queue per stream. A publisher task in the host's reactor puts
+one message on each queue. This is the design the guide describes.
+
+- *What one push measures.* The host reads `CLOCK_MONOTONIC` just before it
+  queues the first message, and the Go client reads the same clock when it has
+  decoded the message. The two processes share one host clock, so the
+  difference needs no synchronization. It covers waking the stream's fiber,
+  encoding, TLS, HTTP/2 framing, loopback and Go's decoding. It leaves out a
+  message broker and the network.
+- *Broadcast.* One message to every client, once a second. It completes when
+  the last client has decoded it. A broadcast that starts before the previous
+  one completed fails the run, because the two would then share the figure.
+- *One client.* One message to one client, 100 a second in turn across the
+  fleet, as a latency histogram.
+- *Mass reconnect.* The Go side closes every TCP connection at once and every
+  client dials again at once, without jitter. That is the worst case, and the
+  reason the guide asks for jitter. It starts just before the first close and
+  finishes when the last client has decoded the hello on its new stream. The
+  host then broadcasts once to the new streams, and the cycle counts only when
+  each client received that broadcast. The next cycle starts after it. A run
+  reports the median over the cycles that started in its window. A failed
+  attempt fails the run, since the settings leave room for every client.
+  Restarting the host was the alternative. It adds the application's boot time,
+  which is not the library's.
+
+Host settings: `max_requests` and `max_connections` are 4,096, because both
+defaults (128 and 1,024) are below what N = 1,000 needs. They must cover twice
+the fleet, since a reconnecting client's old stream can still be counted while
+its new one opens. Everything else stays at its default except `keepalive` in
+idle runs.
+
+**Idle fleets.** A direct run opens one pooled connection per server, and a
+held run opens every stream, then both stay idle for a 20 s window. They report
+RSS, the Ruby side's open files and its CPU use. The direct group compares
+hyper's default, no keepalive, with keepalive on and `permit_without_calls`.
+Held runs have the host's keepalive on. The PING interval is 10 s, shorter
+than an application would choose, so that at least one round of PINGs falls
+in the window; idle CPU at a longer interval is lower. The Go side counts the
+connections that received bytes during the window: all N with keepalive on and
+none without it, or the run fails. Memory per server is the slope of RSS from
+N = 100 to N = 1,000, as D3 defines it for rank 7.
+
+**Exactly once, and on the intended connections.** Both sides write what they
+did, and the supervisor compares the two after the run:
+
+- *Direct.* A call id names its broadcast and its server. Each pair has exactly
+  one client record and, for a healthy server, exactly one handled call in the
+  peer's ledger, accepted on that server's own port. A faulty server has the
+  expected error and no ledger entry. A missing pair, a repeated one, a call on
+  another server's port, or a connection count other than the variant's fails
+  the run and names the first server concerned.
+- *Held.* The host writes each push with its target clients, and the Go side
+  writes each receipt with its client and stream. Every target receives a push
+  exactly once and in order, and no other client receives it. At every sample
+  in the window both sides count exactly N streams, outside reconnect cycles.
+  Each stream has its own connection, so the Go side's dials equal N, or N for
+  each cycle more.
+- The payload checks of D2 apply to every message, and the records of these
+  checks stay out of `results.jsonl`, which keeps counts.
+
+**Matrix.** Per round:
+
+| Groups | Entries per N | Runs |
+| --- | --- | --- |
+| `fleet-call-nN` | warm, cold and per call, each at 8, 32 and 64 threads | 27 |
+| `fleet-refused-nN` | pooled at 32 threads; at N = 1,000 also per call | 4 |
+| `fleet-silent-nN` | pooled at 32 threads; at N = 1,000 also pooled at 8 and 64, and per call at 32 | 6 |
+| `fleet-idle-nN` | pooled, without and with keepalive | 6 |
+| `push-broadcast-nN` | `async-host`, `falcon-h2` | 6 |
+| `push-one-nN` | `async-host`, `falcon-h2` | 6 |
+| `push-idle-nN` | `async-host`, `falcon-h2`, keepalive on | 6 |
+| `push-reconnect-nN` | `async-host`, `falcon-h2` | 6 |
+
+That is 67 runs a round. The warm-up is 3 s, since a fleet is warm once every
+connection exists, and the window 10 s, or 20 s for the silent, idle and
+reconnect groups, whose events are slower. Three rounds on two Rubies, with two
+more for the primary groups, take about 2.9 hours by estimate. If the smoke
+runs put it above three hours, the N = 500 cells of the refused, silent and
+one-client groups go first, before any round.
+
+**Primary comparisons**, all at N = 1,000, five per Ruby and so ten in all:
+
+1. `fleet-call`: pooled warm against per call at 32 threads, on broadcast
+   completion time;
+2. `fleet-call`: pooled warm at 8 against 64 threads, on completion time;
+3. `fleet-silent`: pooled at 8 against 64 threads, on completion time;
+4. `push-broadcast`: `async-host` against `falcon-h2`, on completion time;
+5. `push-reconnect`: `async-host` against `falcon-h2`, on time until every
+   client is back.
+
+At 0.8% each, the chance of at least one chance difference is about 8%. The
+second and third together show what concurrency buys on a healthy loopback
+fleet and what it buys when servers do not answer.
+
+**No Go references.** A Go client or host for a fleet would be another
+program to write and would support no comparison here. The records carry the
+peer's CPU use instead, so a reader can see how busy it was. D5's rule on
+naming the limiting side still applies.
+
+**Overlap with rank 7 and phase 5.** This replaces two of rank 7's cells: idle
+pooled hyper connections over HTTP/2, and idle server streams held on the Async
+`Host` and Falcon's HTTP/2 listener. Phase 5 keeps idle connections without a
+stream, Falcon HTTP/1.1 and the Rack and Rails hosts, the Async pooled clients,
+plaintext, and sustained streams that carry steady traffic.
+
+**The guide.** `docs/fleets.md` explains both designs to readers with and
+without direct access to their servers. Its examples live in
+`examples/push/`: `direct.rb` (hyper), and `hub.rb` with `appliance.rb`
+(Async). `example:verify` runs the held-stream pair, including a dropped
+connection and replay. The hyper package's specs run `direct.rb` against real
+TLS servers, since the `examples` CI job has no Rust toolchain.
+
 ## Existing tasks
 
 `async:bench:windows` stays as it is: it answers a tuning question through a
@@ -1046,6 +1253,7 @@ follows D1's rank. The Go `load` mode grows with the shapes each phase needs.
 | 3 | Rank 3: server streaming on clients and hosts; streaming in the `load` mode | `connectrpc-async`, `connectrpc-falcon`, `connectrpc-hyper` | Rank 3 baseline |
 | 4 | Rank 4 and rank 6: Rack and Rails on Puma, gRPC-Web | `connectrpc-rack`, `connectrpc-on-rails`, `connectrpc-async`, `connectrpc-falcon` | Rank 4 and 6 baselines |
 | 5 | Rank 5 and rank 7: reactor and HTTP/1.1 clients, client and bidi streaming, idle connections and sustained streams | `connectrpc-async`, `connectrpc-falcon`, `connectrpc-hyper` | Rank 5 and 7 baselines; the #71 finding |
+| Fleet (#309) | Rank 8: the Go peer's fleet modes, the Ruby fleet client and host sides, exactly-once reconciliation; the fleet guide and its examples. Depends on phase 2 only | `connectrpc-async`, `connectrpc-falcon`, `connectrpc-hyper` | Planted missed, duplicate and miscounted deliveries on stub and real sides; rank 8 baseline; the guide's examples run by `example:verify` and the hyper specs |
 
 No phase changes a library's behaviour or public API. A launcher command
 added to a package's `scripts/run.rb` is development tooling.
@@ -1074,7 +1282,11 @@ added to a package's `scripts/run.rb` is development tooling.
 | First calls are timed | The self-test starts 20 stub processes and records 20 first-call timings at phase 1's boundary; a process that fails before its first call fails the run. |
 | Results reproduce | Two runs with the same seed run variants in the same order; the run and per-process records carry every D6 field and no hostname or path. |
 | The peer builds | The `interop` job runs `bench:peer`; the self-test fails when `bench/peer/go.mod` and the interop modules require different versions. |
-| Runner pickup | RSpec output names the self-test examples; `mise run bench -- --list` prints the phase 1 and phase 2 scenarios. |
+| A fleet push arrives exactly once (D10) | The self-test with stub sides: a skipped server, a server called twice, a call recorded on another server's port, a faulty server that succeeds, and a healthy one that fails each fail the run and name the server; a push one client misses, receives twice, receives out of order or receives though it was not a target fails and names the client. The unplanted runs pass. Against the real sides, planted `miss` and `duplicate` faults on the direct client and on both hosts fail the same way. |
+| A fleet has the intended connections and streams (D10) | The self-test: an extra connection to one server, a warm run that dials in its window, a cold call on a reused connection, N - 1 streams and an extra stream each fail. Against the real sides, a planted extra connection and a missing stream fail. The Go tests drive the fleet modes with connect-go: calls land on the right server index, a refusing port refuses, a silent port times out a dial, the per-connection read count sees a PING, and a reconnect closes and reopens every stream. |
+| Fleet timing is right (D10) | The self-test: a broadcast that starts in the window and ends after it is counted, one that overlaps the previous held broadcast fails, and a reconnect cycle without its confirming broadcast fails. |
+| The guide's examples run (D10) | `example:verify` runs the held pair with several appliances, drops a connection and checks the replay; a hyper spec runs `direct.rb` against healthy and refusing TLS servers. |
+| Runner pickup | RSpec output names the self-test examples; `mise run bench -- --list` prints the phase 1, phase 2 and fleet scenarios. |
 | CI selection | `spec/ci_scope_spec.rb` covers the `bench/` rule: a change only under `bench/` selects `static`, `specs` and `interop`. A phase branch that also changes `scripts/`, `mise.toml` or workflows selects more, which is expected. |
 | This plan | Every cited range read against its claim; links and anchors resolve. |
 
