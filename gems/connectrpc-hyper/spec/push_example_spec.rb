@@ -87,6 +87,14 @@ RSpec.describe "examples/push/direct_sender.rb" do
     end
   end
 
+  it "refuses a thread count that would send nothing" do
+    %w[0 -1].each do |threads|
+      output, status = push("reload", appliances[0].url, env: { "THREADS" => threads })
+      expect([output, status.exitstatus]).to eq(["THREADS must be at least 1, not #{threads}\n", 1])
+    end
+    expect(appliances[0].received).to eq([])
+  end
+
   it "succeeds when every appliance answers, with one new id for all of them" do
     output, status = push("reload", *appliances.map(&:url))
     expect(status).to be_success, output

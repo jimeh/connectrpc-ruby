@@ -12,9 +12,9 @@ require "push/v1/push_connect"
 def subscribe(client, after_id)
   request = Push::V1::SubscribeRequest.new(appliance_id: "probe", after_id: after_id)
   Push::V1::Hub::Client.new(client: client).subscribe(request, timeout: 10) do |commands|
-    accepted = commands.headers["push-newest-id"]
+    position = commands.headers["push-position"]&.first
     first = commands.receive # Raises the error of a refused call.
-    return "#{accepted ? 'accepted' : 'no push-newest-id'}, first command #{first&.id}" # Leaving abandons the call.
+    return "position #{position || 'missing'}, first command #{first&.id}" # Leaving abandons the call.
   end
 end
 

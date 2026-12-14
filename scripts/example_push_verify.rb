@@ -83,7 +83,7 @@ class PushExamples
   # Returns the number of checks that passed and the failures. A failed check
   # ends its scenario, because the later ones build on it.
   def run
-    failures = %i[stream_scenario direct_scenario].filter_map do |scenario|
+    failures = %i[stream_scenario quiet_scenario direct_scenario].filter_map do |scenario|
       send(scenario)
       nil
     rescue StandardError => e
@@ -121,7 +121,7 @@ class PushExamples
     await_all("missed 2", except: "a1")
     verify(!@relayed.output.include?("missed"), "a1 received a command without a connection")
     @relay.restore
-    @relayed.wait_for_line(/^a1 subscribed after #{first}, /, DELIVERY_TIMEOUT)
+    @relayed.wait_for_line(/^a1 subscribed after #{first}$/, DELIVERY_TIMEOUT)
     publish("live again")
     await_all("live again")
     verify_received
@@ -136,8 +136,8 @@ class PushExamples
     oldest = first + published.size - LOG_SIZE
     newest = oldest + LOG_SIZE - 1
     verify_probe("subscribe", @url, { oldest - 2 => "out_of_range", newest + 1 => "out_of_range",
-                                      oldest - 1 => "accepted, first command #{oldest}",
-                                      0 => "accepted, first command #{oldest}" })
+                                      oldest - 1 => "position #{oldest - 1}, first command #{oldest}",
+                                      0 => "position #{oldest - 1}, first command #{oldest}" })
     passed "the hub refuses positions outside its log with out_of_range"
   end
 
@@ -154,6 +154,21 @@ class PushExamples
     stop(@relayed, "INT", "a1 stopped")
     stop(@hub, "INT", "hub server stopped")
     passed "an appliance resynchronizes after a hub restart"
+  end
+
+  # The appliance has only the position that the hub gave it.
+  def quiet_scenario
+    start_hub
+    @relay = Relay.new(@port)
+    appliance = start_appliance("a1", @relay.url)
+    position = appliance.output[/^a1 subscribed after (\d+)$/, 1]
+    stop(@hub, "TERM", "hub server stopped")
+    start_hub
+    @relay.target = @port
+    appliance.wait_for_line(/^a1 must resynchronize: .* after #{position}$/, DELIVERY_TIMEOUT)
+    stop(appliance, "INT", "a1 stopped")
+    stop(@hub, "INT", "hub server stopped")
+    passed "an appliance that received no command resynchronizes after a hub restart"
   end
 
   def direct_scenario
@@ -183,7 +198,7 @@ class PushExamples
 
   def start_appliance(id, url)
     child = start("appliance", id, url)
-    child.wait_for_line(/^#{id} subscribed after 0, /, READY_TIMEOUT)
+    child.wait_for_line(/^#{id} subscribed after \d+$/, READY_TIMEOUT)
     child
   end
 

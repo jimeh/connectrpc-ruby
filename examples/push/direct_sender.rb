@@ -12,6 +12,7 @@ $LOAD_PATH.unshift(File.expand_path("../gen", __dir__))
 require "push/v1/push_connect"
 
 threads = Integer(ENV.fetch("THREADS", "32"))
+abort "THREADS must be at least 1, not #{threads}" if threads < 1
 timeout = Float(ENV.fetch("TIMEOUT", "5"))
 # The id must stay the same when the command is sent again, so that an appliance
 # that already applied it can tell. A real application stores the command with
@@ -21,6 +22,13 @@ message, *urls = ARGV
 abort "Usage: direct_sender.rb MESSAGE URL..." if urls.empty?
 
 # One transport serves every appliance and keeps a connection to each.
+#
+# In a process that keeps running, also set keepalive: to a
+# ConnectRPC::Keepalive with permit_without_calls: true, or use
+# connections: :per_call. A call that reaches its deadline ends only itself. If
+# the appliance vanished without closing its connection, later calls would go on
+# failing on that connection until a PING, a close or TCP ends it. This script
+# exits after one broadcast, so it needs neither.
 transport = ConnectRPC::Hyper::Transport.new(
   ca_file: ENV.fetch("CA_FILE", nil),
   # An appliance that is switched off often refuses nothing: the dial just gets

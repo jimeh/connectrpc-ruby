@@ -23,8 +23,8 @@ class Appliance
   def initialize(id, hub)
     @id = id
     @hub = hub
-    # A real appliance stores this together with the effect of each command, so
-    # that a restart continues from the same place.
+    # Its position in the hub's log. A real appliance stores this together with
+    # the effect of each command, so that a restart continues from the same place.
     @last_id = 0
     @delay = FIRST_DELAY
   end
@@ -53,8 +53,11 @@ class Appliance
     @hub.subscribe(request, timeout: nil) do |commands|
       # Only an accepted call has this header. A hub that fails every call must
       # not reset the delay.
-      if (newest = commands.headers["push-newest-id"])
-        say "subscribed after #{@last_id}, the hub is at #{newest.first}"
+      if (position = commands.headers["push-position"])
+        # The hub never refuses 0. An appliance that went on asking for 0 until
+        # its first command could miss some in a hub restart without knowing.
+        @last_id = Integer(position.first)
+        say "subscribed after #{@last_id}"
         @delay = FIRST_DELAY
       end
       commands.each { |command| apply(command) }

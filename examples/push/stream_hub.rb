@@ -43,8 +43,9 @@ class Hub
     cursor = request.after_id.zero? ? oldest_id - 1 : request.after_id
     following(cursor) # Refuses a bad position before the headers accept the call.
     # Without this, the headers would wait for the first command, and the
-    # appliance could not tell a quiet hub from one that never answered.
-    context.send_headers(metadata: { "push-newest-id" => (@next_id - 1).to_s })
+    # appliance could not tell a quiet hub from one that never answered. They
+    # carry the position, so that an appliance knows one before its first command.
+    context.send_headers(metadata: { "push-position" => cursor.to_s })
     # The host stops this handler when the connection is lost. A client that ends
     # only the call and keeps its connection just cancels the context, so without
     # this a waiting handler would hold its request slot until the next command.

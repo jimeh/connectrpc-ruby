@@ -22,8 +22,10 @@ service Hub {
   // appliance then has to load its state another way. An appliance that reads
   // too slowly can also get this error later in the call.
   //
-  // An accepted call sends its response headers at once, with the id of the
-  // newest command in push-newest-id. A refused call has no such header.
+  // An accepted call sends its response headers at once. push-position holds
+  // the id that the call starts after, which is after_id unless that was 0. The
+  // appliance takes it as its position before it applies anything. A refused
+  // call has no such header.
   rpc Subscribe(SubscribeRequest) returns (stream Command);
 }
 
@@ -36,9 +38,10 @@ message Command {
 
 message SubscribeRequest {
   string appliance_id = 1;
-  // The last command the appliance applied. 0 means that it knows no position
-  // in the hub's log: it gets every command the hub still holds, which says
-  // nothing about the commands before those. 0 is never out of range.
+  // The appliance's position: the last command it applied, or push-position if
+  // it has applied none since. 0 means that it knows no position in the hub's
+  // log: it gets every command the hub still holds, which says nothing about
+  // the commands before those. 0 is never out of range.
   uint64 after_id = 2;
 }
 

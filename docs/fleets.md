@@ -38,8 +38,8 @@ When both work, these differences decide:
   into its deadline, and occupies a thread until then. A held stream that is
   gone is known before you push, and the appliance comes back on its own.
 - **What the service has to run.** Direct calls work from any Ruby process,
-  including Puma and Sidekiq. Held streams need a process that runs an Async
-  or Falcon HTTP/2 host and holds one open stream per appliance.
+  including Puma and Sidekiq. Held streams need a process that runs the Async
+  `Host` or Falcon and holds one open stream per appliance.
 - **How often you push.** A few messages a day can open a connection per call
   and leave nothing running in between. A steady flow benefits from
   connections that stay open, in either design.
@@ -115,19 +115,32 @@ deadline, use enough threads, and stop calling an appliance that has failed
 several times until it recovers. A refused connection fails at once and costs
 almost nothing.
 
-The transport has no backoff: a call after a failure dials again. A pooled dial
-is shared by the calls to that origin and outlives their deadlines, so calls to
-one dead appliance do not pile up connections, and it ends at
-`connect_timeout`.
+The transport has no backoff: after a failed dial, or once a connection has
+closed, the next call dials again. A pooled dial is shared by the calls to that
+origin and outlives their deadlines, so calls to one dead appliance do not pile
+up connections, and it ends at `connect_timeout`.
+
+An appliance that vanishes while its connection is open, because it lost power
+or its network, is a different case. A call that reaches its deadline ends only
+itself, and the pooled connection stays. Later calls go out on it and fail the
+same way, until a keepalive PING goes unanswered, the other side closes it or TCP
+gives up, which can take many minutes. A process that keeps a
+pool between pushes should therefore use `:per_call`, or set
+[`keepalive:`](../gems/connectrpc-hyper/README.md#keepalive) with
+`permit_without_calls: true`, which lets it find and replace a dead connection
+before the next push.
+
+The runs with faulty servers cover servers that refuse a connection or never
+answer the dial. They do not cover this case.
 
 ### Settings
 
 | Setting | Default | In the runs | What to consider |
 | --- | --- | --- | --- |
-| call `timeout:` | none | 30 s; 1 s with faulty servers | Always set one. It bounds how long an unanswering appliance holds a thread. |
+| call `timeout:` | 30 s | 30 s; 1 s with faulty servers | It bounds how long an unanswering appliance holds a thread, so choose the shortest that a healthy appliance meets. |
 | `connect_timeout` | 10 s | 10 s | Ends a dial that gets no answer. Set it below the call's deadline to free the thread sooner and to learn that connecting was the problem, as the example does. |
 | `idle_timeout` | 1,800 s | 1,800 s | How long an unused pooled connection stays open on your side. The shorter of both sides wins: the Async `Host` and Falcon close an idle connection after 60 s by default, and other servers have their own limit. Raise both, or expect the next push to open new connections. |
-| `keepalive` | off | off, and 10 s in one idle group | Without it, an appliance that vanished is noticed only when a call reaches its deadline. Turn it on with `permit_without_calls: true` when pushes are rare but must be fast. Choose an interval the appliance's server allows: the Async `Host` accepts a PING every 5 s, grpc-go by default one every 5 minutes and none without calls. |
+| `keepalive` | off | off, and 10 s in one idle group | Set it for a pool that lives between pushes, as described above. Without `permit_without_calls: true` it sends no PING while no call is running, so the first push after an appliance vanished still fails. Choose an interval the appliance's server allows: the Async `Host` accepts a PING every 5 s, grpc-go by default one every 5 minutes and none without calls. |
 | open files | 1,024 in many shells | 1,048,576 | One descriptor per pooled connection in the service's process. Check `ulimit -n` or systemd's `LimitNOFILE`. |
 
 ## Held streams
@@ -143,8 +156,9 @@ def subscribe(request, writer, context)
   cursor = request.after_id.zero? ? oldest_id - 1 : request.after_id
   following(cursor) # Refuses a bad position before the headers accept the call.
   # Without this, the headers would wait for the first command, and the
-  # appliance could not tell a quiet hub from one that never answered.
-  context.send_headers(metadata: { "push-newest-id" => (@next_id - 1).to_s })
+  # appliance could not tell a quiet hub from one that never answered. They
+  # carry the position, so that an appliance knows one before its first command.
+  context.send_headers(metadata: { "push-position" => cursor.to_s })
   # The host stops this handler when the connection is lost. A client that ends
   # only the call and keeps its connection just cancels the context, so without
   # this a waiting handler would hold its request slot until the next command.
@@ -177,12 +191,17 @@ resynchronize.
 
 ### The host
 
-Held streams need HTTP/2 hosting: the Async `Host`
+Two hosts can hold the streams: the Async `Host`
 ([connectrpc-async](../gems/connectrpc-async/README.md)) in a process of its
-own, or Falcon's native HTTP/2 listener
+own, or Falcon's native listener
 ([connectrpc-falcon](../gems/connectrpc-falcon/README.md)), which can serve a
 Rack or Rails application from the same process. Both use the same HTTP/2
 server and take the same limits.
+
+Falcon also serves Connect server streaming over HTTP/1.1, for appliances or
+proxies that cannot use HTTP/2. HTTP/1.1 has no PING, so `keepalive` does not
+apply there: send a message of your own at intervals, so that both sides notice
+a lost connection. The runs and the settings below are about HTTP/2.
 
 Handlers run as fibers in one reactor. A handler that computes for long, or
 calls something that blocks without yielding to the reactor, delays every
@@ -197,7 +216,7 @@ stream of the process.
 | `keepalive` (`ServerKeepalive`) | `time` 7,200 s, `timeout` 20 s | `time` 10 s in the idle group, default elsewhere | Decides how soon the host notices an appliance that vanished without closing its connection, and it keeps NAT and firewall entries alive. 30 to 60 s suits most networks; many NAT devices forget an idle TCP connection after some minutes. The runs used 10 s so that PINGs fell inside the measurement. |
 | client keepalive | off | off | Set it on the appliance's transport too, so that the appliance notices a dead service. Keep `time` above the host's `min_time` of 5 s. |
 | `idle_timeout` | 60 s | 60 s | Does not affect a held stream: it counts from a connection's last open stream. |
-| stream deadline | none | none | Do not set one on the held call, or treat its expiry as an ordinary reconnect. |
+| call `timeout:` on the appliance | 30 s | none (a Go client) | The Ruby client's default also applies to streams and would end a held one after 30 s. Pass `timeout: nil`, as the example does, and let keepalive find a dead service. |
 | open files | 1,024 in many shells | 1,048,576 | One descriptor per appliance, and up to twice that during a mass reconnect. |
 | `net.core.somaxconn` | 4,096 on current Linux | 4,096 | The listen queue that a mass reconnect fills while the host is busy with TLS handshakes. Containers and older systems can have 128. |
 
@@ -250,8 +269,9 @@ lives. Keep undelivered messages in a database or a log that survives a
 restart, with each appliance's last acknowledged ID, and decide how long to keep
 them. The example hub keeps the last commands in memory only. When an appliance
 asks for more than it has, it answers `out_of_range`, and the appliance has to
-fetch the full state instead of missing messages silently. A real service needs
-that path too.
+fetch the full state instead of missing messages silently. For the same reason
+the hub tells a new appliance its position when it accepts the stream: one that
+kept asking from 0 would never be refused. A real service needs both.
 
 **Routing between processes.** A stream lives in one process. With several hub
 processes, or a web application that decides what to push, a message has to
