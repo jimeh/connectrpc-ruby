@@ -156,7 +156,6 @@ module Bench
       metadata = { "bench-call" => "1", "bench-size" => size.to_s }
       host = CoreServer.server(binding)
       CoreServer.validate_server(host, binding, proto, envelope, payload)
-      scratch = pattern.buffer
       [
         measure("protobuf encode", size, iterations) { binding.encode(message, type: MESSAGE, codec: :proto) },
         measure("protobuf decode", size, iterations) { binding.decode(proto, type: MESSAGE, codec: :proto) },
@@ -170,8 +169,19 @@ module Bench
         measure("core server Connect", size, iterations) { CoreServer.connect_call(host, proto) },
         measure("core server gRPC", size, iterations) { CoreServer.grpc_call(host, envelope) },
         measure("harness checker", size, iterations) { Check.payload(pattern, 1, 0, got, payload) },
-        measure("host checker", size, iterations) { HostCheck.request(pattern, scratch, "1", size.to_s, payload) }
+        host_checker(pattern, payload, iterations)
       ]
+    end
+
+    # The request check as the hosts run it: the header values arrive as
+    # strings, so they are prepared outside the timed block.
+    def host_checker(pattern, payload, iterations)
+      scratch = pattern.buffer
+      call_id = "1"
+      size = pattern.size.to_s
+      measure("host checker", pattern.size, iterations) do
+        HostCheck.request(pattern, scratch, call_id, size, payload)
+      end
     end
 
     def main
@@ -196,4 +206,4 @@ module Bench
   end
 end
 
-Bench::Components.main
+Bench::Components.main if $PROGRAM_NAME == __FILE__

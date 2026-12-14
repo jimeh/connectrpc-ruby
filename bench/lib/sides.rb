@@ -20,7 +20,9 @@ module Bench
   # and a Go process's GOMAXPROCS is its set's CPU count.
   #
   # plants (development only, `--plant`): role (:server, :driver) => kind,
-  # passed to that side's config in every run.
+  # passed to that side's config in every run. The Falcon watcher host takes
+  # no server plant and a Ruby client's run has no driver, so #unplanted
+  # names the selected runs a plant would miss.
   class Sides
     PEER = File.join(ROOT, "vendor/bench/go/peer")
     LAUNCHERS = {
@@ -149,6 +151,25 @@ module Bench
         when :host then Matrix::HOSTS.fetch(entry.variant).package
         end
       end
+    end
+
+    # One line per selected group and requested plant that some of the
+    # group's runs would not receive, judged from the sides those runs start.
+    def unplanted(groups)
+      groups.flat_map do |group|
+        planted = group.entries.to_h { |entry| [entry.id, planted_roles(group, entry)] }
+        @plants.filter_map do |role, kind|
+          missed = planted.reject { |_id, roles| roles.include?(role) }.keys
+          "#{group.id}: no #{role} side takes #{role}=#{kind} in #{missed.join(', ')}" unless missed.empty?
+        end
+      end
+    end
+
+    # The plant roles whose fault one run's sides carry. A Ruby client's
+    # config holds no plant, so only the Go driver counts as :driver.
+    def planted_roles(group, entry)
+      server, client = group.loop == :first_call ? first_call(group, entry, "") : run(group, entry, work: "")
+      { server: server, driver: client }.select { |_role, spec| spec.config["plant"] }.keys
     end
 
     # The server and client SideSpecs for one closed- or open-loop run.

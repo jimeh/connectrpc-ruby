@@ -273,16 +273,101 @@ func TestPooledDialsNameNoCallAndOpenConnectionsAreCounted(t *testing.T) {
 			t.Errorf("pooled dial %d names call %d", dial.ID, dial.Call)
 		}
 	}
-	// The pooled transport keeps its one connection open after the run, and
-	// every per-second sample saw it.
+	// The pooled transport keeps its one connection open, so a sample taken
+	// after the first call ended, and so after the dial, counts it.
+	// TestOpenConnectionGaugeFollowsADialAndItsClose drives the gauge itself.
 	samples := result.record["samples"].([]map[string]any)
 	if len(samples) == 0 {
 		t.Fatal("the meter took no samples")
 	}
+	dialed := result.calls[0].End
+	for _, call := range result.calls {
+		dialed = min(dialed, call.End)
+	}
 	for _, sample := range samples {
-		if sample["open_connections"].(int64) != 1 {
-			t.Errorf("sample %v counts %v open connections, expected 1", sample["at"], sample["open_connections"])
+		if at := sample["at"].(uint64); at > dialed && sample["open_connections"].(int64) != 1 {
+			t.Errorf("sample %v counts %v open connections, expected 1", at, sample["open_connections"])
 		}
+	}
+}
+
+// closeSignal reports a connection's Close, after the wrapped Close returns.
+type closeSignal struct {
+	net.Conn
+	closed chan<- struct{}
+}
+
+func (c closeSignal) Close() error {
+	err := c.Conn.Close()
+	c.closed <- struct{}{}
+	return err
+}
+
+// The open-connections gauge counts a connection from its dial to its first
+// Close: a completed call proves the dial, and the transport's own Close of
+// the idle connection is observed before the gauge must read zero.
+func TestOpenConnectionGaugeFollowsADialAndItsClose(t *testing.T) {
+	for _, version := range []string{"1.1", "2"} {
+		t.Run("HTTP/"+version, func(t *testing.T) {
+			server, err := StartServer(ServeConfig{Protocol: "connect"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			driver, err := NewDriver(LoadConfig{
+				Origin: server.Origin(), Protocol: "connect", HTTP: version, Connections: "per_call", Concurrency: 1,
+				Payload: 64, CallTimeoutS: 5,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			open := func() int64 { return driver.Gauges()["open_connections"].(int64) }
+			if got := open(); got != 0 {
+				t.Fatalf("gauge is %d before any dial, expected 0", got)
+			}
+			const id = 1
+			transport := driver.newTransport(id)
+			dial := transport.DialContext
+			// Buffered past any repeated Close, so a Close never blocks.
+			closed := make(chan struct{}, 8)
+			var conn net.Conn
+			transport.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+				dialed, err := dial(ctx, network, address)
+				if err != nil {
+					return nil, err
+				}
+				conn = closeSignal{dialed, closed}
+				return conn, nil
+			}
+			buffer := make([]byte, 64)
+			if _, err := driver.call(id, driver.pattern.Fill(buffer, id, 0), driver.newClient(transport)); err != nil {
+				t.Fatal(err)
+			}
+			if got := open(); got != 1 || len(driver.Dials()) != 1 {
+				t.Fatalf("gauge is %d after %d dial(s), expected 1 after 1", got, len(driver.Dials()))
+			}
+			// An HTTP/1.1 connection returns to the pool just after its call
+			// ends, so the close is asked for until it is seen.
+			deadline := time.After(5 * time.Second)
+			for waiting := true; waiting; {
+				transport.CloseIdleConnections()
+				select {
+				case <-closed:
+					waiting = false
+				case <-deadline:
+					t.Fatalf("the transport did not close its idle connection; gauge is %d", open())
+				case <-time.After(time.Millisecond):
+				}
+			}
+			if got := open(); got != 0 {
+				t.Fatalf("gauge is %d after the connection closed, expected 0", got)
+			}
+			// A repeated Close must not count twice.
+			_ = conn.Close()
+			if got := open(); got != 0 {
+				t.Fatalf("gauge is %d after a second Close, expected 0", got)
+			}
+		})
 	}
 }
 

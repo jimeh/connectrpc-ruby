@@ -56,7 +56,7 @@ module Bench
                   evidence: evidence }
       if evidence == "driver-side"
         options[:dials] = read(:client) { JSON.parse(File.read(File.join(work, DIALS_FILE))) }
-        options[:totals] = read(:server) { JSON.parse(File.read(File.join(work, TOTALS_FILE))) } if host_totals
+        options[:totals] = read(:server) { host_totals(File.join(work, TOTALS_FILE)) } if host_totals
       else
         ledger = File.join(work, LEDGER_FILE)
         connections = File.join(work, CONNECTIONS_FILE)
@@ -72,6 +72,16 @@ module Bench
       yield
     rescue ArgumentError, KeyError, TypeError, NoMatchingPatternError, JSON::ParserError, SystemCallError => e
       raise BadRecord.new(role, "unreadable output: #{e.class}: #{e.message}")
+    end
+
+    # The host's lifetime totals, which must carry the entry hook's request
+    # count for check_host_totals to mean anything.
+    def self.host_totals(path)
+      totals = JSON.parse(File.read(path))
+      hooked = totals["hooked"] if totals.is_a?(Hash)
+      return totals if hooked.is_a?(Integer) && !hooked.negative?
+
+      raise ArgumentError, "host totals must be an object with an integer \"hooked\" of at least 0"
     end
 
     def self.connection(hash)
@@ -198,7 +208,7 @@ module Bench
     # wire (those with a connection, by their GotConn port); a mismatch
     # names the side that is short.
     def check_host_totals
-      hooked = Integer(@totals.fetch("hooked"))
+      hooked = @totals.fetch("hooked")
       on_wire = @calls.count { |call| call.port.positive? }
       return if hooked == on_wire
 

@@ -18,27 +18,31 @@ module Bench
   #   start(config, side) -> serves until #stop; returns the origin. The
   #     host calls side.hooked(headers) at every core Server entry before
   #     dispatch, and side.handle(call_id, size, payload) from the Unary
-  #     handler, which returns the response payload or raises.
+  #     handler with a block that builds the response from the payload to
+  #     echo; handle returns that response or raises.
   #   stop
   #
-  # Boundaries: a request counts as served at handler completion, before
-  # the host writes its response, and the in-flight gauge counts handler
-  # executions. The hook count must equal the handler count (and be
-  # nonzero), so a host or protocol whose requests bypass the hooked entries
-  # fails rather than passing unchecked. The lifetime totals go to
+  # Boundaries: a request counts as served once its handler has built the
+  # response message, before the host encodes and writes it, and the
+  # in-flight gauge counts handler executions, the build included. The hook
+  # count must equal the handler count (and be nonzero), so a host or
+  # protocol whose requests bypass the hooked entries fails rather than
+  # passing unchecked, and each call id must reach the handler once. The
+  # lifetime totals go to
   # config "totals_path" for the supervisor's reconciliation against the
   # Go driver's on-wire calls.
   class HostSide
     # The headers the Go driver sets on every call (bench/peer/server.go).
     CALL_HEADER = "bench-call"
     SIZE_HEADER = "bench-size"
-    COMPLETION = "handler completion, before the host writes the response"
+    COMPLETION = "handler completion with the response message built, before the host encodes and writes it"
     INFLIGHT = "handler executions in progress"
 
     def initialize(adapter, control: Control.attach)
       @adapter = adapter
       @control = control
       @done = []
+      @calls = []
       @handled = 0
       @hooked = 0
       @inflight = 0
@@ -72,8 +76,11 @@ module Bench
     end
 
     # The Peer Unary handler's work: checks the request, applies a plant,
-    # and returns the payload to echo. A failed check raises
-    # ConnectRPC::Error, so the driver's call fails too.
+    # and yields the payload to echo to the block that builds the response.
+    # The request counts as served only once that block returns. A failed
+    # check raises ConnectRPC::Error, so the driver's call fails too. The
+    # call id is only kept here; finish looks for a repeat, outside the
+    # measured work.
     def handle(call_id, size, payload)
       @inflight += 1
       @handled += 1
@@ -82,9 +89,10 @@ module Bench
         fail_request("call #{call_id || 'without an id'}: #{failure}")
         raise ::ConnectRPC::Error.new(:invalid_argument, failure)
       end
-      payload = plant(payload)
+      @calls << HostCheck.uint64(call_id)
+      response = yield plant(payload)
       @done << Bench.now
-      payload
+      response
     ensure
       @inflight -= 1
     end
@@ -159,9 +167,16 @@ module Bench
                  **totals, "encodings" => @encodings,
                  "boundaries" => { "completion" => COMPLETION, "inflight" => INFLIGHT },
                  **@meter.record(in_interval) }
-      failure = @failure || hook_failure
+      failure = @failure || repeat_failure || hook_failure
       record["failure"] = failure if failure
       @control.emit(record)
+    end
+
+    # The driver sends each call id once, so a repeat is the host's doing or
+    # an HTTP retry, and neither is a run to measure.
+    def repeat_failure
+      id, count = @calls.tally.find { |_id, times| times > 1 }
+      id && { "check" => "request", "message" => "call #{id} reached the host's handler #{count} times" }
     end
 
     def hook_failure

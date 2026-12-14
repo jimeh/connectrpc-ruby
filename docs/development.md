@@ -1439,8 +1439,13 @@ relies on the Go server's request ledger alone (`server-side`), and the
 Falcon and host groups use the Go driver's dials (`driver-side`): each
 per-call dial names the call whose transport made it and must carry exactly
 that call, and a host's lifetime request total, counted by its entry hook,
-must equal the driver's on-wire calls. A run that records no call, or
-completes none inside its window, fails. The Go server records each request when it arrives and keeps one it has not finished as
+must equal the driver's on-wire calls. Over HTTP/1.1 the Go driver caps its
+pool at one connection per worker (`MaxConnsPerHost`). The cap applies to
+every HTTP/1.1 driver, including phase 1's `go:h1-*` references and the
+Falcon watcher groups' driver, so a phase 1 rerun no longer uses the driver
+behind the committed phase 1 baseline, which ran uncapped. A run that records
+no call, or completes none inside its window, fails. The Go server records
+each request when it arrives and keeps one it has not finished as
 `unfinished` after a bounded drain. Every ledger entry is checked, a call id
 recorded twice fails the run, and each connection's request total must
 match the entries that name it.
@@ -1459,8 +1464,9 @@ check compares lifetime totals: the unpatched server must start one watcher
 per request it served, and the patched server none. A phase 2 host checks
 every request in its Peer handler (`bench/lib/host_check.rb`) and records
 each request's encoding at the core `Server` entry it reaches; the hook count
-must equal the handler count. A host request counts as served at handler
-completion, before the host writes its response, and the summary shows the
+must equal the handler count, and each call id must reach the handler once.
+A host request counts as served once its handler has built the response
+message, before the host encodes and writes it, and the summary shows the
 host's CPU per 1,000 calls beside the Go driver's.
 
 Open-loop groups run their calls on a worker pool the size of the smallest
@@ -1486,14 +1492,19 @@ exploratory and carries no finding.
 `--warmup`/`--window` values and `--rounds 1` for smoke runs.
 
 `--plant ROLE=KIND` (repeatable, development only) injects a fault into every
-run to check that the harness catches it on real sides: `server=corrupt` or
-`server=status` (the Go server or Ruby host corrupts a response or fails
+selected run to check that the harness catches it on real sides:
+`server=corrupt` or `server=status` (the Go server or Ruby host corrupts a response or fails
 every call; the Go driver or Ruby client is named) and
 `driver=corrupt_request` or `driver=gzip_request` (the Go driver corrupts or
 gzips its requests; a Ruby host's request check names the host, and a Go
 reference run names its driver). When both sides fail, the run keeps both
 failures and names the side whose request check failed. The settings record
-the plant, and the summary marks the run as planted and not a baseline.
+the plant, and the summary marks the run as planted and not a baseline. Not
+every side takes a plant: a Ruby client's run has no Go driver, so it takes
+only `server` plants, and the Falcon watcher host takes only `driver` plants.
+A selection with any run that a requested plant cannot reach, after
+`--variant`, is rejected before anything starts, with the groups, entries and
+role it misses.
 
 Committed baselines belong in `bench/results/<YYYY-MM-DD>-<label>/`, with
 the phase's D8 findings in `findings.md` beside them and the evidence runs

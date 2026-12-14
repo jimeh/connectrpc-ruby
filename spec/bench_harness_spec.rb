@@ -1613,12 +1613,38 @@ RSpec.describe "Benchmark harness" do
         expect(check("7x", "64", payload)).to include("malformed call id or size")
       end
 
+      it "fails a call id outside the uint64 range instead of truncating it to the payload's id" do
+        payload = pattern.fill(pattern.buffer, 7)
+        [(2**64) + 7, 7 - (2**64), -7, "+7", "0_7"].each do |id|
+          expect(check(id.to_s, "64", payload)).to include("malformed call id or size"), id.to_s
+        end
+        largest = (2**64) - 1
+        expect(check(largest.to_s, "64", pattern.fill(pattern.buffer, largest))).to be_nil
+      end
+
       it "reads a non-identity encoding from the Connect, gRPC and streaming headers" do
         expect(Bench::HostCheck.encoding({ "content-encoding" => ["identity"] })).to eq("identity")
         expect(Bench::HostCheck.encoding({ "content-encoding" => ["gzip"] })).to eq("gzip")
         expect(Bench::HostCheck.encoding({ "grpc-encoding" => ["gzip"] })).to eq("gzip")
         expect(Bench::HostCheck.encoding({ "connect-content-encoding" => ["br"] })).to eq("br")
       end
+    end
+
+    it "times the host checker component without allocations the host's own check does not make" do
+      interop = File.join(root, "interop/grpc/ruby")
+      $LOAD_PATH.unshift(interop) unless $LOAD_PATH.include?(interop)
+      require_relative "../bench/ruby/components"
+      pattern = Bench::Pattern.new(64)
+      payload = pattern.fill(pattern.buffer, 1)
+      scratch = pattern.buffer
+      call_id = "1"
+      size = "64"
+      check = Bench::Components.measure("check", 64, 2000) do
+        Bench::HostCheck.request(pattern, scratch, call_id, size, payload)
+      end
+      row = Bench::Components.host_checker(pattern, payload, 2000)
+      expect(row).to include("component" => "host checker", "payload" => 64, "iterations" => 2000)
+      expect(row["allocations_per_op"]).to be_within(0.2).of(check["allocations_per_op"])
     end
 
     describe "the entry hook on a real core Server" do
@@ -1699,13 +1725,15 @@ RSpec.describe "Benchmark harness" do
         "an error status" => [{ "plant" => "status" }, {}, "stub client", "call"],
         "a corrupt request" => [{}, { "plant" => "corrupt_request" }, "stub host", "request"],
         "a gzip request" => [{}, { "plant" => "gzip_request" }, "stub host", "sent a gzip request"],
-        "requests that bypass the entry hook" => [{ "stub_plant" => "skip_hook" }, {}, "stub host", "hook check"]
+        "requests that bypass the entry hook" => [{ "stub_plant" => "skip_hook" }, {}, "stub host", "hook check"],
+        "a call the host handled twice" => [{ "stub_plant" => "handle_twice" }, {}, "stub host",
+                                            /request check failed: call \d+ reached the host's handler 2 times/]
       }.each do |plant, (host_config, client, side, message)|
         it "names #{side} for #{plant}" do
           result, = host(host: host_config, client: client)
           expect(result["status"]).to eq("failed")
           expect(failure_of(result)["side"]).to eq(side), result.inspect
-          expect(failure_of(result)["message"]).to include(message)
+          expect(failure_of(result)["message"]).to match(message)
         end
       end
 
@@ -1744,54 +1772,136 @@ RSpec.describe "Benchmark harness" do
                                           dials: [{ "id" => 1, "port" => 4444, "at" => 50 }]).call
         expect(reconciled["failures"]).to include("call 1 completed but no driver dial matches its local port")
       end
-    end
 
-    it "counts window and resource-interval requests on the host side only inside their boundaries" do
-      Dir.mktmpdir("bench-host-") do |dir|
-        adapter = Object.new
-        adapter.define_singleton_method(:load) { |_config| {} }
-        adapter.define_singleton_method(:start) { |_config, _side| "fake://host" }
-        adapter.define_singleton_method(:stop) { nil }
-        pattern = Bench::Pattern.new(64)
-        side = nil
-        schedule = nil
-        served = 0
-        serve = lambda do |count|
-          count.times do
-            served += 1
-            side.hooked({})
-            side.handle(served.to_s, "64", pattern.fill(pattern.buffer, served))
+      it "names the driver when the host's entry hook saw more requests than the driver put on the wire" do
+        schedule = Bench::Schedule.new(warmup_start: 0, window_start: 100, window_end: 200)
+        calls = [Bench::Ledger::Call.new(1, 150, 150, 160, 4444, :completed)]
+        failures = [1, 2].map do |hooked|
+          Bench::Reconcile.new(calls: calls, schedule: schedule, connections_model: :pooled, rule: :open, http: 2,
+                               evidence: "driver-side", dials: [{ "id" => 1, "port" => 4444, "at" => 50 }],
+                               totals: { "hooked" => hooked }).call["failures"]
+        end
+        expect(failures).to eq([[], ["client side: the host's entry hook saw 2 request(s), the Go driver put " \
+                                     "1 call(s) on the wire"]])
+      end
+
+      ["null", "false", "{}", "[]", "3", '{"hooked":null}', '{"hooked":-1}', '{"hooked":1.5}',
+       '{"hooked":"1"}'].each do |totals|
+        it "fails a run whose host totals are #{totals}, naming the server" do
+          Dir.mktmpdir("bench-totals-") do |work|
+            schedule = Bench::Schedule.new(warmup_start: 0, window_start: 100, window_end: 200)
+            buffer = +"".b
+            Bench::Ledger.pack_call(buffer, 1, 150, 150, 160, 4444, :completed)
+            File.binwrite(File.join(work, "client.calls"), buffer)
+            File.write(File.join(work, Bench::Reconcile::DIALS_FILE), '[{"id":1,"port":4444,"at":50}]')
+            path = File.join(work, Bench::Reconcile::TOTALS_FILE)
+            reconcile = lambda do |text|
+              File.write(path, text)
+              Bench::Reconcile.for_run(schedule: schedule, work: work, connections_model: :pooled, rule: :open,
+                                       http: 2, evidence: "driver-side", host_totals: true)
+            end
+            expect(reconcile.call('{"hooked":1}')["status"]).to eq("passed")
+            expect { reconcile.call(totals) }.to raise_error(Bench::Reconcile::BadRecord, /host totals/) { |error|
+              expect(error.role).to eq(:server)
+            }
           end
         end
-        commands = [
-          { "cmd" => "prepare", "config" => { "payload" => 64, "totals_path" => File.join(dir, "totals.json") } },
-          lambda do
-            warmup = Bench.now + 50_000_000
-            schedule = Bench::Schedule.new(warmup_start: warmup, window_start: warmup + 100_000_000,
-                                           window_end: warmup + 400_000_000)
-            { "cmd" => "schedule", **schedule.to_h.transform_keys(&:to_s) }
-          end,
-          lambda do
-            Bench.sleep_until(schedule.warmup_start)
-            serve.call(2)
-            Bench.sleep_until(schedule.window_start + 100_000_000)
-            serve.call(3)
-            Bench.sleep_until(schedule.window_end + 50_000_000)
-            serve.call(1)
-            { "cmd" => "finish" }
-          end
-        ]
-        control = BenchHarnessSpec::FakeControl.new(commands)
-        side = Bench::HostSide.new(adapter, control: control)
-        side.run
-        record = control.events.last
+      end
+    end
+
+    describe "the host side's counts" do
+      let(:pattern) { Bench::Pattern.new(64) }
+
+      # Runs a HostSide in this process through a 100 ms warm-up and a 300 ms
+      # window. The block gets the side and the schedule once the warm-up has
+      # started and plays the host's requests. Returns the side's record and
+      # its totals file.
+      def host_record
+        Dir.mktmpdir("bench-host-") do |dir|
+          adapter = Object.new
+          adapter.define_singleton_method(:load) { |_config| {} }
+          adapter.define_singleton_method(:start) { |_config, _side| "fake://host" }
+          adapter.define_singleton_method(:stop) { nil }
+          totals = File.join(dir, "totals.json")
+          side = nil
+          schedule = nil
+          commands = [
+            { "cmd" => "prepare", "config" => { "payload" => 64, "totals_path" => totals } },
+            lambda do
+              warmup = Bench.now + 50_000_000
+              schedule = Bench::Schedule.new(warmup_start: warmup, window_start: warmup + 100_000_000,
+                                             window_end: warmup + 400_000_000)
+              { "cmd" => "schedule", **schedule.to_h.transform_keys(&:to_s) }
+            end,
+            lambda do
+              Bench.sleep_until(schedule.warmup_start)
+              yield side, schedule
+              { "cmd" => "finish" }
+            end
+          ]
+          control = BenchHarnessSpec::FakeControl.new(commands)
+          side = Bench::HostSide.new(adapter, control: control)
+          side.run
+          [control.events.last, JSON.parse(File.read(totals))]
+        end
+      end
+
+      # One request through the entry hook and the handler; the block builds
+      # the response.
+      def request(side, id)
+        side.hooked({})
+        side.handle(id.to_s, "64", pattern.fill(pattern.buffer, id)) do |payload|
+          block_given? ? yield(payload) : payload
+        end
+      end
+
+      it "counts window and resource-interval requests only inside their boundaries" do
+        record, totals = host_record do |side, schedule|
+          (1..2).each { |id| request(side, id) }
+          Bench.sleep_until(schedule.window_start + 100_000_000)
+          (3..5).each { |id| request(side, id) }
+          Bench.sleep_until(schedule.window_end + 50_000_000)
+          request(side, 6)
+        end
         expect(record).to include("event" => "record", "requests" => 6, "window_requests" => 3, "hooked" => 6,
                                   "handled" => 6)
         expect(record["served_counter_delta"]).to eq(record["served_in_interval"])
         expect(record["served_in_interval"]).to eq(3)
         expect(record).not_to have_key("failure")
-        expect(JSON.parse(File.read(File.join(dir, "totals.json")))).to eq("hooked" => 6, "handled" => 6,
-                                                                           "served" => 6)
+        expect(totals).to eq("hooked" => 6, "handled" => 6, "served" => 6)
+      end
+
+      it "counts a request when its response is built, not when its check passes" do
+        record, = host_record do |side, schedule|
+          # The build starts in the warm-up and ends inside the window, on
+          # the schedule's own clock.
+          response = request(side, 1) do |payload|
+            Bench.sleep_until(schedule.window_start + 100_000_000)
+            "built #{payload.bytesize}"
+          end
+          expect(response).to eq("built 64")
+        end
+        expect(record).to include("requests" => 1, "window_requests" => 1, "served_in_interval" => 1,
+                                  "served_counter_delta" => 1)
+      end
+
+      it "does not count a request whose response construction raises" do
+        record, totals = host_record do |side, _schedule|
+          request(side, 1)
+          expect { request(side, 2) { raise ArgumentError, "unbuildable" } }.to raise_error(ArgumentError)
+        end
+        expect(record).to include("requests" => 1, "handled" => 2)
+        expect(totals).to eq("hooked" => 2, "handled" => 2, "served" => 1)
+      end
+
+      it "fails a repeated call id, naming it, and keeps an earlier request failure" do
+        record, = host_record { |side, _schedule| [7, 8, 7].each { |id| request(side, id) } }
+        expect(record["failure"]).to eq("check" => "request", "message" => "call 7 reached the host's handler 2 times")
+        record, = host_record do |side, _schedule|
+          side.hooked({ "bench-call" => ["9"], "content-encoding" => ["gzip"] })
+          2.times { request(side, 7) }
+        end
+        expect(record["failure"]["message"]).to include("call 9 sent a gzip request")
       end
     end
 
@@ -1930,6 +2040,35 @@ RSpec.describe "Benchmark harness" do
         expect(sides.run(warm, entry(warm, "falcon-h2"), work: "/w").map { |spec| spec.config.key?("plant") })
           .to eq([false, false])
         expect { sides(plants: { driver: "corrupt" }) }.to raise_error(ArgumentError, "unknown plant driver=corrupt")
+      end
+
+      it "reports every selected run a plant cannot reach, and none when every run's side takes it" do
+        unplanted = lambda do |plants, *ids|
+          sides(plants: plants).unplanted(ids.map { |id| Bench::Matrix.find(id) })
+        end
+        hosts = %w[host-connect-1k-c8 host-fresh-grpc-1k-c1 demo-grpc-web-hosts]
+        expect(unplanted.call({ server: "corrupt", driver: "gzip_request" }, *hosts)).to eq([])
+        expect(unplanted.call({ server: "status" }, "warm-connect-1k-c8", "first-call-grpc")).to eq([])
+        expect(unplanted.call({ driver: "corrupt_request" }, "falcon-h1-16b-c1")).to eq([])
+        expect(unplanted.call({}, "falcon-h1-16b-c1", "warm-connect-16b-c1")).to eq([])
+        expect(unplanted.call({ server: "corrupt", driver: "gzip_request" }, "falcon-h1-16b-c1", "host-grpc-16b-c1",
+                              "warm-connect-16b-c1", "first-call-grpc"))
+          .to eq(["falcon-h1-16b-c1: no server side takes server=corrupt in falcon-native, falcon-native-no-watcher",
+                  "warm-connect-16b-c1: no driver side takes driver=gzip_request in hyper-pooled, threaded",
+                  "first-call-grpc: no driver side takes driver=gzip_request in hyper-pooled, hyper-pooled+tls, " \
+                  "threaded, threaded+tls, hyper-per-call, hyper-per-call+tls, per-call, per-call+tls"])
+      end
+
+      it "rejects such a selection on the command line before anything starts" do
+        arguments = %w[--rounds 1 --warmup 0.1 --window 0.1 --label spec-plant --plant server=corrupt
+                       falcon-h1-16b-c1 host-grpc-16b-c1]
+        output, status = Open3.capture2e(BenchHarnessSpec::ENV_CLEAN, RbConfig.ruby, "scripts/bench.rb", *arguments,
+                                         chdir: root)
+        expect(status.success?).to be(false)
+        expect(output).to include("Cannot plant a fault in every selected run",
+                                  "falcon-h1-16b-c1: no server side takes server=corrupt in falcon-native")
+        expect(output).not_to include("Writing ")
+        expect(output).not_to include("host-grpc-16b-c1:")
       end
     end
 

@@ -30,9 +30,8 @@ module Bench
 
       def unary(request, context)
         metadata = context.request_metadata
-        payload = @side.handle(metadata[HostSide::CALL_HEADER]&.first, metadata[HostSide::SIZE_HEADER]&.first,
-                               request.payload)
-        @message.new(value: "host", payload: payload)
+        @side.handle(metadata[HostSide::CALL_HEADER]&.first, metadata[HostSide::SIZE_HEADER]&.first,
+                     request.payload) { |payload| @message.new(value: "host", payload: payload) }
       end
     end
 

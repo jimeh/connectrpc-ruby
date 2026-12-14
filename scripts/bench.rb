@@ -63,7 +63,8 @@ parser = OptionParser.new do |opts|
   end
   opts.on("--render DIR", "Render DIR/summary.md from its results.jsonl and exit") { |dir| options[:render] = dir }
   opts.on("--plant ROLE=KIND", "Self-test fault in every run (server=corrupt|status, " \
-                               "driver=corrupt_request|gzip_request); never for a baseline") do |pair|
+                               "driver=corrupt_request|gzip_request), rejected when a selected run has no " \
+                               "side that takes it; never for a baseline") do |pair|
     role, kind = pair.split("=", 2)
     raise OptionParser::InvalidArgument, pair unless Bench::Sides::PLANTS.fetch(role.to_sym, []).include?(kind)
 
@@ -107,6 +108,9 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
       [ruby, Bench::Sides.new(ruby: ruby, cpus: options[:cpus], certificates: certificates, yjit: options[:yjit],
                               plants: options[:plants])]
     end
+    unplanted = sides.values.first.unplanted(groups)
+    abort "Cannot plant a fault in every selected run:\n  #{unplanted.join("\n  ")}" unless unplanted.empty?
+
     missing = sides.values.flat_map { |ruby_sides| ruby_sides.missing(groups) }.uniq
   rescue ArgumentError => e
     abort e.message

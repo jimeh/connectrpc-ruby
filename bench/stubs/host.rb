@@ -10,9 +10,10 @@
 # handler into an error status. It loads the dependency-free core library.
 #
 # Adapter plants (config "stub_plant"): skip_hook (requests bypass the entry
-# hook, as on a host or protocol the hooks miss) and bypass_one (the first
+# hook, as on a host or protocol the hooks miss), bypass_one (the first
 # request is answered without the hook or the handler, so the host's totals
-# fall one short of the driver's).
+# fall one short of the driver's) and handle_twice (the first request runs
+# through the hook and the handler twice, as after a host bug or a retry).
 require "socket"
 require_relative "../../lib/connectrpc"
 require_relative "../lib/host_side"
@@ -65,15 +66,19 @@ module Bench
 
       # [HTTP status, response payload or nil].
       def dispatch(id, size, encoding, payload)
-        if @plant == "bypass_one" && !@bypassed
-          @bypassed = true
+        if @plant == "bypass_one" && !@planted
+          @planted = true
           return [200, payload]
+        end
+        if @plant == "handle_twice" && !@planted
+          @planted = true
+          dispatch(id, size, encoding, payload)
         end
 
         @side.hooked({ "bench-call" => [id], "content-encoding" => [encoding] }) unless @plant == "skip_hook"
         return [415, nil] unless encoding == "identity"
 
-        [200, @side.handle(id, size, payload)]
+        [200, @side.handle(id, size, payload, &:itself)]
       rescue ConnectRPC::Error => e
         [e.code == "invalid_argument" ? 400 : 500, nil]
       end

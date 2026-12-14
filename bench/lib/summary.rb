@@ -390,8 +390,8 @@ module Bench
              "Driver CPU per 1,000 calls", "Host allocations per call", "Host peak sampled RSS", "Host VmHWM",
              "Host checker cost"], rows)
       line
-      line("Note: throughput and latency are the Go driver's; a host request counts as served at handler " \
-           "completion, before the host writes its response.")
+      line("Note: throughput and latency are the Go driver's; a host request counts as served once its " \
+           "handler has built the response message, before the host encodes and writes it.")
       host_gauges(group)
     end
 
