@@ -27,6 +27,10 @@ Style/Documentation:
 # Gemspecs are declarative package metadata.
 Metrics/BlockLength:
   Exclude:
+    # The benchmark harness, like the soak and fuzz campaigns, keeps each
+    # measurement, check and report step together.
+    - bench/**/*.rb
+    - scripts/bench.rb
     - "*.gemspec"
     - gems/*/*.gemspec
     - typecheck/prove.rb
@@ -70,6 +74,8 @@ Metrics/BlockLength:
 # mirror generated Ruby blocks. These files still receive all syntax/style cops.
 Metrics/MethodLength:
   Exclude:
+    - bench/**/*.rb
+    - scripts/bench.rb
     - typecheck/source.rb
     - typecheck/capture.rb
     - typecheck/archive.rb
@@ -120,6 +126,8 @@ Metrics/MethodLength:
 # adding helper methods to every generated service module.
 Metrics/AbcSize:
   Exclude:
+    - bench/**/*.rb
+    - scripts/bench.rb
     - examples/gen/**/*_connect.rb
     - gems/connectrpc-health/lib/grpc/**/*_connect.rb
     - typecheck/source.rb
@@ -168,10 +176,15 @@ Metrics/AbcSize:
 # Public configuration uses named options rather than positional argument bags.
 Metrics/ParameterLists:
   CountKeywordArgs: false
+  # The benchmark's binary call and ledger records are positional layouts.
+  Exclude:
+    - bench/**/*.rb
 
 # The version-pinned log parser keeps its complete protocol cases together.
 Metrics/ClassLength:
   Exclude:
+    - bench/**/*.rb
+    - scripts/bench.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
     - conformance/ledger.rb
@@ -180,6 +193,8 @@ Metrics/ClassLength:
 # Generated handlers_for keeps its lookup in one method (see Metrics/AbcSize).
 Metrics/CyclomaticComplexity:
   Exclude:
+    - bench/**/*.rb
+    - scripts/bench.rb
     - examples/gen/**/*_connect.rb
     - gems/connectrpc-health/lib/grpc/**/*_connect.rb
     - spec/fixtures/generation/**/*_connect.rb
@@ -208,6 +223,8 @@ Metrics/CyclomaticComplexity:
 # Generated handlers_for keeps its lookup in one method (see Metrics/AbcSize).
 Metrics/PerceivedComplexity:
   Exclude:
+    - bench/**/*.rb
+    - scripts/bench.rb
     - examples/gen/**/*_connect.rb
     - gems/connectrpc-health/lib/grpc/**/*_connect.rb
     - spec/fixtures/generation/**/*_connect.rb

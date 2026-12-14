@@ -31,6 +31,9 @@ arguments = case command
             when "floors" then ["exec", "ruby", File.join(root, "scripts/dependency_floors.rb")]
             when "canary" then nil
             when "exec" then ["exec", *ARGV]
+            # A benchmark side (docs/plans/benchmarks.md); stdout carries only
+            # its control events, so no banner.
+            when "bench" then ["exec", "ruby", File.join(root, "bench/ruby/#{ARGV.shift}.rb"), *ARGV]
             when "test" then ["exec", "rspec", *ARGV]
             # The lifecycle campaign; scripts/soak.rb supervises it. Its own
             # options file replaces .rspec, so spec_helper and SimpleCov never load.
@@ -43,13 +46,13 @@ arguments = case command
               ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
             else
               abort "Usage: run.rb setup|floors|canary|test|fuzz|soak|check|build|package|example|interop|" \
-                    "window_benchmark|exec"
+                    "window_benchmark|bench|exec"
             end
 # The property specs run in the gem's directory, so a replay file named
 # relative to where the task started is made absolute here.
 replay = ENV.fetch("CONNECTRPC_FUZZ_REPLAY", "")
 environment["CONNECTRPC_FUZZ_REPLAY"] = File.expand_path(replay) unless replay.empty?
-unless command == "exec"
+unless %w[exec bench].include?(command)
   puts "Async backend; Ruby #{RUBY_VERSION}; Bundler 4.0.23; Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
 end
 $stdout.flush

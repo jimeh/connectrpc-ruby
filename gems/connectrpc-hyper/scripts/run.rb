@@ -29,9 +29,14 @@ arguments = case command
             when "build", "package", "interop", "cross" then ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
             # Paths are relative to the caller; the bundle runs in the package.
             when "smoke" then ["exec", "ruby", "scripts/install_smoke.rb", *ARGV.map { File.expand_path(it) }]
-            else abort "Usage: run.rb install|setup|floors|test|check|build|package|interop|cross|smoke"
+            # A benchmark side (docs/plans/benchmarks.md); stdout carries only
+            # its control events, so no banner.
+            when "bench" then ["exec", "ruby", File.join(root, "bench/ruby/#{ARGV.shift}.rb"), *ARGV]
+            else abort "Usage: run.rb install|setup|floors|test|check|build|package|interop|cross|smoke|bench"
             end
-puts "Hyper package; Ruby #{RUBY_VERSION}; Bundler 4.0.23; Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
+unless command == "bench"
+  puts "Hyper package; Ruby #{RUBY_VERSION}; Bundler 4.0.23; Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
+end
 $stdout.flush
 if %w[setup cross smoke].include?(command)
   system(environment, RbConfig.ruby, "-S", "bundle", "_4.0.23_", "install", chdir: package, exception: true)

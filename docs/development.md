@@ -58,6 +58,7 @@ Mise owns setup ordering and verification composition.
 | `mise run fuzz` | Run only the seeded [property tests](#property-tests); accepts spec paths and RSpec options. |
 | `mise run fuzz:campaign` | Run the non-gating [fuzz campaign](#fuzz-campaign): every property test with a random recorded seed and 100 times the case count, supervised, without coverage. |
 | `mise run lint:workflows` | Run actionlint and offline zizmor. |
+| `mise run bench -- --list` | List the non-gating [benchmark](#benchmarks) matrix; `mise run bench -- GROUP` measures one group. |
 | `mise run ci:scope -- BASE HEAD` | Print the CI jobs and lowest-allowed leaves a commit range selects, with each file's class; see [scoped jobs](ci.md#scoped-jobs). In CI it reads the event range instead. |
 | `mise run ci:result` | CI only: decide the aggregate `CI result` check from `NEEDS` and the run's job list. |
 | `mise run ci:alert` | Open, comment on or close the alert issue of the scheduled workflow that ran `RUN_ID`, matching its newest scheduled run; `ALERT_DRY_RUN=1` previews. See [scheduled run alerts](ci.md#scheduled-run-alerts). |
@@ -1358,6 +1359,124 @@ leak in every warmup in small real
 campaigns, and requires each to fail at its intended check. Only the poll that
 detects a planted leak is shortened. Another control requires teardown to run
 every cleanup after a failing one and report the first error.
+
+## Benchmarks
+
+The benchmark harness implements phase 1 of the
+[benchmark plan](plans/benchmarks.md). It is non-gating: CI runs its
+self-test and the Go peer's tests, never a measurement.
+
+```sh
+mise run bench -- --list                       # groups, kinds and run counts
+mise run bench -- warm-connect-16b-c8          # one group, 3 rounds
+mise run bench -- warm-connect-1k-c8           # a primary group, 5 rounds
+mise run bench -- primary                      # the primary comparisons
+mise run bench -- --rounds 1 --warmup 1 --window 2 'warm-*'
+mise run bench -- --ruby 4.0.9 --yjit warm-connect-1k-c8
+mise run bench -- --ruby 3.4.12,4.0.9 phase1   # both Rubies, one results directory
+mise run bench -- --cpus client=0-1,server=2-3,driver=4-5 phase1
+mise run bench -- --render vendor/bench/<dir>  # rerender summary.md
+mise run bench:components                      # in-process component costs
+mise run falcon:bench:http1 -- --no-watcher    # HTTP/1 watcher ablation
+```
+
+`bench` builds the Go peer through `bench:peer`, which pins the same Go,
+connect-go, grpc-go and protobuf versions as `interop/`, shares its module
+cache and builds into `vendor/bench/go/`. The Ruby sides need the bundles of
+the packages a selection uses: `setup`, `async:setup`, `hyper:setup` and
+`falcon:setup`, with `MISE_RUBY_VERSION=4.0.9` for `--ruby 4.0.9`. Before
+starting, the harness runs each requested Ruby (`ruby -v`) and loads each
+needed package's library through the same launcher and bundle its sides use
+(`bench/ruby/preflight.rb`), so an incomplete bundle or a missing hyper
+extension fails up front with the task that fixes it. `--ruby` takes a comma
+list: every selected group runs on the first Ruby, then on the next,
+including its Go references and open-loop calibration, into the same
+directory.
+
+`--cpus` pins each role with `taskset`. The Go server and the Falcon host
+take the `server` set; a Ruby client and the Go reference client that stands
+in for it take the `client` set; the Falcon group's Go driver and its Go
+reference driver take the `driver` set, or the `client` set without one. The
+sets must not overlap, and each Go process's `GOMAXPROCS` is its set's CPU
+count.
+
+Each invocation writes `vendor/bench/<UTC timestamp>-<label>/`: the
+`results.jsonl` records (run environment, every run, side and process
+environment, group, calibration and supervisor records, each naming its
+Ruby) and a rendered `summary.md` with one section per Ruby, since results
+from different Rubies never merge. Its primary-comparison count sums every
+Ruby's, and the supervisor record holds each Ruby's elapsed time and the
+total. Records carry no hostname, user name or absolute path; a user or host
+name shorter than three characters is redacted only as a whole token. Side
+records keep counts and reconciliation aggregates; per-call records, server
+ledgers, connection and dial lists and raw stderr go to
+`vendor/bench/.work/<UTC timestamp>-<label>/`, beside the results directory
+rather than inside it, and are removed once each run is reconciled. The
+command exits 1 unless every run passed; the summary still lists the passed
+runs and every failure with its side, calibration runs included. SIGINT and
+SIGTERM stop the current run's processes and record the supervisor as
+`interrupted`; any other error reaching the supervisor records it as
+`aborted` with the reason. An error while building or reconciling one run
+fails that run, naming its side or the supervisor, and the next run goes on.
+
+Connection evidence comes from the scenario entry: a Go reference pairs each
+call's local port with the server's connection (`port-paired`), a Ruby client
+relies on the Go server's request ledger alone (`server-side`), and the
+Falcon group uses the Go driver's dials (`driver-side`). The Go server
+records each request when it arrives and keeps one it has not finished as
+`unfinished` after a bounded drain. Every ledger entry is checked, a call id
+recorded twice fails the run, and each connection's request total must
+match the entries that name it.
+
+Throughput and latency count calls completed inside the nominal window. A
+side's CPU, GC and allocation figures per call instead cover its resource
+interval: each side reads its process CPU clock, GC counters and own
+counters at both window marks in one bracket and divides by the calls it
+completed between the two brackets' midpoints. A read can run late, for
+example while a busy reactor holds the GVL, so the side records each
+bracket's width and skew from the boundary, and the summary's "Resource
+intervals" table shows the largest. Result tables show each run's slowest
+call as `max`. User and system time come from
+`/proc/self/stat` in a bracket of their own. The Falcon group's watcher
+check compares lifetime totals: the unpatched server must start one watcher
+per request it served, and the patched server none.
+
+Open-loop groups run their calls on a worker pool the size of the smallest
+admission budget among the group's variants (128, from `ThreadedTransport`),
+so a budgeted variant never rejects a call another would queue. A group
+without a budgeted variant, such as hyper alone after `--variant`, uses the
+calibration group's concurrency, and the run record says which applied. The
+open-loop table reports facts only: offered and achieved rates, the backlog
+at the window's end (queued for a worker or in flight), late starts (calls
+that started more than 1 ms after their intended start, with the median and
+maximum of those delays), outcome counts and percentiles. Each call's
+deadline is an absolute expiry from its intended start, so neither the queue
+nor request preparation extends it. A calibration that fails or completes no
+calls in its window fails the open-loop groups it calibrates, with its
+reason.
+
+The summary claims a difference only from complete groups with at least
+three rounds whose ranges do not overlap. A primary comparison, and an
+attribution pair in a primary group, with fewer than five rounds is labelled
+exploratory and carries no finding.
+
+`phase1` takes several hours with the default windows, so use short
+`--warmup`/`--window` values and `--rounds 1` for smoke runs. Committed
+baselines belong in `bench/results/<YYYY-MM-DD>-<label>/`, with the phase's
+D8 findings in `findings.md` beside them and the evidence runs those findings
+cite (demonstrations, component measurements) in sibling directories; pass a
+baseline with `--baseline` to list version drift. Other ad hoc runs stay in
+`vendor/bench/`.
+
+`spec/bench_harness_spec.rb` is the harness self-test. It drives the real
+supervisor against stub sides that plant wire, control-protocol, connection
+and timing faults, and requires each to fail with the right side and kind.
+It also signals a stub supervisor (`bench/stubs/runner.rb`): after SIGTERM the
+record says `interrupted` and no side process survives, and after SIGKILL the
+results directory holds only `results.jsonl`. It runs in the ordinary `test`
+task in under two minutes. `bench:peer` runs the Go
+peer's own tests, which count and assign connections against the real
+connect-go and grpc-go servers.
 
 ## Official browser development
 

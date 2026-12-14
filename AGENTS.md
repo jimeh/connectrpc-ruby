@@ -35,6 +35,9 @@ updates, hooks, and PR guidance. Docs-only changes need link/command review;
 tests and workflow checks apply only if the edit affects those commands or examples.
 CI runs only the jobs `scripts/ci_scope.rb` selects; a new ci.yml job or gem needs
 its `CIScope::JOBS` mapping, which `spec/ci_scope_spec.rb` enforces.
+`bench/` holds the non-gating benchmark harness and its Go peer; read the
+Benchmarks section of [development](docs/development.md) and
+[the plan](docs/plans/benchmarks.md) before changing it.
 
 Before protocol, adapter, message-binding, or public-API work, read
 [design](docs/design.md). Keep shared protocol code independent of HTTP hosting

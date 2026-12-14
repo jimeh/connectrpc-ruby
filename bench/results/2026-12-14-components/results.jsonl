@@ -1,0 +1,42 @@
+{"type":"run_environment","machine":null,"revision":"e25d7fb7800b3b69c7ce7d78436d7fb24ed53c60","dirty":false,"diff_sha256":null,"cpu_model":"AMD Ryzen 5 5600GT with Radeon Graphics","logical_cpus":2,"physical_cores":6,"governor":null,"smt":"0","memory_kb":28738036,"kernel":"6.8.0-147-generic","load_average":[2.21,1.72,1.92],"settings":{"kind":"components"}}
+{"type":"process_environment","environment":{"pid":3699234,"ruby":"ruby 3.4.12 (2026-10-23 revision 366f5fdc00) +PRISM [x86_64-linux]","yjit":false,"variables":{},"affinity":"1-2","gems":{"ast":"2.4.3","bigdecimal":"4.1.3","bundler":"4.0.23","connectrpc":"0.5.2","connectrpc-rack":"0.5.2","diff-lcs":"1.6.2","google-protobuf":"4.36.2","json":"3.2.0","language_server-protocol":"3.17.0.6","lint_roller":"1.1.0","parallel":"2.3.0","parser":"3.3.14.0","pathname":"0.4.0","prism":"2.2.0","racc":"1.8.1","rack":"3.2.9","rackup":"2.3.1","rainbow":"3.1.1","rake":"13.4.2","regexp_parser":"2.13.4","rspec":"3.13.2","rspec-core":"3.13.7","rspec-expectations":"3.13.6","rspec-mocks":"3.13.9","rspec-support":"3.13.8","rubocop":"1.92.1","rubocop-ast":"1.54.0","ruby-progressbar":"1.13.0","simplecov":"1.3.2","unicode-display_width":"3.3.0","unicode-emoji":"4.3.0","webrick":"1.9.2"}}}
+{"component":"protobuf encode","payload":16,"iterations":20000,"wall_ns_per_op":282.9,"cpu_ns_per_op":283.2,"allocations_per_op":1.0,"type":"component"}
+{"component":"protobuf decode","payload":16,"iterations":20000,"wall_ns_per_op":1269.4,"cpu_ns_per_op":1269.5,"allocations_per_op":2.0,"type":"component"}
+{"component":"ProtoJSON encode","payload":16,"iterations":20000,"wall_ns_per_op":295.1,"cpu_ns_per_op":295.5,"allocations_per_op":1.0,"type":"component"}
+{"component":"ProtoJSON decode","payload":16,"iterations":20000,"wall_ns_per_op":1567.4,"cpu_ns_per_op":1567.5,"allocations_per_op":4.0,"type":"component"}
+{"component":"envelope frame","payload":16,"iterations":20000,"wall_ns_per_op":2969.2,"cpu_ns_per_op":2968.6,"allocations_per_op":11.0,"type":"component"}
+{"component":"envelope read","payload":16,"iterations":20000,"wall_ns_per_op":4255.0,"cpu_ns_per_op":4255.0,"allocations_per_op":19.0,"type":"component"}
+{"component":"gzip encode","payload":16,"iterations":20000,"wall_ns_per_op":4642.1,"cpu_ns_per_op":4641.2,"allocations_per_op":9.0,"type":"component"}
+{"component":"gzip decode","payload":16,"iterations":20000,"wall_ns_per_op":2915.7,"cpu_ns_per_op":2915.2,"allocations_per_op":10.0,"type":"component"}
+{"component":"core client call","payload":16,"iterations":20000,"wall_ns_per_op":29059.4,"cpu_ns_per_op":29058.8,"allocations_per_op":64.0,"type":"component"}
+{"component":"harness checker","payload":16,"iterations":20000,"wall_ns_per_op":113.4,"cpu_ns_per_op":113.5,"allocations_per_op":0.0,"type":"component"}
+{"component":"protobuf encode","payload":1024,"iterations":20000,"wall_ns_per_op":656.4,"cpu_ns_per_op":656.4,"allocations_per_op":1.0,"type":"component"}
+{"component":"protobuf decode","payload":1024,"iterations":20000,"wall_ns_per_op":1486.8,"cpu_ns_per_op":1486.9,"allocations_per_op":2.0,"type":"component"}
+{"component":"ProtoJSON encode","payload":1024,"iterations":20000,"wall_ns_per_op":4174.8,"cpu_ns_per_op":4174.3,"allocations_per_op":1.0,"type":"component"}
+{"component":"ProtoJSON decode","payload":1024,"iterations":20000,"wall_ns_per_op":6050.5,"cpu_ns_per_op":6049.8,"allocations_per_op":4.0,"type":"component"}
+{"component":"envelope frame","payload":1024,"iterations":20000,"wall_ns_per_op":3221.2,"cpu_ns_per_op":3220.8,"allocations_per_op":10.0,"type":"component"}
+{"component":"envelope read","payload":1024,"iterations":20000,"wall_ns_per_op":4672.0,"cpu_ns_per_op":4671.5,"allocations_per_op":18.0,"type":"component"}
+{"component":"gzip encode","payload":1024,"iterations":20000,"wall_ns_per_op":17737.1,"cpu_ns_per_op":17735.9,"allocations_per_op":8.0,"type":"component"}
+{"component":"gzip decode","payload":1024,"iterations":20000,"wall_ns_per_op":5489.0,"cpu_ns_per_op":5488.5,"allocations_per_op":10.0,"type":"component"}
+{"component":"core client call","payload":1024,"iterations":20000,"wall_ns_per_op":31287.4,"cpu_ns_per_op":31284.1,"allocations_per_op":64.0,"type":"component"}
+{"component":"harness checker","payload":1024,"iterations":20000,"wall_ns_per_op":111.9,"cpu_ns_per_op":112.0,"allocations_per_op":0.0,"type":"component"}
+{"component":"protobuf encode","payload":65536,"iterations":2000,"wall_ns_per_op":15581.1,"cpu_ns_per_op":15582.1,"allocations_per_op":1.0,"type":"component"}
+{"component":"protobuf decode","payload":65536,"iterations":2000,"wall_ns_per_op":13530.4,"cpu_ns_per_op":13532.3,"allocations_per_op":2.0,"type":"component"}
+{"component":"ProtoJSON encode","payload":65536,"iterations":2000,"wall_ns_per_op":194044.6,"cpu_ns_per_op":194026.2,"allocations_per_op":1.0,"type":"component"}
+{"component":"ProtoJSON decode","payload":65536,"iterations":2000,"wall_ns_per_op":199678.9,"cpu_ns_per_op":199642.7,"allocations_per_op":4.0,"type":"component"}
+{"component":"envelope frame","payload":65536,"iterations":2000,"wall_ns_per_op":37672.8,"cpu_ns_per_op":37668.2,"allocations_per_op":22.0,"type":"component"}
+{"component":"envelope read","payload":65536,"iterations":2000,"wall_ns_per_op":44265.2,"cpu_ns_per_op":44265.8,"allocations_per_op":26.0,"type":"component"}
+{"component":"gzip encode","payload":65536,"iterations":2000,"wall_ns_per_op":228812.3,"cpu_ns_per_op":228775.4,"allocations_per_op":16.0,"type":"component"}
+{"component":"gzip decode","payload":65536,"iterations":2000,"wall_ns_per_op":45786.5,"cpu_ns_per_op":45787.5,"allocations_per_op":14.0,"type":"component"}
+{"component":"core client call","payload":65536,"iterations":2000,"wall_ns_per_op":69464.3,"cpu_ns_per_op":69458.6,"allocations_per_op":64.0,"type":"component"}
+{"component":"harness checker","payload":65536,"iterations":2000,"wall_ns_per_op":115.6,"cpu_ns_per_op":116.7,"allocations_per_op":0.0,"type":"component"}
+{"component":"protobuf encode","payload":1048576,"iterations":100,"wall_ns_per_op":282394.0,"cpu_ns_per_op":282430.4,"allocations_per_op":1.0,"type":"component"}
+{"component":"protobuf decode","payload":1048576,"iterations":100,"wall_ns_per_op":249431.1,"cpu_ns_per_op":249460.9,"allocations_per_op":2.0,"type":"component"}
+{"component":"ProtoJSON encode","payload":1048576,"iterations":100,"wall_ns_per_op":3156778.7,"cpu_ns_per_op":3156470.3,"allocations_per_op":1.0,"type":"component"}
+{"component":"ProtoJSON decode","payload":1048576,"iterations":100,"wall_ns_per_op":2966392.2,"cpu_ns_per_op":2966022.7,"allocations_per_op":4.0,"type":"component"}
+{"component":"envelope frame","payload":1048576,"iterations":100,"wall_ns_per_op":471838.4,"cpu_ns_per_op":471864.3,"allocations_per_op":202.0,"type":"component"}
+{"component":"envelope read","payload":1048576,"iterations":100,"wall_ns_per_op":443511.8,"cpu_ns_per_op":443541.6,"allocations_per_op":146.0,"type":"component"}
+{"component":"gzip encode","payload":1048576,"iterations":100,"wall_ns_per_op":3740055.0,"cpu_ns_per_op":3739598.4,"allocations_per_op":136.0,"type":"component"}
+{"component":"gzip decode","payload":1048576,"iterations":100,"wall_ns_per_op":640448.6,"cpu_ns_per_op":640367.0,"allocations_per_op":73.0,"type":"component"}
+{"component":"core client call","payload":1048576,"iterations":100,"wall_ns_per_op":667115.1,"cpu_ns_per_op":667142.6,"allocations_per_op":64.0,"type":"component"}
+{"component":"harness checker","payload":1048576,"iterations":100,"wall_ns_per_op":176.7,"cpu_ns_per_op":196.8,"allocations_per_op":0.0,"type":"component"}

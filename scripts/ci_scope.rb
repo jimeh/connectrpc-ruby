@@ -81,6 +81,9 @@ module CIScope # rubocop:disable Metrics/ModuleLength
     [%r{\Atypecheck/}, "typecheck", %w[static specs rbs]],
     # Browser tasks run from the OTel bundle; rake syntax parses browser/**/*.rb.
     [%r{\Abrowser/}, "browser", %w[static specs browser_grpc_web]],
+    # The benchmark harness: rake syntax and its self-test in specs, and
+    # bench:peer's Go tests in interop. Measurements never run in CI.
+    [%r{\Abench/}, "benchmark harness", %w[static specs interop]],
     *FULL_GEM_FILES.map { |path| [/\A#{Regexp.escape(path)}\z/, "loaded by ReleaseTrain", nil] }
   ].freeze
   REGULAR_MODES = %w[100644 100755].freeze

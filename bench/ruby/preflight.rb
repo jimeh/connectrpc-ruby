@@ -1,0 +1,18 @@
+# frozen_string_literal: true
+
+# The bundle preflight (bench/lib/sides.rb): `ruby bench/ruby/preflight.rb
+# PACKAGE`, run through the package's launcher exactly as its sides are.
+# Bundler fails here on an incomplete bundle, and the package's require on
+# a missing or mismatched build.
+$LOAD_PATH.unshift(File.expand_path("../../interop/grpc/ruby", __dir__))
+require "connectrpc"
+require "connectrpc/bindings/google_protobuf"
+require "peer_connect"
+case ARGV.fetch(0)
+when "core" then require "connectrpc/transports/net_http"
+when "async" then require "connectrpc/async"
+when "hyper" then require "connectrpc/hyper"
+when "falcon" then require "connectrpc/falcon"
+else abort "unknown package #{ARGV[0]}"
+end
+puts "ok #{RUBY_VERSION} #{ARGV[0]}"

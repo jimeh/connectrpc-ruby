@@ -50,11 +50,12 @@ RSpec.describe CIScope do
       expect(select(change("docs/link.md", status: "A", new_mode: "120000")).mode).to eq("full")
     end
 
-    it "maps root specs, typecheck and browser paths to their fixed jobs" do
+    it "maps root specs, typecheck, browser and benchmark paths to their fixed jobs" do
       expect(select(change("spec/grpc_spec.rb")).jobs).to eq(%w[static specs])
       expect(select(change("typecheck/surface.json")).jobs).to eq(%w[static specs rbs])
       expect(select(change("typecheck/cache_platform.rb")).jobs).to eq(%w[static specs rbs examples])
       expect(select(change("browser/reference/main.go")).jobs).to eq(%w[static specs browser_grpc_web])
+      expect(select(change("bench/peer/load.go"), change("bench/lib/side.rb")).jobs).to eq(%w[static specs interop])
     end
 
     it "runs everything for shared spec support, the archive check, core paths and unknown paths" do

@@ -68,17 +68,20 @@ RSpec.describe "CI runtime boundary" do
     end
   end
 
+  # Module directory, then the module and build caches under vendor/.
   def go_modes
-    { "interop" => %w[interop interop], "browser-reference" => %w[browser/reference browser/go],
-      "hyper" => %w[gems/connectrpc-hyper/interop hyper/go] }
+    { "interop" => %w[interop interop/mod interop/build],
+      "browser-reference" => %w[browser/reference browser/go/mod browser/go/build],
+      "hyper" => %w[gems/connectrpc-hyper/interop hyper/go/mod hyper/go/build],
+      "bench" => %w[bench/peer interop/mod bench/go/build] }
   end
 
   def go_guard(mode, context_overrides = {}, directory: go_modes.fetch(mode).first, outside_cache: false)
-    module_dir, cache_dir = go_modes.fetch(mode)
+    module_dir, mod_cache, build_cache = go_modes.fetch(mode)
     context = {
       "GOVERSION" => "go1.27.3", "GOROOT" => File.dirname(ruby),
-      "GOMODCACHE" => File.join(root, "vendor", cache_dir, "mod"),
-      "GOCACHE" => File.join(root, "vendor", cache_dir, "build"),
+      "GOMODCACHE" => File.join(root, "vendor", mod_cache),
+      "GOCACHE" => File.join(root, "vendor", build_cache),
       "GOTOOLCHAIN" => "local", "GOWORK" => "off", "GOFLAGS" => "-mod=readonly",
       "GOMOD" => File.join(root, module_dir, "go.mod")
     }.merge(context_overrides)
@@ -107,7 +110,7 @@ RSpec.describe "CI runtime boundary" do
     end
   end
 
-  %w[interop browser-reference hyper].each do |mode|
+  %w[interop browser-reference hyper bench].each do |mode|
     it "validates the finite #{mode} Go module and cache context without changing runtime ownership" do
       output, error, status = go_guard(mode)
       expect(status.success?).to be(true), error
@@ -187,7 +190,8 @@ RSpec.describe "CI check mapping" do
     expect(commands.fetch("static")).to include("mise run check:static")
     expect(commands.fetch("specs").first(2)).to eq(["mise run syntax", "mise run test"])
     expect(commands.fetch("package").first(2)).to eq(["mise run generation:check", "mise run check:package"])
-    expect(commands.fetch("interop").first(2)).to eq(["mise run fixture:check", "mise run test:interop"])
+    expect(commands.fetch("interop").first(3)).to eq(["mise run fixture:check", "mise run test:interop",
+                                                      "mise run bench:peer"])
     expect(commands.fetch("conformance")).to include("mise run test:conformance")
     expect(commands.fetch("otel").first).to eq("mise run otel:verify")
     metrics.each { |name| expect(commands.fetch(name).first).to eq("mise run #{name}:verify") }
@@ -307,7 +311,26 @@ RSpec.describe "CI check mapping" do
                                             "GOCACHE" => "${{ github.workspace }}/vendor/interop/build")
     go = interop.fetch("steps").find { |step| step.fetch("uses", "").start_with?("actions/setup-go@") }
     expect(go.fetch("with")).to include("go-version" => "1.27.3", "check-latest" => false, "cache" => true,
-                                        "cache-dependency-path" => "interop/go.sum")
+                                        "cache-dependency-path" => "interop/go.sum\nbench/peer/go.sum\n")
+  end
+
+  it "keeps the benchmark peer's Go context aligned between local and CI tasks" do
+    peer, toolchain = %w[bench:peer bench:toolchain:go].map do |name|
+      [nil, "ci"].map do |mode|
+        output, error, status = Open3.capture3({ "MISE_ENV" => mode }, "mise", "tasks", "info", name, "--json")
+        expect(status.success?).to be(true), error
+        JSON.parse(output)
+      end
+    end
+    %w[tools env dir depends run].each { |key| expect(peer.last.fetch(key)).to eq(peer.first.fetch(key)) }
+    expect(peer.first.fetch("depends")).to eq(["bench:toolchain:go"])
+    expect(peer.first.fetch("env")).to include("GOMODCACHE={{config_root}}/vendor/interop/mod",
+                                               "GOCACHE={{config_root}}/vendor/bench/go/build")
+    # Locally the dependency installs Go; in CI it validates setup-go's Go in
+    # the peer's own context.
+    expect(toolchain.map { |task| task.fetch("run") })
+      .to eq([["mise install --locked go@1.27.3"], ["ruby {{config_root}}/scripts/ci_runtime.rb bench"]])
+    %w[tools env dir].each { |key| expect(toolchain.last.fetch(key)).to eq(peer.first.fetch(key)) }
   end
 
   it "provides action-owned pinned Go to both browser leaves without unrelated default caches" do

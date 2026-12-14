@@ -142,6 +142,31 @@ tools.go = "1.27.3"
 env = { GOTOOLCHAIN = "local", GOWORK = "off", GOFLAGS = "-mod=readonly", GOMODCACHE = "{{config_root}}/vendor/interop/mod", GOCACHE = "{{config_root}}/vendor/interop/build" }
 run = "bundle _4.0.23_ exec ruby scripts/interop.rb"
 
+# Benchmarks (docs/plans/benchmarks.md; docs/development.md, "Benchmarks"):
+# non-gating and in no test or verify task. The peer shares interop's module
+# cache, and the supervisor checks each scenario's package bundles itself.
+[tasks."bench:toolchain:go"]
+description = "Install the locked Go 1.27.3 for the benchmark peer"
+run = "mise install --locked go@1.27.3"
+
+[tasks."bench:peer"]
+description = "Vet, test and build the benchmark Go peer (connect-go/grpc-go server and load driver)"
+depends = ["bench:toolchain:go"]
+tools.go = "1.27.3"
+dir = "{{config_root}}/bench/peer"
+env = { GOTOOLCHAIN = "local", GOWORK = "off", GOFLAGS = "-mod=readonly", GOMODCACHE = "{{config_root}}/vendor/interop/mod", GOCACHE = "{{config_root}}/vendor/bench/go/build" }
+run = ["go mod download all", "go mod verify", "go vet .", "go test -count=1 .", "go build -o ../../vendor/bench/go/peer ."]
+
+[tasks.bench]
+description = "Run benchmark scenarios into vendor/bench (non-gating); `-- --list` prints the matrix"
+depends = ["bench:peer"]
+run = "mise exec -- ruby scripts/bench.rb"
+
+[tasks."bench:components"]
+description = "Measure in-process component costs (codec, framing, gzip, core client) under the core bundle"
+depends = ["setup"]
+run = "mise exec -- bundle _4.0.23_ exec ruby bench/ruby/components.rb"
+
 [tasks."setup:conformance"]
 description = "Install the pinned official conformance runner and protoc"
 run = "mise install --locked github:connectrpc/conformance@1.0.6 aqua:protocolbuffers/protobuf/protoc@36.2"

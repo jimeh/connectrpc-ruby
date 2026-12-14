@@ -19,7 +19,7 @@ Windows job wait for other jobs, because they need the cross-built gems:
 | Static | 3.4.12 | `mise run check:static` |
 | Specs | 3.4.12, 4.0.9 | `mise run syntax`, then a separate `mise run test` step |
 | Package | 3.4.12, 4.0.9 | `mise run generation:check`, then `mise run check:package` |
-| Go interoperability | 3.4.12, 4.0.9 | `mise run fixture:check`, then `mise run test:interop` |
+| Go interoperability | 3.4.12, 4.0.9 | `mise run fixture:check`, then `mise run test:interop`, then `mise run bench:peer` |
 | Official conformance | 3.4.12, 4.0.9 | `mise run test:conformance` |
 | Rails 8.1 | 3.4.12, 4.0.9 | `mise run test:rails`, `generation:check:rails`, `check:package:rails` with `RAILS_LANE=8.1` |
 | Lowest allowed async, falcon, rack, rails, otel, prometheus, yabeda, health, sentry, hyper | 3.4.12 | `mise run floors:<leaf>` |
@@ -102,6 +102,7 @@ Each changed path selects jobs by the first matching class:
 | Top-level `spec/*_spec.rb` | Static, Specs |
 | `typecheck/**` other than `archive.rb` | Static, Specs, RBS; `typecheck/cache_platform.rb` also Runnable examples, whose cache key uses it |
 | `browser/**` | Static, Specs, Browser gRPC-Web |
+| `bench/**` | Static, Specs (the harness self-test), Go interoperability (`bench:peer`) |
 | `gems/<package>/**` | Static, Specs, RBS and every job that exercises an affected package |
 | Everything else, including `lib/`, `sig/`, `exe/`, gemspecs, Gemfiles, Mise configuration, `Rakefile`, `scripts/`, `.github/`, `conformance/`, `interop/`, `rbs/`, `third_party/`, `examples/`, spec support and fixtures, `typecheck/archive.rb`, `gems/connectrpc-hyper/scripts/platforms.rb` (ReleaseTrain loads it), deleted docs, and any `gems/` path outside a package directory (an unknown directory, its README, or `gems/connectrpc/`) | Every job |
 
@@ -392,7 +393,9 @@ OS/architecture and runner image to support timing analysis.
 A command-bearing Mise override replaces the entire task. The CI interop
 setup therefore repeats the local task's `tools.go`, environment and directory;
 keep those fields aligned when changing the local task. Its only behavioral
-change is replacing the runtime installer with validation. The Mise action
+change is replacing the runtime installer with validation. The CI
+`bench:toolchain:go` override does the same for `bench:peer`, which shares the
+interop module cache and keeps its build cache in `vendor/bench/go/build`. The Mise action
 adds neither shims nor tool/environment PATH exports, so it cannot hide the
 action runtimes. Canonical tasks still activate their task-local static,
 generation and conformance tools. Each job rejects tracked changes and unexpected untracked
@@ -423,7 +426,7 @@ after complete installs/builds, with no partial primer job.
 - Go caches the actual `go env GOMODCACHE` and `GOCACHE`. Job environment sets
   these to workspace `vendor/interop/mod` and `vendor/interop/build` before
   setup-go, matching the task environment. Its key includes OS, Linux image
-  family (`ImageOS`), architecture, exact Go and `interop/go.sum` hash. Both Ruby jobs may share it;
+  family (`ImageOS`), architecture, exact Go and the `interop/go.sum` and `bench/peer/go.sum` hashes. Both Ruby jobs may share it;
   Go's content-addressed build cache handles source changes. The post action
   saves after a successful job; module verification and readonly builds always
   run. Unused global Go caches are not archived.

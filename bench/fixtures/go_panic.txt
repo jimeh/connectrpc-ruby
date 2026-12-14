@@ -1,0 +1,7 @@
+panic: runtime error: index out of range [3] with length 0
+
+goroutine 1 [running]:
+main.serve(...)
+	/srv/build/jm/main.go:3
+main.main()
+	/srv/build/jm/main.go:5 +0xa

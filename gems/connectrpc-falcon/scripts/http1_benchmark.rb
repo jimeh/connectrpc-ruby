@@ -11,11 +11,18 @@
 #   mise run falcon:bench:http1 -- --connections 1,4 --runs 7
 #   mise run falcon:bench:http1 -- --fallback
 #   mise run falcon:bench:http1 -- --server-cpu 2 --client-cpu 3
+#   mise run falcon:bench:http1 -- --no-watcher
 #
 # `--fallback` serves the echo through ConnectRPC::Rack on Falcon's Rack
 # fallback instead of the native route. `--server-cpu` and `--client-cpu`
 # pin each process with taskset(1), which keeps a busy machine's scheduler
-# from moving them between runs.
+# from moving them between runs. The server always loads the benchmark
+# harness's watcher instrumentation (bench/ruby/falcon_watcher.rb), which
+# counts HTTP/1.1 watcher starts; `--no-watcher` adds only its patch so the
+# watcher never starts, #279's ablation. Each timed run reports its
+# watcher-start count, which must be nonzero unless patched and zero when
+# patched; a mismatch or a failed server exit fails the script.
+require "English"
 require "optparse"
 require "rbconfig"
 require "socket"
@@ -34,6 +41,9 @@ OptionParser.new do |parser|
     options[:connections] = list.map { |value| Integer(value) }
   end
   parser.on("--fallback", "Serve through ConnectRPC::Rack on the Rack fallback") { options[:fallback] = true }
+  parser.on("--no-watcher", "Ablation: patch the server so the HTTP/1.1 watcher never starts") do
+    options[:no_watcher] = true
+  end
   parser.on("--server-cpu LIST", "taskset CPU list for the server process") { |list| options[:server_cpu] = list }
   parser.on("--client-cpu LIST", "taskset CPU list for this client process") { |list| options[:client_cpu] = list }
   parser.on("--serve", "Internal: run the server and print its port") { options[:serve] = true }
@@ -47,6 +57,8 @@ if options[:serve]
   require "connectrpc/falcon"
   require "connectrpc/bindings/google_protobuf"
   require "echo_connect"
+  require File.join(root, "bench/ruby/falcon_watcher")
+  Bench::FalconWatcher.install(patched: options.fetch(:no_watcher, false))
 
   echo = Example::V1::EchoService
   echo_server = ConnectRPC::Server.new(
@@ -67,8 +79,14 @@ if options[:serve]
     host.run
     $stdout.puts bound.sockets.first.local_address.ip_port
     $stdout.flush
-    # The parent closes stdin to stop the server.
-    Async::Task.current.async { $stdin.read }.wait
+    # The parent asks for the watcher-start count with a "count" line and
+    # closes stdin to stop the server.
+    Async::Task.current.async do
+      while (line = $stdin.gets)
+        $stdout.puts(Bench::FalconWatcher.starts) if line.strip == "count"
+        $stdout.flush
+      end
+    end.wait
     host.close(grace: 0)
     bound.close
   end
@@ -105,7 +123,8 @@ class BenchmarkConnection
   def close = @socket.close
 end
 
-server_command = [RbConfig.ruby, __FILE__, "--serve", *("--fallback" if options[:fallback])]
+server_command = [RbConfig.ruby, __FILE__, "--serve", *("--fallback" if options[:fallback]),
+                  *("--no-watcher" if options[:no_watcher])]
 server_command = ["taskset", "-c", options[:server_cpu], *server_command] if options[:server_cpu]
 reader, writer = IO.pipe
 input, stop = IO.pipe
@@ -119,8 +138,15 @@ input.close
 begin
   port = Integer(reader.gets || abort("Server did not start"))
   clock = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
-  puts format("Falcon HTTP/1.1 unary keep-alive echo (%<route>s); Ruby %<ruby>s; %<requests>d requests per run",
-              route: options[:fallback] ? "Rack fallback" : "native", ruby: RUBY_VERSION,
+  starts = lambda do
+    stop.puts("count")
+    stop.flush
+    Integer(reader.gets || abort("Server stopped answering watcher counts"))
+  end
+  variant = options[:no_watcher] ? "watcher patched off" : "watcher unpatched"
+  puts format("Falcon HTTP/1.1 unary keep-alive echo (%<route>s, %<variant>s); Ruby %<ruby>s; " \
+              "%<requests>d requests per run",
+              route: options[:fallback] ? "Rack fallback" : "native", variant: variant, ruby: RUBY_VERSION,
               requests: options.fetch(:requests))
   options.fetch(:connections).each do |count|
     connections = Array.new(count) { BenchmarkConnection.new(port) }
@@ -131,19 +157,28 @@ begin
       end.each(&:join)
     end
     drive.call(options.fetch(:warmup))
+    watcher_starts = []
     rates = Array.new(options.fetch(:runs)) do
+      before = starts.call
       started = clock.call
       drive.call(options.fetch(:requests))
-      options.fetch(:requests) / (clock.call - started)
+      rate = options.fetch(:requests) / (clock.call - started)
+      watcher_starts << (starts.call - before)
+      rate
     end
     connections.each(&:close)
     sorted = rates.sort
     median = (sorted[(sorted.size - 1) / 2] + sorted[sorted.size / 2]) / 2
-    puts format("%<count>d connection%<plural>s: median %<median>d req/s (runs: %<runs>s)",
+    puts format("%<count>d connection%<plural>s: median %<median>d req/s (runs: %<runs>s; watcher starts per " \
+                "run: %<starts>s)",
                 count: count, plural: count == 1 ? "" : "s", median: median,
-                runs: rates.map { |rate| format("%d", rate) }.join(", "))
+                runs: rates.map { |rate| format("%d", rate) }.join(", "), starts: watcher_starts.join(", "))
+    if options[:no_watcher] ? watcher_starts.any?(&:positive?) : watcher_starts.any?(&:zero?)
+      abort "Watcher starts #{watcher_starts.inspect} do not match the #{variant} server"
+    end
   end
 ensure
-  stop.close
-  Process.wait(pid)
+  stop.close unless stop.closed?
+  _, status = Process.wait2(pid)
+  abort "Server exited with #{status}" unless status.success? || $ERROR_INFO
 end
