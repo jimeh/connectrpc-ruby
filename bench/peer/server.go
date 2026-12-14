@@ -460,12 +460,12 @@ func (s *Server) Gauges() map[string]any {
 	return map[string]any{"inflight": s.inflight.Load(), "open_connections": s.openConns.Load()}
 }
 
-// countWindow counts the requests that completed successfully inside the
-// window, by their done time.
-func countWindow(ledger []LedgerEntry, schedule Schedule) uint64 {
+// countDone counts the requests that completed successfully in [from, to),
+// by their done time.
+func countDone(ledger []LedgerEntry, from, to uint64) uint64 {
 	var count uint64
 	for index := range ledger {
-		if schedule.InWindow(ledger[index].Done) && ledger[index].Outcome == ledgerOK {
+		if done := ledger[index].Done; done >= from && done < to && ledger[index].Outcome == ledgerOK {
 			count++
 		}
 	}
@@ -506,9 +506,10 @@ func serve(control *Control, commands <-chan Command) error {
 				"max_streams": server.MaxStreams(),
 			}
 			if meter != nil {
-				window := countWindow(ledger, meter.schedule)
-				record["window_requests"] = window
-				for key, value := range meter.Record(window) {
+				schedule := meter.schedule
+				record["window_requests"] = countDone(ledger, schedule.WindowStart, schedule.WindowEnd)
+				from, to := meter.Interval()
+				for key, value := range meter.Record(countDone(ledger, from, to)) {
 					record[key] = value
 				}
 			}

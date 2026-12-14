@@ -1372,6 +1372,7 @@ mise run bench -- warm-connect-1k-c8           # one group, 3 rounds
 mise run bench -- primary                      # the primary comparisons
 mise run bench -- --rounds 1 --warmup 1 --window 2 'warm-*'
 mise run bench -- --ruby 4.0.9 --yjit warm-connect-1k-c8
+mise run bench -- --ruby 3.4.12,4.0.9 phase1   # both Rubies, one results directory
 mise run bench -- --cpus client=0-1,server=2-3,driver=4-5 phase1
 mise run bench -- --render vendor/bench/<dir>  # rerender summary.md
 mise run bench:components                      # in-process component costs
@@ -1383,18 +1384,46 @@ connect-go, grpc-go and protobuf versions as `interop/`, shares its module
 cache and builds into `vendor/bench/go/`. The Ruby sides need the bundles of
 the packages a selection uses: `setup`, `async:setup`, `hyper:setup` and
 `falcon:setup`, with `MISE_RUBY_VERSION=4.0.9` for `--ruby 4.0.9`. The
-harness checks these before starting and names the task for anything
-missing.
+harness checks these for every requested Ruby before starting and names the
+task for anything missing. `--ruby` takes a comma list: every selected group
+runs on the first Ruby, then on the next, including its Go references and
+open-loop calibration, into the same directory.
 
 Each invocation writes `vendor/bench/<UTC timestamp>-<label>/`: the
 `results.jsonl` records (run environment, every run, side and process
-environment, group, calibration and supervisor records) and a rendered
-`summary.md`. Records carry no hostname, user name or absolute path. The
-command exits 1 when any run fails; the summary still lists the passed runs
-and every failure with its side. `phase1` takes several hours with the default
-windows, so use short `--warmup`/`--window` values and `--rounds 1` for smoke
-runs. Committed baselines belong in `bench/results/`; pass one with
-`--baseline` to list version drift.
+environment, group, calibration and supervisor records, each naming its
+Ruby) and a rendered `summary.md` with one section per Ruby, since results
+from different Rubies never merge. Its primary-comparison count sums every
+Ruby's, and the supervisor record holds each Ruby's elapsed time and the
+total. Records carry no hostname, user name or absolute path. The command
+exits 1 when any run fails; the summary still lists the passed runs and
+every failure with its side.
+
+Throughput and latency count calls completed inside the nominal window. A
+side's CPU, GC and allocation figures per call instead cover its resource
+interval: each side reads its process CPU clock, GC counters and own
+counters at both window marks in one bracket and divides by the calls it
+completed between the two brackets' midpoints. A read can run late, for
+example while a busy reactor holds the GVL, so the side records each
+bracket's width and skew from the boundary, and the summary's "Resource
+intervals" table shows the largest. User and system time come from
+`/proc/self/stat` in a bracket of their own. The Falcon group's watcher
+check compares lifetime totals: the unpatched server must start one watcher
+per request it served, and the patched server none.
+
+Open-loop groups run their calls on a worker pool the size of the smallest
+admission budget among the group's variants (128, from `ThreadedTransport`),
+so a budgeted variant never rejects a call another would queue. A group
+without a budgeted variant, such as hyper alone after `--variant`, uses the
+calibration group's concurrency, and the run record says which applied. The
+open-loop table reports facts only: offered and achieved rates, the backlog
+at the window's end (queued for a worker or in flight), late starts with
+their delay, outcome counts and percentiles.
+
+`phase1` takes several hours with the default windows, so use short
+`--warmup`/`--window` values and `--rounds 1` for smoke runs. Committed
+baselines belong in `bench/results/`; pass one with `--baseline` to list
+version drift.
 
 `spec/bench_harness_spec.rb` is the harness self-test. It drives the real
 supervisor against stub sides that plant wire, control-protocol, connection

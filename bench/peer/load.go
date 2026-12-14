@@ -288,7 +288,14 @@ func (d *Driver) Run(schedule Schedule, meter *Meter) map[string]any {
 	d.mu.Lock()
 	record["dials"] = d.dials
 	d.mu.Unlock()
-	for key, value := range meter.Record(window.count) {
+	from, to := meter.Interval()
+	var inInterval uint64
+	for index := range all {
+		if call := &all[index]; call.Outcome == callCompleted && call.End >= from && call.End < to {
+			inInterval++
+		}
+	}
+	for key, value := range meter.Record(inInterval) {
 		record[key] = value
 	}
 	if failure := d.failure.Load(); failure != nil {

@@ -27,6 +27,16 @@ func sleepUntil(deadline uint64) {
 	}
 }
 
+// processCPU reads CLOCK_PROCESS_CPUTIME_ID: CPU seconds of every thread of
+// this process, as /proc/self/stat's user plus system time.
+func processCPU() (float64, bool) {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_PROCESS_CPUTIME_ID, &ts); err != nil {
+		return 0, false
+	}
+	return float64(ts.Sec) + float64(ts.Nsec)/1e9, true
+}
+
 // USER_HZ, the unit of /proc/<pid>/stat CPU times, is 100 on Linux.
 const clockTicks = 100
 

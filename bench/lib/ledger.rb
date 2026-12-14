@@ -31,22 +31,24 @@ module Bench
 
     def pack_entry(buffer, *fields) = fields.pack(ENTRY_FORMAT, buffer: buffer)
 
-    def read_calls(path)
-      records(path, CALL_SIZE, CALL_FORMAT) do |id, intended, start, finish, port, outcome|
+    def read_calls(path) = unpack_calls(File.binread(path), File.basename(path))
+
+    def unpack_calls(data, name = "call records")
+      records(data, name, CALL_SIZE, CALL_FORMAT) do |id, intended, start, finish, port, outcome|
         Call.new(id, intended, start, finish, port, OUTCOME_NAMES.fetch(outcome) { :"unknown_#{outcome}" })
       end
     end
 
     def read_entries(path)
-      records(path, ENTRY_SIZE, ENTRY_FORMAT) do |id, conn, received, done, http, outcome, request, response|
+      records(File.binread(path), File.basename(path), ENTRY_SIZE, ENTRY_FORMAT) do |id, conn, received, done, http,
+                                                                                     outcome, request, response|
         Entry.new(id, conn, received, done, http, SERVER_OUTCOMES.fetch(outcome) { :"unknown_#{outcome}" },
                   ENCODINGS.fetch(request, "other"), ENCODINGS.fetch(response, "other"))
       end
     end
 
-    def records(path, size, format)
-      data = File.binread(path)
-      raise ArgumentError, "#{File.basename(path)} holds #{data.bytesize} bytes, not whole records" unless
+    def records(data, name, size, format)
+      raise ArgumentError, "#{name} holds #{data.bytesize} bytes, not whole records" unless
         (data.bytesize % size).zero?
 
       Array.new(data.bytesize / size) { |index| yield(*data.unpack(format, offset: index * size)) }

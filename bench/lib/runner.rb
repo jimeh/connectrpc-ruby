@@ -15,9 +15,11 @@ module Bench
   # writes every record to results.jsonl: the run environment, then per run
   # its run, side and process environment records, per group a group record,
   # each open-loop calibration, and a final supervisor record. Each group
-  # runs all of its rounds before the next group starts. Per-call records and
-  # ledgers stay in a work directory outside the results and are removed
-  # once reconciled.
+  # runs all of its rounds before the next group starts. With several Rubies,
+  # every group runs on the first Ruby, then on the next; each record names
+  # its Ruby, and nothing (calibrations included) carries across Rubies.
+  # Per-call records and ledgers stay in a work directory outside the
+  # results and are removed once reconciled.
   class Runner
     FIRST_CALL_PROCESSES = 20
     OPEN_RATES_FROM = :slowest
@@ -25,11 +27,12 @@ module Bench
     attr_reader :status
 
     # sides: a Sides (or a stub factory with #run, #first_call and
-    # #with_yjit). settings: the run-level settings record.
+    # #with_yjit) for this Ruby, or { Ruby version => sides } in run order.
+    # settings: the run-level settings record.
     def initialize(groups:, sides:, out:, settings:, timing: Timing.default, seed: 1, rounds: 3, primary_rounds: 5,
                    first_call_processes: FIRST_CALL_PROCESSES, log: $stderr, environment: nil)
       @groups = order_groups(groups)
-      @sides = sides
+      @rubies = sides.is_a?(Hash) ? sides : { RUBY_VERSION => sides }
       @out = out
       @settings = settings
       @timing = timing
@@ -39,9 +42,8 @@ module Bench
       @first_call_processes = first_call_processes
       @log = log
       @environment = environment
-      @calibrations = {}
-      @first_rounds = Hash.new { |hash, key| hash[key] = [] }
       @status = "passed"
+      @ruby_records = []
     end
 
     def results_path = File.join(@out, "results.jsonl")
@@ -51,18 +53,35 @@ module Bench
       FileUtils.mkdir_p(@out)
       @file = File.open(results_path, "w")
       write(@environment || Environment.run(machine: @settings["machine"], settings: @settings))
-      @groups.each { |group| run_group(group) }
+      @rubies.each { |ruby, sides| run_ruby(ruby, sides) }
     rescue Interrupt
       @status = "interrupted"
+      @ruby_records.last["status"] = "interrupted" if @ruby_records.last
       raise
     ensure
-      write("type" => "supervisor", "status" => @status, "groups" => @groups.size,
-            "elapsed_s" => ((Bench.now - started) / 1e9).round(3))
+      write("type" => "supervisor", "status" => @status, "groups" => @groups.size, "rubies" => @ruby_records,
+            "elapsed_s" => elapsed(started))
       @file&.close
       FileUtils.rm_rf(work_root)
     end
 
     private
+
+    def elapsed(started) = ((Bench.now - started) / 1e9).round(3)
+
+    # Every group on one Ruby, with its own calibrations and first rounds.
+    def run_ruby(ruby, sides)
+      @ruby = ruby
+      @sides = sides
+      @calibrations = {}
+      @first_rounds = Hash.new { |hash, key| hash[key] = [] }
+      record = { "ruby" => ruby, "status" => "passed", "groups" => @groups.size }
+      @ruby_records << record
+      started = Bench.now
+      @groups.each { |group| record["status"] = "failed" if run_group(group) != "passed" }
+    ensure
+      record["elapsed_s"] = elapsed(started) if started
+    end
 
     # Calibration groups run before the open-loop groups they calibrate.
     def order_groups(groups)
@@ -84,7 +103,7 @@ module Bench
       rounds = group.primary ? @primary_rounds : @rounds
       ids = group.entries.map(&:id)
       order = Order.rounds(ids, rounds: rounds, seed: @seed, pairs: group.pairs, salt: group.id)
-      record = { "type" => "group", "group" => group.id, "kind" => group.kind.to_s, "rounds" => rounds,
+      record = { "type" => "group", "ruby" => @ruby, "group" => group.id, "kind" => group.kind.to_s, "rounds" => rounds,
                  "order" => order, "primary" => group.primary, "pairs" => group.pairs, "demo" => group.demo,
                  **references(group) }
       loop_config = group.loop == :open ? open_config(group) : {}
@@ -99,7 +118,8 @@ module Bench
         record["status"] = statuses.all?("passed") ? "passed" : "failed"
       end
       @status = "failed" if record["status"] != "passed"
-      write(record.merge("elapsed_s" => ((Bench.now - started) / 1e9).round(3)))
+      write(record.merge("elapsed_s" => elapsed(started)))
+      record["status"]
     end
 
     # D5: a group's own Go references, or for a YJIT group those of the
@@ -152,7 +172,7 @@ module Bench
     end
 
     def records(group, entry, round, position, result, loop_config, purpose)
-      common = { "group" => group.id, "entry" => entry.id, "round" => round, "position" => position }
+      common = { "ruby" => @ruby, "group" => group.id, "entry" => entry.id, "round" => round, "position" => position }
       common["purpose"] = purpose if purpose
       run = common.merge("type" => "run", "kind" => entry.kind.to_s, "variant" => entry.variant, "tls" => entry.tls,
                          "http" => entry.http, "connections" => entry.connections.to_s, "patched" => entry.patched,
@@ -176,19 +196,19 @@ module Bench
       detail = result["failure"] ? " #{result['failure']['side']}: #{result['failure']['message']}" : ""
       throughput = result.dig("sides", "client", "throughput")
       rate = throughput ? format(" %.0f calls/s", throughput) : ""
-      "#{group.id} round #{round} position #{position} #{entry.id}: #{result['status']}#{rate}#{detail}"
+      "Ruby #{@ruby} #{group.id} round #{round} position #{position} #{entry.id}: #{result['status']}#{rate}#{detail}"
     end
 
     # Open loop runs at a fraction of the slowest plaintext Ruby variant's
     # first-round throughput in the calibration group, with each call's
-    # deadline max(1 s, 10 x the largest calibration latency). Nil when the
-    # calibration failed.
+    # deadline max(1 s, 10 x the largest calibration latency) and the worker
+    # pool Matrix.open_pool sets. Nil when the calibration failed.
     def open_config(group)
       calibration = @calibrations[group.calibration] ||= calibrate(Matrix.find(group.calibration), group)
       return nil unless calibration["status"] == "passed"
 
       { "rate" => (calibration["slowest"] * group.rate).round(3), "deadline_s" => calibration["deadline_s"],
-        "pool" => group.concurrency, "rate_fraction" => group.rate }
+        "rate_fraction" => group.rate, **Matrix.open_pool(group) }
     end
 
     def calibrate(source, group)
@@ -196,7 +216,7 @@ module Bench
         group.ruby_entries.any? { |open| open.variant == entry.variant }
       end
       results = calibration_results(source, entries)
-      record = { "type" => "calibration", "group" => source.id, "for" => group.id, "entries" => {} }
+      record = { "type" => "calibration", "ruby" => @ruby, "group" => source.id, "for" => group.id, "entries" => {} }
       results.each do |entry, result|
         record["entries"][entry.id] = { "status" => result["status"],
                                         "throughput" => result.dig("sides", "client", "throughput"),

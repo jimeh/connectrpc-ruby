@@ -227,25 +227,55 @@ RSpec.describe "Benchmark harness" do
       expect(result.dig("reconcile", "not_on_wire")).to be > 5
     end
 
-    it "reports a stub that falls behind as below the offered rate with a backlog, never sustained" do
-      result, = open_loop(server: { "delay_ms" => 25 }, client: { "rate" => 300, "deadline_s" => 5 })
+    # The run and side records the runner would write for one open-loop
+    # stub run, rendered into a summary.
+    def open_summary(result)
+      Dir.mktmpdir("bench-open-") do |dir|
+        common = { "group" => "open-stub", "entry" => "threaded", "round" => 1, "position" => 1 }
+        records = [{ "type" => "run_environment", "dirty" => false, "settings" => {} },
+                   { "type" => "group", "group" => "open-stub", "kind" => "open", "rounds" => 1, "status" => "passed",
+                     "elapsed_s" => 1.0, "references" => [] },
+                   common.merge("type" => "run", "kind" => "client", "status" => result["status"],
+                                "schedule" => result["schedule"].transform_keys(&:to_s), "elapsed_s" => 1.0),
+                   common.merge("type" => "side", "role" => "client", **result.dig("sides", "client"))]
+        path = File.join(dir, "results.jsonl")
+        File.write(path, records.map { |record| "#{JSON.generate(record)}\n" }.join)
+        Bench::Summary.render(path)
+      end
+    end
+
+    it "reports a stub that falls behind as facts: achieved below offered and a nonzero backlog" do
+      result, calls, schedule = open_loop(server: { "delay_ms" => 25 }, client: { "rate" => 300, "deadline_s" => 5 })
       expect(result["status"]).to eq("passed"), result.inspect
       record = result.dig("sides", "client")
       expect(record["outcomes"].keys).to eq(["completed"])
       expect(record["throughput"]).to be < record["offered_rate"] * 0.8
-      expect(record.dig("backlog", "queued")).to be > 10
-      summary = Bench::Summary.allocate
-      expect(summary.send(:sustained?, record, record["throughput"])).to be(false)
+      backlog = record["backlog"]
+      ending = schedule.window_end
+      due = calls.select { |call| call.intended < ending }
+      expect(backlog["queued"]).to eq(due.count { |call| call.start >= ending })
+      expect(backlog["in_flight"]).to eq(due.count { |call| call.start < ending && call.finish >= ending })
+      expect(backlog["queued"] + backlog["in_flight"]).to be > 10
+      expect(backlog["due"]).to eq(backlog["ended"] + backlog["queued"] + backlog["in_flight"])
+      summary = open_summary(result)
+      row = summary.lines.find { |text| text.start_with?("| threaded | 1 |") }
+      expect(row).to include(format("%.1f/s", record["offered_rate"]), "#{backlog['queued']} queued",
+                             "#{backlog['in_flight']} in flight")
+      expect(summary).not_to match(/sustained/i)
     end
 
-    it "labels a run sustained only within the backlog, outcome and throughput bounds" do
-      summary = Bench::Summary.allocate
-      base = { "offered_rate" => 200, "outcomes" => { "completed" => 2_000 }, "backlog" => { "queued" => 2 } }
-      expect(summary.send(:sustained?, base, 190)).to be(true)
-      expect(summary.send(:sustained?, base, 189)).to be(false)
-      expect(summary.send(:sustained?, base.merge("backlog" => { "queued" => 3 }), 200)).to be(false)
-      expect(summary.send(:sustained?, base.merge("outcomes" => { "completed" => 1_990, "timed_out" => 10 }), 200))
-        .to be(false)
+    it "sizes the worker pool to the smallest admission budget in the group, else the calibration concurrency" do
+      group = Bench::Matrix.find("open-connect-1k-r50")
+      hyper = group.with(entries: group.entries.reject { |entry| entry.variant == "threaded" })
+      runner = Bench::Runner.new(groups: [], sides: nil, out: Dir.tmpdir, settings: {}, log: nil)
+      calibration = { "status" => "passed", "slowest" => 400.0, "deadline_s" => 1.0 }
+      runner.instance_variable_set(:@calibrations, group.calibration => calibration)
+      expect(runner.send(:open_config, group))
+        .to include("pool" => 128, "pool_source" => "smallest admission budget in the group (threaded)",
+                    "rate" => 200.0)
+      expect(runner.send(:open_config, hyper))
+        .to include("pool" => 64,
+                    "pool_source" => "no variant has an admission budget; warm-connect-1k-c64's concurrency")
     end
 
     it "fails the pool check when the admission budget is below the worker pool" do
@@ -269,6 +299,20 @@ RSpec.describe "Benchmark harness" do
       expect(result.dig("sides", "client", "completed")).to eq(inside)
       # Counting by start would also take in the held calls' 150 ms or more.
       expect(result.dig("sides", "client", "histogram", "max")).to be < 100_000_000
+    end
+
+    it "divide resource counters by the calls completed between the reads, even when a read runs late" do
+      # The server's first /proc/self/stat read in the window waits until 50
+      # more requests are served, so any read after it runs later than the
+      # window's start. Its counter rises once per served request, so a
+      # counter delta divided by the calls of the same interval is exactly 1.
+      result, = stub(server: { "hold_cpu_read" => 50 }, client: { "concurrency" => 2 })
+      expect(result["status"]).to eq("passed"), result.inspect
+      server = result.dig("sides", "server")
+      counter = server["counter"]
+      expect(counter["delta"]).to eq(counter["calls"])
+      expect(counter["calls"]).to be > 50
+      expect(server["resource_interval"]).to include("completed" => counter["calls"], "start_skew_ns" => Integer)
     end
 
     it "classify the boundaries on half-open intervals" do
@@ -480,6 +524,38 @@ RSpec.describe "Benchmark harness" do
                                  "## Go references", "## Elapsed time")
     end
 
+    it "runs every group on each Ruby in turn into one results file, never merging them" do
+      group = Bench::Matrix.group(id: "stub-group", kind: :warm, protocol: "connect", payload: "16b", concurrency: 1,
+                                  entries: [Bench::Matrix.ruby_entry("hyper-pooled", false),
+                                            Bench::Matrix.ruby_entry("threaded", false)],
+                                  primary: true, pairs: [%w[hyper-pooled threaded]])
+      settings = { "label" => "self-test", "rubies" => %w[first second] }
+      runner = Bench::Runner.new(groups: [group], sides: { "first" => sides, "second" => sides }, out: work,
+                                 settings: settings, timing: BenchHarnessSpec::TIMING, rounds: 1, primary_rounds: 1,
+                                 log: nil)
+      runner.run
+      records = File.readlines(runner.results_path).map { |line| JSON.parse(line) }
+      groups = records.select { |record| record["type"] == "group" }
+      expect(groups.map { |record| [record["ruby"], record["group"], record["status"]] })
+        .to eq([%w[first stub-group passed], %w[second stub-group passed]])
+      runs = records.select { |record| %w[run side process_environment].include?(record["type"]) }
+      expect(runs.map { |record| record["ruby"] }.chunk_while { |a, b| a == b }.map(&:first)).to eq(%w[first second])
+      supervisor = records.last
+      expect(supervisor["rubies"].map { |ruby| ruby.slice("ruby", "status") })
+        .to eq([{ "ruby" => "first", "status" => "passed" }, { "ruby" => "second", "status" => "passed" }])
+      expect(supervisor["rubies"].map { |ruby| ruby["elapsed_s"] }).to all(be_positive)
+      expect(supervisor["elapsed_s"]).to be >= supervisor["rubies"].sum { |ruby| ruby["elapsed_s"] }
+      summary = Bench::Summary.render(runner.results_path)
+      expect(summary).to include("This run made 2 primary comparison(s) across 2 Ruby version(s) (first: 1; second: 1)")
+      first = summary[/^## Ruby first$.*?(?=^## Ruby second$)/m]
+      second = summary[/^## Ruby second$.*?(?=^## Elapsed time$)/m]
+      [first, second].each do |section|
+        expect(section).to include("1 primary comparison(s) on this Ruby")
+        expect(section.scan(%r{^\| (?:hyper-pooled|threaded) \| 1/1 \|}).size).to eq(2)
+      end
+      expect(summary).to include("Ruby first elapsed:", "Ruby second elapsed:")
+    end
+
     it "rewrites the repository, home, host and user names out of text" do
       text = "#{root}/bench/x.rb #{Dir.home}/y /opt/a/b/c #{Socket.gethostname}"
       cleaned = Bench::Sanitize.text(text)
@@ -618,14 +694,16 @@ RSpec.describe "Benchmark harness" do
       expect(sources.join).to include(Bench::Check::ADMISSION_FULL.inspect)
     end
 
-    it "accepts the watcher-start delta only when it matches the Falcon variant" do
+    it "accepts the watcher totals only when they match the Falcon variant exactly" do
       watcher = Bench::FalconWatcher
       watcher.instance_variable_set(:@installed, "patched")
-      expect(watcher.check(0)).to be_nil
-      expect(watcher.check(2)).to include("expected 0")
+      expect(watcher.check(starts: 0, requests: 40)).to be_nil
+      expect(watcher.check(starts: 2, requests: 40)).to include("expected 0")
       watcher.instance_variable_set(:@installed, "unpatched")
-      expect(watcher.check(4)).to be_nil
-      expect(watcher.check(0)).to include("started no HTTP/1.1 watcher")
+      expect(watcher.check(starts: 40, requests: 40)).to be_nil
+      expect(watcher.check(starts: 39, requests: 40)).to include("started 39 HTTP/1.1 watchers for 40 requests")
+      expect(watcher.check(starts: 41, requests: 40)).to include("expected one each")
+      expect(watcher.check(starts: 0, requests: 0)).to include("served no request")
     ensure
       watcher.instance_variable_set(:@installed, nil)
     end

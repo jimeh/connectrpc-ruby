@@ -86,22 +86,40 @@ func readCommands(input io.Reader) <-chan Command {
 	return commands
 }
 
-// Meter samples this process through the window: CPU at each boundary,
-// VmHWM reset at the window's start, and a sample each second of RSS and
-// the side's gauges. Samples carry their actual time and skew.
+// Meter samples this process through the window: resource reads at each
+// boundary, VmHWM reset at the window's start, and a sample each second of
+// RSS and the side's gauges, as bench/lib/meter.rb does. Each read is timed by
+// its own bracket, the clock before and after it, and placed at the bracket's
+// midpoint; a read can run later than its boundary when the scheduler is
+// late. The process CPU clock is read first in a bracket of its own, and
+// utilization and CPU per call cover the resource interval between the two
+// brackets, divided by the calls completed inside it. User and system time
+// from /proc/self/stat follow in their own bracket.
 type Meter struct {
 	schedule  Schedule
 	gauges    func() map[string]any
 	mu        sync.Mutex
 	samples   []map[string]any
-	marks     [2]map[string]any
+	marks     [2]meterMark
 	quiescent uint64
 	peakReset bool
 	peak      uint64
-	cpuStart  [2]float64
-	cpuEnd    [2]float64
-	cpuOK     bool
 	done      chan struct{}
+}
+
+type meterMark struct {
+	boundary, before, after uint64
+	process                 float64
+	processOK               bool
+	user, system            float64
+	cpuOK                   bool
+	cpuBefore, cpuAfter     uint64
+}
+
+func (m meterMark) at() uint64 { return m.before + (m.after-m.before)/2 }
+
+func (m meterMark) placed() map[string]any {
+	return map[string]any{"at": m.at(), "skew_ns": int64(m.at() - m.boundary), "read_ns": m.after - m.before}
 }
 
 func NewMeter(schedule Schedule, gauges func() map[string]any) *Meter {
@@ -109,59 +127,87 @@ func NewMeter(schedule Schedule, gauges func() map[string]any) *Meter {
 	return &Meter{schedule: schedule, gauges: gauges, quiescent: quiescent, done: make(chan struct{})}
 }
 
-func (m *Meter) mark(boundary uint64) map[string]any {
-	at := monotonic()
-	return map[string]any{"at": at, "skew_ns": int64(at - boundary)}
+func (m *Meter) mark(boundary uint64) meterMark {
+	mark := meterMark{boundary: boundary, before: monotonic()}
+	mark.process, mark.processOK = processCPU()
+	mark.after = monotonic()
+	mark.cpuBefore = monotonic()
+	mark.user, mark.system, mark.cpuOK = cpuTimes()
+	mark.cpuAfter = monotonic()
+	return mark
 }
 
 func (m *Meter) Run() {
 	defer close(m.done)
 	sleepUntil(m.schedule.WindowStart)
-	user, system, ok := cpuTimes()
-	m.cpuStart, m.cpuOK = [2]float64{user, system}, ok
-	m.peakReset = resetPeak()
 	m.marks[0] = m.mark(m.schedule.WindowStart)
+	m.peakReset = resetPeak()
 	for second := uint64(0); ; second++ {
 		target := m.schedule.WindowStart + second*uint64(time.Second)
 		if target >= m.schedule.WindowEnd {
 			break
 		}
 		sleepUntil(target)
-		sample := m.mark(target)
-		if rss, ok := statusKB("VmRSS"); ok {
-			sample["rss_kb"] = rss
-		}
+		at := monotonic()
+		sample := map[string]any{"at": at, "skew_ns": int64(at - target)}
 		for key, value := range m.gauges() {
 			sample[key] = value
+		}
+		if rss, ok := statusKB("VmRSS"); ok {
+			sample["rss_kb"] = rss
 		}
 		m.mu.Lock()
 		m.samples = append(m.samples, sample)
 		m.mu.Unlock()
 	}
 	sleepUntil(m.schedule.WindowEnd)
-	user, system, ok = cpuTimes()
-	m.cpuEnd, m.cpuOK = [2]float64{user, system}, m.cpuOK && ok
-	m.peak, _ = statusKB("VmHWM")
 	m.marks[1] = m.mark(m.schedule.WindowEnd)
+	m.peak, _ = statusKB("VmHWM")
 }
 
 func (m *Meter) Wait() { <-m.done }
 
-// Record describes the window; completed is the side's own completed count.
-func (m *Meter) Record(completed uint64) map[string]any {
+// Interval is the resource interval [start, end): the midpoints of the two
+// boundary brackets.
+func (m *Meter) Interval() (uint64, uint64) {
 	m.Wait()
-	window := float64(m.schedule.WindowEnd-m.schedule.WindowStart) / 1e9
+	return m.marks[0].at(), m.marks[1].at()
+}
+
+// Record describes the window; completed is the number of calls the side
+// completed inside Interval.
+func (m *Meter) Record(completed uint64) map[string]any {
+	start, end := m.Interval()
+	seconds := float64(end-start) / 1e9
 	record := map[string]any{
 		"quiescent_rss_kb": m.quiescent, "samples": m.samples,
-		"window_marks": m.marks, "hwm_kb": m.peak,
+		"window_marks": []map[string]any{m.marks[0].placed(), m.marks[1].placed()}, "hwm_kb": m.peak,
 		"hwm_scope": map[bool]string{true: "window", false: "lifetime"}[m.peakReset],
+		"resource_interval": map[string]any{
+			"start": start, "end": end, "seconds": seconds, "completed": completed,
+			"start_skew_ns": int64(start - m.schedule.WindowStart), "end_skew_ns": int64(end - m.schedule.WindowEnd),
+			"read_ns": []uint64{m.marks[0].after - m.marks[0].before, m.marks[1].after - m.marks[1].before},
+		},
 	}
-	if m.cpuOK {
-		user, system := m.cpuEnd[0]-m.cpuStart[0], m.cpuEnd[1]-m.cpuStart[1]
-		cpu := map[string]any{"user_s": user, "system_s": system, "utilization": (user + system) / window}
+	cpu := map[string]any{}
+	if m.marks[0].processOK && m.marks[1].processOK {
+		process := m.marks[1].process - m.marks[0].process
+		cpu["process_s"], cpu["utilization"] = process, process/seconds
+		cpu["source"] = "CLOCK_PROCESS_CPUTIME_ID over the resource interval"
 		if completed > 0 {
-			cpu["per_1000_calls_s"] = (user + system) * 1000 / float64(completed)
+			cpu["per_1000_calls_s"] = process * 1000 / float64(completed)
 		}
+	}
+	if m.marks[0].cpuOK && m.marks[1].cpuOK {
+		cpu["user_s"], cpu["system_s"] = m.marks[1].user-m.marks[0].user, m.marks[1].system-m.marks[0].system
+		proc := make([]map[string]any, 2)
+		for index, mark := range m.marks {
+			at := mark.cpuBefore + (mark.cpuAfter-mark.cpuBefore)/2
+			proc[index] = map[string]any{"skew_ns": int64(at - mark.boundary), "read_ns": mark.cpuAfter - mark.cpuBefore}
+		}
+		cpu["proc_interval"] = proc
+	}
+	if len(cpu) > 0 {
 		record["cpu"] = cpu
 	}
 	return record

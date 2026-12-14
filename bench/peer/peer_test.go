@@ -274,12 +274,25 @@ func TestWindowCountsOnlyCallsInsideTheBoundaries(t *testing.T) {
 		t.Errorf("expected calls on both sides of the window, got %d before and %d after", before, after)
 	}
 	// The server counts by its own done times on the same boundaries.
-	served := countWindow(result.ledger, result.windows)
+	served := countDone(result.ledger, result.windows.WindowStart, result.windows.WindowEnd)
 	if served == 0 || served > inside+2 || inside > served+2 {
 		t.Errorf("server counted %d window requests, driver %d", served, inside)
 	}
-	if got := countWindow(result.ledger, Schedule{0, 0, 1}); got != 0 {
+	if got := countDone(result.ledger, 0, 1); got != 0 {
 		t.Errorf("an empty window counted %d requests", got)
+	}
+	// CPU per call divides by the calls completed inside the resource
+	// interval the meter's reads span, not inside the nominal window.
+	interval := result.record["resource_interval"].(map[string]any)
+	from, to := interval["start"].(uint64), interval["end"].(uint64)
+	var between uint64
+	for _, call := range result.calls {
+		if call.Outcome == callCompleted && call.End >= from && call.End < to {
+			between++
+		}
+	}
+	if got := interval["completed"].(uint64); got != between || between == 0 {
+		t.Errorf("resource interval counted %d calls, records show %d in [%d, %d)", got, between, from, to)
 	}
 }
 

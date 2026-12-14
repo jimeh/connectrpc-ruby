@@ -9,7 +9,8 @@ module Bench
   # their minimum and maximum, applies the range-overlap rule only to
   # declared primary pairs and attribution pairs, and makes no claim from a
   # failed, incomplete or one-round group. Go references appear only under
-  # "Go references", without a verdict.
+  # "Go references", without a verdict. Each Ruby gets its own section and
+  # primary comparisons; results from different Rubies never merge.
   class Summary
     P99_CALLS = 1_000
     P999_CALLS = 10_000
@@ -24,22 +25,31 @@ module Bench
       @records = File.foreach(path).filter_map { |line| JSON.parse(line) unless line.strip.empty? }
       @baseline = baseline && File.exist?(baseline) ? File.foreach(baseline).map { |line| JSON.parse(line) } : nil
       @environment = @records.find { |record| record["type"] == "run_environment" } || {}
-      @runs = @records.select { |record| record["type"] == "run" && record["purpose"].nil? }
-      @sides = @records.select { |record| record["type"] == "side" && record["purpose"].nil? }
-      @groups = @records.select { |record| record["type"] == "group" }
-      @calibrations = @records.select { |record| record["type"] == "calibration" }
       @supervisor = @records.find { |record| record["type"] == "supervisor" }
+      settings = @environment["settings"] || {}
+      listed = Array(settings["rubies"] || settings["ruby"])
+      fallback = listed.first || "unknown"
+      scoped = @records.select { |record| %w[run side group calibration].include?(record["type"]) }
+      @by_ruby = scoped.group_by { |record| record["ruby"] || fallback }
+      @rubies = (listed & @by_ruby.keys) | @by_ruby.keys
       @lines = []
     end
 
     def render
       header
-      primary
-      results
-      references
-      attribution
-      connections
-      failures
+      primary_overview
+      @rubies.each do |ruby|
+        scope(ruby)
+        line("## Ruby #{ruby}")
+        line
+        primary
+        results
+        references
+        attribution
+        connections
+        resource_intervals
+        failures
+      end
       drift
       timing
       "#{@lines.join("\n")}\n"
@@ -48,6 +58,16 @@ module Bench
     private
 
     def line(text = "") = @lines << text
+
+    # Points the per-group helpers at one Ruby's records.
+    def scope(ruby)
+      records = @by_ruby.fetch(ruby, [])
+      @ruby = ruby
+      @runs = records.select { |record| record["type"] == "run" && record["purpose"].nil? }
+      @sides = records.select { |record| record["type"] == "side" && record["purpose"].nil? }
+      @groups = records.select { |record| record["type"] == "group" }
+      @calibrations = records.select { |record| record["type"] == "calibration" }
+    end
 
     def table(headings, rows)
       return line("(none)") if rows.empty?
@@ -72,12 +92,14 @@ module Bench
            "physical cores; SMT #{env['smt'] || 'unknown'}; governor #{env['governor'] || 'unreadable'}")
       line("- Kernel #{env['kernel']}; memory #{env['memory_kb']} kB; load average at start " \
            "#{Array(env['load_average']).join(' ')}")
-      line("- Ruby #{settings['ruby']}; YJIT #{settings['yjit'] ? 'on' : 'off'} unless a group says otherwise; " \
+      line("- Ruby #{@rubies.join(', ')}; YJIT #{settings['yjit'] ? 'on' : 'off'} unless a group says otherwise; " \
            "pinning #{(settings['pinning'] || {}).map { |role, cpus| "#{role} #{cpus}" }.join(', ')}")
       line("- Warm-up #{settings['warmup_s']} s, window #{settings['window_s']} s, drain #{settings['drain_s']} s; " \
            "rounds #{settings['rounds']} (primary #{settings['primary_rounds']}); seed #{settings['seed']}")
       status = @supervisor ? @supervisor["status"] : "incomplete (no supervisor record)"
-      line("- Supervisor: #{status}; #{@groups.size} groups, #{@runs.size} runs")
+      groups = @by_ruby.values.flatten.count { |record| record["type"] == "group" }
+      runs = @by_ruby.values.flatten.count { |record| record["type"] == "run" && record["purpose"].nil? }
+      line("- Supervisor: #{status}; #{groups} groups, #{runs} runs across #{@rubies.size} Ruby version(s)")
       line("- RSS and VmHWM are kernel-reported (proc_pid_status(5) warns they can be inaccurate). " \
            "Results describe a Ruby variant paired with the fixed Go peer, on this machine only.")
       line
@@ -144,14 +166,29 @@ module Bench
 
     # ---- primary comparisons --------------------------------------------
 
-    def primary
-      groups = @groups.select { |group| group["primary"] }
-      pairs = groups.sum { |group| (group["pairs"] || []).size }
+    def primary_count(groups) = groups.select { |group| group["primary"] }.sum { |group| (group["pairs"] || []).size }
+
+    # The count a reader weighs chance differences against (D6): every
+    # Ruby's primary comparisons, summed.
+    def primary_overview
+      counts = @rubies.to_h do |ruby|
+        [ruby, primary_count(@by_ruby.fetch(ruby, []).select { |record| record["type"] == "group" })]
+      end
       line("## Primary comparisons")
       line
-      line("This run made #{pairs} primary comparison(s); phase 1 plans 28 across both Rubies. A difference is " \
-           "reported only when the two variants' ranges across rounds do not overlap. Range overlap is a " \
-           "descriptive rule, not a significance test.")
+      line("This run made #{counts.values.sum} primary comparison(s) across #{@rubies.size} Ruby version(s) " \
+           "(#{counts.map { |ruby, count| "#{ruby}: #{count}" }.join('; ')}); phase 1 plans 28 across both Rubies. " \
+           "Each Ruby's section lists its own; results from different Rubies never merge.")
+      line
+    end
+
+    def primary
+      groups = @groups.select { |group| group["primary"] }
+      line("### Primary comparisons on Ruby #{@ruby}")
+      line
+      line("#{primary_count(groups)} primary comparison(s) on this Ruby. A difference is reported only when the " \
+           "two variants' ranges across rounds do not overlap. Range overlap is a descriptive rule, not a " \
+           "significance test.")
       line
       rows = groups.flat_map do |group|
         (group["pairs"] || []).map { |pair| comparison_row(group, pair) }
@@ -195,13 +232,15 @@ module Bench
     # ---- per-group results -----------------------------------------------
 
     def results
-      line("## Results")
+      line("### Results")
       line
       line("Medians across rounds with [minimum-maximum]. p99 needs at least #{P99_CALLS} calls in a run and p99.9 " \
-           "at least #{P999_CALLS}; CPU-contention groups show p50 only and no CPU, GC or allocation figures.")
+           "at least #{P999_CALLS}; CPU-contention groups show p50 only and no CPU, GC or allocation figures. " \
+           "Throughput and latency count the nominal window; CPU, GC and allocations per call count each side's " \
+           "resource interval (see Resource intervals).")
       line
       @groups.each do |group|
-        line("### #{group['group']} (#{group['status']}, #{group['rounds']} round(s))")
+        line("#### #{group['group']} (#{group['status']}, #{group['rounds']} round(s))")
         line
         line("Failure: #{group['failure']}") if group["failure"]
         case group["kind"]
@@ -270,7 +309,7 @@ module Bench
       end
       headings = ["Entry", "Passed", "Completed in window", "Throughput"] + QUANTILES.map(&:first)
       headings += ["CPU per 1,000 calls", "Allocations per call", "Peak sampled RSS", "VmHWM"] unless contention
-      headings << (falcon ? "Watcher starts in window" : "Checker cost")
+      headings << (falcon ? "Watcher starts / requests (resource interval; lifetime)" : "Checker cost")
       table(headings, rows)
       notes(group)
     end
@@ -287,7 +326,10 @@ module Bench
     end
 
     def watcher(runs)
-      runs.map { |run| side(run, "server")&.dig("watcher", "starts_in_window") }.inspect
+      runs.filter_map { |run| side(run, "server")&.fetch("watcher", nil) }.map do |watcher|
+        "#{watcher['starts_in_interval']}/#{watcher['requests_in_interval']}; " \
+          "#{watcher['starts_total']}/#{watcher['requests_total']}"
+      end.join(", ")
     end
 
     def notes(group)
@@ -335,10 +377,12 @@ module Bench
         runs_for(group["group"], entry).map { |run| open_row(entry, run) }
       end
       table(["Entry", "Round", "Status", "Offered", "Achieved", "Cohort", "Outcomes", "Backlog at window end",
-             "Late starts", *QUANTILES.map(&:first), "Load"], rows)
+             "Late starts (median, max delay)", *QUANTILES.map(&:first)], rows)
       line
       line("Latency is time to success from each call's intended start. A rank that unsuccessful calls reach shows " \
-           "\"no success by the deadline\".")
+           "\"no success by the deadline\". Achieved counts calls completed inside the window. The backlog counts " \
+           "arrivals due by the window's end that were still waiting for a worker (queued) or running (in " \
+           "flight) at that moment. A late start began more than 1 ms after its intended start.")
     end
 
     def open_row(entry, run)
@@ -357,20 +401,19 @@ module Bench
       backlog = client["backlog"] || {}
       outcomes = (client["outcomes"] || {}).map { |name, count| "#{name} #{count}" }.join(", ")
       [entry, run["round"], run["status"], offered && format("%.1f/s", offered), achieved && format("%.1f/s", achieved),
-       cohort, outcomes, "#{backlog['queued']} queued, #{backlog['not_ended']} not ended",
-       client.dig("late_starts", "count"), *quantiles, sustained?(client, achieved) ? "sustained" : "not sustained"]
+       cohort, outcomes, "#{backlog['queued']} queued, #{backlog['in_flight']} in flight", late_starts(client),
+       *quantiles]
     end
 
-    # Sustained: at most 10 ms of arrivals queued at the window's end, every
-    # cohort call completed, and achieved throughput within 5% of the
-    # offered rate.
-    def sustained?(client, achieved)
-      outcomes = client["outcomes"] || {}
-      offered = client["offered_rate"]
-      return false unless offered && achieved
+    def late_starts(client)
+      late = client["late_starts"] || {}
+      return "-" unless late["histogram"]
 
-      queued = client.dig("backlog", "queued").to_i
-      queued <= (offered * 0.01).ceil && outcomes.keys.all?("completed") && achieved >= offered * 0.95
+      delays = Histogram.from_h(late["histogram"])
+      return late["count"].to_s unless delays.max
+
+      format("%<count>d (%<median>.1f us, %<max>.1f us)", count: late["count"].to_i,
+                                                          median: delays.percentile(0.5) / 1e3, max: delays.max / 1e3)
     end
 
     def first_call_results(group)
@@ -404,7 +447,7 @@ module Bench
     # ---- Go references ----------------------------------------------------
 
     def references
-      line("## Go references")
+      line("### Go references")
       line
       line("Each reference shows what loopback, this machine and the harness allowed for one wire topology with " \
            "the Go peer on both sides. It says nothing about which side set a Ruby run's pace and suppresses no " \
@@ -438,7 +481,7 @@ module Bench
     # one group, and hyper :per_call against :pooled in the fresh-connection
     # groups. Every other pairing is compared as whole variants.
     def attribution
-      line("## Attribution (declared pairs only)")
+      line("### Attribution (declared pairs only)")
       line
       rows = @groups.flat_map do |group|
         entries = ruby_entries(group)
@@ -461,7 +504,7 @@ module Bench
     # ---- connection evidence ---------------------------------------------
 
     def connections
-      line("## Connection evidence")
+      line("### Connection evidence")
       line
       rows = @runs.select { |run| run["reconcile"] }.group_by { |run| [run["group"], run["entry"]] }.map do |key, runs|
         reconciled = runs.map { |run| run["reconcile"] }
@@ -478,7 +521,7 @@ module Bench
 
     def failures
       failed = @runs.reject { |run| run["status"] == "passed" }
-      line("## Failures")
+      line("### Failures")
       line
       line("None.") if failed.empty?
       failed.each do |run|
@@ -518,16 +561,44 @@ module Bench
       end
     end
 
+    # Where each side's resource interval (bench/lib/meter.rb) fell against
+    # the nominal window: the largest start and end skew and the widest read
+    # bracket over the group's runs, per role.
+    def resource_intervals
+      line("### Resource intervals")
+      line
+      rows = @groups.flat_map do |group|
+        @sides.select { |side| side["group"] == group["group"] && side["resource_interval"] }
+              .group_by { |side| side["role"] }.map do |role, sides|
+          intervals = sides.map { |side| side["resource_interval"] }
+          widest = ->(key) { format("%.3f ms", intervals.map { |interval| interval[key].to_i.abs }.max / 1e6) }
+          [group["group"], role, sides.size, widest.call("start_skew_ns"), widest.call("end_skew_ns"),
+           format("%.3f ms", intervals.flat_map { |interval| Array(interval["read_ns"]) }.max.to_i / 1e6)]
+        end
+      end
+      table(["Group", "Role", "Sides", "Largest start skew", "Largest end skew", "Widest read"], rows)
+      line
+      line("Each side reads its CPU clock, GC counters and own counters at both window marks in one bracket and " \
+           "places them at the bracket's midpoint; skew is that point minus the nominal boundary.")
+      line
+    end
+
     def timing
       line("## Elapsed time")
       line
-      rows = @groups.map do |group|
-        runs = @runs.select { |run| run["group"] == group["group"] }
-        [group["group"], format("%.1f s", group["elapsed_s"].to_f),
-         runs.empty? ? "-" : format("%.1f s", stats(runs.map { |run| run["elapsed_s"] })["median"])]
+      rows = @rubies.flat_map do |ruby|
+        scope(ruby)
+        @groups.map do |group|
+          runs = @runs.select { |run| run["group"] == group["group"] }
+          [ruby, group["group"], format("%.1f s", group["elapsed_s"].to_f),
+           runs.empty? ? "-" : format("%.1f s", stats(runs.map { |run| run["elapsed_s"] })["median"])]
+        end
       end
-      table(["Group", "Elapsed", "Median per run"], rows)
+      table(["Ruby", "Group", "Elapsed", "Median per run"], rows)
       line
+      Array(@supervisor&.fetch("rubies", nil)).each do |ruby|
+        line("Ruby #{ruby['ruby']} elapsed: #{format('%.1f s', ruby['elapsed_s'].to_f)} (#{ruby['status']})")
+      end
       line("Supervisor elapsed: #{format('%.1f s', @supervisor['elapsed_s'].to_f)}") if @supervisor
     end
   end

@@ -101,6 +101,26 @@ module Bench
       end
     end
 
+    # The open-loop worker pool (D2 "Excess load waits alike"): the smallest
+    # admission budget among the group's variants, so no variant rejects
+    # calls another would queue. A group without a budgeted variant (hyper
+    # alone after --variant) falls back to the calibration group's
+    # concurrency, and the record says so.
+    def open_pool(group)
+      budgets = group.ruby_entries.filter_map do |entry|
+        budget = VARIANTS.fetch(entry.variant).admission_budget
+        [budget, entry.variant] if budget
+      end
+      if budgets.empty?
+        calibration = find(group.calibration)
+        { "pool" => calibration.concurrency,
+          "pool_source" => "no variant has an admission budget; #{calibration.id}'s concurrency" }
+      else
+        budget, variant = budgets.min_by(&:first)
+        { "pool" => budget, "pool_source" => "smallest admission budget in the group (#{variant})" }
+      end
+    end
+
     def contention_groups
       [1, 8].product([nil, 10]).map do |concurrency, timeslice|
         group(id: "contention-connect-16b-c#{concurrency}-ts#{timeslice || 'default'}", kind: :contention,
@@ -224,6 +244,10 @@ module Bench
       notes = []
       notes << "primary, pairs #{group.pairs.map { |pair| pair.join(' vs ') }.join('; ')}" if group.primary
       notes << "rate #{(group.rate * 100).round}% of #{group.calibration}" if group.rate
+      if group.loop == :open
+        pool = open_pool(group)
+        notes << "worker pool #{pool['pool']}, the #{pool['pool_source']}"
+      end
       notes << "references from #{group.reference_from}" if group.reference_from
       notes << "RUBY_THREAD_TIMESLICE=#{group.timeslice}" if group.timeslice
       notes << "server max streams #{group.max_streams}" if group.max_streams

@@ -13,7 +13,7 @@ require_relative "falcon_watcher"
 module Bench
   # Serves the Peer echo and checks every request against the scenario's
   # payload pattern. Its record carries the window's completed requests,
-  # process CPU per call and the watcher-start delta, which must match the
+  # process CPU per call and the watcher starts, whose totals must match the
   # variant (FalconWatcher.check).
   class FalconServerSide
     def initialize(control: Control.attach)
@@ -106,22 +106,28 @@ module Bench
     def schedule(schedule)
       @schedule = schedule
       counts = -> { { "watcher_starts" => FalconWatcher.starts } }
-      @meter = Meter.new(schedule, gauges: -> { { "inflight" => @inflight, **counts.call } },
-                                   at_start: counts, at_end: counts)
+      @meter = Meter.new(schedule, gauges: -> { { "inflight" => @inflight, **counts.call } }, counters: counts)
       @control.emit("event" => "scheduled", "quiescent_rss_kb" => @meter.quiescent)
     end
 
+    # Throughput counts the nominal window; CPU, GC and the watcher figure
+    # count the meter's resource interval (bench/lib/meter.rb). The watcher
+    # check needs exact totals over the server's life: one start per request
+    # unpatched, none patched.
     def finish
       @meter.join
       @stop_writer.close
       @thread.join
-      completed = @done.count { |at| @schedule.in_window?(at) }
-      record = { "event" => "record", "requests" => @done.size, "window_requests" => completed,
-                 **@meter.record(completed) }
-      delta = @meter.end_mark["watcher_starts"] - @meter.start_mark["watcher_starts"]
-      record["watcher"] = { "variant" => FalconWatcher.installed, "starts_in_window" => delta,
-                            "starts_total" => FalconWatcher.starts }
-      failure = @failure || ((message = FalconWatcher.check(delta)) && { "check" => "watcher", "message" => message })
+      from, to = @meter.interval
+      in_interval = @done.count { |at| at >= from && at < to }
+      record = { "event" => "record", "requests" => @done.size,
+                 "window_requests" => @done.count { |at| @schedule.in_window?(at) }, **@meter.record(in_interval) }
+      record["watcher"] = { "variant" => FalconWatcher.installed, "starts_total" => FalconWatcher.starts,
+                            "requests_total" => @done.size,
+                            "starts_in_interval" => @meter.counter_delta("watcher_starts"),
+                            "requests_in_interval" => in_interval }
+      message = FalconWatcher.check(starts: FalconWatcher.starts, requests: @done.size)
+      failure = @failure || (message && { "check" => "watcher", "message" => message })
       record["failure"] = failure if failure
       @control.emit(record)
     end

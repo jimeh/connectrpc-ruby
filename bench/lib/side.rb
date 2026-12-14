@@ -94,11 +94,10 @@ module Bench
     def schedule(schedule)
       @schedule = schedule
       @in_call = Array.new(@workers, false)
-      @ended = Array.new(@workers, 0)
       @records = Array.new(@workers) { +"".b }
       @windows = Array.new(@workers) { Histogram.new }
       @tallies = Array.new(@workers) { OpenTally.new(Histogram.new, Histogram.new, Hash.new(0), 0) }
-      @meter = Meter.new(schedule, gauges: -> { gauges }, at_end: -> { @open ? { "backlog" => backlog } : {} })
+      @meter = Meter.new(schedule, gauges: -> { gauges })
       start_contention
       @threads = Array.new(@workers) { |index| Thread.new { @open ? open_worker(index) : closed_worker(index) } }
       start_dispatcher if @open
@@ -218,7 +217,6 @@ module Bench
           @in_call[index] = false
           outcome = :timed_out if outcome == :completed && finish > expiry
         end
-        @ended[index] += 1
         Ledger.pack_call(records, id, intended, start, finish, port, outcome)
         open_tally(tally, outcome, intended, start, finish)
         fail_run("call", "failed: #{detail}", call: id) if outcome == :failed
@@ -234,25 +232,32 @@ module Bench
       tally.late.record(start - intended) unless outcome == :expired_in_queue
     end
 
-    # At the window's end: arrivals due by then, those that had ended, and
-    # those still queued for a worker.
-    def backlog
-      due = ((@schedule.window_end - @schedule.warmup_start) / @interval).ceil
-      ended = @ended.sum
-      { "due" => due, "ended" => ended, "not_ended" => due - ended, "queued" => @queue.size }
+    # The backlog at the window's end, from each call's timestamps: arrivals
+    # due by then, those that had ended, those a worker was running (in
+    # flight) and those still waiting for a worker (queued). Every arrival is
+    # dispatched in the drain, so each one has a record.
+    def backlog(calls)
+      ending = @schedule.window_end
+      due = calls.select { |call| call.intended < ending }
+      queued = due.count { |call| call.start >= ending }
+      in_flight = due.count { |call| call.start < ending && call.finish >= ending }
+      { "due" => due.size, "ended" => due.size - queued - in_flight, "in_flight" => in_flight, "queued" => queued }
     end
 
     def finish
       @dispatcher&.join
       @threads.each(&:join)
       @contention.each(&:kill)
-      File.binwrite(@config.fetch("records_path"), @records.join)
-      record = @open ? open_record : closed_record
-      completed = record.fetch("completed")
+      data = @records.join
+      File.binwrite(@config.fetch("records_path"), data)
+      calls = Ledger.unpack_calls(data)
+      record = @open ? open_record(calls) : closed_record
+      from, to = @meter.interval
+      completed = calls.count { |call| call.outcome == :completed && call.finish >= from && call.finish < to }
       record.merge!(@meter.record(completed, resources: @contention.empty?))
       record["contention_threads"] = @contention.size
       record["harness_cpu"] = harness_cpu(record.delete("sampler_cpu_s"))
-      record["calls"] = @records.sum(&:bytesize) / Ledger::CALL_SIZE
+      record["calls"] = calls.size
       record["failure"] = @failure if @failure
       @control.emit(record)
       @adapter.close
@@ -264,7 +269,7 @@ module Bench
         "throughput" => histogram.count / @schedule.window_seconds, "histogram" => histogram.to_h }
     end
 
-    def open_record
+    def open_record(calls)
       latency = @tallies.reduce(Histogram.new) { |merged, tally| merged.merge(tally.latency) }
       late = @tallies.reduce(Histogram.new) { |merged, tally| merged.merge(tally.late) }
       outcomes = @tallies.each_with_object(Hash.new(0)) do |tally, sum|
@@ -277,7 +282,7 @@ module Bench
         "outcomes" => outcomes, "completed" => achieved, "throughput" => achieved / @schedule.window_seconds,
         "histogram" => latency.to_h,
         "late_starts" => { "count" => late_count, "threshold_ns" => LATE_NS, "histogram" => late.to_h },
-        "backlog" => @meter.end_mark["backlog"], "scheduled" => @scheduled }
+        "backlog" => backlog(calls), "scheduled" => @scheduled }
     end
 
     # The harness's own threads: the sampler over the window, the open-loop

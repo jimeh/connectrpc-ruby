@@ -6,11 +6,13 @@
 #   mise run bench -- --list
 #   mise run bench -- warm-connect-1k-c8 --rounds 1 --label smoke
 #   mise run bench -- primary --cpus client=1-2,server=3-4 --machine desk
+#   mise run bench -- phase1 --ruby 3.4.12,4.0.9 --label baseline
 #   mise run bench -- --render vendor/bench/20261214T120000-smoke
 #
 # Every run writes vendor/bench/<timestamp>-<label>/results.jsonl and renders
-# summary.md from it, also after a failed, hung or interrupted run. The exit
-# status is non-zero when any run failed.
+# summary.md from it, also after a failed, hung or interrupted run. With
+# several Rubies, every selected group runs on the first, then on the next,
+# into the same directory. The exit status is non-zero when any run failed.
 require "optparse"
 require "tmpdir"
 require_relative "../bench/lib/certificates"
@@ -20,7 +22,7 @@ require_relative "../bench/lib/runner"
 require_relative "../bench/lib/sides"
 require_relative "../bench/lib/summary"
 
-options = { rounds: nil, primary_rounds: nil, cpus: {}, yjit: false, ruby: RUBY_VERSION, label: "adhoc",
+options = { rounds: nil, primary_rounds: nil, cpus: {}, yjit: false, rubies: [RUBY_VERSION], label: "adhoc",
             machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil }
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: mise run bench -- [options] SCENARIO..."
@@ -42,7 +44,9 @@ parser = OptionParser.new do |opts|
     end
   end
   opts.on("--yjit", "Run every Ruby side with YJIT on") { options[:yjit] = true }
-  opts.on("--ruby VERSION", "Ruby for every Ruby side (default: this Ruby)") { |v| options[:ruby] = v }
+  opts.on("--ruby LIST", Array, "Rubies for the Ruby sides, run in turn: 3.4.12,4.0.9 (default: this Ruby)") do |list|
+    options[:rubies] = list.uniq
+  end
   opts.on("--label LABEL", /\A[\w.-]+\z/, "Results directory label") { |v| options[:label] = v }
   opts.on("--machine NAME", "Machine label recorded with the results") { |v| options[:machine] = v }
   opts.on("--seed N", Integer, "Order seed (default 1)") { |n| options[:seed] = n }
@@ -99,10 +103,12 @@ stamp = Time.now.utc.strftime("%Y%m%dT%H%M%SZ")
 out = File.join(Bench::ROOT, "vendor/bench", "#{stamp}-#{options[:label]}")
 
 Dir.mktmpdir("connectrpc-bench-") do |tmp|
-  sides = Bench::Sides.new(ruby: options[:ruby], cpus: options[:cpus], certificates: Bench::Certificates.write(tmp),
-                           yjit: options[:yjit])
+  certificates = Bench::Certificates.write(tmp)
+  sides = options[:rubies].to_h do |ruby|
+    [ruby, Bench::Sides.new(ruby: ruby, cpus: options[:cpus], certificates: certificates, yjit: options[:yjit])]
+  end
   begin
-    missing = sides.missing(groups)
+    missing = sides.values.flat_map { |ruby_sides| ruby_sides.missing(groups) }.uniq
   rescue ArgumentError => e
     abort e.message
   end
@@ -110,10 +116,10 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
 
   settings = {
     "label" => options[:label], "machine" => options[:machine], "scenarios" => scenarios,
-    "groups" => groups.map(&:id), "variants" => options[:variants], "ruby" => options[:ruby],
+    "groups" => groups.map(&:id), "variants" => options[:variants], "rubies" => options[:rubies],
     "yjit" => options[:yjit], "seed" => options[:seed], "rounds" => rounds, "primary_rounds" => primary_rounds,
     "warmup_s" => timing.warmup, "window_s" => timing.window, "drain_s" => timing.drain,
-    "cleanup_s" => timing.cleanup, "pinning" => sides.pinning,
+    "cleanup_s" => timing.cleanup, "pinning" => sides.values.first.pinning,
     "first_call_processes" => Bench::Runner::FIRST_CALL_PROCESSES
   }
   runner = Bench::Runner.new(groups: groups, sides: sides, out: out, settings: settings, timing: timing,

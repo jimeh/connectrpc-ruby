@@ -42,6 +42,10 @@ module Bench
 
     def thread_cpu = Process.clock_gettime(Process::CLOCK_THREAD_CPUTIME_ID)
 
+    # CPU seconds of every thread of this process. Unlike a /proc read, it
+    # never releases the GVL, so its time is the time it was called.
+    def process_cpu = Process.clock_gettime(Process::CLOCK_PROCESS_CPUTIME_ID)
+
     # Names of this process's threads, for native runtime threads Ruby does
     # not list.
     def thread_names

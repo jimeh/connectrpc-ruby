@@ -620,10 +620,16 @@ Per run and per side:
   that reached the wire without a connection record fails the run. Go tests
   in `bench/peer/` prove totals and assignment against the real connect-go
   and grpc-go servers and the real driver.
-- **CPU:** user and system time of each process over the window, from
-  `/proc/<pid>/stat`, as CPU seconds per 1,000 calls and as utilization. This
+- **CPU:** CPU time of each process over the window, as CPU seconds per 1,000
+  calls and as utilization, with user and system time from
+  `/proc/<pid>/stat` beside it. This
   covers every thread of the process, so hyper's Tokio threads and
-  `ThreadedTransport`'s owner thread count toward their client. The harness's
+  `ThreadedTransport`'s owner thread count toward their client. Phase 1
+  showed that reading `/proc` from a Ruby side waits for the GVL, up to
+  about 200 ms behind a busy reactor, so a Ruby side takes the per-call
+  figures from `CLOCK_PROCESS_CPUTIME_ID`, which counts the same threads
+  without releasing the GVL, and divides by the calls completed between the
+  reads it actually made. The harness's
   own threads in a Ruby side (the dispatcher and the control-pipe reader)
   measure their CPU with `CLOCK_THREAD_CPUTIME_ID` and report it separately.
 - **Memory:** a quiescent `VmRSS` before load; `VmRSS` sampled each second

@@ -10,6 +10,7 @@ require_relative "../lib/control"
 require_relative "../lib/ledger"
 require_relative "../lib/meter"
 require_relative "../lib/pattern"
+require_relative "../lib/procfs"
 require_relative "fault"
 
 module Bench
@@ -23,6 +24,8 @@ module Bench
         @entries = +"".b
         @conns = []
         @inflight = 0
+        @done = []
+        @served = ConditionVariable.new
       end
 
       def run
@@ -54,7 +57,9 @@ module Bench
           @pause_start = schedule.window_start + (Float(offset) * 1e9).round
           @pause_end = @pause_start + (Float(@config.fetch("pause_s")) * 1e9).round
         end
-        @meter = Meter.new(schedule, gauges: -> { { "inflight" => @inflight, "open_connections" => open_count } })
+        hold_cpu_read(Integer(@config["hold_cpu_read"])) if @config["hold_cpu_read"]
+        @meter = Meter.new(schedule, gauges: -> { { "inflight" => @inflight, "open_connections" => open_count } },
+                                     counters: -> { { "counter" => @done.size } })
         @control.emit("event" => "scheduled", "quiescent_rss_kb" => @meter.quiescent)
       end
 
@@ -83,6 +88,8 @@ module Bench
             @inflight -= 1
             conn.calls += 1
             record(id, conn, received) unless @plant == "drop_ledger"
+            @done << Bench.now
+            @served.broadcast
           end
         end
       rescue IOError, SystemCallError
@@ -121,6 +128,38 @@ module Bench
         Bench.sleep_until(@pause_end) if now >= @pause_start && now < @pause_end
       end
 
+      # Plants a slow resource read: the meter's first /proc/self/stat read
+      # in the window waits until `requests` more requests have been served,
+      # so any read after it runs later than the window's start.
+      def hold_cpu_read(requests)
+        server = self
+        held = false
+        Procfs.singleton_class.prepend(Module.new do
+          define_method(:cpu_times) do
+            unless held || Bench.now < server.window_start
+              held = true
+              server.wait_for_requests(requests)
+            end
+            super()
+          end
+        end)
+      end
+
+      public
+
+      def window_start = @schedule.window_start
+
+      # Waits until `count` more requests completed, for at most 5 s.
+      def wait_for_requests(count)
+        deadline = Bench.now + 5_000_000_000
+        @lock.synchronize do
+          target = @done.size + count
+          @served.wait(@lock, (deadline - Bench.now) / 1e9) while @done.size < target && Bench.now < deadline
+        end
+      end
+
+      private
+
       def finish
         @listener.close
         File.binwrite(@config.fetch("ledger_path"), @entries)
@@ -132,9 +171,17 @@ module Bench
         end
         record = { "event" => "record", "requests" => @entries.bytesize / Ledger::ENTRY_SIZE,
                    "connections" => connections }
-        record.merge!(@meter.record(0, resources: false)) if @meter
+        if @meter
+          calls = completed_between(*@meter.interval)
+          record.merge!(@meter.record(calls, resources: false))
+          record["counter"] = { "delta" => @meter.counter_delta("counter"), "calls" => calls }
+        end
         @control.emit(record)
       end
+
+      # Requests served inside the meter's resource interval; the counter
+      # rises once per served request, so its delta must equal this.
+      def completed_between(from, to) = @done.count { |at| at >= from && at < to }
     end
   end
 end

@@ -42,12 +42,16 @@ module Bench
 
       def started = @starts += 1
 
-      # Nil when the delta matches the variant, otherwise what is wrong.
-      def check(delta)
+      # Nil when the server's lifetime totals match the variant, otherwise
+      # what is wrong: the unpatched server starts one watcher per request
+      # it served, and the patched server none.
+      def check(starts:, requests:)
         if @installed == "patched"
-          "the patched server started #{delta} HTTP/1.1 watchers, expected 0" unless delta.zero?
-        elsif !delta.positive?
-          "the unpatched server started no HTTP/1.1 watcher, so the ablation measures nothing"
+          "the patched server started #{starts} HTTP/1.1 watchers, expected 0" unless starts.zero?
+        elsif !requests.positive?
+          "the unpatched server served no request, so the ablation measures nothing"
+        elsif starts != requests
+          "the unpatched server started #{starts} HTTP/1.1 watchers for #{requests} requests, expected one each"
         end
       end
     end
