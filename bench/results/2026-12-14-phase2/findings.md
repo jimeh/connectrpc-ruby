@@ -61,10 +61,11 @@ Exploratory observations from the same runs:
   therefore less certain than its direction.
 - In some fallback runs the process's memory grew steadily through the window.
   The clearest is the run at 1.012: its RSS rose every second, from 608 to
-  1,330 MiB, while the other two rounds peaked at 215 and 236 MiB. That growth
-  is about 84 KiB for each call it completed, with 64 KiB messages. It
-  continued through six major GCs, and the process ended with 2.0 million live
-  heap slots against about 0.2 million. GC took 0.27 ms per call against 0.05.
+  1,330 MiB over 8.7 seconds, while the other two rounds peaked at 215 and
+  236 MiB. If calls completed at a steady rate, that is about 86 KiB for each
+  one, with 64 KiB messages. Its resource interval recorded six major GCs and
+  ended with 2.0 million live heap slots, against about 0.2 million in the
+  other rounds. GC took 0.27 ms per call against 0.05.
   In the 1 MiB group at concurrency 8 on Ruby 4.0.9, one round rose from 267 to
   1,395 MiB, dropped to 455 and rose again to 1,483. The two slowest Ruby
   3.4.12 runs at 1 KiB and concurrency 64 peaked at 216 and 235 MiB, against
@@ -85,12 +86,12 @@ What it suggests:
 - A documented limit. Serving RPCs on Falcon's native route costs less server
   CPU than mounting `ConnectRPC::Rack` as the fallback application. The Falcon
   README could say so where it describes `rack_app`.
-- A proposal, ahead of the others here: an investigation of the fallback's
-  memory growth under sustained load, at 64 KiB with concurrency 64 and at
-  1 MiB with concurrency 8 on Ruby 4.0.9. It should run longer than this
-  baseline's 15 s of load, record what keeps the objects alive, and check
-  whether the memory is released when the load stops. It also needs to cover
-  `falcon-h2`, which grew in two runs.
+- A proposal, ahead of the others here: a primary comparison of `falcon-h1`
+  against `falcon-h1-rack` on RSS growth across the window, at 64 KiB with
+  concurrency 64 and at 1 MiB with concurrency 8, with a window much longer
+  than this baseline's 10 s. A diagnosis beside it would check whether the
+  memory is still reachable, what holds it if so, and whether it is released
+  when the load stops.
 
 ## Finding 2: Falcon over HTTP/1.1 against HTTP/2
 
@@ -146,8 +147,9 @@ take turns in a serial loop, so the pace there belongs to the pairing and the
 limit is unresolved.
 
 The hosts' per-second samples never show more than one handler in progress,
-because the echo handler runs to completion without yielding. Other
-outstanding calls wait before their handler starts.
+because the echo handler runs to completion without yielding. The records do
+not show where the driver's other outstanding calls were: before their handler,
+or after it with the response on its way.
 
 ## Other exploratory observations
 
@@ -252,11 +254,12 @@ CPU and an environment record:
 
 For a quick check, `mise run bench -- --rounds 1 --warmup 1 --window 2
 --variant falcon-h1 host-connect-16b-c1` takes the script's place. Retiring it
-gives up three things:
+gives up at least:
 
 - a second, independent HTTP/1.1 client that needs no Go build, which phase 1
   used to corroborate the watcher ablation;
-- arbitrary connection counts (the script defaults to 1 and 4);
+- its workload: a fixed number of requests with a 7-byte message, over any
+  number of connections (1 and 4 by default);
 - the watcher ablation on the Rack fallback, `--fallback --no-watcher`, which
   no harness group runs.
 

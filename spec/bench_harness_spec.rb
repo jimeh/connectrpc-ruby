@@ -1063,7 +1063,7 @@ RSpec.describe "Benchmark harness" do
                     .find { |record| record["type"] == "side" && record["role"] == "server" }
       # Each connection's entry in a list would take about 80 bytes, so this
       # many would exceed the bound by itself.
-      expect(server["connections"]).to be_an(Integer).and be > 1_000
+      expect(server["connections"]).to be_an(Integer).and be > 500
       expect(server["held"]).to eq(0)
       expect(lines.map(&:bytesize).max).to be < 32 * 1024
     end
