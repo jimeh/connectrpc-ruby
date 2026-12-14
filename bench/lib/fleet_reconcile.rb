@@ -444,9 +444,11 @@ module Bench
     end
 
     def check_confirmation(name, generation, connected, finish)
-      published = @published.dig(generation, "at")
-      if published && !published.between?(connected, finish)
-        fail!("server side: #{name} was confirmed #{published - connected} ns after its last hello")
+      push = @published[generation]
+      if push && push["at"].nil?
+        fail!("server side: the confirming broadcast of #{name} has no time")
+      elsif push && !push["at"].between?(connected, finish)
+        fail!("server side: #{name} was confirmed #{push['at'] - connected} ns after its last hello")
       end
       late = received.fetch(generation, []).find { |receipt| receipt.at > finish }
       fail!("client #{late.client} received the confirming broadcast after #{name} had ended") if late

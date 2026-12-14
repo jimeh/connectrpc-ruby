@@ -337,6 +337,11 @@ RSpec.describe "Fleet benchmarks" do
         .to match(/the reconnect to generation 2 has no confirming broadcast/)
     end
 
+    it "fails a confirming broadcast that was recorded without its time" do
+      expect(message(held("reconnect", host: { "stub_plant" => "untimed_confirm" })))
+        .to match(/server side: the confirming broadcast of the reconnect to generation 2 has no time/)
+    end
+
     {
       "early_connected" => /\Athe reconnect to generation 2 connected -1000000 ns after its start/,
       "late_connected" => /\Athe reconnect to generation \d+ connected at \d+, but its last hello arrived at \d+/,

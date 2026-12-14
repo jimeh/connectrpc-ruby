@@ -9,10 +9,11 @@
 # slot, stall starts one 250 ms late, reorder swaps two messages of the first
 # client, stray sends a push to a client it does not target,
 # trailing_duplicate repeats the last push after it, early records one push
-# later than it was made, no_confirm skips the confirming broadcasts, slow
-# holds the first client's messages for 150 ms, no_traffic ignores the
-# keepalive, and foreign_generation records the first client's messages again
-# under a generation that does not exist.
+# later than it was made, no_confirm skips the confirming broadcasts,
+# untimed_confirm records them without their time, slow holds the first
+# client's messages for 150 ms, no_traffic ignores the keepalive,
+# and foreign_generation records the first client's messages again under a
+# generation that does not exist.
 require "socket"
 require_relative "../../lib/connectrpc"
 require_relative "../lib/fleet_host_side"
@@ -138,7 +139,12 @@ module Bench
         @held_back = @reorder = nil
       end
 
-      def confirm(generation) = plant?("no_confirm") ? nil : super
+      def confirm(generation)
+        return if plant?("no_confirm")
+
+        super
+        @pushes.last.delete("at") if plant?("untimed_confirm")
+      end
 
       def plant?(name) = @config["stub_plant"] == name
 
