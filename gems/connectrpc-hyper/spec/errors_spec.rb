@@ -199,6 +199,16 @@ RSpec.describe "Transport failures" do
       expect([error.code, error.message]).to eq(["unavailable", "HTTP transport failed: stream reset"])
     end
 
+    # A NO_ERROR reset before the response's end cuts it short, which
+    # connect-go reports as internal, before the head or after it. Core reads
+    # a unary body to its end before it checks the head.
+    { "reset-before:0" => "before", "reset-after:0" => "after" }.each do |scenario, phase|
+      it "reports a Connect unary NO_ERROR reset #{phase} the head as internal" do
+        error = error_of { raw_call(peer["raw"], scenario, transport: hyper, protocol: :connect) }
+        expect([error.code, error.message, error.cause&.reset_code]).to eq(["internal", "HTTP/2 stream reset", 0])
+      end
+    end
+
     # A NO_ERROR reset before the end-stream message truncates the stream,
     # which connect-go reports as internal.
     it "reports a Connect NO_ERROR reset after a message as internal" do

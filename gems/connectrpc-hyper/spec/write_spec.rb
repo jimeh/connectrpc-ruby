@@ -583,34 +583,37 @@ RSpec.describe "Streaming writes after the stream ended", :interop do
       expect(reset_codes(stream, from)).to eq(["0"])
     end
 
-    # The trailers end the body, so the read never polls it again: the
+    # The end (gRPC trailers, or a Connect end-stream message in DATA with
+    # END_STREAM) marks the body done, so the read never polls it again: the
     # client's RST_STREAM(NO_ERROR), which ending the upload sends, lands
-    # while the read is held after consuming the trailers (hold point
+    # while the read is held after consuming the end (hold point
     # `read:frame`), and hyper since 1.13.1 would report it to a later poll.
-    it "reads the trailers' end when the client's reset lands before the next poll" do
-      transport = hyper
-      native_driver = driver(transport)
-      from = peer.mark
-      scenario = script(tag, "head,gate,status=0")
-      stream = nil
-      exchange(scenario, transport: transport) do |call|
-        call.write(envelope)
-        stream = request_of(scenario, from)
-        expect(call.response_head(timeout: 5).status).to eq(200)
-        native_driver.hold("read:frame", 10)
-        reader = Thread.new { read_all(call) }
-        peer.command("release #{tag}.1")
-        wait_until("the read held after the trailers") { native_driver.reached("read:frame") == 1 }
-        wait_reset(stream, from)
-        native_driver.release("read:frame")
-        expect(reader.value).to eq(grpc_end)
-        expect(call.response_trailers["grpc-status"]).to eq(["0"])
-        call.finish(timeout: 5)
+    { grpc: true, connect: false }.each do |protocol, grpc|
+      it "reads the end when the client's reset lands before the next poll (#{protocol})" do
+        transport = hyper
+        native_driver = driver(transport)
+        from = peer.mark
+        scenario = script(tag, "head,gate,status=5")
+        stream = nil
+        exchange(scenario, grpc: grpc, transport: transport) do |call|
+          call.write(envelope)
+          stream = request_of(scenario, from)
+          expect(call.response_head(timeout: 5).status).to eq(200)
+          native_driver.hold("read:frame", 10)
+          reader = Thread.new { read_all(call) }
+          peer.command("release #{tag}.1")
+          wait_until("the read held after the end") { native_driver.reached("read:frame") == 1 }
+          wait_reset(stream, from)
+          native_driver.release("read:frame")
+          expect(reader.value).to eq(grpc ? grpc_end : connect_end)
+          expect(call.response_trailers["grpc-status"]).to eq(["5"]) if grpc
+          call.finish(timeout: 5)
+        end
+        expect_reused(transport, stream, from)
+        expect(reset_codes(stream, from)).to eq(["0"])
+      ensure
+        native_driver&.release("read:frame")
       end
-      expect_reused(transport, stream, from)
-      expect(reset_codes(stream, from)).to eq(["0"])
-    ensure
-      native_driver&.release("read:frame")
     end
 
     # Nobody reads: the waiting write observes the end itself. hyper does

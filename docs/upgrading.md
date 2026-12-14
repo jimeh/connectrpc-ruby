@@ -9,21 +9,26 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 ### Behavior changes
 
-- connectrpc-hyper now fails an HTTP/2 response that the server cuts short
-  with `RST_STREAM(NO_ERROR)` before its end (END_STREAM), as grpc-go and
-  connect-go do. Reading the response, and a streaming write that finds the
-  reset, raise `internal` with `HTTP/2 stream reset`, on gRPC and Connect
-  calls alike, with the native failure (reset code 0) as the cause. Before,
-  the response ended at the reset as if it were complete: gRPC calls reported
-  `internal` "Missing final gRPC HEADERS", Connect streams `internal`
-  "Missing streaming terminal", a Connect unary call decoded whatever body had
-  arrived, `Exchange#read` returned EOF, and the write raised `unavailable`
-  (`HTTP transport failed: stream closed`). Calls that read the response keep
-  the `internal` code; core's client and bidi streams whose write finds the
-  reset now report `internal` instead of `unavailable`. A write that finds the
-  reset behind response data nobody has read yet still raises
-  `stream closed`. The locked hyper 1.13.1 (hyperium/hyper#4296) reports this
-  reset to the transport. See
+- connectrpc-hyper now reports an HTTP/2 response that the server cuts short
+  with `RST_STREAM(NO_ERROR)` before its end (END_STREAM) as `internal` with
+  `HTTP/2 stream reset`, on gRPC and Connect calls alike, as grpc-go and
+  connect-go do. The native failure (reset code 0) is the cause. Before:
+  - A reset before the response head raised `unavailable`
+    (`HTTP transport failed: stream reset`) on Connect calls. gRPC calls
+    already raised `internal`.
+  - After the head, the response ended at the reset as if it were complete:
+    gRPC calls reported `internal` "Missing final gRPC HEADERS", Connect
+    streams `internal` "Missing streaming terminal", a Connect unary call
+    decoded whatever body had arrived, `Exchange#read` returned EOF, and a
+    streaming write raised `unavailable`
+    (`HTTP transport failed: stream closed`).
+
+  So a Connect call reset before its head, and core's client and bidi streams
+  whose write finds the reset, now report `internal` instead of
+  `unavailable`. Calls that read the response after the head keep the
+  `internal` code. A write that finds the reset behind response data nobody
+  has read yet still raises `stream closed`. The locked hyper 1.13.1
+  (hyperium/hyper#4296) reports a reset after the head to the transport. See
   [errors](../gems/connectrpc-hyper/README.md#errors).
 
 ## 0.5.2
