@@ -1,10 +1,11 @@
 # frozen_string_literal: true
 
 module Bench
-  # Phase 1's matrix (docs/plans/benchmarks.md, D1 "Phase 1 matrix"): rank 1
-  # client groups and the Falcon HTTP/1.1 watcher ablation, with their Go
-  # references (D5), primary comparisons (D6) and connection rules (D3).
-  # `mise run bench -- --list` prints it.
+  # The benchmark matrix (docs/plans/benchmarks.md, D1 "Phase 1 matrix" and
+  # "Phase 2 matrix"): phase 1's rank 1 client groups and the Falcon HTTP/1.1
+  # watcher ablation, and phase 2's rank 2 Ruby hosts under the Go driver,
+  # each with its Go references (D5), primary comparisons (D6) and
+  # connection rules (D3). `mise run bench -- --list` prints both phases.
   module Matrix # rubocop:disable Metrics/ModuleLength
     PAYLOADS = { "16b" => 16, "1k" => 1024, "64k" => 65_536, "1m" => 1_048_576 }.freeze
     PROTOCOLS = %w[connect grpc].freeze
@@ -29,8 +30,22 @@ module Bench
     FIRST_CALL = %w[hyper-pooled threaded hyper-per-call per-call net-http].freeze
     FRESH = %w[hyper-per-call per-call net-http hyper-pooled].freeze
 
-    # kind: :client (a Ruby client against the Go server), :server (the Ruby
-    # Falcon host under the Go driver) or :reference (Go to Go).
+    # Phase 2's Ruby hosts (D1 rank 2): package bundle, execution path
+    # (bench/ruby/host_server.rb), the HTTP version the Go driver speaks to
+    # it and the protocols the matrix drives. falcon-h1 and falcon-h2 share
+    # one Falcon listener configuration; the driver's HTTP version picks the
+    # wire. Every host runs with its documented defaults.
+    Host = Data.define(:id, :package, :path, :http, :protocols)
+    HOSTS = [
+      Host.new("falcon-h1", :falcon, "native", "1.1", %w[connect]),
+      Host.new("falcon-h1-rack", :falcon, "rack", "1.1", %w[connect]),
+      Host.new("falcon-h2", :falcon, "native", "2", PROTOCOLS),
+      Host.new("async-host", :async, "host", "2", PROTOCOLS)
+    ].to_h { |host| [host.id, host] }.freeze
+
+    # kind: :client (a Ruby client against the Go server), :server (phase
+    # 1's Falcon watcher host under the Go driver), :host (a phase 2 Ruby
+    # host under the Go driver) or :reference (Go to Go).
     Entry = Data.define(:id, :kind, :variant, :tls, :http, :connections, :patched) do
       def ruby? = kind != :reference
 
@@ -57,6 +72,14 @@ module Bench
       spec = VARIANTS.fetch(variant)
       Entry.new(tls ? "#{variant}+tls" : variant, :client, variant, tls, spec.http, spec.connections, false)
     end
+
+    # A host entry; connections is the Go driver's model (:per_call in the
+    # fresh-connection groups).
+    def host_entry(host, tls, connections = :pooled)
+      Entry.new(tls ? "#{host}+tls" : host, :host, host, tls, HOSTS.fetch(host).http, connections, false)
+    end
+
+    def hosts_for(protocol) = HOSTS.values.select { |host| host.protocols.include?(protocol) }.map(&:id)
 
     def reference(http, tls, connections)
       entry = Entry.new("", :reference, "go", tls, http, connections, false)
@@ -177,22 +200,85 @@ module Bench
              entries: [observed, ruby_entry("hyper-pooled-observed", false)])]
     end
 
+    # Phase 2's primary pairs, in each primary host group.
+    HOST_PAIRS = [%w[falcon-h1 falcon-h1-rack], %w[falcon-h1+tls falcon-h1-rack+tls],
+                  %w[falcon-h1 falcon-h2], %w[falcon-h1+tls falcon-h2+tls]].freeze
+    # The declared execution-path attribution pairs (D4): a host's native
+    # route against its Rack fallback, in one group.
+    EXECUTION_PATH = [%w[falcon-h1 falcon-h1-rack], %w[falcon-h1+tls falcon-h1-rack+tls]].freeze
+
+    # Phase 2's warm closed-loop host groups: every host of the protocol in
+    # plaintext, and over TLS too in the 1 KiB groups. The Connect 1 KiB
+    # groups are primary, on server CPU per 1,000 calls: native against Rack
+    # fallback (D4's execution path) and HTTP/1.1 against HTTP/2 (rank 2's
+    # guidance, a whole-pairing comparison), each in plaintext and TLS.
+    def host_warm_groups
+      PROTOCOLS.flat_map do |protocol|
+        cells = %w[16b 1k 64k].product([1, 8, 64]) + [["1m", 1], ["1m", 8]]
+        cells.map do |payload, concurrency|
+          tls = payload == "1k"
+          entries = hosts_for(protocol).map { |host| host_entry(host, false) }
+          entries += hosts_for(protocol).map { |host| host_entry(host, true) } if tls
+          primary = tls && protocol == "connect"
+          pairs = primary ? HOST_PAIRS : []
+          group(id: "host-#{protocol}-#{payload}-c#{concurrency}", kind: :host_warm, protocol: protocol,
+                payload: payload, concurrency: concurrency, entries: entries + references_for(entries),
+                primary: primary, pairs: pairs)
+        end
+      end
+    end
+
+    # The Go driver opens one connection per call against every host of the
+    # protocol, plaintext and TLS, with per-call Go references.
+    def host_fresh_groups
+      PROTOCOLS.product([1, 8]).map do |protocol, concurrency|
+        entries = hosts_for(protocol).flat_map do |host|
+          [host_entry(host, false, :per_call), host_entry(host, true, :per_call)]
+        end
+        group(id: "host-fresh-#{protocol}-1k-c#{concurrency}", kind: :host_fresh, protocol: protocol, payload: "1k",
+              concurrency: concurrency, entries: entries + references_for(entries))
+      end
+    end
+
+    def host_yjit_groups
+      PROTOCOLS.product([1, 8]).map do |protocol, concurrency|
+        group(id: "host-yjit-#{protocol}-1k-c#{concurrency}", kind: :host_yjit, protocol: protocol, payload: "1k",
+              concurrency: concurrency, yjit: true, reference_from: "host-#{protocol}-1k-c#{concurrency}",
+              entries: hosts_for(protocol).map { |host| host_entry(host, false) })
+      end
+    end
+
+    # Phase 2's gRPC-Web demonstration, outside the matrix: the load mode's
+    # third protocol (unary, binary) against every host that serves it,
+    # with Go references from connect-go's gRPC-Web handler. Ranks 4 and 6
+    # own gRPC-Web scenarios.
+    def host_demo_groups
+      entries = %w[falcon-h1 falcon-h2 async-host].map { |host| host_entry(host, false) }
+      [group(id: "demo-grpc-web-hosts", kind: :demo, protocol: "grpc_web", payload: "1k", concurrency: 8,
+             demo: true, entries: entries + references_for(entries))]
+    end
+
     def phase1
       @phase1 ||= [*warm_groups, *open_groups, *contention_groups, *yjit_groups, *falcon_groups,
                    *first_call_groups, *fresh_groups].freeze
     end
 
-    def all = @all ||= [*phase1, *demo_groups].freeze
+    def phase2 = @phase2 ||= [*host_warm_groups, *host_fresh_groups, *host_yjit_groups].freeze
+
+    def all = @all ||= [*phase1, *demo_groups, *phase2, *host_demo_groups].freeze
 
     def find(id) = all.find { |group| group.id == id }
 
-    # Shell-style patterns over group ids; "phase1" selects the matrix and
-    # "primary" its primary groups. Demonstrations run only by name.
+    # Shell-style patterns over group ids; "phase1" and "phase2" select a
+    # phase's matrix, "all" both, and "primary" every phase's primary groups.
+    # Demonstrations run only by name.
     def select(patterns)
       patterns.flat_map do |pattern|
         matches = case pattern
-                  when "phase1", "all" then phase1
-                  when "primary" then phase1.select(&:primary)
+                  when "phase1" then phase1
+                  when "phase2" then phase2
+                  when "all" then phase1 + phase2
+                  when "primary" then (phase1 + phase2).select(&:primary)
                   else all.select { |group| File.fnmatch?(pattern, group.id) }
                   end
         raise ArgumentError, "no scenario matches #{pattern.inspect}; see --list" if matches.empty?
@@ -201,14 +287,35 @@ module Bench
       end.uniq
     end
 
+    # --variant: only these Ruby variants or hosts, with the references
+    # their topologies need and the pairs both of whose members remain.
+    # Phase 1's Falcon watcher entries always stay, since they are the
+    # group's subject rather than a selectable variant.
+    def filter(groups, variants)
+      return groups unless variants
+
+      groups.filter_map do |group|
+        ruby = group.ruby_entries.select { |entry| variants.include?(entry.variant) || entry.kind == :server }
+        next if ruby.empty?
+
+        topologies = ruby.map(&:topology)
+        references = group.references.select { |entry| topologies.include?(entry.topology) }
+        ids = ruby.map(&:id)
+        group.with(entries: ruby + references, pairs: group.pairs.select { |pair| pair.all? { |id| ids.include?(id) } })
+      end
+    end
+
     KIND_LABELS = {
       warm: "warm closed loop", open: "warm open loop", contention: "CPU contention", yjit: "YJIT on",
       falcon: "Falcon watcher ablation", first_call: "first call in a new process", fresh: "fresh connection"
     }.freeze
+    HOST_KIND_LABELS = {
+      host_warm: "host warm closed loop", host_fresh: "host fresh connection", host_yjit: "host YJIT on"
+    }.freeze
 
     # Per-kind Ruby runs and Go references per round.
-    def inventory(groups = phase1)
-      kinds = KIND_LABELS.keys.to_h do |kind|
+    def inventory(groups = phase1, labels = KIND_LABELS)
+      kinds = labels.keys.to_h do |kind|
         selected = groups.select { |group| group.kind == kind }
         [kind, { "groups" => selected.size, "runs" => selected.sum { |group| group.ruby_entries.size },
                  "references" => selected.sum { |group| group.references.size } }]
@@ -221,9 +328,17 @@ module Bench
     end
 
     def list(rubies: RUBIES, rounds: 3, primary_rounds: 5)
-      totals = inventory
-      lines = ["Phase 1 matrix (docs/plans/benchmarks.md, D1)", ""]
-      KIND_LABELS.each do |kind, label|
+      phases = [["Phase 1 matrix (docs/plans/benchmarks.md, D1)", phase1, KIND_LABELS, demo_groups],
+                ["Phase 2 matrix (docs/plans/benchmarks.md, D1)", phase2, HOST_KIND_LABELS, host_demo_groups]]
+      phases.map do |title, groups, labels, demos|
+        section(title, groups, labels, demos, rubies: rubies, rounds: rounds, primary_rounds: primary_rounds)
+      end.join("\n\n")
+    end
+
+    def section(title, groups, labels, demos, rubies:, rounds:, primary_rounds:)
+      totals = inventory(groups, labels)
+      lines = [title, ""]
+      labels.each do |kind, label|
         counts = totals["kinds"].fetch(kind)
         lines << format("%-30<label>s %2<groups>d groups, %3<runs>d Ruby runs, %2<refs>d Go references",
                         label: label, groups: counts["groups"], runs: counts["runs"], refs: counts["references"])
@@ -234,9 +349,9 @@ module Bench
                  "#{primary_rounds} rounds; other groups #{rounds} rounds.",
                  "#{comparisons} primary comparisons across #{rubies.size} Rubies (#{rubies.join(', ')}), " \
                  "#{totals['primary_comparisons_per_ruby']} per Ruby.", "")
-      phase1.each { |group| lines.concat(describe(group)) }
+      groups.each { |group| lines.concat(describe(group)) }
       lines << "Demonstrations (outside the matrix; run by name):"
-      demo_groups.each { |group| lines.concat(describe(group)) }
+      demos.each { |group| lines.concat(describe(group)) }
       lines.join("\n")
     end
 

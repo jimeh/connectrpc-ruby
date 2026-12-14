@@ -1362,7 +1362,7 @@ every cleanup after a failing one and report the first error.
 
 ## Benchmarks
 
-The benchmark harness implements phase 1 of the
+The benchmark harness implements phases 1 and 2 of the
 [benchmark plan](plans/benchmarks.md). It is non-gating: CI runs its
 self-test and the Go peer's tests, never a measurement.
 
@@ -1370,11 +1370,15 @@ self-test and the Go peer's tests, never a measurement.
 mise run bench -- --list                       # groups, kinds and run counts
 mise run bench -- warm-connect-16b-c8          # one group, 3 rounds
 mise run bench -- warm-connect-1k-c8           # a primary group, 5 rounds
-mise run bench -- primary                      # the primary comparisons
+mise run bench -- primary                      # both phases' primary comparisons
 mise run bench -- --rounds 1 --warmup 1 --window 2 'warm-*'
 mise run bench -- --ruby 4.0.9 --yjit warm-connect-1k-c8
 mise run bench -- --ruby 3.4.12,4.0.9 phase1   # both Rubies, one results directory
 mise run bench -- --cpus client=0-1,server=2-3,driver=4-5 phase1
+mise run bench -- --cpus server=0-1,driver=2-3 phase2   # the Ruby hosts
+mise run bench -- --variant falcon-h1,falcon-h1-rack host-connect-1k-c8
+mise run bench -- demo-grpc-web-hosts           # gRPC-Web against the hosts
+mise run bench -- --plant driver=gzip_request host-connect-16b-c1
 mise run bench -- --render vendor/bench/<dir>  # rerender summary.md
 mise run bench:components                      # in-process component costs
 mise run falcon:bench:http1 -- --no-watcher    # HTTP/1 watcher ablation
@@ -1393,12 +1397,22 @@ list: every selected group runs on the first Ruby, then on the next,
 including its Go references and open-loop calibration, into the same
 directory.
 
-`--cpus` pins each role with `taskset`. The Go server and the Falcon host
-take the `server` set; a Ruby client and the Go reference client that stands
-in for it take the `client` set; the Falcon group's Go driver and its Go
-reference driver take the `driver` set, or the `client` set without one. The
-sets must not overlap, and each Go process's `GOMAXPROCS` is its set's CPU
-count.
+`phase1` and `phase2` select a phase's matrix, `all` both, and `primary`
+every phase's primary groups; demonstrations run only by name. Phase 2's
+hosts are `falcon-h1` (Falcon's native route over HTTP/1.1, Connect only),
+`falcon-h1-rack` (Falcon's Rack fallback, Connect only), `falcon-h2` (the
+same Falcon listener over HTTP/2) and `async-host` (`ConnectRPC::Async::Host`),
+each under its package launcher's `bench host_server` command
+(`bench/ruby/host_server.rb`) with its documented defaults. `--variant` takes
+host ids too and keeps the Go references and pairs the remaining entries
+need.
+
+`--cpus` pins each role with `taskset`. The Go server, the Falcon host and
+every phase 2 host take the `server` set; a Ruby client and the Go reference
+client that stands in for it take the `client` set; the Go driver in the
+Falcon and host groups and its Go reference driver take the `driver` set, or
+the `client` set without one. The sets must not overlap, and each Go
+process's `GOMAXPROCS` is its set's CPU count.
 
 Each invocation writes `vendor/bench/<UTC timestamp>-<label>/`: the
 `results.jsonl` records (run environment, every run, side and process
@@ -1422,8 +1436,11 @@ fails that run, naming its side or the supervisor, and the next run goes on.
 Connection evidence comes from the scenario entry: a Go reference pairs each
 call's local port with the server's connection (`port-paired`), a Ruby client
 relies on the Go server's request ledger alone (`server-side`), and the
-Falcon group uses the Go driver's dials (`driver-side`). The Go server
-records each request when it arrives and keeps one it has not finished as
+Falcon and host groups use the Go driver's dials (`driver-side`): each
+per-call dial names the call whose transport made it and must carry exactly
+that call, and a host's lifetime request total, counted by its entry hook,
+must equal the driver's on-wire calls. A run that records no call, or
+completes none inside its window, fails. The Go server records each request when it arrives and keeps one it has not finished as
 `unfinished` after a bounded drain. Every ledger entry is checked, a call id
 recorded twice fails the run, and each connection's request total must
 match the entries that name it.
@@ -1439,7 +1456,12 @@ intervals" table shows the largest. Result tables show each run's slowest
 call as `max`. User and system time come from
 `/proc/self/stat` in a bracket of their own. The Falcon group's watcher
 check compares lifetime totals: the unpatched server must start one watcher
-per request it served, and the patched server none.
+per request it served, and the patched server none. A phase 2 host checks
+every request in its Peer handler (`bench/lib/host_check.rb`) and records
+each request's encoding at the core `Server` entry it reaches; the hook count
+must equal the handler count. A host request counts as served at handler
+completion, before the host writes its response, and the summary shows the
+host's CPU per 1,000 calls beside the Go driver's.
 
 Open-loop groups run their calls on a worker pool the size of the smallest
 admission budget among the group's variants (128, from `ThreadedTransport`),
@@ -1460,12 +1482,23 @@ three rounds whose ranges do not overlap. A primary comparison, and an
 attribution pair in a primary group, with fewer than five rounds is labelled
 exploratory and carries no finding.
 
-`phase1` takes several hours with the default windows, so use short
-`--warmup`/`--window` values and `--rounds 1` for smoke runs. Committed
-baselines belong in `bench/results/<YYYY-MM-DD>-<label>/`, with the phase's
-D8 findings in `findings.md` beside them and the evidence runs those findings
-cite (demonstrations, component measurements) in sibling directories; pass a
-baseline with `--baseline` to list version drift. Other ad hoc runs stay in
+`phase1` and `phase2` each take hours with the default windows, so use short
+`--warmup`/`--window` values and `--rounds 1` for smoke runs.
+
+`--plant ROLE=KIND` (repeatable, development only) injects a fault into every
+run to check that the harness catches it on real sides: `server=corrupt` or
+`server=status` (the Go server or Ruby host corrupts a response or fails
+every call; the Go driver or Ruby client is named) and
+`driver=corrupt_request` or `driver=gzip_request` (the Go driver corrupts or
+gzips its requests; a Ruby host's request check names the host, and a Go
+reference run names its driver). When both sides fail, the run keeps both
+failures and names the side whose request check failed. The settings record
+the plant, and the summary marks the run as planted and not a baseline.
+
+Committed baselines belong in `bench/results/<YYYY-MM-DD>-<label>/`, with
+the phase's D8 findings in `findings.md` beside them and the evidence runs
+those findings cite (demonstrations, component measurements) in sibling
+directories; pass a baseline with `--baseline` to list version drift. Other ad hoc runs stay in
 `vendor/bench/`.
 
 `spec/bench_harness_spec.rb` is the harness self-test. It drives the real

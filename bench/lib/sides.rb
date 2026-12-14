@@ -8,16 +8,19 @@ require_relative "supervisor"
 
 module Bench
   # Builds the real sides of a run (docs/plans/benchmarks.md, D2 and D5): the
-  # Go peer's `serve` and `load` modes, Ruby clients and the Falcon host
-  # through their package launchers' `bench` command (net-http under the core
-  # bundle), each pinned with taskset when given a CPU set and stripped of
-  # proxy settings.
+  # Go peer's `serve` and `load` modes, Ruby clients, the Falcon watcher host
+  # and phase 2's Ruby hosts through their package launchers' `bench`
+  # command (net-http under the core bundle), each pinned with taskset when
+  # given a CPU set and stripped of proxy settings.
   #
-  # Pinning: the Go server and the Falcon host take the server set, and a
+  # Pinning: the Go server and every Ruby host take the server set, and a
   # Ruby client and the Go reference client standing in for it take the
-  # client set. The Falcon group's Go driver and its Go reference driver take
-  # the driver set, or the client set without one. Given sets must not
-  # overlap, and a Go process's GOMAXPROCS is its set's CPU count.
+  # client set. A host group's Go driver and its Go reference driver take the
+  # driver set, or the client set without one. Given sets must not overlap,
+  # and a Go process's GOMAXPROCS is its set's CPU count.
+  #
+  # plants (development only, `--plant`): role (:server, :driver) => kind,
+  # passed to that side's config in every run.
   class Sides
     PEER = File.join(ROOT, "vendor/bench/go/peer")
     LAUNCHERS = {
@@ -25,6 +28,8 @@ module Bench
       falcon: "gems/connectrpc-falcon/scripts/run.rb"
     }.freeze
     SETUP_TASKS = { core: "setup", async: "async:setup", hyper: "hyper:setup", falcon: "falcon:setup" }.freeze
+    # Development-only plants each role accepts (`--plant ROLE=KIND`).
+    PLANTS = { server: %w[corrupt status], driver: %w[corrupt_request gzip_request] }.freeze
     BUNDLE_DIRS = { core: "vendor/bundle", async: "vendor/async/bundle", hyper: "vendor/hyper/bundle",
                     falcon: "vendor/falcon/bundle" }.freeze
     PROXY_VARIABLES = %w[HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy].freeze
@@ -35,7 +40,7 @@ module Bench
     # ruby: the version every Ruby side runs ("3.4.12"). cpus: role (client,
     # server, driver) => taskset CPU list, or empty for unpinned runs.
     # certificates: {ca_file:, cert_file:, key_file:} for TLS entries.
-    def initialize(ruby:, cpus: {}, certificates: nil, yjit: false)
+    def initialize(ruby:, cpus: {}, certificates: nil, yjit: false, plants: {})
       @ruby = ruby
       @cpus = cpus.transform_keys(&:to_sym)
       @cpu_sets = @cpus.transform_values { |list| self.class.cpu_set(list) }
@@ -44,9 +49,13 @@ module Bench
 
       @certificates = certificates
       @yjit = yjit
+      @plants = plants.transform_keys(&:to_sym)
+      @plants.each do |role, kind|
+        raise ArgumentError, "unknown plant #{role}=#{kind}" unless PLANTS.fetch(role, []).include?(kind)
+      end
     end
 
-    def with_yjit = self.class.new(ruby: @ruby, cpus: @cpus, certificates: @certificates, yjit: true)
+    def with_yjit = self.class.new(ruby: @ruby, cpus: @cpus, certificates: @certificates, yjit: true, plants: @plants)
 
     # The unique CPUs of a taskset list such as "2-3,5".
     def self.cpu_set(list)
@@ -137,6 +146,7 @@ module Bench
         case entry.kind
         when :client then Matrix::VARIANTS.fetch(entry.variant).package
         when :server then :falcon
+        when :host then Matrix::HOSTS.fetch(entry.variant).package
         end
       end
     end
@@ -147,6 +157,7 @@ module Bench
       when :client then [go_server(group, entry, work), ruby_client(group, entry, work, loop_config)]
       when :reference then [go_server(group, entry, work), go_driver(group, entry, work)]
       when :server then [falcon_server(group, entry), go_driver(group, entry, work)]
+      when :host then [host_server(group, entry, work), go_driver(group, entry, work)]
       end
     end
 
@@ -164,7 +175,7 @@ module Bench
       config = { "protocol" => group.protocol, "tls" => entry.tls, "max_streams" => group.max_streams || 0,
                  "ledger_path" => File.join(work, Reconcile::LEDGER_FILE),
                  "connections_path" => File.join(work, Reconcile::CONNECTIONS_FILE),
-                 "response_delay_ms" => group.server_delay_ms || 0 }
+                 "response_delay_ms" => group.server_delay_ms || 0, "plant" => @plants[:server] }.compact
       config.merge!("cert_file" => @certificates.fetch(:cert_file), "key_file" => @certificates.fetch(:key_file)) if
         entry.tls
       SideSpec.new(name: "Go #{group.protocol == 'grpc' ? 'grpc-go' : 'connect-go'} server", role: :server,
@@ -176,7 +187,7 @@ module Bench
                  "connections" => entry.connections.to_s, "concurrency" => group.concurrency,
                  "payload" => group.payload_bytes, "call_timeout_s" => CALL_TIMEOUT_S,
                  "records_path" => File.join(work, "client.calls"),
-                 "dials_path" => File.join(work, Reconcile::DIALS_FILE) }
+                 "dials_path" => File.join(work, Reconcile::DIALS_FILE), "plant" => @plants[:driver] }.compact
       config["ca_file"] = @certificates.fetch(:ca_file) if entry.tls
       name = entry.kind == :reference ? "#{entry.id} driver" : "Go driver"
       role = load_role(group)
@@ -185,8 +196,8 @@ module Bench
     end
 
     # The Go load process stands in for the Ruby client in a client group
-    # and drives the Falcon host in the server group.
-    def load_role(group) = group.entries.any? { |entry| entry.kind == :server } ? :driver : :client
+    # and drives the Ruby host in a host group.
+    def load_role(group) = group.entries.any? { |entry| %i[server host].include?(entry.kind) } ? :driver : :client
 
     def ruby_client(group, entry, work, loop_config)
       variant = entry.variant
@@ -203,19 +214,33 @@ module Bench
     end
 
     def falcon_server(group, entry)
-      command, chdir, env = ruby_command(:falcon, "falcon_server")
+      command, chdir, env = ruby_command(:falcon, "falcon_server", role: :server)
       SideSpec.new(name: "Ruby #{entry.id} server", role: :server, command: command, env: env, chdir: chdir,
                    config: { "payload" => group.payload_bytes, "patched" => entry.patched })
+    end
+
+    # A phase 2 Ruby host (bench/ruby/host_server.rb) under its package's
+    # launcher, with the run's certificate and key over TLS.
+    def host_server(group, entry, work)
+      host = Matrix::HOSTS.fetch(entry.variant)
+      command, chdir, env = ruby_command(host.package, "host_server", role: :server)
+      config = { "host" => host.id, "package" => host.package.to_s, "path" => host.path, "protocol" => group.protocol,
+                 "payload" => group.payload_bytes, "tls" => entry.tls,
+                 "totals_path" => File.join(work, Reconcile::TOTALS_FILE), "plant" => @plants[:server] }.compact
+      config.merge!("cert_file" => @certificates.fetch(:cert_file), "key_file" => @certificates.fetch(:key_file)) if
+        entry.tls
+      SideSpec.new(name: "Ruby #{entry.id} host", role: :server, command: command, env: env, chdir: chdir,
+                   config: config)
     end
 
     def tls_client(entry)
       entry.tls ? { "ca_file" => @certificates.fetch(:ca_file) } : {}
     end
 
-    # A Ruby side under the requested Ruby and its package bundle.
-    def ruby_command(package, script, *arguments)
+    # A Ruby side under the requested Ruby and its package bundle, pinned to
+    # its role's CPU set: :server for a host, :client for a client.
+    def ruby_command(package, script, *arguments, role: :client)
       ruby = File.join(ruby_bin, "ruby")
-      role = script == "falcon_server" ? :server : :client
       command = if package == :core
                   [ruby, "-S", "bundle", "_4.0.23_", "exec", "ruby", "bench/ruby/#{script}.rb", *arguments]
                 else

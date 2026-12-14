@@ -177,11 +177,17 @@ module Bench
   end
 
   # Runs one closed- or open-loop run: the server side, then the client
-  # side, common boundaries, the client's record, the server's ledger, clean
-  # exits and reconciliation. A failed or hung side ends the run with its
-  # name, and so does any other error, naming the side being processed or
-  # the supervisor; every process group is stopped either way, and a group
-  # that survives its cleanup budget fails the run.
+  # side, common boundaries, both sides' records, clean exits and
+  # reconciliation. A failed or hung side ends the run with its name, and so
+  # does any other error, naming the side being processed or the
+  # supervisor; every process group is stopped either way, and a group that
+  # survives its cleanup budget fails the run.
+  #
+  # Both records are requested and collected, each by its own deadline,
+  # even when the first fails, and the run keeps every side's failure in
+  # "failures". The headline failure is the server's when it failed its
+  # request check (its peer sent a bad request, so the client's resulting
+  # call error follows from it); otherwise the client's, then the server's.
   class RunExecutor
     attr_reader :result
 
@@ -242,10 +248,30 @@ module Bench
       schedule = broadcast_schedule
       quiet(schedule.window_end)
       run_deadline = schedule.window_end + (@timing.drain * 1e9).round
-      collect(:client, run_deadline)
-      collect(:server, run_deadline + (@timing.cleanup * 1e9).round)
+      collect_both(run_deadline)
       @sides.each_value { |side| side.finish(deadline(@timing.cleanup)) }
       reconcile(schedule)
+    end
+
+    # Requests each record by its deadline whatever the other's outcome,
+    # then raises the headline failure with every failure recorded.
+    def collect_both(run_deadline)
+      failures = { client: run_deadline, server: run_deadline + (@timing.cleanup * 1e9).round }.filter_map do |role, at|
+        collect(role, at)
+        nil
+      rescue SideFailure => e
+        @result["sides"][role.to_s] = e.record.except("event") if e.record
+        e
+      end
+      return if failures.empty?
+
+      @result["failures"] = failures.map { |e| { "side" => e.side, "kind" => e.kind, "message" => e.message } }
+      raise headline(failures)
+    end
+
+    def headline(failures)
+      server = @specs.fetch(:server).name
+      failures.find { |e| e.side == server && e.record&.dig("failure", "check") == "request" } || failures.first
     end
 
     def reconcile(schedule)

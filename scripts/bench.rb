@@ -7,6 +7,8 @@
 #   mise run bench -- warm-connect-1k-c8 --rounds 1 --label smoke
 #   mise run bench -- primary --cpus client=1-2,server=3-4 --machine desk
 #   mise run bench -- phase1 --ruby 3.4.12,4.0.9 --label baseline
+#   mise run bench -- phase2 --cpus driver=1-2,server=3-4 --ruby 3.4.12,4.0.9
+#   mise run bench -- host-connect-1k-c8 --rounds 1 --plant driver=gzip_request
 #   mise run bench -- --render vendor/bench/20261214T120000-smoke
 #
 # Every run writes vendor/bench/<timestamp>-<label>/results.jsonl and renders
@@ -26,12 +28,12 @@ require_relative "../bench/lib/sides"
 require_relative "../bench/lib/summary"
 
 options = { rounds: nil, primary_rounds: nil, cpus: {}, yjit: false, rubies: [RUBY_VERSION], label: "adhoc",
-            machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil }
+            machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil, plants: {} }
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: mise run bench -- [options] SCENARIO..."
-  opts.separator "SCENARIO is a group id or shell pattern, `primary` or `phase1`; see --list."
-  opts.on("--list", "Print the phase 1 matrix and exit") { options[:list] = true }
-  opts.on("--variant LIST", Array, "Only these Ruby variants (and the references their topologies need)") do |list|
+  opts.separator "SCENARIO is a group id or shell pattern, `primary`, `phase1`, `phase2` or `all`; see --list."
+  opts.on("--list", "Print the phase 1 and phase 2 matrices and exit") { options[:list] = true }
+  opts.on("--variant LIST", Array, "Only these Ruby variants or hosts (and the references they need)") do |list|
     options[:variants] = list
   end
   opts.on("--rounds N", Integer, "Rounds for every group (default 3, primary groups 5)") do |n|
@@ -60,6 +62,13 @@ parser = OptionParser.new do |opts|
     options[:baseline] = File.join(dir, "results.jsonl")
   end
   opts.on("--render DIR", "Render DIR/summary.md from its results.jsonl and exit") { |dir| options[:render] = dir }
+  opts.on("--plant ROLE=KIND", "Self-test fault in every run (server=corrupt|status, " \
+                               "driver=corrupt_request|gzip_request); never for a baseline") do |pair|
+    role, kind = pair.split("=", 2)
+    raise OptionParser::InvalidArgument, pair unless Bench::Sides::PLANTS.fetch(role.to_sym, []).include?(kind)
+
+    options[:plants][role] = kind
+  end
 end
 scenarios = parser.parse!(ARGV)
 
@@ -77,22 +86,8 @@ end
 
 abort parser.help if scenarios.empty?
 
-def filter_variants(groups, variants)
-  return groups unless variants
-
-  groups.filter_map do |group|
-    ruby = group.ruby_entries.select { |entry| variants.include?(entry.variant) || entry.kind == :server }
-    next if ruby.empty?
-
-    topologies = ruby.map(&:topology)
-    references = group.references.select { |entry| topologies.include?(entry.topology) }
-    ids = ruby.map(&:id)
-    group.with(entries: ruby + references, pairs: group.pairs.select { |pair| pair.all? { |id| ids.include?(id) } })
-  end
-end
-
 begin
-  groups = filter_variants(Bench::Matrix.select(scenarios), options[:variants])
+  groups = Bench::Matrix.filter(Bench::Matrix.select(scenarios), options[:variants])
 rescue ArgumentError => e
   abort e.message
 end
@@ -109,7 +104,8 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
   certificates = Bench::Certificates.write(tmp)
   begin
     sides = options[:rubies].to_h do |ruby|
-      [ruby, Bench::Sides.new(ruby: ruby, cpus: options[:cpus], certificates: certificates, yjit: options[:yjit])]
+      [ruby, Bench::Sides.new(ruby: ruby, cpus: options[:cpus], certificates: certificates, yjit: options[:yjit],
+                              plants: options[:plants])]
     end
     missing = sides.values.flat_map { |ruby_sides| ruby_sides.missing(groups) }.uniq
   rescue ArgumentError => e
@@ -125,6 +121,7 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
     "cleanup_s" => timing.cleanup, "pinning" => sides.values.first.pinning,
     "first_call_processes" => Bench::Runner::FIRST_CALL_PROCESSES
   }
+  settings["plants"] = options[:plants] unless options[:plants].empty?
   runner = Bench::Runner.new(groups: groups, sides: sides, out: out, settings: settings, timing: timing,
                              seed: options[:seed], rounds: rounds, primary_rounds: primary_rounds)
   warn "Writing #{out}"

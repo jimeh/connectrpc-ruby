@@ -35,9 +35,11 @@ module Bench
     # stay in the work directory and the record keeps a count.
     LISTS = %w[connections dials held].freeze
     # D3: the entry declares its evidence. A Go reference pairs ports, a
-    # Ruby client has only the server's ledger, and the Falcon host's runs
-    # use the Go driver's dials.
-    EVIDENCE = { reference: "port-paired", client: "server-side", server: "driver-side" }.freeze
+    # Ruby client has only the server's ledger, and the Falcon host's and
+    # the phase 2 hosts' runs use the Go driver's dials (hosts add their
+    # lifetime request totals).
+    EVIDENCE = { reference: "port-paired", client: "server-side", server: "driver-side",
+                 host: "driver-side" }.freeze
 
     # sides: a Sides (or a stub factory with #run, #first_call and
     # #with_yjit) for this Ruby, or { Ruby version => sides } in run order.
@@ -220,7 +222,8 @@ module Bench
 
     def reconcile(group, entry, schedule, work)
       Reconcile.for_run(schedule: schedule, work: work, connections_model: entry.connections, rule: group.rule,
-                        http: entry.http == "1.1" ? 1 : 2, evidence: EVIDENCE.fetch(entry.kind))
+                        http: entry.http == "1.1" ? 1 : 2, evidence: EVIDENCE.fetch(entry.kind),
+                        host_totals: entry.kind == :host)
     end
 
     def records(group, entry, round, position, result, loop_config, purpose)
@@ -231,7 +234,7 @@ module Bench
                          "group_kind" => group.kind.to_s, "protocol" => group.protocol, "payload" => group.payload,
                          "concurrency" => group.concurrency, "loop" => group.loop.to_s, "rule" => group.rule.to_s,
                          "yjit" => group.yjit, "timeslice" => group.timeslice, "loop_config" => loop_config)
-      run.merge!(result.slice("status", "failure", "schedule", "reconcile", "elapsed_s", "survivors"))
+      run.merge!(result.slice("status", "failure", "failures", "schedule", "reconcile", "elapsed_s", "survivors"))
       run["prepared"] = result.select { |key, _| key.start_with?("prepared_") }
       run["quiescent_rss_kb"] = result.select { |key, _| key.start_with?("quiescent_rss_kb_") }
       run["logs"] = result["logs"] if result["status"] != "passed"

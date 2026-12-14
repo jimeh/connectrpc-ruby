@@ -27,10 +27,17 @@ module Bench
     # 2 exchange the connections they dialed for overlapping calls),
     # fail_before_call (building the client raises), version_drift (first
     # call 2 reports another gem version) and truncated_calls (the call
-    # records end mid-record). "report_ports" => false hides each call's
-    # local port, as a Ruby client's server-side evidence does;
-    # "send_encoding" configures what the adapter reports sending;
-    # "steps_path" receives the first call's load and build brackets.
+    # records end mid-record), no_calls (the call records are empty), and,
+    # as the Go driver's plants do, corrupt_request (the request payload's
+    # last byte flipped), gzip_request (the request declares gzip) and
+    # extra_dial (the first window call of a per-call worker dials a second,
+    # unused connection). "report_ports" => false hides each call's local
+    # port, as a Ruby client's server-side evidence does; "send_encoding"
+    # configures what the adapter reports sending; "steps_path" receives the
+    # first call's load and build brackets. With "dials_path" the adapter
+    # records its dials as the Go driver does (each per-call dial naming its
+    # call) and reports the port of the connection a call actually used, as
+    # the driver's GotConn hook does.
     # A failed call's error with the local port it used, which the Go
     # driver also records for failed calls.
     class CallError < ConnectRPC::Error
@@ -73,6 +80,8 @@ module Bench
         @messages = Integer(config.fetch("messages", 1))
         @window_start = nil
         @swap = Queue.new
+        @dials = config["dials_path"] && []
+        @dial_lock = Mutex.new
       end
 
       def schedule_hint(window_start) = @window_start = window_start
@@ -86,8 +95,8 @@ module Bench
         socket, dialed = connection(id)
         # The socket's budget comes from the absolute expiry at the call.
         socket.timeout = expiry_ns ? [(expiry_ns - Bench.now) / 1e9, 1e-6].max : timeout_s
-        socket.write("#{id} #{buffer.bytesize}\n")
-        socket.write(buffer)
+        socket.write("#{id} #{buffer.bytesize}#{' gzip' if @plant == 'gzip_request'}\n")
+        socket.write(@plant == "corrupt_request" ? corrupt(buffer) : buffer)
         payload = read_response(socket, id, buffer.bytesize)
         release(socket)
         [payload, @config.fetch("report_ports", true) ? dialed : 0]
@@ -103,9 +112,17 @@ module Bench
 
       def gauges = nil
 
-      def close = nil
+      def close
+        File.write(@config.fetch("dials_path"), JSON.generate(@dials)) if @dials
+      end
 
       private
+
+      def corrupt(buffer)
+        copy = buffer.dup
+        copy.setbyte(copy.bytesize - 1, copy.getbyte(-1) ^ 0xff)
+        copy
+      end
 
       # A known step in load or build ("step_delay_ms"), so the spec can
       # place the first-call boundary between the two.
@@ -114,9 +131,14 @@ module Bench
         sleep(Float(delay) / 1000) if delay
       end
 
-      def dial
+      # call: the call id a per-call dial is for, 0 for a pooled dial.
+      def dial(call = 0)
         socket = TCPSocket.new(*@address)
         socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+        if @dials
+          dial = { "port" => socket.local_address.ip_port, "at" => Bench.now, "call" => call }
+          @dial_lock.synchronize { @dials << dial.merge("id" => @dials.size + 1) }
+        end
         socket
       end
 
@@ -147,15 +169,26 @@ module Bench
         when "swap"
           swap(id)
         else
-          socket = dial
+          socket = dial(id)
+          extra_dial(current, id)
           [socket, socket.local_address.ip_port]
         end
       end
 
+      # The extra_dial plant: a second connection for the worker's first
+      # window call, closed unused.
+      def extra_dial(current, id)
+        return unless @plant == "extra_dial" && in_window? && !current[:stub_extra]
+
+        current[:stub_extra] = true
+        dial(id).close
+      end
+
       # Workers 1 and 2 each dial, then carry their first window call on the
-      # other's connection while reporting their own dial.
+      # other's connection while reporting their own dial (or, recording
+      # dials, the port they used).
       def swap(id)
-        socket = dial
+        socket = dial(id)
         port = socket.local_address.ip_port
         worker = id >> 32
         return [socket, port] unless in_window? && [1, 2].include?(worker) && !Thread.current[:stub_swapped]
@@ -172,7 +205,7 @@ module Bench
             other = candidate.last
           end
         end
-        [other, port]
+        [other, @dials ? other.local_address.ip_port : port]
       end
 
       def in_window? = @window_start && Bench.now >= @window_start
@@ -214,6 +247,7 @@ module Bench
 
       def write_records(data)
         data = data.byteslice(0, data.bytesize - 1) if @config["plant"] == "truncated_calls"
+        data = "".b if @config["plant"] == "no_calls"
         super
       end
     end
