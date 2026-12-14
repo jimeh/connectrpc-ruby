@@ -40,18 +40,25 @@ module Bench
 
     def name = @spec.name
 
+    # Spawns the side with asynchronous interrupts deferred, so an Interrupt
+    # or signal never lands between the spawn and the recording of its pid:
+    # the caller registers the side before starting it, and #stop then
+    # reaches every process that was started.
     def start
       input, @input = IO.pipe
       @output, output = IO.pipe
       options = { pgroup: true, in: input, out: output, err: [@log, "a"] }
       options[:chdir] = @spec.chdir if @spec.chdir
-      @pid = Process.spawn(@spec.env, *@spec.command, **options)
-      @waiter = Process.detach(@pid)
-      input.close
-      output.close
+      Thread.handle_interrupt(Object => :never) do
+        @pid = Process.spawn(@spec.env, *@spec.command, **options)
+        @waiter = Process.detach(@pid)
+      end
       self
     rescue SystemCallError => e
       raise SideFailure.new(name, "start", "could not start: #{e.message}")
+    ensure
+      input&.close
+      output&.close
     end
 
     def send_command(command)
@@ -126,11 +133,12 @@ module Bench
     end
 
     # TERM to the group, then KILL after the cleanup budget; true when no
-    # process of the group survives within it.
+    # process of the group survives within it. A side registered but never
+    # spawned, or whose spawn failed, has nothing to stop.
     def stop(cleanup)
+      @input.close unless @input.nil? || @input.closed?
       return true unless @pid
 
-      @input.close unless @input.closed?
       signal("TERM")
       signal("KILL") unless @waiter.join(cleanup)
       @waiter.join(cleanup)
@@ -171,7 +179,9 @@ module Bench
   # Runs one closed- or open-loop run: the server side, then the client
   # side, common boundaries, the client's record, the server's ledger, clean
   # exits and reconciliation. A failed or hung side ends the run with its
-  # name; every process group is stopped either way.
+  # name, and so does any other error, naming the side being processed or
+  # the supervisor; every process group is stopped either way, and a group
+  # that survives its cleanup budget fails the run.
   class RunExecutor
     attr_reader :result
 
@@ -190,16 +200,24 @@ module Bench
       FileUtils.mkdir_p(@work)
       run_sides
     rescue SideFailure => e
-      @result["status"] = e.kind == "hung" ? "hung" : "failed"
-      @result["failure"] = { "side" => e.side, "kind" => e.kind, "message" => e.message }
+      fail_run(e.side, e.kind, e.message, status: e.kind == "hung" ? "hung" : "failed")
       @result["sides"][role_of(e.side)] ||= e.record if e.record
+    rescue Reconcile::BadRecord => e
+      fail_run(@specs.fetch(e.role).name, "records", e.message)
+    rescue StandardError => e
+      fail_run(@processing || "supervisor", "error", "#{e.class}: #{e.message}")
     ensure
-      stop_all
+      Thread.handle_interrupt(Object => :never) { stop_all }
       @result["elapsed_s"] = ((Bench.now - started) / 1e9).round(3)
       @result["logs"] = logs
     end
 
     private
+
+    def fail_run(side, kind, message, status: "failed")
+      @result["status"] = status
+      @result["failure"] = { "side" => side, "kind" => kind, "message" => message }
+    end
 
     def role_of(name) = @specs.find { |_role, spec| spec.name == name }&.first&.to_s || name
 
@@ -207,8 +225,9 @@ module Bench
 
     def start(role, config)
       spec = @specs.fetch(role)
-      side = SideProcess.new(spec.with(config: config), @work).start
+      side = SideProcess.new(spec.with(config: config), @work)
       @sides[role] = side
+      side.start
       side.send_command("cmd" => "prepare", "config" => config)
       prepared = side.expect("prepared", deadline(@timing.prepare))
       @result["environments"][role.to_s] = prepared["environment"]
@@ -226,7 +245,12 @@ module Bench
       collect(:client, run_deadline)
       collect(:server, run_deadline + (@timing.cleanup * 1e9).round)
       @sides.each_value { |side| side.finish(deadline(@timing.cleanup)) }
-      @result["reconcile"] = @reconcile.call(@result, schedule, @work)
+      reconcile(schedule)
+    end
+
+    def reconcile(schedule)
+      @processing = "supervisor"
+      @result["reconcile"] = @reconcile.call(schedule, @work)
       fail_reconcile(@result["reconcile"])
     end
 
@@ -270,6 +294,7 @@ module Bench
 
     def collect(role, run_deadline)
       side = @sides.fetch(role)
+      @processing = side.name
       side.send_command("cmd" => "finish")
       @result["sides"][role.to_s] = side.expect("record", run_deadline).except("event")
     end
@@ -283,8 +308,13 @@ module Bench
     end
 
     def stop_all
-      survivors = @sides.reject { |_role, side| side.stop(@timing.cleanup) }
-      @result["survivors"] = survivors.values.map(&:name) unless survivors.empty?
+      survivors = @sides.reject { |_role, side| side.stop(@timing.cleanup) }.values.map(&:name)
+      return if survivors.empty?
+
+      @result["survivors"] = survivors
+      return unless @result["status"] == "passed"
+
+      fail_run(survivors.first, "cleanup", "a process of its group survived the cleanup budget")
     end
 
     def logs
@@ -299,7 +329,8 @@ module Bench
   # Runs one first-call run: one server, then `processes` fresh client
   # processes in turn, each timing only its first call at the boundary
   # bench/lib/first_call.rb defines. A process that fails before or during
-  # its first call fails the run.
+  # its first call fails the run, and so do processes that loaded different
+  # versions. Each distinct process environment is recorded with its count.
   class FirstCallExecutor < RunExecutor
     def initialize(processes:, **)
       @processes = processes
@@ -310,27 +341,44 @@ module Bench
 
     def run_sides
       server = start(:server, @specs.fetch(:server).config)
-      timings = Array.new(@processes) { |index| first_call(index, server["origin"]) }
+      environments = []
+      timings = Array.new(@processes) { |index| first_call(index, server["origin"], environments) }
       @result["sides"]["client"] = { "first_calls" => timings }
       @sides.delete(:client)
+      record_environments(environments)
       collect(:server, deadline(@timing.prepare))
       @sides[:server].finish(deadline(@timing.cleanup))
-      @result["reconcile"] = @reconcile.call(@result, nil, @work)
-      fail_reconcile(@result["reconcile"])
+      reconcile(nil)
     end
 
-    def first_call(index, origin)
+    def first_call(index, origin, environments)
       spec = @specs.fetch(:client)
       config = spec.config.merge("origin" => origin, "call_id" => index + 1,
                                  "records_path" => File.join(@work, "first-#{index}.calls"))
-      side = SideProcess.new(spec.with(name: "#{spec.name} process #{index + 1}", config: config), @work).start
+      side = SideProcess.new(spec.with(name: "#{spec.name} process #{index + 1}", config: config), @work)
       @sides[:client] = side
+      side.start
       side.send_command("cmd" => "prepare", "config" => config)
       reply = side.expect("first_call", deadline(@timing.prepare))
-      @result["environments"]["client_#{index + 1}"] = reply["environment"] if index.zero?
+      environments << reply["environment"]
       side.finish(deadline(@timing.cleanup))
       side.stop(@timing.cleanup)
       reply.except("event", "environment")
+    end
+
+    # Each distinct environment (apart from its pid) once, as "client",
+    # "client_2" and so on, with the number of processes that reported it.
+    def record_environments(environments)
+      distinct = environments.compact.group_by { |environment| environment.except("pid") }
+      distinct.each_with_index do |(environment, processes), index|
+        @result["environments"][index.zero? ? "client" : "client_#{index + 1}"] =
+          environment.merge("processes" => processes.size)
+      end
+      versions = distinct.keys.map { |environment| Environment.versions(environment) }.uniq
+      return if versions.size <= 1
+
+      raise SideFailure.new(@specs.fetch(:client).name, "versions",
+                            "the first-call processes loaded different versions: #{Environment.drift(versions)}")
     end
   end
 end

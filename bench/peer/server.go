@@ -3,11 +3,13 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
 	"net"
 	"net/http"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -37,7 +39,10 @@ const (
 // responses for the Go tests: "corrupt" flips a payload byte and "status"
 // fails every call. ResponseDelayMS holds each call before its response, so
 // the "Concurrency is observed" demonstration keeps streams open at the
-// server's limit; measured scenarios leave it zero.
+// server's limit; measured scenarios leave it zero. The ledger and the
+// connection records go to files in the run's work directory, never into the
+// record, since their size grows with the call count. DrainMS bounds how long
+// finish waits for in-flight handlers (default 2 s).
 type ServeConfig struct {
 	Protocol        string `json:"protocol"`
 	TLS             bool   `json:"tls"`
@@ -45,8 +50,10 @@ type ServeConfig struct {
 	KeyFile         string `json:"key_file"`
 	MaxStreams      uint32 `json:"max_streams"`
 	LedgerPath      string `json:"ledger_path"`
+	ConnectionsPath string `json:"connections_path"`
 	Plant           string `json:"plant"`
 	ResponseDelayMS int    `json:"response_delay_ms"`
+	DrainMS         int    `json:"drain_ms"`
 }
 
 // connRecord is one accepted socket, identified for its whole lifetime by its
@@ -148,42 +155,66 @@ func (s *Server) patternFor(size int) (*Pattern, error) {
 	return pattern, err
 }
 
-// call holds one request's ledger entry while it runs.
+// call holds one request's ledger entry while it runs. Its ledger slot is
+// published when the request arrives and rewritten as the call progresses,
+// so a request that never completes still has an entry.
 type call struct {
 	entry LedgerEntry
 	conn  *connRecord
+	slot  int
+	done  bool
 }
 
-func (s *Server) begin(address string, httpMajor int, callID string) (*call, error) {
+// begin records a request on receipt: its connection and HTTP version now,
+// its call id when the header carries one. The caller publishes it once the
+// request's wire encodings are known.
+func (s *Server) begin(address string, httpMajor int, callID string) *call {
 	s.inflight.Add(1)
-	current := &call{entry: LedgerEntry{Received: monotonic(), HTTP: uint32(httpMajor)}}
+	current := &call{entry: LedgerEntry{Received: monotonic(), HTTP: uint32(httpMajor)}, slot: -1}
 	current.conn = s.lookup(address)
 	if current.conn != nil {
 		current.entry.ConnID = current.conn.ID
+	}
+	if id, err := strconv.ParseUint(callID, 10, 64); err == nil {
+		current.entry.CallID = id
+	}
+	return current
+}
+
+// publish writes the call's current state into its ledger slot, appending
+// the slot and counting the request on its connection the first time. A call
+// that has not ended is published as unfinished.
+func (s *Server) publish(current *call) {
+	entry := current.entry
+	if !current.done {
+		entry.Outcome = ledgerUnfinished
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if current.slot >= 0 {
+		s.ledger[current.slot] = entry
+		return
+	}
+	current.slot = len(s.ledger)
+	s.ledger = append(s.ledger, entry)
+	if current.conn != nil {
 		current.conn.Calls.Add(1)
 	}
-	id, err := strconv.ParseUint(callID, 10, 64)
-	if err != nil {
-		current.entry.Outcome = ledgerNoCallID
-		return current, fmt.Errorf("request has no %s header", callHeader)
-	}
-	current.entry.CallID = id
-	return current, nil
 }
 
 func (s *Server) end(current *call) {
-	s.inflight.Add(-1)
 	current.entry.Done = monotonic()
 	if current.entry.Outcome == 0 {
 		current.entry.Outcome = ledgerOK
 	}
-	s.mu.Lock()
-	s.ledger = append(s.ledger, current.entry)
-	s.mu.Unlock()
+	current.done = true
+	s.publish(current)
+	s.inflight.Add(-1)
 }
 
-// respond checks the request payload against the pattern and echoes it.
-func (s *Server) respond(current *call, sizeHeaderValue string, in *pb.Message) (*pb.Message, error) {
+// respond checks the request payload against the pattern and echoes it. A
+// response delay ends early when the client abandons the call.
+func (s *Server) respond(ctx context.Context, current *call, sizeHeaderValue string, in *pb.Message) (*pb.Message, error) {
 	size, err := strconv.Atoi(sizeHeaderValue)
 	if err != nil {
 		current.entry.Outcome = ledgerBadInput
@@ -207,7 +238,14 @@ func (s *Server) respond(current *call, sizeHeaderValue string, in *pb.Message) 
 		return nil, errors.New("planted failure")
 	}
 	if s.config.ResponseDelayMS > 0 {
-		time.Sleep(time.Duration(s.config.ResponseDelayMS) * time.Millisecond)
+		timer := time.NewTimer(time.Duration(s.config.ResponseDelayMS) * time.Millisecond)
+		defer timer.Stop()
+		select {
+		case <-timer.C:
+		case <-ctx.Done():
+			current.entry.Outcome = ledgerCanceled
+			return nil, ctx.Err()
+		}
 	}
 	value := fmt.Sprintf("conn=%d;http=%d", current.entry.ConnID, current.entry.HTTP)
 	return &pb.Message{Value: value, Payload: payload}, nil
@@ -253,18 +291,20 @@ func (s *Server) connectHandler() http.Handler {
 	unary := connect.NewUnaryHandler(unaryPath,
 		func(ctx context.Context, request *connect.Request[pb.Message]) (*connect.Response[pb.Message], error) {
 			current := ctx.Value(callKey{}).(*call)
-			if current.entry.Outcome == ledgerNoCallID {
+			if current.entry.CallID == 0 {
+				current.entry.Outcome = ledgerNoCallID
 				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("missing %s", callHeader))
 			}
-			response, err := s.respond(current, request.Header().Get(sizeHeader), request.Msg)
+			response, err := s.respond(ctx, current, request.Header().Get(sizeHeader), request.Msg)
 			if err != nil {
 				return nil, connect.NewError(connect.CodeInvalidArgument, err)
 			}
 			return connect.NewResponse(response), nil
 		}, options...)
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
-		current, _ := s.begin(request.RemoteAddr, request.ProtoMajor, request.Header.Get(callHeader))
+		current := s.begin(request.RemoteAddr, request.ProtoMajor, request.Header.Get(callHeader))
 		current.entry.ReqEncoding = encodingCode(request.Header.Get("Content-Encoding"))
+		s.publish(current)
 		recorder := &recordingWriter{ResponseWriter: writer, current: current}
 		unary.ServeHTTP(recorder, request.WithContext(context.WithValue(request.Context(), callKey{}, current)))
 		if request.Context().Err() != nil && current.entry.Outcome == 0 {
@@ -295,7 +335,8 @@ func (g *grpcStats) TagRPC(ctx context.Context, _ *stats.RPCTagInfo) context.Con
 	if values := metadata.ValueFromIncomingContext(ctx, callHeader); len(values) > 0 {
 		callID = values[0]
 	}
-	current, _ := g.server.begin(address, 2, callID)
+	current := g.server.begin(address, 2, callID)
+	g.server.publish(current)
 	return context.WithValue(ctx, callKey{}, current)
 }
 
@@ -311,10 +352,10 @@ func (g *grpcStats) HandleRPC(ctx context.Context, event stats.RPCStats) {
 			if values := event.Header.Get(callHeader); len(values) > 0 {
 				if id, err := strconv.ParseUint(values[0], 10, 64); err == nil {
 					current.entry.CallID = id
-					current.entry.Outcome = 0
 				}
 			}
 		}
+		g.server.publish(current)
 	case *stats.OutHeader:
 		current.entry.Encoding = encodingCode(event.Compression)
 	case *stats.End:
@@ -341,7 +382,7 @@ func (p *grpcPeer) Unary(ctx context.Context, in *pb.Message) (*pb.Message, erro
 	if values := metadata.ValueFromIncomingContext(ctx, sizeHeader); len(values) > 0 {
 		size = values[0]
 	}
-	response, err := p.server.respond(current, size, in)
+	response, err := p.server.respond(ctx, current, size, in)
 	if err != nil {
 		if current.entry.Outcome == ledgerError {
 			return nil, status.Error(codes.Internal, err.Error())
@@ -436,7 +477,8 @@ func (s *Server) Close() {
 	}
 }
 
-// Ledger returns a copy of every request seen so far.
+// Ledger returns a copy of every request seen so far, each as it stood when
+// last published.
 func (s *Server) Ledger() []LedgerEntry {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -446,6 +488,10 @@ func (s *Server) Ledger() []LedgerEntry {
 func (s *Server) Connections() []map[string]any {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.connectionsLocked()
+}
+
+func (s *Server) connectionsLocked() []map[string]any {
 	records := make([]map[string]any, 0, len(s.conns))
 	for _, record := range s.conns {
 		records = append(records, map[string]any{
@@ -454,6 +500,26 @@ func (s *Server) Connections() []map[string]any {
 		})
 	}
 	return records
+}
+
+// Finish waits up to drain for in-flight handlers to end, then returns one
+// consistent snapshot of the ledger and the connection records: each
+// connection's call count equals its ledger entries, and a request still
+// running is in the ledger as unfinished rather than missing. It reports
+// whether every handler ended within the drain.
+func (s *Server) Finish(drain time.Duration) ([]LedgerEntry, []map[string]any, bool) {
+	deadline := time.Now().Add(drain)
+	drained := true
+	for s.inflight.Load() > 0 {
+		if !time.Now().Before(deadline) {
+			drained = false
+			break
+		}
+		time.Sleep(time.Millisecond)
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return append([]LedgerEntry(nil), s.ledger...), s.connectionsLocked(), drained
 }
 
 func (s *Server) Gauges() map[string]any {
@@ -497,13 +563,26 @@ func serve(control *Control, commands <-chan Command) error {
 			go meter.Run()
 			control.Emit(map[string]any{"event": "scheduled", "quiescent_rss_kb": meter.quiescent})
 		case "finish":
-			ledger := server.Ledger()
+			drain := time.Duration(server.config.DrainMS) * time.Millisecond
+			if drain <= 0 {
+				drain = 2 * time.Second
+			}
+			ledger, connections, drained := server.Finish(drain)
 			if err := writeRecords(server.config.LedgerPath, ledger); err != nil {
 				return err
 			}
+			if err := writeJSON(server.config.ConnectionsPath, connections); err != nil {
+				return err
+			}
+			unfinished := 0
+			for index := range ledger {
+				if ledger[index].Outcome == ledgerUnfinished {
+					unfinished++
+				}
+			}
 			record := map[string]any{
-				"event": "record", "requests": len(ledger), "connections": server.Connections(),
-				"max_streams": server.MaxStreams(),
+				"event": "record", "requests": len(ledger), "connections": len(connections),
+				"unfinished": unfinished, "drained": drained, "max_streams": server.MaxStreams(),
 			}
 			if meter != nil {
 				schedule := meter.schedule
@@ -521,4 +600,17 @@ func serve(control *Control, commands <-chan Command) error {
 		}
 	}
 	return errors.New("control input ended before finish")
+}
+
+// writeJSON writes value to path as one JSON document; an empty path writes
+// nothing.
+func writeJSON(path string, value any) error {
+	if path == "" {
+		return nil
+	}
+	data, err := json.Marshal(value)
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, data, 0o644)
 }

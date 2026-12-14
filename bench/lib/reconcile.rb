@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "json"
 require_relative "ledger"
 
 module Bench
@@ -9,73 +10,103 @@ module Bench
   # server saw, a completed call it never saw fails the run, and a call
   # neither saw counts by the client's outcome.
   #
-  # Evidence: "port-paired" when the side reports each call's local port (the
-  # Go driver and references, stubs), also matched to the server's remote
-  # port; "server-side" when it cannot (Ruby clients), in which case a swap
-  # between two overlapping per-call calls is not detectable; "driver-side"
-  # when the Ruby host keeps no ledger and the Go driver's own dial records
-  # carry the connections (the Falcon group).
+  # The scenario entry declares the evidence, never the data:
+  # "port-paired" (the Go driver and references, and the self-test's stubs)
+  # requires every on-wire call to report the local port that the server's
+  # connection came from; "server-side" (Ruby clients, which cannot see their
+  # port) relies on the ledger alone, so a swap between two overlapping
+  # per-call calls is not detectable; "driver-side" (the Falcon group, whose
+  # Ruby host keeps no ledger) builds connections from the Go driver's dials.
   class Reconcile
+    EVIDENCE = %w[port-paired server-side driver-side].freeze
+    LEDGER_FILE = "server.ledger"
+    CONNECTIONS_FILE = "server.connections.json"
+    DIALS_FILE = "client.dials.json"
+
     Connection = Data.define(:id, :accepted, :closed, :remote_port, :calls)
+
+    # A side's output that cannot be read; role is :client or :server.
+    class BadRecord < StandardError
+      attr_reader :role
+
+      def initialize(role, message)
+        @role = role
+        super(message)
+      end
+    end
 
     attr_reader :failures
 
     # Reconciles one run from its work directory: every *.calls file, and
-    # the server's ledger and connection records, or with driver_side the
-    # Go driver's dials.
-    def self.for_run(result:, schedule:, work:, connections_model:, rule:, http:, driver_side: false)
-      calls = Dir.glob(File.join(work, "*.calls")).flat_map { |path| Ledger.read_calls(path) }
-      options = { calls: calls, schedule: schedule, connections_model: connections_model, rule: rule, http: http }
-      if driver_side
-        options[:dials] = result.dig("sides", "client", "dials")
+    # the server's ledger and connection records, or for driver-side
+    # evidence the Go driver's dials. Unreadable output raises BadRecord
+    # naming the side that wrote it.
+    def self.for_run(schedule:, work:, connections_model:, rule:, http:, evidence:)
+      calls = read(:client) { Dir.glob(File.join(work, "*.calls")).flat_map { |path| Ledger.read_calls(path) } }
+      options = { calls: calls, schedule: schedule, connections_model: connections_model, rule: rule, http: http,
+                  evidence: evidence }
+      if evidence == "driver-side"
+        options[:dials] = read(:client) { JSON.parse(File.read(File.join(work, DIALS_FILE))) }
       else
-        ledger = File.join(work, "server.ledger")
-        options[:entries] = File.exist?(ledger) ? Ledger.read_entries(ledger) : []
-        options[:connections] = result.dig("sides", "server", "connections") || []
+        ledger = File.join(work, LEDGER_FILE)
+        connections = File.join(work, CONNECTIONS_FILE)
+        options[:entries] = read(:server) { File.exist?(ledger) ? Ledger.read_entries(ledger) : [] }
+        options[:connections] = read(:server) do
+          File.exist?(connections) ? JSON.parse(File.read(connections)).map { |hash| connection(hash) } : []
+        end
       end
       new(**options).call
     end
 
+    def self.read(role)
+      yield
+    rescue ArgumentError, KeyError, TypeError, NoMatchingPatternError, JSON::ParserError, SystemCallError => e
+      raise BadRecord.new(role, "unreadable output: #{e.class}: #{e.message}")
+    end
+
+    def self.connection(hash)
+      Connection.new(Integer(hash.fetch("id")), Integer(hash.fetch("accepted")), Integer(hash.fetch("closed", 0)),
+                     Integer(hash.fetch("remote_port")), Integer(hash.fetch("calls")))
+    end
+
     # calls: Ledger::Call records. entries: Ledger::Entry records, or nil
-    # with dials for driver-side evidence. connections: server connection
-    # hashes. connections_model: :pooled or :per_call. rule: :full_reuse,
-    # :open or :exempt. http: the declared HTTP major version.
-    def initialize(calls:, schedule:, connections_model:, rule:, http:, entries: nil, connections: [], dials: nil,
-                   encoding: "identity")
+    # with dials for driver-side evidence. connections: Connection records
+    # or their hashes. connections_model: :pooled or :per_call. rule:
+    # :full_reuse, :open or :exempt. http: the declared HTTP major version.
+    def initialize(calls:, schedule:, connections_model:, rule:, http:, evidence:, entries: nil, connections: [],
+                   dials: nil, encoding: "identity")
+      raise ArgumentError, "unknown evidence #{evidence.inspect}" unless EVIDENCE.include?(evidence)
+
       @calls = calls
       @schedule = schedule
       @model = connections_model
       @rule = rule
       @http = http
       @encoding = encoding
+      @evidence = evidence
       @failures = []
-      if entries
-        @entries = entries
-        @connections = connections.map { |conn| connection(conn) }
-        @evidence = calls.any? { |call| call.port.positive? } ? "port-paired" : "server-side"
-      else
+      if evidence == "driver-side"
         @connections, @entries = driver_side(dials)
-        @evidence = "driver-side"
+      else
+        @entries = entries || []
+        @connections = connections.map { |conn| conn.is_a?(Connection) ? conn : self.class.connection(conn) }
       end
       @by_id = @connections.to_h { |conn| [conn.id, conn] }
     end
 
     def call
       ledger = check_ledger
+      check_totals unless @evidence == "driver-side"
       check_rule(ledger) unless @rule == :exempt
       { "evidence" => @evidence, "status" => @failures.empty? ? "passed" : "failed",
         "failures" => @failures.first(20), "failure_count" => @failures.size,
         "accepted" => @connections.size, "opened_in_window" => opened_in_window.size,
         "on_wire" => ledger.size, "calls" => @calls.size,
-        "not_on_wire" => @calls.count { |call| !ledger.key?(call.id) } }
+        "not_on_wire" => @calls.count { |call| !ledger.key?(call.id) },
+        "ledger_entries" => @entries.size, "unfinished" => @entries.count { |entry| entry.outcome == :unfinished } }
     end
 
     private
-
-    def connection(hash)
-      Connection.new(Integer(hash.fetch("id")), Integer(hash.fetch("accepted")), Integer(hash.fetch("closed", 0)),
-                     Integer(hash.fetch("remote_port")), Integer(hash.fetch("calls")))
-    end
 
     # The Go driver's dials become connections; each call joins the dial
     # with its local port that preceded it.
@@ -97,28 +128,33 @@ module Bench
 
     def fail!(message) = @failures << message
 
+    # Every entry is checked, not only one per call id. No phase 1 variant
+    # resends a request the server received (hyper's GOAWAY retries cover
+    # only requests the server never processed), so a call id the ledger
+    # holds twice is unexplained and fails. Returns the known calls' entries.
     def check_ledger
-      ledger = {}
-      @entries.each do |entry|
-        if entry.call_id.zero?
-          fail!("the server received a request without a call id")
-        elsif ledger.key?(entry.call_id) && ledger[entry.call_id].outcome == :ok
-          next
-        else
-          ledger[entry.call_id] = entry
-        end
-      end
+      by_id = @entries.group_by(&:call_id)
+      unnamed = by_id.delete(0)
+      fail!("the server received #{unnamed.size} request(s) without a call id") if unnamed
       known = @calls.to_h { |call| [call.id, call] }
-      ledger.each_key { |id| fail!("the server saw call #{id}, which the client never recorded") unless known.key?(id) }
-      @calls.each { |call| check_call(call, ledger[call.id]) }
-      ledger.select { |id, _| known.key?(id) }
+      by_id.each do |id, entries|
+        fail!("the server saw call #{id}, which the client never recorded") unless known.key?(id)
+        fail!("the server recorded call #{id} #{entries.size} times; no variant resends a received request") if
+          entries.size > 1
+      end
+      @calls.each { |call| check_call(call, by_id[call.id]) }
+      by_id.slice(*known.keys).transform_values(&:first)
     end
 
-    def check_call(call, entry)
-      if entry.nil?
+    def check_call(call, entries)
+      if entries.nil?
         fail!("call #{call.id} completed but the server ledger has no entry for it") if call.outcome == :completed
         return
       end
+      entries.each { |entry| check_entry(call, entry) }
+    end
+
+    def check_entry(call, entry)
       if call.outcome == :completed && entry.outcome != :ok
         fail!("call #{call.id} completed but the server recorded #{entry.outcome}")
       end
@@ -131,9 +167,33 @@ module Bench
         fail!("client side: call #{call.id} sent a #{entry.request_encoding} request body, " \
               "scenario expects #{@encoding}")
       end
-      return if entry.encoding == @encoding
+      if entry.encoding != @encoding
+        fail!("server side: call #{call.id} got a #{entry.encoding} response, scenario expects #{@encoding}")
+      end
+      check_port(call, conn) if @evidence == "port-paired"
+    end
 
-      fail!("server side: call #{call.id} got a #{entry.encoding} response, scenario expects #{@encoding}")
+    # Port-paired evidence: the side's local port for each on-wire call
+    # names the connection it used, and must be the server's remote port.
+    def check_port(call, conn)
+      if call.port.zero?
+        fail!("call #{call.id} reached the server but reported no local port (port-paired evidence)")
+      elsif conn.remote_port != call.port
+        fail!("call #{call.id} reported local port #{call.port}, the server's connection #{conn.id} " \
+              "came from port #{conn.remote_port}")
+      end
+    end
+
+    # Each connection's request total, counted by the server, matches the
+    # ledger entries that name it.
+    def check_totals
+      named = @entries.group_by(&:conn_id).transform_values(&:size)
+      @connections.each do |conn|
+        count = named.fetch(conn.id, 0)
+        next if conn.calls == count
+
+        fail!("server side: connection #{conn.id} counted #{conn.calls} request(s), the ledger names it #{count} times")
+      end
     end
 
     def opened_in_window
@@ -148,7 +208,6 @@ module Bench
       elsif @rule == :full_reuse
         full_reuse(ledger)
       end
-      check_ports(ledger) if @evidence == "port-paired"
     end
 
     # A pooled entry's window calls all use connections that carried a
@@ -160,10 +219,7 @@ module Bench
       @calls.each do |call|
         next unless call.outcome == :completed && @schedule.in_window?(call.finish)
 
-        entry = ledger[call.id]
-        next unless entry
-
-        conn = @by_id[entry.conn_id]
+        conn = ledger[call.id] && @by_id[ledger[call.id].conn_id]
         next unless conn
 
         unless conn.accepted < @schedule.window_start && ready[conn.id]
@@ -196,20 +252,6 @@ module Bench
         elsif conn.accepted < call.start || conn.accepted > call.finish
           fail!("call #{call.id} used connection #{conn.id}, accepted outside the call")
         end
-      end
-    end
-
-    # The side's local port for each call names the connection it opened or
-    # used; the server's remote port for the call's connection must match.
-    def check_ports(ledger)
-      @calls.each do |call|
-        entry = ledger[call.id]
-        conn = entry && @by_id[entry.conn_id]
-        next unless conn && call.port.positive?
-        next if conn.remote_port == call.port
-
-        fail!("call #{call.id} reported local port #{call.port}, the server's connection #{conn.id} " \
-              "came from port #{conn.remote_port}")
       end
     end
   end

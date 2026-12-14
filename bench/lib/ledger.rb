@@ -17,7 +17,10 @@ module Bench
 
     OUTCOMES = { completed: 1, rejected: 2, timed_out: 3, expired_in_queue: 4, unavailable: 5, failed: 6 }.freeze
     OUTCOME_NAMES = OUTCOMES.invert.freeze
-    SERVER_OUTCOMES = { 1 => :ok, 2 => :error, 3 => :canceled, 4 => :bad_request, 5 => :no_call_id }.freeze
+    # :unfinished marks a request still running when the server took its
+    # snapshot (bench/peer/server.go Finish).
+    SERVER_OUTCOMES = { 1 => :ok, 2 => :error, 3 => :canceled, 4 => :bad_request, 5 => :no_call_id,
+                        6 => :unfinished }.freeze
     ENCODINGS = { 0 => "identity", 1 => "gzip", 2 => "other" }.freeze
 
     Call = Data.define(:id, :intended, :start, :finish, :port, :outcome)

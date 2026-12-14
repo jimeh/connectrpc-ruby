@@ -8,13 +8,19 @@ module Bench
   # D5 and D6), also after a failed or hung run. It reports medians with
   # their minimum and maximum, applies the range-overlap rule only to
   # declared primary pairs and attribution pairs, and makes no claim from a
-  # failed, incomplete or one-round group. Go references appear only under
-  # "Go references", without a verdict. Each Ruby gets its own section and
+  # failed or incomplete group or one with fewer than three rounds (D6). A
+  # primary group's comparison with fewer than five rounds is exploratory
+  # and carries no finding. Go references appear only under "Go
+  # references", without a verdict. Each Ruby gets its own section and
   # primary comparisons; results from different Rubies never merge.
   class Summary
+    CLAIM_ROUNDS = 3
+    PRIMARY_ROUNDS = 5
     P99_CALLS = 1_000
     P999_CALLS = 10_000
     QUANTILES = [["p50", 0.5], ["p90", 0.9], ["p99", 0.99], ["p99.9", 0.999]].freeze
+    # The quantiles and each run's slowest call.
+    LATENCY_COLUMNS = [*QUANTILES.map(&:first), "max"].freeze
     SWAP_NOTE = "Server-side evidence cannot detect a swap between two overlapping per-call calls, since a " \
                 "Ruby client cannot report its local port (contract R1)."
     HYPER_NOTE = "hyper's native (Rust) memory appears only in RSS; GC and allocation counters do not see it."
@@ -64,6 +70,7 @@ module Bench
       records = @by_ruby.fetch(ruby, [])
       @ruby = ruby
       @runs = records.select { |record| record["type"] == "run" && record["purpose"].nil? }
+      @calibration_runs = records.select { |record| record["type"] == "run" && record["purpose"] == "calibration" }
       @sides = records.select { |record| record["type"] == "side" && record["purpose"].nil? }
       @groups = records.select { |record| record["type"] == "group" }
       @calibrations = records.select { |record| record["type"] == "calibration" }
@@ -97,6 +104,7 @@ module Bench
       line("- Warm-up #{settings['warmup_s']} s, window #{settings['window_s']} s, drain #{settings['drain_s']} s; " \
            "rounds #{settings['rounds']} (primary #{settings['primary_rounds']}); seed #{settings['seed']}")
       status = @supervisor ? @supervisor["status"] : "incomplete (no supervisor record)"
+      status = "#{status} (#{@supervisor['reason']})" if @supervisor&.dig("reason")
       groups = @by_ruby.values.flatten.count { |record| record["type"] == "group" }
       runs = @by_ruby.values.flatten.count { |record| record["type"] == "run" && record["purpose"].nil? }
       line("- Supervisor: #{status}; #{groups} groups, #{runs} runs across #{@rubies.size} Ruby version(s)")
@@ -188,7 +196,8 @@ module Bench
       line
       line("#{primary_count(groups)} primary comparison(s) on this Ruby. A difference is reported only when the " \
            "two variants' ranges across rounds do not overlap. Range overlap is a descriptive rule, not a " \
-           "significance test.")
+           "significance test. No comparison claims anything below #{CLAIM_ROUNDS} rounds, and a primary " \
+           "comparison below #{PRIMARY_ROUNDS} rounds is exploratory, with no finding.")
       line
       rows = groups.flat_map do |group|
         (group["pairs"] || []).map { |pair| comparison_row(group, pair) }
@@ -211,14 +220,20 @@ module Bench
       a, b = pair.map { |entry| stats(metric_values(group, entry, metric)) }
       unit, digits = metric == :server_cpu ? [" CPU s/1000 calls", 4] : [" calls/s", 0]
       [group, metric == :server_cpu ? "server CPU per 1,000 calls" : "throughput",
-       "#{pair[0]} #{spread(a, unit, digits)}", "#{pair[1]} #{spread(b, unit, digits)}", verdict(group, pair, a, b)]
+       "#{pair[0]} #{spread(a, unit, digits)}", "#{pair[1]} #{spread(b, unit, digits)}",
+       verdict(group, pair, a, b, primary: true)]
     end
 
-    # D6's rule; no claim from a failed, incomplete or one-round group.
-    def verdict(group, pair, first, second)
+    # D6's rule: no claim from a failed or incomplete group or below three
+    # rounds, and a primary group's comparison below five rounds is
+    # exploratory, with no finding.
+    def verdict(group, pair, first, second, primary:)
       return "no claim: the group failed or is incomplete" unless complete?(group)
-      return "no claim: one round" if rounds(group) < 2
+      return "no claim: fewer than #{CLAIM_ROUNDS} rounds" if rounds(group) < CLAIM_ROUNDS
       return "no claim: missing runs" unless first && second && [first, second].all? { |s| s["n"] == rounds(group) }
+      if primary && rounds(group) < PRIMARY_ROUNDS
+        return "exploratory (#{rounds(group)} rounds; a primary comparison needs #{PRIMARY_ROUNDS}): no finding"
+      end
 
       if first["max"] < second["min"] || second["max"] < first["min"]
         higher = first["median"] > second["median"] ? pair[0] : pair[1]
@@ -235,7 +250,8 @@ module Bench
       line("### Results")
       line
       line("Medians across rounds with [minimum-maximum]. p99 needs at least #{P99_CALLS} calls in a run and p99.9 " \
-           "at least #{P999_CALLS}; CPU-contention groups show p50 only and no CPU, GC or allocation figures. " \
+           "at least #{P999_CALLS}; max is each run's slowest call. CPU-contention groups show p50 only and no " \
+           "maximum, CPU, GC or allocation figures. " \
            "Throughput and latency count the nominal window; CPU, GC and allocations per call count each side's " \
            "resource interval (see Resource intervals).")
       line
@@ -258,8 +274,10 @@ module Bench
       runs.map { |run| run["entry"] }.uniq
     end
 
+    # The quantiles and the slowest call ("max") per run, as stats across
+    # runs.
     def percentiles(runs, role = "client", contention: false)
-      QUANTILES.to_h do |name, quantile|
+      figures = QUANTILES.to_h do |name, quantile|
         values = runs.map do |run|
           histogram = side(run, role)&.dig("histogram")
           next unless histogram
@@ -272,6 +290,8 @@ module Bench
         end
         [name, stats(values)]
       end
+      maxima = contention ? [] : runs.map { |run| side(run, role)&.dig("histogram", "max") }
+      figures.merge("max" => stats(maxima))
     end
 
     def micros(stats)
@@ -290,7 +310,7 @@ module Bench
         row = [entry, "#{runs.size}/#{runs_for(group['group'], entry).size}",
                spread(stats(runs.map { |run| side(run, "client")&.dig("completed") })),
                spread(stats(runs.map { |run| throughput(run) }), "/s")]
-        row.concat(QUANTILES.map { |name, _| micros(latency[name]) })
+        row.concat(LATENCY_COLUMNS.map { |name| micros(latency[name]) })
         unless contention
           row << spread(stats(runs.map { |run| cpu_per_thousand(run, role) }), " s", 4)
           row << spread(stats(runs.map { |run| side(run, role)&.dig("gc", "per_call", "total_allocated_objects") }),
@@ -307,7 +327,7 @@ module Bench
         row << watcher(runs) if falcon
         row
       end
-      headings = ["Entry", "Passed", "Completed in window", "Throughput"] + QUANTILES.map(&:first)
+      headings = ["Entry", "Passed", "Completed in window", "Throughput"] + LATENCY_COLUMNS
       headings += ["CPU per 1,000 calls", "Allocations per call", "Peak sampled RSS", "VmHWM"] unless contention
       headings << (falcon ? "Watcher starts / requests (resource interval; lifetime)" : "Checker cost")
       table(headings, rows)
@@ -368,16 +388,19 @@ module Bench
 
     def open_results(group)
       calibration = @calibrations.find { |record| record["for"] == group["group"] }
-      if calibration
-        line("Calibrated from #{calibration['group']} (#{calibration['status']}): slowest plaintext throughput " \
+      if calibration&.dig("status") == "passed"
+        line("Calibrated from #{calibration['group']} (passed): slowest plaintext throughput " \
              "#{calibration['slowest']&.round(1)} calls/s; call deadline #{calibration['deadline_s']&.round(3)} s.")
+        line
+      elsif calibration
+        line("Calibration from #{calibration['group']} failed: #{calibration['failure'] || 'no reason recorded'}.")
         line
       end
       rows = ruby_entries(group).flat_map do |entry|
         runs_for(group["group"], entry).map { |run| open_row(entry, run) }
       end
       table(["Entry", "Round", "Status", "Offered", "Achieved", "Cohort", "Outcomes", "Backlog at window end",
-             "Late starts (median, max delay)", *QUANTILES.map(&:first)], rows)
+             "Late starts (median, max delay)", *LATENCY_COLUMNS], rows)
       line
       line("Latency is time to success from each call's intended start. A rank that unsuccessful calls reach shows " \
            "\"no success by the deadline\". Achieved counts calls completed inside the window. The backlog counts " \
@@ -396,6 +419,10 @@ module Bench
         value = histogram.percentile(quantile, cohort)
         value ? format("%.1f us", value / 1e3) : "no success by the deadline"
       end
+      quantiles << if histogram.nil? || histogram.max.nil? then "-"
+                   elsif histogram.count < cohort then "no success by the deadline"
+                   else format("%.1f us", histogram.max / 1e3)
+                   end
       offered = client["offered_rate"]
       achieved = throughput(run)
       backlog = client["backlog"] || {}
@@ -454,7 +481,7 @@ module Bench
            "comparison.")
       line
       rows = @groups.flat_map { |group| reference_rows(group) }
-      table(%w[Group Reference Passed Throughput p50 p99], rows)
+      table(%w[Group Reference Passed Throughput p50 p99 max], rows)
       line
     end
 
@@ -466,11 +493,11 @@ module Bench
         runs = passed(source, reference)
         label = source == group["group"] ? reference : "#{reference} (from #{source})"
         if runs.empty?
-          [group["group"], label, "0", "missing", "-", "-"]
+          [group["group"], label, "0", "missing", "-", "-", "-"]
         else
           latency = percentiles(runs)
           [group["group"], label, runs.size, spread(stats(runs.map { |run| throughput(run) }), "/s"),
-           micros(latency["p50"]), micros(latency["p99"])]
+           micros(latency["p50"]), micros(latency["p99"]), micros(latency["max"])]
         end
       end
     end
@@ -492,7 +519,7 @@ module Bench
         end
         pairs.select { |a, b, _| entries.include?(a) && entries.include?(b) }.map do |a, b, kind|
           first, second = [a, b].map { |entry| stats(metric_values(group["group"], entry, :throughput)) }
-          verdict = verdict(group["group"], [a, b], first, second)
+          verdict = verdict(group["group"], [a, b], first, second, primary: group["primary"])
           verdict = "#{kind} difference: #{verdict}" if verdict.start_with?("ranges do not overlap")
           [group["group"], kind, "#{a} #{spread(first, '/s')}", "#{b} #{spread(second, '/s')}", verdict]
         end
@@ -519,16 +546,23 @@ module Bench
       line
     end
 
+    # Failed runs, calibration runs included, and failed calibrations with
+    # the reason their open-loop groups did not run.
     def failures
-      failed = @runs.reject { |run| run["status"] == "passed" }
+      failed = (@runs + @calibration_runs).reject { |run| run["status"] == "passed" }
+      calibrations = @calibrations.reject { |record| record["status"] == "passed" }
       line("### Failures")
       line
-      line("None.") if failed.empty?
+      line("None.") if failed.empty? && calibrations.empty?
       failed.each do |run|
         failure = run["failure"] || {}
-        line("- #{run['group']} #{run['entry']} round #{run['round']}: #{run['status']}; " \
+        purpose = run["purpose"] ? " (#{run['purpose']})" : ""
+        line("- #{run['group']} #{run['entry']} round #{run['round']}#{purpose}: #{run['status']}; " \
              "#{failure['side']} (#{failure['kind']}): #{failure['message']}")
         line("  - survivors: #{run['survivors'].join(', ')}") if run["survivors"]
+      end
+      calibrations.each do |record|
+        line("- calibration from #{record['group']} for #{record['for']}: #{record['failure']}")
       end
       line
     end
@@ -543,22 +577,32 @@ module Bench
       ours = versions(@records)
       theirs = versions(@baseline)
       changed = (ours.keys | theirs.keys).sort.filter_map do |key|
-        [key, theirs[key] || "absent", ours[key] || "absent"] if ours[key] != theirs[key]
+        next if ours[key] == theirs[key]
+
+        [*key, theirs[key]&.join(", ") || "absent", ours[key]&.join(", ") || "absent"]
       end
-      table(%w[Component Baseline This], changed)
+      table(%w[Ruby Package Component Baseline This], changed)
       line
     end
 
+    # Component versions keyed by [Ruby, package, component], each a sorted
+    # set, so two processes of one key that disagree both show. The Go
+    # peer's sides are keyed under the Ruby whose runs they served.
     def versions(records)
-      records.select { |record| record["type"] == "process_environment" }.each_with_object({}) do |record, map|
+      sets = Hash.new { |hash, key| hash[key] = [] }
+      records.select { |record| record["type"] == "process_environment" }.each do |record|
         env = record["environment"] || {}
-        (env["gems"] || {}).each { |name, version| map["gem #{name}"] = version }
-        (env["hyper_crates"] || {}).each { |name, version| map["crate #{name}"] = version }
-        (env["modules"] || {}).each { |name, version| map["go module #{name}"] = version }
-        map["ruby"] = env["ruby"] if env["ruby"]
-        map["go"] = env["go"] if env["go"]
-        map["openssl"] = env.dig("openssl", "library") if env["openssl"]
+        ruby = record["ruby"] || "unknown"
+        package = env["package"] || (env["go"] ? "go peer" : "unknown")
+        add = ->(component, version) { sets[[ruby, package, component]] |= [version.to_s] }
+        (env["gems"] || {}).each { |name, version| add.call("gem #{name}", version) }
+        (env["hyper_crates"] || {}).each { |name, version| add.call("crate #{name}", version) }
+        (env["modules"] || {}).each { |name, version| add.call("go module #{name}", version) }
+        add.call("yjit", env["yjit"]) unless env["yjit"].nil?
+        add.call("go", env["go"]) if env["go"]
+        add.call("openssl", env.dig("openssl", "library")) if env["openssl"]
       end
+      sets.transform_values(&:sort)
     end
 
     # Where each side's resource interval (bench/lib/meter.rb) fell against

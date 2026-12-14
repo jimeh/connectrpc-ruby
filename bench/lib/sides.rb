@@ -12,6 +12,12 @@ module Bench
   # through their package launchers' `bench` command (net-http under the core
   # bundle), each pinned with taskset when given a CPU set and stripped of
   # proxy settings.
+  #
+  # Pinning: the Go server and the Falcon host take the server set, and a
+  # Ruby client and the Go reference client standing in for it take the
+  # client set. The Falcon group's Go driver and its Go reference driver take
+  # the driver set, or the client set without one. Given sets must not
+  # overlap, and a Go process's GOMAXPROCS is its set's CPU count.
   class Sides
     PEER = File.join(ROOT, "vendor/bench/go/peer")
     LAUNCHERS = {
@@ -32,11 +38,32 @@ module Bench
     def initialize(ruby:, cpus: {}, certificates: nil, yjit: false)
       @ruby = ruby
       @cpus = cpus.transform_keys(&:to_sym)
+      @cpu_sets = @cpus.transform_values { |list| self.class.cpu_set(list) }
+      overlapping = @cpu_sets.keys.combination(2).find { |a, b| @cpu_sets[a].intersect?(@cpu_sets[b]) }
+      raise ArgumentError, "CPU sets #{overlapping.join(' and ')} overlap" if overlapping
+
       @certificates = certificates
       @yjit = yjit
     end
 
     def with_yjit = self.class.new(ruby: @ruby, cpus: @cpus, certificates: @certificates, yjit: true)
+
+    # The unique CPUs of a taskset list such as "2-3,5".
+    def self.cpu_set(list)
+      parts = list.to_s.split(",")
+      raise ArgumentError, "empty CPU list #{list.inspect}" if parts.empty?
+
+      parts.flat_map do |part|
+        match = /\A(\d+)(?:-(\d+))?\z/.match(part.strip)
+        raise ArgumentError, "malformed CPU list #{list.inspect}" unless match
+
+        first = Integer(match[1], 10)
+        last = match[2] ? Integer(match[2], 10) : first
+        raise ArgumentError, "malformed CPU list #{list.inspect}" if last < first
+
+        (first..last).to_a
+      end.uniq
+    end
 
     def abi = "#{@ruby[/\A\d+\.\d+/]}.0"
     def minor = @ruby[/\A\d+\.\d+/]
@@ -54,22 +81,48 @@ module Bench
                     end
     end
 
-    # Every package bundle and build a selection needs, checked before
-    # anything starts; each problem names the task that fixes it.
+    # Every Ruby, package bundle and build a selection needs, checked before
+    # anything starts; each problem names the task that fixes it. The Ruby
+    # must run and report its version, and each package must load its
+    # library through the same launcher and environment its sides use
+    # (bench/ruby/preflight.rb), which fails on an incomplete bundle or, for
+    # hyper, a missing extension for this Ruby minor.
     def missing(groups)
       packages = groups.flat_map { |group| packages(group) }.uniq
       problems = []
       problems << "the Go peer is not built; run `mise run bench:peer`" unless File.executable?(PEER)
+      return problems if packages.empty?
+
+      ruby_problem = ruby_check
+      return problems << ruby_problem if ruby_problem
+
       packages.each do |package|
-        unless Dir.exist?(File.join(ROOT, BUNDLE_DIRS.fetch(package), "ruby", abi))
-          problems << "the #{package} bundle for Ruby #{@ruby} is missing; run `#{setup_command(package)}`"
-        end
-      end
-      if packages.include?(:hyper) &&
-         !File.exist?(File.join(ROOT, "gems/connectrpc-hyper/lib/connectrpc/hyper", minor, "connectrpc_hyper.so"))
-        problems << "the hyper extension for Ruby #{minor} is not built; run `#{setup_command(:hyper)}`"
+        problem = if Dir.exist?(File.join(ROOT, BUNDLE_DIRS.fetch(package), "ruby", abi))
+                    preflight(package)
+                  else
+                    "the #{package} bundle for Ruby #{@ruby} is missing"
+                  end
+        problems << "#{problem}; run `#{setup_command(package)}`" if problem
       end
       problems
+    end
+
+    def ruby_check
+      output, status = Open3.capture2e(File.join(ruby_bin, "ruby"), "-v")
+      return if status.success? && output.start_with?("ruby #{@ruby}")
+
+      "Ruby #{@ruby} does not run (#{output.lines.first.to_s.strip}); run `mise run setup:tools`"
+    rescue ArgumentError, SystemCallError => e
+      e.message
+    end
+
+    def preflight(package)
+      command, chdir, env = ruby_command(package, "preflight", package.to_s)
+      output, status = Open3.capture2e(env, *command, chdir: chdir)
+      return if status.success?
+
+      detail = Sanitize.text(output.lines.map(&:strip).reject(&:empty?).last(3).join(" | "))
+      "the #{package} bundle for Ruby #{@ruby} does not load (#{detail})"
     end
 
     def setup_command(package)
@@ -109,7 +162,9 @@ module Bench
 
     def go_server(group, entry, work)
       config = { "protocol" => group.protocol, "tls" => entry.tls, "max_streams" => group.max_streams || 0,
-                 "ledger_path" => File.join(work, "server.ledger"), "response_delay_ms" => group.server_delay_ms || 0 }
+                 "ledger_path" => File.join(work, Reconcile::LEDGER_FILE),
+                 "connections_path" => File.join(work, Reconcile::CONNECTIONS_FILE),
+                 "response_delay_ms" => group.server_delay_ms || 0 }
       config.merge!("cert_file" => @certificates.fetch(:cert_file), "key_file" => @certificates.fetch(:key_file)) if
         entry.tls
       SideSpec.new(name: "Go #{group.protocol == 'grpc' ? 'grpc-go' : 'connect-go'} server", role: :server,
@@ -120,12 +175,18 @@ module Bench
       config = { "protocol" => group.protocol, "http" => entry.http, "tls" => entry.tls,
                  "connections" => entry.connections.to_s, "concurrency" => group.concurrency,
                  "payload" => group.payload_bytes, "call_timeout_s" => CALL_TIMEOUT_S,
-                 "records_path" => File.join(work, "client.calls") }
+                 "records_path" => File.join(work, "client.calls"),
+                 "dials_path" => File.join(work, Reconcile::DIALS_FILE) }
       config["ca_file"] = @certificates.fetch(:ca_file) if entry.tls
       name = entry.kind == :reference ? "#{entry.id} driver" : "Go driver"
-      SideSpec.new(name: name, role: :client, command: [*taskset(:driver), PEER, "load"], env: go_env(:driver),
+      role = load_role(group)
+      SideSpec.new(name: name, role: :client, command: [*taskset(role), PEER, "load"], env: go_env(role),
                    chdir: ROOT, config: config)
     end
+
+    # The Go load process stands in for the Ruby client in a client group
+    # and drives the Falcon host in the server group.
+    def load_role(group) = group.entries.any? { |entry| entry.kind == :server } ? :driver : :client
 
     def ruby_client(group, entry, work, loop_config)
       variant = entry.variant
@@ -187,15 +248,9 @@ module Bench
       list ? ["taskset", "-c", list] : []
     end
 
-    # The number of CPUs in a taskset list such as "2-3,5".
     def cpu_count(role)
-      list = cpus_for(role)
-      return unless list
-
-      list.split(",").sum do |part|
-        first, last = part.split("-").map { |value| Integer(value) }
-        last ? last - first + 1 : 1
-      end
+      set = role == :driver && !@cpu_sets.key?(:driver) ? @cpu_sets[:client] : @cpu_sets[role]
+      set&.size
     end
 
     def pinning

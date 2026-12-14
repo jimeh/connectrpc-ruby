@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
@@ -17,6 +18,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -116,7 +118,7 @@ func runPair(t *testing.T, top topology, connections string, concurrency int, pl
 	record := driver.Run(schedule, meter)
 	return runResult{
 		record: record, calls: readCalls(t, filepath.Join(directory, "calls.bin")), ledger: server.Ledger(),
-		conns: server.Connections(), dials: record["dials"].([]dialRecord), server: server, windows: schedule,
+		conns: server.Connections(), dials: driver.Dials(), server: server, windows: schedule,
 	}
 }
 
@@ -435,5 +437,118 @@ func TestPayloadChecksCompareContentAndStreamLength(t *testing.T) {
 	}
 	if err := pattern.CheckStream(7, 3, stream[:2]); err == nil || !strings.Contains(err.Error(), "2 messages") {
 		t.Errorf("short stream passed: %v", err)
+	}
+}
+
+// ---------- the ledger keeps requests that never completed ----------
+
+// rawClient calls a real server over h2c without the driver, so a test
+// controls each call's lifetime.
+func rawClient(protocol, origin string) *connect.Client[pb.Message, pb.Message] {
+	protocols := new(http.Protocols)
+	protocols.SetUnencryptedHTTP2(true)
+	options := []connect.ClientOption{}
+	if protocol == "grpc" {
+		options = append(options, connect.WithGRPC())
+	}
+	httpClient := &http.Client{Transport: &http.Transport{Protocols: protocols, DisableCompression: true}}
+	return connect.NewClient[pb.Message, pb.Message](httpClient, origin+unaryPath, options...)
+}
+
+// startCall sends call id from a goroutine and returns its result channel.
+func startCall(ctx context.Context, client *connect.Client[pb.Message, pb.Message], id uint64) <-chan error {
+	pattern, _ := NewPattern(64)
+	request := connect.NewRequest(&pb.Message{Payload: pattern.Fill(nil, id, 0)})
+	request.Header().Set(callHeader, strconv.FormatUint(id, 10))
+	request.Header().Set(sizeHeader, "64")
+	result := make(chan error, 1)
+	go func() {
+		_, err := client.CallUnary(ctx, request)
+		result <- err
+	}()
+	return result
+}
+
+// awaitInflight polls the server's in-flight gauge until it reaches count,
+// for at most 5 s.
+func awaitInflight(t *testing.T, server *Server, count int64) {
+	t.Helper()
+	deadline := time.Now().Add(5 * time.Second)
+	for server.inflight.Load() != count {
+		if time.Now().After(deadline) {
+			t.Fatalf("the server has %d calls in flight, expected %d", server.inflight.Load(), count)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
+func entryFor(t *testing.T, ledger []LedgerEntry, id uint64) LedgerEntry {
+	t.Helper()
+	var found []LedgerEntry
+	for _, entry := range ledger {
+		if entry.CallID == id {
+			found = append(found, entry)
+		}
+	}
+	if len(found) != 1 {
+		t.Fatalf("call %d has %d ledger entries in %v", id, len(found), ledger)
+	}
+	return found[0]
+}
+
+func TestLedgerKeepsRequestsThatNeverCompleted(t *testing.T) {
+	for _, protocol := range []string{"connect", "grpc"} {
+		t.Run(protocol, func(t *testing.T) {
+			// Every response is held far longer than the test runs, so no call
+			// completes: one the client abandons, one still waiting at finish.
+			server, err := StartServer(ServeConfig{Protocol: protocol, ResponseDelayMS: 60_000})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer server.Close()
+			client := rawClient(protocol, server.Origin())
+			abandon, cancel := context.WithCancel(context.Background())
+			abandoned := startCall(abandon, client, 1)
+			waiting := startCall(context.Background(), client, 2)
+			awaitInflight(t, server, 2)
+			cancel()
+			if err := <-abandoned; err == nil {
+				t.Fatal("the abandoned call succeeded")
+			}
+			// The abandoned handler ends within the drain; the waiting one
+			// cannot, so the drain runs out and its entry stays unfinished.
+			ledger, connections, drained := server.Finish(500 * time.Millisecond)
+			if drained {
+				t.Error("the drain reported every handler ended while call 2 was held")
+			}
+			first, second := entryFor(t, ledger, 1), entryFor(t, ledger, 2)
+			if first.Outcome != ledgerCanceled {
+				t.Errorf("the abandoned call's outcome is %d, expected canceled (%d)", first.Outcome, ledgerCanceled)
+			}
+			if second.Outcome != ledgerUnfinished {
+				t.Errorf("the waiting call's outcome is %d, expected unfinished (%d)", second.Outcome, ledgerUnfinished)
+			}
+			// The two calls may dial concurrently; each connection's count
+			// still matches the entries that name it.
+			perConn := map[uint64]uint64{first.ConnID: 0, second.ConnID: 0}
+			for _, entry := range ledger {
+				perConn[entry.ConnID]++
+			}
+			seen := 0
+			for _, conn := range connections {
+				id := conn["id"].(uint64)
+				if count, ok := perConn[id]; ok {
+					seen++
+					if conn["calls"].(uint64) != count {
+						t.Errorf("connection %d counts %v calls, the ledger names it %d times", id, conn["calls"], count)
+					}
+				}
+			}
+			if first.ConnID == 0 || second.ConnID == 0 || seen != len(perConn) {
+				t.Errorf("entries on connections %d and %d; connection records %v", first.ConnID, second.ConnID, connections)
+			}
+			server.Close()
+			<-waiting
+		})
 	}
 }

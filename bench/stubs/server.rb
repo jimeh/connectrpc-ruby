@@ -4,7 +4,10 @@
 # a TCP line protocol, a request ledger and connection records in the Go
 # peer's formats, and planted faults. A request is "<call id> <size>\n" and
 # the payload; a response is "<status> <encoding> <trailer> <count>\n" and
-# then each message as "<bytesize>\n" and its bytes.
+# then each message as "<bytesize>\n" and its bytes. As the Go server does,
+# it records each request in the ledger when it arrives and updates the
+# entry when the response is sent.
+require "json"
 require "socket"
 require_relative "../lib/control"
 require_relative "../lib/ledger"
@@ -15,13 +18,20 @@ require_relative "fault"
 
 module Bench
   module Stubs
+    # Plants (config "plant"): corrupt, status, no_trailer, gzip and
+    # short_stream break the response on the wire; drop_ledger leaves
+    # requests out of the ledger; no_conn_record reports no connections;
+    # ledger_gzip and ledger_http1 record a gzip response or HTTP/1.1 in the
+    # ledger while the wire stays as the scenario declares; duplicate records
+    # the first window request twice.
     class Server
       Conn = Struct.new(:id, :accepted, :closed, :remote_port, :calls)
 
       def initialize(control: FaultyControl.new(Control.attach))
         @control = control
         @lock = Mutex.new
-        @entries = +"".b
+        @entries = []
+        @held = []
         @conns = []
         @inflight = 0
         @done = []
@@ -81,13 +91,12 @@ module Bench
         while (line = socket.gets)
           id, size = line.split.map { |value| Integer(value) }
           payload = socket.read(size)
-          received = Bench.now
-          @lock.synchronize { @inflight += 1 }
+          entry = receive(id, conn)
           respond(socket, id, payload)
           @lock.synchronize do
             @inflight -= 1
-            conn.calls += 1
-            record(id, conn, received) unless @plant == "drop_ledger"
+            entry&.[]=(3, Bench.now)
+            entry&.[]=(5, 1)
             @done << Bench.now
             @served.broadcast
           end
@@ -99,13 +108,38 @@ module Bench
         socket.close unless socket.closed?
       end
 
-      def record(id, conn, received)
-        encoding = @plant == "gzip" ? 1 : 0
-        Ledger.pack_entry(@entries, id, conn.id, received, Bench.now, @http, 1, 0, encoding)
+      # Counts the request on its connection and records its ledger entry,
+      # unfinished, as it arrives: call id, connection id, receive and done
+      # times, HTTP version, outcome, request and response encoding.
+      def receive(id, conn)
+        received = Bench.now
+        @lock.synchronize do
+          @inflight += 1
+          conn.calls += 1
+          next if @plant == "drop_ledger"
+
+          http = @plant == "ledger_http1" ? 1 : @http
+          encoding = %w[gzip ledger_gzip].include?(@plant) ? 1 : 0
+          entry = [id, conn.id, received, 0, http, 6, 0, encoding]
+          @entries << entry
+          duplicate(entry, conn)
+          entry
+        end
+      end
+
+      def duplicate(entry, conn)
+        return unless @plant == "duplicate" && !@duplicated && @schedule&.in_window?(entry[2])
+
+        @duplicated = true
+        conn.calls += 1
+        copy = entry.dup
+        copy[3] = copy[2]
+        copy[5] = 1
+        @entries << copy
       end
 
       def respond(socket, id, payload)
-        hold
+        hold(id)
         sleep(Float(@config["delay_ms"]) / 1000) if @config["delay_ms"]
         status = @plant == "status" ? 500 : 200
         encoding = @plant == "gzip" ? "gzip" : "identity"
@@ -120,12 +154,15 @@ module Bench
       end
 
       # Holds every response that would be sent during the pause interval
-      # until the interval ends.
-      def hold
+      # until the interval ends, and records which calls it held.
+      def hold(id)
         return unless @pause_start
 
         now = Bench.now
-        Bench.sleep_until(@pause_end) if now >= @pause_start && now < @pause_end
+        return unless now >= @pause_start && now < @pause_end
+
+        @lock.synchronize { @held << id }
+        Bench.sleep_until(@pause_end)
       end
 
       # Plants a slow resource read: the meter's first /proc/self/stat read
@@ -162,15 +199,19 @@ module Bench
 
       def finish
         @listener.close
-        File.binwrite(@config.fetch("ledger_path"), @entries)
-        connections = @lock.synchronize do
-          (@plant == "no_conn_record" ? [] : @conns).map do |conn|
+        entries, connections = @lock.synchronize do
+          [@entries.map(&:dup), (@plant == "no_conn_record" ? [] : @conns).map do |conn|
             { "id" => conn.id, "accepted" => conn.accepted, "closed" => conn.closed,
               "remote_port" => conn.remote_port, "calls" => conn.calls }
-          end
+          end]
         end
-        record = { "event" => "record", "requests" => @entries.bytesize / Ledger::ENTRY_SIZE,
-                   "connections" => connections }
+        File.binwrite(@config.fetch("ledger_path"),
+                      entries.each_with_object(+"".b) { |entry, buffer| Ledger.pack_entry(buffer, *entry) })
+        File.write(@config.fetch("connections_path"), JSON.generate(connections))
+        # Like the Go peer before its lists moved to files, the record
+        # carries the per-connection list (and the held call ids), whose
+        # size grows with the call count; the runner must count them.
+        record = { "event" => "record", "requests" => entries.size, "connections" => connections, "held" => @held }
         if @meter
           calls = completed_between(*@meter.interval)
           record.merge!(@meter.record(calls, resources: false))

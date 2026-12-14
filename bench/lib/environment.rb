@@ -12,15 +12,20 @@ module Bench
   # Removes what must never reach a results directory: the repository's
   # absolute location, the home directory, the user and host names, and any
   # other absolute path (kept as its last two components).
+  #
+  # A user or host name of three or more characters is removed wherever it
+  # appears. A shorter one would match inside ordinary words, so it is
+  # removed only as a whole token: between characters that cannot be part of
+  # a name, such as spaces, punctuation and path separators, so "jm" goes
+  # from "/srv/jm/x.rb" and "jm@host" but stays in "jmp".
   module Sanitize
     ABSOLUTE = %r{(?<![\w.~<>-])/(?:[^\s:'"()\[\]{},]+/)*[^\s:'"()\[\]{},/]+}
+    SHORT = 3
 
     module_function
 
     def secrets
-      @secrets ||= [Socket.gethostname, Etc.getlogin, ENV.fetch("USER", nil)].compact.reject do |name|
-        name.length < 3
-      end.uniq
+      @secrets ||= [Socket.gethostname, Etc.getlogin, ENV.fetch("USER", nil)].compact.reject(&:empty?).uniq
     end
 
     def text(value)
@@ -28,8 +33,14 @@ module Bench
       home = Dir.home
       result = result.gsub(home, "~") if home && home.length > 1
       result = result.gsub(ABSOLUTE) { |path| "<path>/#{path.split('/').last(2).join('/')}" }
-      secrets.each { |secret| result = result.gsub(secret, "<redacted>") }
+      secrets.each { |secret| result = result.gsub(pattern(secret), "<redacted>") }
       result
+    end
+
+    def pattern(secret)
+      return secret if secret.length >= SHORT
+
+      /(?<![[:alnum:]_])#{Regexp.escape(secret)}(?![[:alnum:]_])/
     end
 
     def deep(value)
@@ -66,6 +77,26 @@ module Bench
     end
 
     def yjit? = defined?(RubyVM::YJIT) ? RubyVM::YJIT.enabled? : false
+
+    VERSION_KEYS = %w[ruby yjit gems openssl hyper_crates go modules].freeze
+
+    # The parts of a process environment that name versions; processes of
+    # one side must agree on them.
+    def versions(environment) = environment.slice(*VERSION_KEYS)
+
+    # What differs between version sets, for a failure message: top-level
+    # keys, and gem, crate or module names inside the version maps.
+    def drift(sets)
+      keys = sets.flat_map(&:keys).uniq.sort
+      keys.flat_map do |key|
+        values = sets.map { |set| set[key] }
+        next [] if values.uniq.size <= 1
+        next ["#{key} #{values.uniq.map(&:inspect).join(' vs ')}"] unless values.all?(Hash)
+
+        names = values.flat_map(&:keys).uniq.sort.select { |name| values.map { |value| value[name] }.uniq.size > 1 }
+        names.map { |name| "#{key} #{name} #{values.map { |value| value[name] || 'absent' }.uniq.join(' vs ')}" }
+      end.join("; ")
+    end
 
     def hyper_crates
       lock = File.join(ROOT, "gems/connectrpc-hyper/Cargo.lock")

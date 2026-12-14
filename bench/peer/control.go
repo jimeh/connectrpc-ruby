@@ -242,14 +242,16 @@ const (
 	callUnavailable  = 5
 	callFailed       = 6
 
-	ledgerOK        = 1
-	ledgerError     = 2
-	ledgerCanceled  = 3
-	ledgerBadInput  = 4
-	ledgerNoCallID  = 5
-	encodingNone    = 0
-	encodingGzip    = 1
-	encodingUnknown = 2
+	ledgerOK       = 1
+	ledgerError    = 2
+	ledgerCanceled = 3
+	ledgerBadInput = 4
+	ledgerNoCallID = 5
+	// A request still running when the server took its snapshot.
+	ledgerUnfinished = 6
+	encodingNone     = 0
+	encodingGzip     = 1
+	encodingUnknown  = 2
 )
 
 type CallRecord struct {

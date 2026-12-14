@@ -46,6 +46,7 @@ module Bench
       end
       event.merge!("elapsed_ns" => finished - started, "outcome" => outcome.to_s,
                    "rss_kb" => Procfs.status_kb("VmRSS"))
+      event["encodings"] = adapter.encodings if adapter.respond_to?(:encodings)
       File.binwrite(config.fetch("records_path"),
                     Ledger.pack_call(+"".b, id, started, started, finished, port, outcome))
       event["failure"] = { "check" => "first call", "message" => "#{outcome}: #{failure}" } if failure
@@ -58,7 +59,7 @@ module Bench
     # Returns [outcome, failure or nil, local port, payload]; the caller
     # reads the clock before it checks the payload.
     def call(adapter, id, buffer)
-      result = adapter.call(id, buffer, timeout_s: 30, deadline_s: nil)
+      result = adapter.call(id, buffer, timeout_s: 30, expiry_ns: nil)
       payload, port = result.is_a?(Array) ? result : [result, 0]
       [:completed, nil, port, payload]
     rescue StandardError => e

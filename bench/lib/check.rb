@@ -55,13 +55,14 @@ module Bench
     end
 
     # Maps a call's exception to its outcome: [:rejected, :timed_out,
-    # :unavailable or :failed, description].
+    # :unavailable or :failed, description]. ConnectRPC::Error#code is a
+    # String ("deadline_exceeded"); a Symbol is accepted too.
     def classify(error)
-      code = error.respond_to?(:code) ? error.code : nil
+      code = error.respond_to?(:code) ? error.code&.to_s : nil
       message = error.message.to_s
       case code
-      when :deadline_exceeded then [:timed_out, message]
-      when :unavailable then [message == ADMISSION_FULL ? :rejected : :unavailable, message]
+      when "deadline_exceeded" then [:timed_out, message]
+      when "unavailable" then [message == ADMISSION_FULL ? :rejected : :unavailable, message]
       else [:failed, "#{error.class}#{" (#{code})" if code}: #{message}"]
       end
     end

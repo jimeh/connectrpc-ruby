@@ -10,9 +10,12 @@
 #   mise run bench -- --render vendor/bench/20261214T120000-smoke
 #
 # Every run writes vendor/bench/<timestamp>-<label>/results.jsonl and renders
-# summary.md from it, also after a failed, hung or interrupted run. With
-# several Rubies, every selected group runs on the first, then on the next,
-# into the same directory. The exit status is non-zero when any run failed.
+# summary.md from it, also after a failed, hung or interrupted (SIGINT or
+# SIGTERM) run. Per-call records, ledgers and raw stderr go to
+# vendor/bench/.work/<timestamp>-<label>/, outside the results directory, and
+# are removed as each run is reconciled. With several Rubies, every selected
+# group runs on the first, then on the next, into the same directory. The
+# exit status is non-zero unless every run passed.
 require "optparse"
 require "tmpdir"
 require_relative "../bench/lib/certificates"
@@ -104,10 +107,10 @@ out = File.join(Bench::ROOT, "vendor/bench", "#{stamp}-#{options[:label]}")
 
 Dir.mktmpdir("connectrpc-bench-") do |tmp|
   certificates = Bench::Certificates.write(tmp)
-  sides = options[:rubies].to_h do |ruby|
-    [ruby, Bench::Sides.new(ruby: ruby, cpus: options[:cpus], certificates: certificates, yjit: options[:yjit])]
-  end
   begin
+    sides = options[:rubies].to_h do |ruby|
+      [ruby, Bench::Sides.new(ruby: ruby, cpus: options[:cpus], certificates: certificates, yjit: options[:yjit])]
+    end
     missing = sides.values.flat_map { |ruby_sides| ruby_sides.missing(groups) }.uniq
   rescue ArgumentError => e
     abort e.message
@@ -125,6 +128,7 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
   runner = Bench::Runner.new(groups: groups, sides: sides, out: out, settings: settings, timing: timing,
                              seed: options[:seed], rounds: rounds, primary_rounds: primary_rounds)
   warn "Writing #{out}"
+  Bench::Runner.trap_term
   begin
     runner.run
   rescue Interrupt

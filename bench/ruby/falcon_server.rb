@@ -72,7 +72,8 @@ module Bench
       @message = ::Connectrpc::Grpcinterop::V1::Message
       port = start_server
       @control.emit("event" => "prepared", "origin" => "http://127.0.0.1:#{port}",
-                    "environment" => Environment.ruby_process("watcher" => FalconWatcher.installed))
+                    "environment" => Environment.ruby_process("watcher" => FalconWatcher.installed,
+                                                              "package" => "falcon"))
     end
 
     def start_server

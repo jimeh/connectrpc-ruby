@@ -18,22 +18,46 @@ module Bench
   # runs all of its rounds before the next group starts. With several Rubies,
   # every group runs on the first Ruby, then on the next; each record names
   # its Ruby, and nothing (calibrations included) carries across Rubies.
-  # Per-call records and ledgers stay in a work directory outside the
-  # results and are removed once reconciled.
+  #
+  # Per-call records, ledgers, connection and dial lists and raw stderr stay
+  # in a work directory beside the results directory, never inside it, and
+  # are removed once reconciled; results.jsonl carries their counts and the
+  # reconciliation's aggregates, so a record's size never grows with the
+  # call count, and an abrupt kill leaves nothing unsanitized in a directory
+  # someone may commit.
   class Runner
     FIRST_CALL_PROCESSES = 20
     OPEN_RATES_FROM = :slowest
 
     attr_reader :status
 
+    # Side record keys whose values grow with the call count; their lists
+    # stay in the work directory and the record keeps a count.
+    LISTS = %w[connections dials held].freeze
+    # D3: the entry declares its evidence. A Go reference pairs ports, a
+    # Ruby client has only the server's ledger, and the Falcon host's runs
+    # use the Go driver's dials.
+    EVIDENCE = { reference: "port-paired", client: "server-side", server: "driver-side" }.freeze
+
     # sides: a Sides (or a stub factory with #run, #first_call and
     # #with_yjit) for this Ruby, or { Ruby version => sides } in run order.
-    # settings: the run-level settings record.
+    # settings: the run-level settings record. work_root: where per-run work
+    # directories go, by default vendor/bench/.work/<results directory name>
+    # beside the results directory.
+    # SIGTERM interrupts a run like SIGINT. The trap queues the Interrupt on
+    # the main thread rather than raising from the handler, so it waits out
+    # the supervisor's Thread.handle_interrupt sections (spawn through
+    # registration, cleanup) like the default signal handlers do.
+    def self.trap_term
+      trap("TERM") { Thread.main.raise(Interrupt, "SIGTERM") }
+    end
+
     def initialize(groups:, sides:, out:, settings:, timing: Timing.default, seed: 1, rounds: 3, primary_rounds: 5,
-                   first_call_processes: FIRST_CALL_PROCESSES, log: $stderr, environment: nil)
+                   first_call_processes: FIRST_CALL_PROCESSES, log: $stderr, environment: nil, work_root: nil)
       @groups = order_groups(groups)
       @rubies = sides.is_a?(Hash) ? sides : { RUBY_VERSION => sides }
       @out = out
+      @work_root = work_root || File.join(File.dirname(out), ".work", File.basename(out))
       @settings = settings
       @timing = timing
       @seed = seed
@@ -48,26 +72,43 @@ module Bench
 
     def results_path = File.join(@out, "results.jsonl")
 
+    # A signal (SIGINT, SIGTERM) reaching the runner marks the run
+    # interrupted, and any other exception marks it aborted, with the reason;
+    # the supervisor record is written either way and the exception goes on.
     def run
       started = Bench.now
       FileUtils.mkdir_p(@out)
       @file = File.open(results_path, "w")
       write(@environment || Environment.run(machine: @settings["machine"], settings: @settings))
       @rubies.each { |ruby, sides| run_ruby(ruby, sides) }
-    rescue Interrupt
-      @status = "interrupted"
-      @ruby_records.last["status"] = "interrupted" if @ruby_records.last
+    rescue SignalException => e
+      stopped("interrupted", e)
+      raise
+    rescue Exception => e # rubocop:disable Lint/RescueException
+      stopped("aborted", e)
       raise
     ensure
-      write("type" => "supervisor", "status" => @status, "groups" => @groups.size, "rubies" => @ruby_records,
-            "elapsed_s" => elapsed(started))
-      @file&.close
-      FileUtils.rm_rf(work_root)
+      Thread.handle_interrupt(Object => :never) do
+        if @file
+          record = { "type" => "supervisor", "status" => @status, "groups" => @groups.size, "rubies" => @ruby_records,
+                     "elapsed_s" => elapsed(started) }
+          record["reason"] = @reason if @reason
+          write(record)
+          @file.close
+        end
+        FileUtils.rm_rf(@work_root)
+      end
     end
 
     private
 
     def elapsed(started) = ((Bench.now - started) / 1e9).round(3)
+
+    def stopped(status, error)
+      @status = status
+      @reason = error.is_a?(SignalException) ? error.message : "#{error.class}: #{error.message}"
+      @ruby_records.last["status"] = status if @ruby_records.last
+    end
 
     # Every group on one Ruby, with its own calibrations and first rounds.
     def run_ruby(ruby, sides)
@@ -89,8 +130,6 @@ module Bench
       closed + open
     end
 
-    def work_root = File.join(@out, ".work")
-
     def write(record)
       @file.write("#{JSON.generate(Sanitize.deep(record))}\n")
       @file.flush
@@ -108,7 +147,9 @@ module Bench
                  **references(group) }
       loop_config = group.loop == :open ? open_config(group) : {}
       if loop_config.nil?
-        record.merge!("status" => "failed", "failure" => "calibration from #{group.calibration} failed")
+        record.merge!("status" => "failed",
+                      "failure" => "calibration from #{group.calibration} failed: " \
+                                   "#{@calibrations.dig(group.calibration, 'failure')}")
       else
         statuses = order.each_with_index.flat_map do |row, round|
           row.each_with_index.map do |id, position|
@@ -138,9 +179,9 @@ module Bench
     def sides_for(group) = group.yjit ? @sides.with_yjit : @sides
 
     def run_entry(group, entry, round, position, loop_config, purpose: nil)
-      work = File.join(work_root, "#{group.id}-r#{round}-#{entry.id.tr(':+', '__')}")
+      work = File.join(@work_root, "#{group.id}-r#{round}-#{entry.id.tr(':+', '__')}")
       FileUtils.mkdir_p(work)
-      result = execute(group, entry, work, loop_config)
+      result = guarded_execute(group, entry, work, loop_config)
       records(group, entry, round, position, result, loop_config, purpose)
       @first_rounds[group.id] << [entry, result] if round == 1
       say(progress(group, entry, round, position, result))
@@ -149,9 +190,18 @@ module Bench
       FileUtils.rm_rf(work)
     end
 
+    # A StandardError outside the executor (building the sides, say) fails
+    # this run, naming the supervisor, and the next run goes ahead.
+    def guarded_execute(group, entry, work, loop_config)
+      execute(group, entry, work, loop_config)
+    rescue StandardError => e
+      { "status" => "failed", "failure" => { "side" => "supervisor", "kind" => "error",
+                                             "message" => "#{e.class}: #{e.message}" } }
+    end
+
     def execute(group, entry, work, loop_config)
       sides = sides_for(group)
-      reconcile = ->(result, schedule, dir) { reconcile(group, entry, result, schedule, dir) }
+      reconcile = ->(schedule, dir) { reconcile(group, entry, schedule, dir) }
       id = "#{group.id} #{entry.id}"
       executor = if group.loop == :first_call
                    server, client = sides.first_call(group, entry, work)
@@ -166,9 +216,9 @@ module Bench
       executor.result
     end
 
-    def reconcile(group, entry, result, schedule, work)
-      Reconcile.for_run(result: result, schedule: schedule, work: work, connections_model: entry.connections,
-                        rule: group.rule, http: entry.http == "1.1" ? 1 : 2, driver_side: entry.kind == :server)
+    def reconcile(group, entry, schedule, work)
+      Reconcile.for_run(schedule: schedule, work: work, connections_model: entry.connections, rule: group.rule,
+                        http: entry.http == "1.1" ? 1 : 2, evidence: EVIDENCE.fetch(entry.kind))
     end
 
     def records(group, entry, round, position, result, loop_config, purpose)
@@ -185,12 +235,15 @@ module Bench
       run["logs"] = result["logs"] if result["status"] != "passed"
       write(run)
       result.fetch("sides", {}).each do |role, side|
-        write(common.merge("type" => "side", "role" => role, **side.except("samples"), "samples" => side["samples"]))
+        write(common.merge("type" => "side", "role" => role, **counted(side.except("samples")),
+                           "samples" => side["samples"]))
       end
       result.fetch("environments", {}).each do |role, environment|
         write(common.merge("type" => "process_environment", "role" => role, "environment" => environment))
       end
     end
+
+    def counted(side) = side.to_h { |key, value| [key, LISTS.include?(key) && value.is_a?(Array) ? value.size : value] }
 
     def progress(group, entry, round, position, result)
       detail = result["failure"] ? " #{result['failure']['side']}: #{result['failure']['message']}" : ""
@@ -211,6 +264,10 @@ module Bench
         "rate_fraction" => group.rate, **Matrix.open_pool(group) }
     end
 
+    # A calibration entry counts only when its run passed, completed calls
+    # in the window and recorded a latency; otherwise the calibration fails
+    # with the first failing entry and its reason, and so do the open-loop
+    # groups it calibrates.
     def calibrate(source, group)
       entries = source.ruby_entries.reject(&:tls).select do |entry|
         group.ruby_entries.any? { |open| open.variant == entry.variant }
@@ -219,19 +276,38 @@ module Bench
       record = { "type" => "calibration", "ruby" => @ruby, "group" => source.id, "for" => group.id, "entries" => {} }
       results.each do |entry, result|
         record["entries"][entry.id] = { "status" => result["status"],
+                                        "completed" => result.dig("sides", "client", "completed"),
                                         "throughput" => result.dig("sides", "client", "throughput"),
                                         "max_latency_ns" => result.dig("sides", "client", "histogram", "max") }
       end
-      passed = results.size == entries.size && results.all? { |_, result| result["status"] == "passed" }
-      if passed
+      failure = calibration_failure(entries, results, record["entries"])
+      if failure
+        record.merge!("status" => "failed", "failure" => failure)
+      else
         slowest = record["entries"].values.map { |entry| entry["throughput"] }.min
         longest = record["entries"].values.map { |entry| entry["max_latency_ns"] }.max
         record.merge!("status" => "passed", "slowest" => slowest, "deadline_s" => [1.0, longest * 10 / 1e9].max)
-      else
-        record["status"] = "failed"
       end
       write(record)
       record
+    end
+
+    def calibration_failure(entries, results, figures)
+      return "no plaintext Ruby entry to calibrate from" if entries.empty?
+
+      missing = entries.map(&:id) - figures.keys
+      return "#{missing.first} has no calibration run" unless missing.empty?
+
+      results.each do |entry, result|
+        figure = figures.fetch(entry.id)
+        if result["status"] != "passed"
+          detail = result["failure"] && "#{result['failure']['side']}: #{result['failure']['message']}"
+          return "#{entry.id} #{result['status']}#{" (#{detail})" if detail}"
+        end
+        return "#{entry.id} completed no calls in the window" unless figure["completed"].to_i.positive?
+        return "#{entry.id} recorded no latency" unless figure["max_latency_ns"]
+      end
+      nil
     end
 
     # The calibration group's first round when it already ran here, else one
@@ -241,9 +317,9 @@ module Bench
       return done if done.size == entries.size
 
       entries.each_with_index.map do |entry, index|
-        work = File.join(work_root, "calibration-#{source.id}-#{entry.id}")
+        work = File.join(@work_root, "calibration-#{source.id}-#{entry.id}")
         FileUtils.mkdir_p(work)
-        result = execute(source, entry, work, {})
+        result = guarded_execute(source, entry, work, {})
         records(source, entry, 1, index + 1, result, {}, "calibration")
         say("calibration #{progress(source, entry, 1, index + 1, result)}")
         FileUtils.rm_rf(work)

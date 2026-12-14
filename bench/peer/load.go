@@ -23,6 +23,8 @@ import (
 // starting its next call when the previous one ends, from the warm-up's
 // start until the window's end. Connections "pooled" share one transport;
 // "per_call" builds a transport per call, so each dial belongs to its call.
+// The call records and the dial records go to files in the run's work
+// directory; the side's record carries only their counts.
 type LoadConfig struct {
 	Origin       string  `json:"origin"`
 	Protocol     string  `json:"protocol"`
@@ -34,6 +36,7 @@ type LoadConfig struct {
 	Payload      int     `json:"payload"`
 	CallTimeoutS float64 `json:"call_timeout_s"`
 	RecordsPath  string  `json:"records_path"`
+	DialsPath    string  `json:"dials_path"`
 }
 
 type dialRecord struct {
@@ -285,9 +288,11 @@ func (d *Driver) Run(schedule Schedule, meter *Meter) map[string]any {
 	if err := writeRecords(d.config.RecordsPath, all); err != nil {
 		d.fail(err.Error())
 	}
-	d.mu.Lock()
-	record["dials"] = d.dials
-	d.mu.Unlock()
+	dials := d.Dials()
+	record["dials"] = len(dials)
+	if err := writeJSON(d.config.DialsPath, dials); err != nil {
+		d.fail(err.Error())
+	}
 	from, to := meter.Interval()
 	var inInterval uint64
 	for index := range all {
@@ -302,6 +307,13 @@ func (d *Driver) Run(schedule Schedule, meter *Meter) map[string]any {
 		record["failure"] = map[string]any{"check": "call", "message": *failure}
 	}
 	return record
+}
+
+// Dials returns a copy of every completed dial so far.
+func (d *Driver) Dials() []dialRecord {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return append([]dialRecord(nil), d.dials...)
 }
 
 func (d *Driver) Gauges() map[string]any {

@@ -17,16 +17,23 @@ module Bench
   #
   #   load(config) -> requires what the client needs; returns extra facts
   #   build(config) -> constructs the transport and client
-  #   call(id, buffer, timeout_s:, deadline_s:) -> the response payload, or
-  #     [payload, local port]; raises on failure
+  #   call(id, buffer, timeout_s:, expiry_ns:) -> the response payload, or
+  #     [payload, local port]; raises on failure, with an error that may
+  #     carry the local port it used (#local_port), as the Go driver
+  #     records one for failed calls. An open-loop call gets
+  #     its absolute CLOCK_MONOTONIC expiry and no timeout; the adapter
+  #     builds its deadline from the expiry at the point of the call.
   #   classify(error) -> [outcome, description] (optional; Check.classify)
   #   admission_budget -> Integer, or nil for no budget
+  #   encodings -> { "send" => ..., "accept" => [...] } as configured
   #   gauges -> Hash of client-internal gauges, or nil when unexposed
   #   close
   class ClientSide
     # A cohort call whose dispatch trails its intended start by more than
     # this is a late start.
     LATE_NS = 1_000_000
+    # Every scenario in phase 1 sends and accepts identity only (D1).
+    ENCODINGS = { "send" => "identity", "accept" => ["identity"] }.freeze
     CONTENTION_SLICE = 100_000
     OpenTally = Struct.new(:latency, :late, :outcomes, :achieved)
 
@@ -61,10 +68,23 @@ module Bench
       extra = @adapter.load(config) || {}
       @adapter.build(config)
       extra = extra.merge(@adapter.facts) if @adapter.respond_to?(:facts)
+      @encodings = @adapter.encodings
       event = { "event" => "prepared", "environment" => Environment.ruby_process(extra),
-                "admission_budget" => @adapter.admission_budget, "checker" => checker_cost }
+                "admission_budget" => @adapter.admission_budget, "encodings" => @encodings,
+                "checker" => checker_cost }
       pool_check(event)
+      encoding_check(event)
       @control.emit(event)
+    end
+
+    # Contract R8: the client's configured encodings must be the scenario's
+    # identity; the server's ledger checks what crossed the wire.
+    def encoding_check(event)
+      return if @encodings == ENCODINGS
+
+      fail_run("encoding", "the client is configured with #{@encodings.inspect}, the scenario expects " \
+                           "#{ENCODINGS.inspect}")
+      event["failure"] ||= @failure
     end
 
     # The open-loop worker pool is no larger than the smallest admission
@@ -91,16 +111,19 @@ module Bench
         "allocations_per_check" => (GC.stat(:total_allocated_objects) - allocated).fdiv(iterations).round(2) }
     end
 
+    # Every piece of state a worker or the dispatcher reads exists before
+    # the first thread starts.
     def schedule(schedule)
       @schedule = schedule
       @in_call = Array.new(@workers, false)
       @records = Array.new(@workers) { +"".b }
       @windows = Array.new(@workers) { Histogram.new }
       @tallies = Array.new(@workers) { OpenTally.new(Histogram.new, Histogram.new, Hash.new(0), 0) }
+      prepare_dispatcher if @open
       @meter = Meter.new(schedule, gauges: -> { gauges })
       start_contention
       @threads = Array.new(@workers) { |index| Thread.new { @open ? open_worker(index) : closed_worker(index) } }
-      start_dispatcher if @open
+      @dispatcher = Thread.new { dispatch } if @open
       @control.emit("event" => "scheduled", "quiescent_rss_kb" => @meter.quiescent)
     end
 
@@ -128,14 +151,14 @@ module Bench
       end
     end
 
-    def invoke(id, buffer, timeout_s:, deadline_s: nil)
-      result = @adapter.call(id, buffer, timeout_s: timeout_s, deadline_s: deadline_s)
+    def invoke(id, buffer, timeout_s:, expiry_ns: nil)
+      result = @adapter.call(id, buffer, timeout_s: timeout_s, expiry_ns: expiry_ns)
       payload, port = result.is_a?(Array) ? result : [result, 0]
       failure = Check.payload(@pattern, id, 0, payload, buffer)
       failure ? [:failed, failure, port] : [:completed, nil, port]
     rescue StandardError => e
       outcome, message = @adapter.respond_to?(:classify) ? @adapter.classify(e) : Check.classify(e)
-      [outcome, message, 0]
+      [outcome, message, e.respond_to?(:local_port) ? Integer(e.local_port) : 0]
     end
 
     # Each of N workers starts its next call when the previous one ends. A
@@ -168,34 +191,37 @@ module Bench
       end
     end
 
-    # Intended starts at the constant rate from the warm-up's start to the
-    # window's end. A late dispatcher queues every overdue arrival at once,
-    # so each scheduled arrival is accounted for.
-    def start_dispatcher
+    def prepare_dispatcher
       @queue = Thread::Queue.new
       @interval = 1e9 / Float(@config.fetch("rate"))
       @deadline_ns = (Float(@config.fetch("deadline_s")) * 1e9).round
       @dispatcher_cpu = {}
-      @dispatcher = Thread.new do
-        arrival = 0
-        loop do
-          intended = @schedule.warmup_start + (arrival * @interval).round
-          break if intended >= @schedule.window_end
-
-          @dispatcher_cpu[:start] ||= Procfs.thread_cpu if intended >= @schedule.window_start
-          Bench.sleep_until(intended)
-          @queue << [arrival, intended]
-          arrival += 1
-        end
-        @scheduled = arrival
-        @dispatcher_cpu[:end] = Procfs.thread_cpu
-        @workers.times { @queue << nil }
-      end
     end
 
-    # A call's deadline counts from its intended start. One dequeued after it
-    # expired ends as timed out before dispatch, with no connection; one that
-    # succeeds after its expiry still counts as timed out.
+    # Intended starts at the constant rate from the warm-up's start to the
+    # window's end. A late dispatcher queues every overdue arrival at once,
+    # so each scheduled arrival is accounted for.
+    def dispatch
+      arrival = 0
+      loop do
+        intended = @schedule.warmup_start + (arrival * @interval).round
+        break if intended >= @schedule.window_end
+
+        @dispatcher_cpu[:start] ||= Procfs.thread_cpu if intended >= @schedule.window_start
+        Bench.sleep_until(intended)
+        @queue << [arrival, intended]
+        arrival += 1
+      end
+      @scheduled = arrival
+      @dispatcher_cpu[:end] = Procfs.thread_cpu
+      @workers.times { @queue << nil }
+    end
+
+    # A call's deadline counts from its intended start and travels as that
+    # absolute expiry, so neither the queue nor request preparation extends
+    # it. One dequeued after it expired ends as timed out before dispatch,
+    # with no connection; one that succeeds after its expiry still counts as
+    # timed out.
     def open_worker(index)
       buffer = @pattern.buffer
       records = @records[index]
@@ -212,7 +238,7 @@ module Bench
         else
           @pattern.fill(buffer, id)
           @in_call[index] = true
-          outcome, detail, port = invoke(id, buffer, timeout_s: nil, deadline_s: (expiry - start) / 1e9)
+          outcome, detail, port = invoke(id, buffer, timeout_s: nil, expiry_ns: expiry)
           finish = Bench.now
           @in_call[index] = false
           outcome = :timed_out if outcome == :completed && finish > expiry
@@ -223,13 +249,18 @@ module Bench
       end
     end
 
+    # A late start is a cohort call dispatched more than LATE_NS after its
+    # intended start, judged on its exact delay; the late histogram holds
+    # those delays only. A call that expired in the queue never started and
+    # counts by its outcome instead.
     def open_tally(tally, outcome, intended, start, finish)
       tally.achieved += 1 if outcome == :completed && @schedule.in_window?(finish)
       return unless @schedule.in_window?(intended)
 
       tally.outcomes[outcome] += 1
       tally.latency.record(finish - intended) if outcome == :completed
-      tally.late.record(start - intended) unless outcome == :expired_in_queue
+      delay = start - intended
+      tally.late.record(delay) if outcome != :expired_in_queue && delay > LATE_NS
     end
 
     # The backlog at the window's end, from each call's timestamps: arrivals
@@ -239,9 +270,9 @@ module Bench
     def backlog(calls)
       ending = @schedule.window_end
       due = calls.select { |call| call.intended < ending }
-      queued = due.count { |call| call.start >= ending }
-      in_flight = due.count { |call| call.start < ending && call.finish >= ending }
-      { "due" => due.size, "ended" => due.size - queued - in_flight, "in_flight" => in_flight, "queued" => queued }
+      { "due" => due.size, "ended" => due.count { |call| call.finish < ending },
+        "in_flight" => due.count { |call| call.start < ending && call.finish >= ending },
+        "queued" => due.count { |call| call.start >= ending } }
     end
 
     def finish
@@ -249,7 +280,7 @@ module Bench
       @threads.each(&:join)
       @contention.each(&:kill)
       data = @records.join
-      File.binwrite(@config.fetch("records_path"), data)
+      write_records(data)
       calls = Ledger.unpack_calls(data)
       record = @open ? open_record(calls) : closed_record
       from, to = @meter.interval
@@ -258,10 +289,13 @@ module Bench
       record["contention_threads"] = @contention.size
       record["harness_cpu"] = harness_cpu(record.delete("sampler_cpu_s"))
       record["calls"] = calls.size
+      record["encodings"] = @encodings
       record["failure"] = @failure if @failure
       @control.emit(record)
       @adapter.close
     end
+
+    def write_records(data) = File.binwrite(@config.fetch("records_path"), data)
 
     def closed_record
       histogram = @windows.reduce(Histogram.new) { |merged, window| merged.merge(window) }
@@ -276,12 +310,11 @@ module Bench
         tally.outcomes.each { |outcome, count| sum[outcome.to_s] += count }
       end
       achieved = @tallies.sum(&:achieved)
-      late_count = late.counts.sum { |index, count| Histogram.upper(index) > LATE_NS ? count : 0 }
       { "event" => "record", "loop" => "open", "offered_rate" => Float(@config.fetch("rate")),
         "pool" => @workers, "deadline_s" => @deadline_ns / 1e9, "cohort" => outcomes.values.sum,
         "outcomes" => outcomes, "completed" => achieved, "throughput" => achieved / @schedule.window_seconds,
         "histogram" => latency.to_h,
-        "late_starts" => { "count" => late_count, "threshold_ns" => LATE_NS, "histogram" => late.to_h },
+        "late_starts" => { "count" => late.count, "threshold_ns" => LATE_NS, "histogram" => late.to_h },
         "backlog" => backlog(calls), "scheduled" => @scheduled }
     end
 
