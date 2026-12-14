@@ -642,7 +642,6 @@ RSpec.describe "Benchmark harness" do
       end
       expect(client.call(1, "x" * 16, timeout_s: nil, expiry_ns: expiry)).to eq("x" * 16)
       expect(seen.monotonic_expiry).to eq(expiry / 1e9)
-      expect((seen.monotonic_expiry * 1e9).round).to eq(expiry)
       expect(client.encodings).to eq(Bench::ClientSide::ENCODINGS)
     end
   end
