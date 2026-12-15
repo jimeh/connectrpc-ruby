@@ -1,0 +1,10 @@
+longest chain: 44656 finished tasks
+Async::Task roots=[] references=[Async::Promise, Async::Task]
+IMEMO(env) roots=[] references=[Hash, ConnectRPC::Falcon::HTTP1Resource, ConnectRPC::Falcon::HTTP1FallbackCancellation, Async::Task, Async::Promise, Array, IMEMO(ment), IMEMO(env), IMEMO(iseq)]
+IMEMO(env) roots=[] references=[IMEMO(env), IMEMO(iseq), IMEMO(env)]
+Proc(proc) roots=[] references=[ConnectRPC::Falcon::RackGuard, IMEMO(iseq), IMEMO(env)]
+IMEMO(env) roots=[] references=[Array, Proc(proc), IMEMO(ment), IMEMO(env), IMEMO(iseq)]
+Proc(proc) roots=[] references=[Async::Task, IMEMO(iseq), IMEMO(env)]
+IMEMO(env) roots=[] references=[IMEMO(ment), Proc(proc), IMEMO(env), IMEMO(iseq)]
+Proc(proc) roots=[] references=[Async::Task, IMEMO(iseq), IMEMO(env)]
+Fiber(fiber) roots=[] references=[Proc(proc), Fiber(fiber), Array, Thread(VM/thread)]
