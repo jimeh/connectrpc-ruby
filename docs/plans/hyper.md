@@ -780,6 +780,20 @@ subset against the x64 and aarch64 gems on `windows-2025` and
 consecutive green heads; its four checks join the main ruleset once #178
 merges.
 
+The intermittent x64 SIGSEGV (#320) was a link-order bug. Ruby's MinGW import
+library exports the CRT and Win32 names that `ruby/win32.h` redirects (`Sleep`,
+`getenv`, `strerror`, `fclose` and others) as aliases of its `rb_w32_*`
+wrappers, and rb-sys linked it before the system import libraries, so GNU ld
+bound those names in the CRT startup, aws-lc and winpthreads to Ruby's DLL.
+When several first TLS handshakes contended aws-lc's entropy lock, winpthreads
+yielded through `Sleep`, and `rb_w32_Sleep` dereferenced the NULL execution
+context of a tokio worker. On Windows the extension now enables rb-sys's
+`no-link-ruby` feature, and `extconf.rb` drops Ruby from rb_sys's library list
+and links it last, after every system library. `scripts/cross.rb` rejects a
+Windows archive that imports anything other than `rb_*`/`ruby_*` names from
+Ruby's DLL, and `windows_linking_spec.rb` calls the linked `Sleep` on a native
+thread.
+
 ## Follow-ups
 
 - Release workflow: a build matrix before publish, one archive per platform

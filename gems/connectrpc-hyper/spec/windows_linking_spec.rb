@@ -11,6 +11,6 @@ RSpec.describe "connectrpc-hyper Windows linking" do
     output, status = ruby_child(<<~RUBY, timeout: 30)
       p ConnectRPC::Hyper.const_get(:Native).win32_sleep_on_native_thread
     RUBY
-    expect([output, status.success?]).to eq(["true\n", true]), status.inspect
+    expect([output.chomp, status.success?]).to eq(["true", true]), status.inspect
   end
 end
