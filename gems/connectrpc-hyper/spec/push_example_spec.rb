@@ -75,11 +75,14 @@ RSpec.describe "examples/push/direct_sender.rb" do
     end
   end
 
+  # A failure message that shows how the sender ended as well as what it printed.
+  def report(output, status) = "#{status.inspect}\n#{output}"
+
   it "delivers the command once to each healthy appliance, names the refused one and fails" do
     refusing_port do |port|
       refused = "https://127.0.0.1:#{port}"
       output, status = push("reload", appliances[0].url, refused, appliances[1].url, env: { "COMMAND_ID" => "42" })
-      expect(appliances.map(&:received)).to eq([[[42, "reload"]], [[42, "reload"]]]), output
+      expect(appliances.map(&:received)).to eq([[[42, "reload"]], [[42, "reload"]]]), report(output, status)
       expect(output.lines.grep(/\Aok /).map { |line| line.split.last }).to match_array(appliances.map(&:url))
       expect(output).to match(/^failed  #{refused} \(unavailable: .*connection refused\)$/)
       expect(output).to end_with("Command 42 failed for 1 of 3. Send it again with COMMAND_ID=42 to:\n#{refused}\n")
@@ -97,7 +100,7 @@ RSpec.describe "examples/push/direct_sender.rb" do
 
   it "succeeds when every appliance answers, with one new id for all of them" do
     output, status = push("reload", *appliances.map(&:url))
-    expect(status).to be_success, output
+    expect(status).to be_success, report(output, status)
     first, second = appliances.map(&:received)
     expect(first).to match([[be_positive, "reload"]])
     expect(second).to eq(first)
