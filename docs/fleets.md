@@ -101,6 +101,12 @@ The pool belongs to one process. With eight Puma or Sidekiq processes that all
 push, each appliance can have eight connections. Send from one process, or use
 `:per_call`, when that matters.
 
+Each open connection costs the sender one file descriptor and, in the runs,
+about 43 kB of memory. On loopback, a broadcast to 1,000 appliances over open
+connections took about 145 ms, and with a new connection for each call about
+370 ms. On a network each new connection also waits for its handshake's round
+trips.
+
 ### Threads and deadlines
 
 A healthy appliance on a fast network answers in a few milliseconds, so a
@@ -109,11 +115,12 @@ trip, and the threads decide how many wait at the same time: expect about
 `appliances / threads * round trip` on top of the figures below.
 
 Appliances that do not answer need more threads than healthy ones. Each call to
-one holds its thread until the deadline, so a broadcast takes at least about
-`unanswering appliances * deadline / threads`. Set a short
-deadline, use enough threads, and stop calling an appliance that has failed
-several times until it recovers. A refused connection fails at once and costs
-almost nothing.
+one holds its thread until the deadline, so a broadcast takes at least
+`ceil(unanswering appliances / threads) * deadline`. In the runs, 50 silent
+appliances among 1,000 and a 1 s deadline made a broadcast take 7.1 s with 8
+threads, 2.1 s with 32 and 1.2 s with 64. Set a short deadline, use enough
+threads, and stop calling an appliance that has failed several times until it
+recovers. A refused connection fails at once and costs almost nothing.
 
 The transport has no backoff: after a failed dial, or once a connection has
 closed, the next call dials again. A pooled dial is shared by the calls to that
@@ -197,7 +204,8 @@ Two hosts can hold the streams: the Async `Host`
 own, or Falcon's native listener
 ([connectrpc-falcon](../gems/connectrpc-falcon/README.md)), which can serve a
 Rack or Rails application from the same process. Both use the same HTTP/2
-server and take the same limits.
+server and take the same limits. In the runs, Falcon took about 1.4 times as
+long as the Async `Host` to take back a fleet that reconnected at once.
 
 Falcon also serves Connect server streaming over HTTP/1.1, for appliances or
 proxies that cannot use HTTP/2. HTTP/1.1 has no PING, so `keepalive` does not
@@ -223,17 +231,25 @@ stream of the process.
 | open files | 1,024 in many shells | 1,048,576 | One descriptor per appliance, and up to twice that during a mass reconnect. |
 | `net.core.somaxconn` | 4,096 on current Linux | 4,096 | The listen queue that a mass reconnect fills while the host is busy with TLS handshakes. Containers and older systems can have 128. |
 
+Plan memory by the number of streams. In the runs, each idle stream added
+about 280-285 kB to the Async `Host` process and 300 kB to Falcon's, so 1,000
+appliances took about 300 MB.
+
 ### When everyone reconnects
 
 A restart of the service or a network failure drops every stream at once, and
-every appliance comes back at the same time. During that
-time the process does little else. Two things keep it short:
+every appliance comes back at the same time. In the runs, 1,000 appliances that
+came back at once, without jitter, all had their streams again after about
+3.1-3.2 s on the Async `Host` and 4.5-4.6 s on Falcon. The host's one thread was
+busy throughout: each returning appliance cost it about 3 ms on the Async `Host`
+and 4.5 ms on Falcon. During that time the process does little else. Two things keep it short:
 
 - The appliances wait a random time before they reconnect, and wait longer
   after each failure. The example waits a random time of up to 5 s first, and
   doubles that limit after each failure, up to 60 s. Choose the first limit
   from the size of the fleet: 1,000 appliances over 5 s are 200 handshakes a
-  second.
+  second, which kept the runs' hosts about 60% busy on the Async `Host` and 90%
+  on Falcon.
 - Split a large fleet over several processes, so each restart drops a part.
 
 ## Puma, Rails and Sidekiq
@@ -300,5 +316,43 @@ request to choose what it may receive. The examples leave this out.
 
 ## Measured figures
 
-The benchmark's results are not committed yet; this section is filled from them
-before release.
+The benchmark ran on one 6-vCPU Linux virtual machine over loopback, with TLS,
+Connect, protobuf and 1 KiB messages, one Ruby process on two CPUs and a Go peer
+for the whole fleet on two others. The handlers did no application work. The
+tables give medians on Ruby 3.4.12, and Ruby 4.0.9's were close. Every run
+checked that each appliance received each message exactly once.
+[`bench/results/2026-12-14-fleet/`](../bench/results/2026-12-14-fleet/findings.md)
+has every figure, both Rubies, the spread across rounds and what the runs do not
+cover. The two designs ran different workloads on different sides, so their
+figures do not compare with each other.
+
+Direct calls, one hyper `Transport`, 32 threads:
+
+| Appliances | Broadcast over open connections | With a connection per call |
+| --- | --- | --- |
+| 100 | 14 ms | 37 ms |
+| 500 | 69 ms | 183 ms |
+| 1,000 | 143 ms | 372 ms |
+
+Each open connection added about 43 kB to the sender's memory. Idle, with a PING
+every 10 s, the 1,000 open connections used 0.4% of one CPU.
+
+With 5% of 1,000 appliances refusing connections, a broadcast over open
+connections took 153 ms. With 5% not answering and a 1 s deadline, it took
+7.1 s from 8 threads, 2.1 s from 32 and 1.2 s from 64. With 8 or 64 threads
+and every appliance healthy, it took 149 and 153 ms: on loopback, more threads
+did not help.
+
+Held streams, Async `Host` and Falcon, one reactor each:
+
+| Appliances | Broadcast to every stream | One message to one stream (p50) | Every stream back after all reconnect at once |
+| --- | --- | --- | --- |
+| 100 | 12 ms | 0.3 ms | 0.24 s (Async), 0.26 s (Falcon) |
+| 500 | 59 ms | 0.3 ms | 1.5 s (Async), 1.8 s (Falcon) |
+| 1,000 | 124 ms | 0.3 ms | 3.2 s (Async), 4.6 s (Falcon) |
+
+Each idle stream added about 285 kB to the Async `Host` process and 304 kB to
+Falcon's.
+
+The two hosts were close for broadcasts and single messages. Idle, with a PING
+every 10 s, 1,000 streams used about 3% of one CPU in the host.
