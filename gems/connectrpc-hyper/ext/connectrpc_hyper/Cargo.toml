@@ -30,8 +30,8 @@ tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.191"
 
-# On Windows only extconf.rb's library list links Ruby, after the system
-# import libraries, so CRT and Win32 names bind to the system DLLs and not to
-# Ruby's rb_w32_* aliases (see extconf.rb).
+# On Windows only extconf.rb links Ruby, after the system import libraries, so
+# CRT and Win32 names bind to the system DLLs and not to Ruby's rb_w32_*
+# aliases (#320).
 [target.'cfg(windows)'.dependencies]
 rb-sys = { version = "0.9.130", features = ["no-link-ruby"] }

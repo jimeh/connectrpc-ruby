@@ -10,46 +10,64 @@ module PEImports
   RUBY_API = /\A(?:rb|ruby)_/
 
   # { "DLL name" => [imported names] }; ordinal imports appear as "#<n>".
-  def self.read(bytes)
-    pe = bytes.unpack1("V", offset: 0x3C)
-    raise ArgumentError, "Not a PE image" unless bytes.byteslice(pe, 4) == "PE\0\0"
-
-    sections = bytes.unpack1("v", offset: pe + 6)
-    optional_size = bytes.unpack1("v", offset: pe + 20)
-    optional = pe + 24
-    raise ArgumentError, "Not a PE32+ image" unless bytes.unpack1("v", offset: optional) == 0x20B
-
-    table = Array.new(sections) do |index|
-      size, address, _raw_size, raw = bytes.unpack("V4", offset: optional + optional_size + (index * 40) + 8)
-      [address, size, raw]
-    end
-    offset = lambda do |rva|
-      address, _size, raw = table.find { |start, size, _| rva >= start && rva < start + size }
-      raise ArgumentError, "RVA 0x#{rva.to_s(16)} is outside every section" unless address
-
-      raw + rva - address
-    end
-    string = ->(rva) { bytes.unpack1("Z*", offset: offset.call(rva)) }
-    imports = {}
-    descriptor = offset.call(bytes.unpack1("V", offset: optional + 120))
-    loop do
-      lookup, _time, _chain, name, thunks = bytes.unpack("V5", offset: descriptor)
-      break if name.zero?
-
-      entry = offset.call(lookup.zero? ? thunks : lookup)
-      names = imports[string.call(name)] = []
-      while (thunk = bytes.unpack1("Q<", offset: entry)) != 0
-        names << (thunk[63] == 1 ? "##{thunk & 0xFFFF}" : string.call((thunk & 0x7FFFFFFF) + 2))
-        entry += 8
-      end
-      descriptor += 20
-    end
-    imports
-  end
+  def self.read(bytes) = Image.new(bytes).imports
 
   # Names imported from Ruby's DLL that are not Ruby's own API.
   def self.ruby_aliases(bytes)
     read(bytes).select { |dll, _| dll.match?(/ruby\d+\.dll\z/i) }.values.flatten.grep_v(RUBY_API)
+  end
+
+  # A PE32+ image's sections and import descriptors.
+  class Image
+    def initialize(bytes)
+      @bytes = bytes
+      pe = u32(0x3C)
+      raise ArgumentError, "Not a PE image" unless bytes.byteslice(pe, 4) == "PE\0\0"
+
+      @optional = pe + 24
+      raise ArgumentError, "Not a PE32+ image" unless u16(@optional) == 0x20B
+
+      headers = @optional + u16(pe + 20)
+      # [virtual address, virtual size, file offset] per section.
+      @sections = Array.new(u16(pe + 6)) do |index|
+        bytes.unpack("V4", offset: headers + (index * 40) + 8).values_at(1, 0, 3)
+      end
+    end
+
+    def imports
+      imports = {}
+      # The import directory is the second data directory entry.
+      descriptor = offset(u32(@optional + 120))
+      until (name = u32(descriptor + 12)).zero?
+        lookup = u32(descriptor)
+        imports[string(name)] = names(offset(lookup.zero? ? u32(descriptor + 16) : lookup))
+        descriptor += 20
+      end
+      imports
+    end
+
+    private
+
+    def names(entry)
+      names = []
+      while (thunk = @bytes.unpack1("Q<", offset: entry)) != 0
+        # Bit 63 marks an ordinal; otherwise the RVA of a hint and a name.
+        names << (thunk[63] == 1 ? "##{thunk & 0xFFFF}" : string((thunk & 0x7FFFFFFF) + 2))
+        entry += 8
+      end
+      names
+    end
+
+    def offset(rva)
+      address, _size, raw = @sections.find { |start, size, _| rva >= start && rva < start + size }
+      raise ArgumentError, "RVA 0x#{rva.to_s(16)} is outside every section" unless address
+
+      raw + rva - address
+    end
+
+    def string(rva) = @bytes.unpack1("Z*", offset: offset(rva))
+    def u16(at) = @bytes.unpack1("v", offset: at)
+    def u32(at) = @bytes.unpack1("V", offset: at)
   end
 end
 
