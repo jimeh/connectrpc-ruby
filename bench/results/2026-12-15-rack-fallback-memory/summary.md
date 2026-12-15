@@ -3,24 +3,32 @@
 Rendered by `method/summarize.rb` from `results.jsonl` and `holders.jsonl`.
 The matrix ran on 2026-12-15 from 01:27Z to 04:08Z, Ruby 4.0.9 and then Ruby
 3.4.12, from revision `115b7c6d` with this directory's scripts uncommitted.
-Each run record holds the hash of that uncommitted diff. The machine was the
-6-vCPU KVM guest on a Ryzen 5 5600GT that phases 1 and 2 used, with the Go
-driver pinned to CPUs 1-2 and the Ruby host to CPUs 3-4. Both Rubies loaded
-async 2.46.0, async-http 0.105.0, falcon 0.57.0, protocol-rack 0.23.0,
-protocol-http 0.72.1, io-stream 0.14.0, io-event 1.22.3, rack 3.2.9 and the
-connectrpc gems at 0.5.4, with no `RUBY_GC_*` or `MALLOC_ARENA_MAX` setting.
-The Go driver was go1.27.3 with `GOMAXPROCS=2`. All 32 runs passed their
-call checks.
+Each run record holds the harness's tree-state hash, which covers tracked
+changes and the names of untracked files, so it does not identify the
+scripts' contents. The matrix used `matrix.rb`'s defaults: two rounds, seed
+316, a 240 s window, the heap dump at 210 s and a 30 s rest. The machine was
+the 6-vCPU KVM guest on a Ryzen 5 5600GT that phases 1 and 2 used, with the
+Go driver pinned to CPUs 1-2 and the Ruby host to CPUs 3-4. Both Rubies
+loaded async 2.46.0, async-http 0.105.0, falcon 0.57.0, protocol-rack
+0.23.0, protocol-http 0.72.1, io-stream 0.14.0, io-event 1.22.3, rack 3.2.9
+and the connectrpc gems at 0.5.4, with no `RUBY_GC_*` or `MALLOC_ARENA_MAX`
+setting. The Go driver was go1.27.3 with `GOMAXPROCS=2`. All 32 runs passed
+their call checks, and all 16 ablation runs recorded the ablation before
+warm-up.
 
-The one-minute load average at the end of each run was 0.75-1.8, except for
-six Ruby 4.0.9 runs that ended at 2.9-11.7 while other work on the host was
-running. The figures below are memory figures, which tolerate that
-contention. CPU figures from these runs are not used.
+The load average was recorded at the end of each run only; D6 asks for the
+start. The Ruby 4.0.9 half ran while other work was on the host: the
+five-minute average at the end of its first 13 runs was 2.0-6.8, and of its
+last three 1.56-1.79. The Ruby 3.4.12 half stayed at 1.28-1.72. The figures
+below are memory figures, and the uncontended Ruby 3.4.12 half reproduces
+every classification. CPU figures from these runs are not used.
 
 Run ids are `RUBY-HOST-PAYLOAD-cCONCURRENCY-rROUNDpPOSITION`, with
-`-unlink` for the Async ablation (`method/README.md`). Growth is the window's
-largest RSS sample minus its first. The window runs 240 s, and these figures
-stop at the heap dump at 210 s.
+`-unlink` for the Async ablation (`method/README.md`). The seeded order put
+the controls at positions 1 and 4 and the ablation runs at 2 and 3 in both
+rounds, so position is not balanced across that contrast. Growth is the
+window's largest RSS sample minus its first. The window runs 240 s, and
+these figures stop at the heap dump at 210 s.
 
 | Run | Calls | RSS start / max / end (MiB) | Growth | Old objects max | Majors |
 | --- | --- | --- | --- | --- | --- |
@@ -57,9 +65,9 @@ stop at the heap dump at 210 s.
 | 3.4.12-falcon-h1-rack-1048576-c8-r2p3-unlink | 69174 | 212 / 243 / 240 | 31 | 108233 | 1156 |
 | 3.4.12-falcon-h1-1048576-c8-r2p4 | 83420 | 268 / 700 / 311 | 431 | 107474 | 636 |
 
-After the load stopped (RSS in MiB; Ruby memsize and malloc in use in MiB):
+After the load stopped (RSS in MiB; Ruby memsize and malloc in use in MiB). The census walks every object and itself triggers GCs, so its memsize is not the heap as it stood at rest:
 
-| Run | RSS at stop | RSS after rest | memsize before GC | RSS after full GC | memsize after GC | malloc in use after GC | RSS after trim |
+| Run | RSS at stop | RSS after rest | memsize at first census | RSS after full GC | memsize at second census | malloc in use after GC | RSS after trim |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | 4.0.9-falcon-h1-65536-c64-r1p1 | 257 | 257 | 40 | 257 | 22 | 24 | 72 |
 | 4.0.9-falcon-h1-rack-65536-c64-r1p2-unlink | 149 | 149 | 38 | 148 | 19 | 24 | 70 |
@@ -129,9 +137,9 @@ RSS in MiB / live heap slots in thousands, every 30 s from the window's start (t
 - 3.4.12-falcon-h1-rack-1048576-c8-r2p3-unlink: 212/109, 214/106, 237/104, 239/103, 240/107, 240/105, 240/107, 240/104, 240/106, 240/112
 - 3.4.12-falcon-h1-1048576-c8-r2p4: 268/103, 280/106, 309/105, 328/104, 310/105, 315/106, 354/105, 311/107, 339/105, 344/111
 
-Heap dump pairs during the load (holders.rb):
+Heap dump pairs during the load (holders.rb). The second dump follows a full GC, but requests keep running during the pair, so it also holds objects allocated after the GC, and the first dump holds objects released during the pair:
 
-| Run | Dump | Reachable after full GC (MiB) | Finished tasks reachable | Holding a response | Longest chain | Freed old objects (MiB) |
+| Run | Dump | Second dump memsize (MiB) | Finished tasks in second dump | Holding a response | Longest chain | Old objects in the first dump only (MiB) |
 | --- | --- | --- | --- | --- | --- | --- |
 | 4.0.9-falcon-h1-65536-c64-r1p1 | 0 | 96 | 219 | 155 | 155 | 0 |
 | 4.0.9-falcon-h1-rack-65536-c64-r1p2-unlink | 0 | 63 | 301 | 97 | 1 | 1 |

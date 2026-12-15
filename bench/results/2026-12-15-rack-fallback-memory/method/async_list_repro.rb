@@ -2,7 +2,8 @@
 
 # Minimal reproduction for the upstream report (async-list-report.md): with
 # async alone, one finished task that the application still references keeps
-# every sibling task removed after it reachable, with each task's result.
+# its successor at removal reachable, and that task its own, so when siblings
+# finish in creation order it keeps every later sibling and its result.
 # Usage (any bundle with async 2.x):
 #
 #   ruby async_list_repro.rb [TASKS] [--unlink]

@@ -5,7 +5,7 @@ Nothing has been filed.
 
 ## Title
 
-A finished task that is still referenced keeps every sibling task removed after it, with their results
+A removed task keeps its successor sibling alive, so one held finished task can keep many later siblings and their results
 
 ## Body
 
@@ -26,16 +26,19 @@ end
 ```
 
 A removed node therefore keeps a reference to whichever node followed it when
-it was removed. When the children of one parent finish roughly in creation
-order, each finished task's `tail` points at the next sibling, which finishes
-and is removed in turn with its own `tail` pointing at the one after it. A
+it was removed, and that node, once removed, keeps its own successor. A
 finished task also keeps its result in its promise. So if an application
-holds any one finished task, every sibling removed after it stays reachable
-with its result, and the chain keeps growing while the parent has children.
+holds a finished task, the chain of successors from it stays reachable with
+their results. When the children of one parent finish in creation order,
+that chain is every sibling removed after the held task, and it keeps
+growing while the parent has children. Siblings that finish out of order
+drop out of it: holding the first of 1,000 tasks keeps 1,000 when they
+finish in creation order, 4 in one shuffled order and 1 in reverse order.
 
-Reproduction (`async_list_repro.rb` beside this file, async 2.46.0, Ruby
-3.4.12 and 4.0.9): 1,000 children of one parent each return a 64 KiB string,
-and the script keeps a reference to the first one only.
+Reproduction (`async_list_repro.rb`, attached; async 2.46.0, Ruby 3.4.12
+and 4.0.9): 1,000 children of one parent finish in creation order, each
+returning a 64 KiB string, and the script keeps a reference to the first
+one only.
 
 ```text
 $ ruby async_list_repro.rb 1000
@@ -44,25 +47,29 @@ $ ruby async_list_repro.rb 1000 --unlink
 async 2.46.0, 1000 tasks: 1 finished tasks reachable after a full GC, 1 on the held task's tail chain, holding 64 KiB of results
 ```
 
-In a server this happens without the application doing anything unusual.
-Request handler tasks are children of a long-lived server task, and a block
-created while a handler runs, such as a request task's or a response body's,
-captures the handler as a local. While any such block is reachable, every
-handler removed after its own stays reachable with its response. In
+We hit this in a server. connectrpc-ruby runs each request handler as a
+child of one long-lived session task, so handlers are siblings that mostly
+finish in order, and a block created while a handler runs (a request
+task's, for example) captures the handler as a local. While such a block is
+reachable, the handlers removed after its own stay reachable with their
+responses. We have not checked whether async-http or Falcon parent their
+own request tasks the same way. In
 [connectrpc-ruby's benchmark](https://github.com/jimeh/connectrpc-ruby/issues/316)
 on Falcon over HTTP/1.1, RSS rose by 159-7,231 MiB in 15 of 16 runs of
-240 s with 64 KiB and 1 MiB responses, on Ruby 3.4.12 and 4.0.9. A heap
-dump after a full GC found chains of up to 44,656 finished tasks holding
-up to 3.2 GiB. With the change below applied, all 16 matching runs grew by
-less than 50 MiB and no chain was longer than one task.
+240 s with 64 KiB and 1 MiB responses, on Ruby 3.4.12 and 4.0.9. One heap
+dump taken after a full GC held a 44,656-task chain, in a heap of 3.2 GiB.
+With the change below applied, all 16 matching runs grew by less than
+50 MiB and no chain was longer than one task.
 
 `--unlink` clears `tail` as well as `head` in `remove!`. `List#each` iterates
 with an inserted `Iterator` node rather than through removed nodes' `tail`, so
 removal during iteration does not appear to need the old link, and no file
 in async 2.46.0's `lib` other than `list.rb` reads a node's `tail`. We have
-not checked gems that use `Async::List` directly. If the link is
-kept on purpose, clearing a finished task's result or its links in
-`Task#finish!` would also break the chain.
+not checked gems that use `Async::List` directly. The change clears the
+link only after the node is out of the list. Clearing a finished task's
+result instead would break `Task#wait` and leave the links, and clearing
+links when a task finishes would be unsafe while its children keep it in
+its parent's list.
 
 ---
 _Written on behalf of jimeh by `claude-opus-5-5` using `Claude Code` via `T3 Code`._

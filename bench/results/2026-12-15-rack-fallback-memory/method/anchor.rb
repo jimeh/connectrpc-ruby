@@ -2,7 +2,10 @@
 
 # Prints what holds the longest chain of finished Async tasks in a heap dump
 # taken after a full GC (probe.rb's second dump): the chain's first task,
-# then each first referrer upward until a fiber or a VM root. Usage:
+# then each first referrer upward until a fiber or a VM root. It also tallies
+# what the chain's tasks reference. A task removed from its parent's list
+# references only its promise and its successor; one still attached also
+# references its parent and its list neighbours. Usage:
 #
 #   ruby anchor.rb GC_DUMP [STEPS]
 require "json"
@@ -53,6 +56,16 @@ head = heads.max_by { |address| length.call(address) }
 abort "no finished task chain" unless head
 
 puts "longest chain: #{length.call(head)} finished tasks"
+shapes = Hash.new(0)
+seen = {}
+current = head
+while current && !seen[current]
+  seen[current] = true
+  shapes[rows[current]["references"].map { |child| label.call(child) }.sort.join(" + ")] += 1
+  current = following[current]
+end
+tally = shapes.sort_by { |_shape, count| -count }.map { |shape, count| "#{count} x [#{shape}]" }
+puts "chain task references: #{tally.join(', ')}"
 current = head
 seen = {}
 Integer(ARGV.fetch(1, 12)).times do

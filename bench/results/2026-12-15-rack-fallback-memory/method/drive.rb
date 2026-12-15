@@ -16,7 +16,10 @@
 # Each run appends to --out: a run record (settings, the run-level and
 # process environment records, the driver's and host's summaries) and every
 # probe line, tagged with the run's id. Raw work files stay in a temporary
-# directory unless --keep names one.
+# directory unless --keep names one. The script exits 1, after writing the
+# record, when either side reports a failure, the driver completes no call,
+# a probe fails, or the ablation was requested and not installed, so a
+# failed run cannot pass as a measurement.
 require "fileutils"
 require "json"
 require "open3"
@@ -65,17 +68,20 @@ module Diagnosis
       @id = "#{options[:ruby]}-#{options[:host]}-#{options[:payload]}-c#{options[:concurrency]}-#{options[:tag]}"
     end
 
+    # The run's failures, after reporting each one; empty when it passed.
     def call
-      Dir.mktmpdir("rack-fallback-") do |work|
+      failures = Dir.mktmpdir("rack-fallback-") do |work|
         work = @options[:keep] || work
         FileUtils.mkdir_p(work)
         execute(work)
       end
+      failures.each { |failure| warn "#{@id}: #{failure}" }
     end
 
     private
 
     def execute(work)
+      @load_at_start = Bench::Environment.load_average
       probe_dir = File.join(work, "probe")
       FileUtils.mkdir_p(probe_dir)
       probe_out = File.join(work, "probe.jsonl")
@@ -94,6 +100,21 @@ module Diagnosis
       host_record = host[:side].event("record", timeout: 300)
       host[:side].close
       write(work, probe_out, schedule, host, load_record, host_record)
+      failures(probe_out, load_record, host_record)
+    end
+
+    def failures(probe_out, load_record, host_record)
+      probes = File.foreach(probe_out).map { |line| JSON.parse(line) }
+      failures = [load_record["failure"], host_record["failure"]].compact.map { |failure| "side failure: #{failure}" }
+      failures << "the driver completed no call" unless load_record["calls"].to_i.positive?
+      probes.select { |line| line["probe"] == "failed" || line["error"] }.each do |line|
+        name = line["probe"] == "failed" ? "thread" : line["label"] || line["probe"]
+        failures << "probe #{name} failed: #{line['error']}"
+      end
+      if @options[:env]["PROBE_ASYNC_UNLINK"] == "1" && probes.none? { |line| line["probe"] == "ablation" }
+        failures << "the ablation was not installed"
+      end
+      failures
     end
 
     def ruby_bin
@@ -180,6 +201,7 @@ module Diagnosis
     def write(_work, probe_out, schedule, host, load_record, host_record)
       settings = @options.except(:out, :keep, :dump_dir)
       run = { "type" => "run", "run" => @id, "settings" => settings, "schedule" => schedule,
+              "load_average_at_start" => @load_at_start,
               "environment" => Bench::Environment.run(machine: @options[:machine], settings: settings),
               "host_environment" => host[:environment], "driver_environment" => @driver_environment,
               "driver" => load_record.slice("calls", "completed", "dials", "failure", "histogram"),
@@ -223,4 +245,4 @@ end.parse!
 abort "--out is required" unless options[:out]
 options[:out] = File.expand_path(options[:out])
 
-Diagnosis::Run.new(options).call
+exit(Diagnosis::Run.new(options).call.empty? ? 0 : 1)

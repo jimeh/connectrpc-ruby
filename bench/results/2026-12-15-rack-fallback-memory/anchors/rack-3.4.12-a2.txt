@@ -1,4 +1,5 @@
 longest chain: 44656 finished tasks
+chain task references: 44656 x [Async::Promise + Async::Task]
 Async::Task roots=[] references=[Async::Promise, Async::Task]
 IMEMO(env) roots=[] references=[Hash, ConnectRPC::Falcon::HTTP1Resource, ConnectRPC::Falcon::HTTP1FallbackCancellation, Async::Task, Async::Promise, Array, IMEMO(ment), IMEMO(env), IMEMO(iseq)]
 IMEMO(env) roots=[] references=[IMEMO(env), IMEMO(iseq), IMEMO(env)]

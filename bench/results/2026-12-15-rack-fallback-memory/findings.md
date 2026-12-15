@@ -15,45 +15,45 @@ draft upstream report. Nothing has been filed.
 
 ## Conclusion
 
-The growth is Ruby objects that stay reachable during the load: finished
-Async handler tasks and the responses they returned, including the payloads.
-They are not a native leak, and not garbage the GC fails to collect. Old
-garbage and memory that glibc keeps both follow from the retention. The holder is in async 2.46.0, the current release, and it
-affects the native route as well as the Rack fallback:
+The growth is Ruby objects kept reachable during the load: finished Async
+handler tasks and the responses they returned, including the payloads. It
+is not a native leak, and not garbage the GC fails to collect. Old garbage
+and memory that glibc keeps both follow from the retention. The link that
+keeps the tasks is in async 2.46.0, the current release, and it affects the
+native route as well as the Rack fallback:
 
 - `Async::List#remove!` clears a removed node's `head` but leaves its `tail`
-  pointing at the node that followed it (`lib/async/list.rb`, the
-  commented-out `# node.tail = nil`).
-- Every request's handler task is a child of one session-wide node
-  (`ConnectRPC::Async::ServerSession#dispatch` creates it under `@lifetime`).
-  Handlers finish roughly in creation order, so each removed handler's
-  `tail` points at the next one, which is removed in turn with a `tail` of
-  its own.
+  pointing at the node that followed it when it was removed
+  (`lib/async/list.rb`, the commented-out `# node.tail = nil`).
+- Every request's handler task is a child of one session-wide task
+  (`ConnectRPC::Async::ServerSession#dispatch` creates it under
+  `@lifetime`). Handlers mostly finish in creation order, so a removed
+  handler's `tail` usually points at a later handler, which is removed in
+  turn with a `tail` of its own.
 - A finished task keeps its result in its promise. A handler's result is
   its `Protocol::HTTP::Response`, whose body holds the response payload.
-- So any one finished handler that something still references keeps every
-  handler removed after it, with their responses, and the chain grows as long
-  as that reference lives and the server has requests in flight. Any closure
-  created where a handler is in scope keeps it. The Rack fallback's request
-  task block, for example, captures `RackGuard#call`'s locals, including
-  `handler`.
+- So a finished handler that something still references keeps its successor
+  at removal, that task's successor, and so on, with their responses. When
+  handlers finish in creation order, that is every handler removed after it,
+  and the chain grows while the reference lives. A closure created where a
+  handler is in scope keeps it. The Rack fallback's request task block, for
+  example, captures `RackGuard#call`'s locals, including `handler`.
 
 Clearing `tail` on removal, applied from the bench side, removed the growth
-in every run on both Rubies, both scenarios and both routes. The chains are
-therefore necessary for the growth. Once a chain is released, its promoted
-objects are old-generation garbage that only a major GC frees. After they
-are freed, glibc keeps the memory, so RSS stays near its peak until
+in every run on both Rubies, both scenarios and both routes. Once a chain is
+released, its promoted objects are old-generation garbage that only a major
+GC frees. glibc keeps much of the freed memory, so RSS can stay high until
 `malloc_trim`.
 
 ## Reproduction
 
-Each Ruby ran two counterbalanced rounds. Each round ran each scenario with
-four variants: `falcon-h1` and `falcon-h1-rack`, with and without the
-ablation. Every run had a 240 s window, 24 times phase 2's, and phase 2's
-driver configuration: Connect over HTTP/1.1 plaintext, one pooled connection
-per concurrent call. Growth is the window's largest RSS sample minus its
-first, in MiB, taken before the heap dump at 210 s. Each cell lists both
-rounds.
+Each Ruby ran two rounds. Each round ran each scenario with four variants:
+`falcon-h1` and `falcon-h1-rack`, with and without the ablation. Round 2 ran
+round 1's seeded order in reverse. Every run had a 240 s window, 24 times
+phase 2's, and phase 2's driver configuration: Connect over HTTP/1.1
+plaintext, one pooled connection per concurrent call. Growth is the
+window's largest RSS sample minus its first, in MiB, taken before the heap
+dump at 210 s. Each cell lists both rounds.
 
 | Ruby | Scenario | `falcon-h1` | `falcon-h1` unlinked | `falcon-h1-rack` | `falcon-h1-rack` unlinked |
 | --- | --- | --- | --- | --- | --- |
@@ -69,33 +69,50 @@ rounds.
 - The fallback grew more than the native route in 7 of the 8 pairs. Its peak
   old-generation object count reached 2.2-2.5 million in three of the four
   64 KiB runs, against at most 0.3 million for the native route and
-  0.13 million with the ablation. These comparisons are exploratory. The issue asked for
-  a diagnosis, so no primary comparison was declared (D6).
+  0.13 million with the ablation. These comparisons are exploratory. The
+  issue asked for a diagnosis, so no primary comparison was declared (D6).
 - Growth arrives in steps. In the 30 s series in `summary.md`, for example,
   `4.0.9-falcon-h1-rack-1048576-c8-r1p4` reads 316, 813, 815, 1,883, then
   823 MiB.
 
 ## What the memory is
 
-### Reachable during the load
+### Retained during the load
 
 At 210 s into each window, the probe dumped the heap, ran a full GC with
-immediate sweep, and dumped it again. The second dump holds the objects
-reachable after that GC, plus whatever the host allocated after it, since
-requests keep running during the 0.8-4.8 s pair. `holders.rb` counts
-the finished Async tasks in it (no fiber, no block left) and the chains they
-form task to task.
+immediate sweep, and dumped it again. Requests keep running during the
+pair, which took 0.36-4.84 s. The second dump therefore holds what survived
+the GC plus what the host allocated after it, including tasks that finished
+after the GC and are already unreferenced. `holders.rb` finds the finished
+Async tasks in the second dump (no fiber, no block left), the chains they
+form task to task, and what references each chain's first task.
 
-- In every control run the reachable finished tasks formed chains. The
-  longest chain per run was 26 to 18,208 tasks long. In every ablation run
-  the longest chain was one task.
-- The largest snapshots: `3.4.12-falcon-h1-rack-65536-c64-r1p4` had
-  1,371 MiB reachable after the full GC, with an 18,208-task chain.
-  `3.4.12-falcon-h1-rack-1048576-c8-r2p1` had 2,690 MiB reachable, with a
-  1,931-task chain of 1 MiB responses. A separate run in `anchors/` had
-  3,212 MiB reachable, with a 44,656-task chain.
-- Ablation runs kept 44-140 MiB reachable at the same point, the requests
-  in flight and the process's own objects.
+- Every control run's second dump had chains, the longest per run 26 to
+  18,208 tasks. Every ablation run's longest chain was one task. So the link
+  forms chains on both routes, and the ablation removes them.
+- A chain shows retention only when something holds its first task. In 11
+  of the 16 control runs, at least one chain's first task had a named
+  holder: a closure environment or a fiber. The largest held chains were
+  18,208 tasks in `3.4.12-falcon-h1-rack-65536-c64-r1p4`, with 1,371 MiB in
+  the second dump, and 1,931 tasks of 1 MiB responses in
+  `3.4.12-falcon-h1-rack-1048576-c8-r2p1`, with 2,690 MiB.
+- A separate run in `anchors/` held a 44,656-task chain, with 3,212 MiB in
+  the second dump. 44,464 of those tasks were already tasks in the first
+  dump, so the chain persisted across the GC. It is held as described below.
+- The other chains' first tasks had no named holder (see below). In the
+  four smaller anchor dumps, at most a third of the
+  tasks in the longest such chain had been tasks in the first dump (from 1
+  of 127 to 73 of 230). Those chains are mostly tasks that finished during
+  the pair, so they show the link forming, not retention.
+- Ablation runs had 44-140 MiB in the second dump: the requests in flight
+  and the process's own objects.
+
+`holders.rb` treats a task with no fiber and no block as finished. A task
+whose block has returned while a child still runs passes that test without
+being removed from its parent. Every task in the longest chain of the five
+anchor dumps referenced exactly a promise and one task, the shape of a
+removed task (`anchor.rb`'s tally in `anchors/`). The matrix dumps were
+deleted after analysis, so their chains cannot be checked the same way.
 
 A snapshot catches a chain at whatever length it has then. A chain stops
 being reachable when its holder lets go of its first task, so most
@@ -110,32 +127,40 @@ swing accordingly: `4.0.9-falcon-h1-rack-65536-c64-r2p1` reads 1,459, 206,
 of old objects were in the first dump and not the second, most of it
 798,569 strings. They include 18,995 HTTP/1.1 requests with their Rack
 inputs and responses, about 19,000 completed calls. Requests kept running
-during that run's 2.2 s pair, so some of them may have been released during
-the pair rather than before it. This is the pattern phase 2
+during that run's 2.2 s pair, so some of those objects may have been
+released during the pair rather than before it. This is the pattern phase 2
 recorded: in its clearest run, live slots reached 2.0 million against about
 0.2 million, and the 1 MiB run rose, fell and rose again.
 
 ### Memory glibc keeps
 
-After the load stopped, the driver exited and closed its connections, and
-the host idled for 30 s:
+glibc returned some freed memory on its own. The largest growth,
+`3.4.12-falcon-h1-rack-1048576-c8-r1p4`, peaked at 7,444 MiB RSS with
+140 MiB in use by malloc and 7,299 MiB free in its arenas. One sample
+earlier, 5,374 MiB had been in use. RSS fell to 2,895 MiB by the window's
+end and to 1,343 MiB as the driver shut down.
 
-- An idle process runs no GC, so the old garbage stayed. Ruby's
-  `memsize_of_all` before a forced GC was 21-544 MiB.
-- After a full GC, `memsize_of_all` was 19-61 MiB in every run, and
-  `mallinfo2` counted 23-37 MiB that malloc had handed out and not had back.
-  Live slots were 101-112 thousand after the probes, below or near every
-  run's figure at the window's start (103-215 thousand). The Ruby heap
-  therefore returned to its pre-load size.
+After the load stopped, the driver exited and closed its connections, and
+the host idled for 30 s. Then the probes ran: a census, a full GC, a second
+census, `GC.compact` and `malloc_trim(0)`.
+
+- The census walks every object, allocates as it goes, and triggered GCs in
+  30 of the 32 runs. Its `memsize_of_all` (21-544 MiB at the first census,
+  19-61 MiB at the second) is therefore not the heap as it stood. The
+  samples are the record here.
+- After the full GC, live slots were 101-112 thousand in every run, below
+  or near every run's figure at the window's start (104-203 thousand), and
+  `mallinfo2` counted 24-37 MiB in use by malloc. The Ruby heap had
+  returned to about its pre-load size.
 - RSS did not return. After the full GC it was at most 101 MiB below its
-  value at the stop, for example 4,831 MiB with 20 MiB of Ruby memsize in
+  value when the load stopped, for example 4,831 MiB in
   `3.4.12-falcon-h1-1048576-c8-r1p1`. `mallinfo2` counted 76-4,808 MiB free
   in glibc's arenas at that point, 4,808 MiB in that run. `GC.compact`
   returned at most 47 MiB. `malloc_trim(0)` brought every run down to
   60-241 MiB.
 
-So the RSS that remains after a burst is glibc keeping freed memory, which
-only an explicit trim returns. The growth itself is reachable Ruby objects.
+So the RSS that remains after a burst is freed memory glibc keeps, and a
+trim shows it is reclaimable. The growth itself is retained Ruby objects.
 
 ## What holds a chain
 
@@ -144,18 +169,21 @@ first task. That task is the local `handler` of `RackGuard#call`, which is
 captured by the block of the request task that `RackGuard#call` starts
 (`gems/connectrpc-falcon/lib/connectrpc/falcon/rack_guard.rb`). The block
 is reached through the proc of an Async task fiber. That fiber references
-only its proc, one other fiber and its thread, so its stack is gone, and
-other fibers still reference it.
+its proc, one other fiber, an array and its thread, which suggests its
+stack is gone. The trace stops at the fiber, so it does not show what keeps
+the fiber itself.
 
-The matrix's `holders.jsonl` names the holder of each chain's first task.
-For the longest chain of the 16 control runs:
-
-- 5 were held by a closure environment, `IMEMO(env)`.
-- 1 was held by a fiber.
-- 10 had an empty holder name. On Ruby 3.4.12, where `holders.rb` names VM
-  roots, that means the dump records no referrer and no root for the task
-  (3 runs). On Ruby 4.0.9 the empty name also covers VM roots, so those 7
-  runs and the `anchors/` native runs are unattributed.
+`holders.jsonl` names the direct holder of each chain's first task. For the
+longest chain of the 16 control runs, 5 were closure environments,
+`IMEMO(env)`, 1 was a fiber and 10 had no named holder. On Ruby 3.4.12
+(3 of the 10), that means no referrer and no root. The Ruby 4.0.9 reports
+(7) came from an earlier `holders.rb` that also left a root-only holder
+unnamed, and their dumps are deleted. In every anchor dump, rerun with the
+current `holders.rb` and `anchor.rb`, the unattributed heads had no
+referrer and `roots=[]`. Six of the 8 native-route
+longest chains are unattributed, so on that route these dumps do not show
+what holds a chain, though 3 of those 6 runs had shorter chains with a
+named holder.
 
 A Ruby closure keeps every local of the method that created it, so any
 long-lived block in a method that has the handler in scope can start a
@@ -165,25 +193,30 @@ ablation targets the link rather than the holders.
 ## Probes that ruled out alternatives
 
 - **Uncollected garbage as the cause.** The ablation changed no GC setting
-  and removed the growth, so garbage alone does not explain it. A full GC
-  during the load freed up to 1,346 MiB of old objects in one run, and left
-  up to 2,690 MiB reachable in another. The garbage is what a chain leaves
-  once it is released.
+  and removed the growth, so garbage alone does not explain it. The garbage
+  is what a chain leaves once it is released.
 - **Allocator fragmentation as the cause.** The ablation kept RSS flat with
   the same allocator and settings. At the RSS peak of
   `4.0.9-falcon-h1-rack-65536-c64-r1p4`, malloc had 1,358 of 1,817 MiB in
-  use, and once the objects were freed every run had 23-37 MiB in use.
+  use, and once the objects were freed every run had 24-37 MiB in use.
   glibc's retention explains why RSS stays high afterwards, not why it rose.
   `MALLOC_ARENA_MAX` and jemalloc ablations were therefore not run. jemalloc
   is also not installed on this machine.
-- **The harness's own per-call arrays.** `HostSide` appends a timestamp and a
-  call id per call to two arrays, 16 bytes per call, about 8 MiB at
-  500,000 calls. The
-  ablation runs kept the same arrays and stayed flat.
+- **The harness's own per-call arrays.** `HostSide` appends a timestamp and
+  a call id per call to two arrays, 16 bytes per call, about 8 MiB at
+  500,000 calls. The ablation runs kept the same arrays and stayed flat.
 - **Falcon's HTTP/1.1 disconnect watcher, Rack translation and Falcon's
-  middleware.** The ablation changed only `Async::List`. The watcher, the
-  Rack adapter and the middleware ran as in the controls, and the growth
-  was gone.
+  middleware as independent causes.** The ablation changed only
+  `Async::List`. The watcher, the Rack adapter and the middleware ran as in
+  the controls, and the growth was gone. They still contribute: the traced
+  holder is a closure in `RackGuard#call`, and the fallback grew more than
+  the native route in 7 of 8 pairs.
+
+The ablation prepends to `Async::List`, so it also changes the lists inside
+`Async::Barrier` and `Async::Semaphore`. The heap evidence is direct
+task-to-task links, and `method/async_list_repro.rb` shows the same
+retention with async alone, so the effect comes from the task children
+list.
 
 ## Retiring `falcon:bench:http1` (#318)
 
@@ -193,44 +226,62 @@ Go driver, and the ablation removed the growth with the watcher running.
 
 ## What it suggests
 
-- **Upstream.** The robust fix is in async: clear `tail` in
-  `List#remove!`, or drop a finished task's links or result.
-  `async-list-report.md` has a draft report with a reproduction that needs
-  only async (`method/async_list_repro.rb`). Filing it needs Jim's go-ahead.
+- **Upstream.** The robust fix is in async: clear a node's `tail` once
+  `List#remove!` has removed it. Clearing a finished task's result would
+  break `Task#wait` and leave the links, and clearing links when a task
+  finishes is unsafe while children keep it attached. `async-list-report.md`
+  has a draft report with a reproduction that needs only async
+  (`method/async_list_repro.rb`). Filing it needs Jim's go-ahead.
 - **A library-side workaround** in connectrpc-async (which creates handler
   tasks) or connectrpc-falcon (whose Rack fallback adds a closure) is a
   separate decision. Options are in the pull request, not in this
   directory's scope.
 - **Earlier baselines.** Falcon and the Async `Host` both create handler
-  tasks through `ServerSession#dispatch`, so earlier memory figures for
-  them may include this retention wherever a chain formed. They depend on window length and on timing, as phase 2's
-  intermittent growth showed. The CPU findings stand. Retained objects add
-  GC work, so some of the fallback's CPU spread at concurrency 64 may come
-  from here. These runs do not measure that.
+  tasks through `ServerSession#dispatch`, so earlier memory figures for them
+  may include this retention wherever a chain was held. They depend on
+  window length and on timing, as phase 2's intermittent growth showed. The
+  CPU findings stand. Retained objects add GC work, so some of the
+  fallback's CPU spread at concurrency 64 may come from here. These runs do
+  not measure that.
 
 ## Limits
 
 - Two rounds per variant and no predeclared primary comparison. Every
   difference between routes is exploratory. The ablation result does not
-  rest on a comparison of means: all 16 control runs formed chains and 15
-  grew by more than 50 MiB, while all 16 ablation runs stayed under 50 MiB
-  with no chain longer than one task.
+  rest on a comparison of means: 15 of the 16 control runs grew by more
+  than 50 MiB and all formed chains, while all 16 ablation runs stayed under
+  50 MiB with no chain longer than one task.
+- The seeded order put every control at position 1 or 4 and every ablation
+  run at position 2 or 3, in both rounds. Position is therefore not
+  balanced across the ablation contrast. The effect (8-49 MiB against
+  159-7,231 MiB, and chains of 1 against 26-18,208) is far larger than an
+  order effect would plausibly be.
 - Growth varies widely between rounds of the same variant, for example
   1,500 and 176 MiB for the Ruby 3.4.12 fallback at 64 KiB. A chain grows
   until its holder lets go, so its size depends on timing.
-- The heap dump pair at 210 s takes 0.8-4.8 s and slows the host. Window
+- The heap dump pair at 210 s takes 0.36-4.84 s and slows the host. Window
   figures stop before it. The pair is not an atomic snapshot, as the
-  section on reachable objects describes.
-- Six Ruby 4.0.9 runs ended with a one-minute load average of 2.9-11.7 from
-  other work on the host. Each still matches the other round of its variant
-  on the classification: chains for the controls, and flat RSS with no
-  chain for the ablations. They were not rerun because no conclusion here depends on their
+  section on retained objects describes.
+- The load average was recorded at the end of each run, not at the start
+  as D6 asks. The Ruby 4.0.9 half ran while other work was on the host: the
+  five-minute average was 2.0-6.8 at the end of its first 13 runs. Those
+  runs were not rerun. The uncontended Ruby 3.4.12 half (1.28-1.72)
+  reproduces every classification, and no conclusion depends on their
   sizes or CPU figures.
-- The scripts were uncommitted when the matrix ran. `holders.rb` started
-  naming VM roots between the two Rubies, and nothing else changed during
-  the matrix. RuboCop fixes afterwards changed layout only. `summarize.rb`,
-  `holders.rb`, `anchor.rb` and the reproduction give the committed outputs
-  after those fixes. `drive.rb`, `probe.rb` and `matrix.rb` were not rerun.
+- The scripts were uncommitted when the matrix ran, and the harness's tree
+  hash does not identify their contents. `holders.rb` started naming VM
+  roots between the two Rubies, and nothing else changed during the matrix.
+  After the matrix, RuboCop fixes changed layout only. Review then added
+  failure handling (`drive.rb`, `matrix.rb`, `summarize.rb`), a start-of-run
+  load average (`drive.rb`), a pre-walk memsize in the census (`probe.rb`)
+  and the reference tally (`anchor.rb`). None of these changes a committed
+  figure. `summarize.rb`, `holders.rb`, `anchor.rb` and the reproduction
+  give the committed outputs. `drive.rb`, `probe.rb` and `matrix.rb` were
+  not rerun.
 - The full path to a fiber was traced for the 44,656-task chain only. The
   matrix records each chain head's direct holder, and 10 of the 16 longest
-  chains have none named.
+  chains have none.
+- Only HTTP/1.1 at two payload and concurrency settings ran. HTTP/2
+  (`falcon-h2`, `async-host`) also creates handlers through
+  `ServerSession#dispatch`, and phase 2 saw growth in 2 of `falcon-h2`'s
+  264 runs. These runs do not cover it.

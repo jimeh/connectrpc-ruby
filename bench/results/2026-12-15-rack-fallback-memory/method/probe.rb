@@ -16,6 +16,7 @@ module Probe # rubocop:disable Metrics/ModuleLength
                heap_final_slots total_allocated_objects total_freed_objects malloc_increase_bytes
                malloc_increase_bytes_limit oldmalloc_increase_bytes oldmalloc_increase_bytes_limit old_objects
                old_objects_limit remembered_wb_unprotected_objects].freeze
+  GC_COUNTS = %i[count minor_gc_count major_gc_count heap_live_slots].freeze
   MALLINFO2 = %w[arena ordblks smblks hblks hblkhd usmblks fsmblks uordblks fordblks keepcost].freeze
 
   module_function
@@ -100,10 +101,11 @@ module Probe # rubocop:disable Metrics/ModuleLength
 
   def probe_mark(_spec) = {}
 
-  # Live objects by class, with their memsize, and strings by size. Taken
-  # before and after a full GC, the difference is garbage the GC had not
-  # yet collected.
+  # Live objects by class, with their memsize, and strings by size. The walk
+  # allocates and can itself trigger GCs, so the heap's memsize and the GC
+  # counts are also recorded before it starts, and the counts again after.
   def probe_census(spec)
+    before = { "memsize_before_walk" => ObjectSpace.memsize_of_all, "gc_before_walk" => GC.stat.slice(*GC_COUNTS) }
     counts = Hash.new { |hash, key| hash[key] = [0, 0] }
     strings = Hash.new { |hash, key| hash[key] = [0, 0] }
     ObjectSpace.each_object(BasicObject) do |object|
@@ -119,7 +121,9 @@ module Probe # rubocop:disable Metrics/ModuleLength
       strings[bucket][1] += size
     end
     top = counts.sort_by { |_klass, (_count, bytes)| -bytes }.first(Integer(spec.fetch("top", 25)))
-    { "memsize_of_all" => ObjectSpace.memsize_of_all, "objects" => counts.sum { |_klass, (count, _)| count },
+    { **before,
+      "gc_after_walk" => GC.stat.slice(*GC_COUNTS),
+      "memsize_of_all" => ObjectSpace.memsize_of_all, "objects" => counts.sum { |_klass, (count, _)| count },
       "count_objects" => ObjectSpace.count_objects.slice(:TOTAL, :FREE, :T_STRING, :T_ARRAY, :T_HASH, :T_OBJECT,
                                                          :T_DATA, :T_IMEMO),
       "classes" => top.map { |klass, (count, bytes)| { "class" => klass, "count" => count, "bytes" => bytes } },

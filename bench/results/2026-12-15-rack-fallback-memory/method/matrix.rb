@@ -5,7 +5,9 @@
 # Async unlink ablation (probe.rb). Round 1 runs the variants in a seeded
 # order and round 2 in reverse, so each variant takes mirrored positions.
 # After each run the heap dump pair goes through holders.rb into
-# holders.jsonl beside results.jsonl, and the dumps are deleted. Usage:
+# holders.jsonl beside results.jsonl, and the dumps are deleted. A run that
+# drive.rb reports as failed keeps its dumps and is not analyzed. The matrix
+# options, seed and variant order included, go to matrix.json. Usage:
 #
 #   ruby bench/results/2026-12-15-rack-fallback-memory/method/matrix.rb \
 #     --out vendor/bench/rack-fallback/matrix --window 240 --dump-at 210
@@ -38,6 +40,7 @@ FileUtils.mkdir_p(dumps)
 results = File.join(options[:out], "results.jsonl")
 holders = File.join(options[:out], "holders.jsonl")
 order = VARIANTS.shuffle(random: Random.new(options[:seed]))
+File.write(File.join(options[:out], "matrix.json"), JSON.pretty_generate(options.merge(order: order)))
 failures = 0
 options[:rubies].each do |ruby|
   (1..options[:rounds]).each do |round|
