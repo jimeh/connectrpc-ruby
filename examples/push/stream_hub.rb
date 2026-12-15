@@ -23,7 +23,7 @@ class Hub
     # began at 1 again, an old position could fall inside the new log, and the
     # appliance would miss the commands before it without knowing.
     @next_id = Process.clock_gettime(Process::CLOCK_REALTIME, :microsecond)
-    @changed = Async::Condition.new
+    @handlers = Set.new # One condition for each handler.
   end
 
   def publish(body)
@@ -31,7 +31,7 @@ class Hub
     @log << command
     @log.shift if @log.size > LOG_SIZE
     @next_id += 1
-    @changed.signal # Wakes every waiting handler.
+    @handlers.each(&:signal) # Wakes every waiting handler.
     command
   end
 
@@ -49,17 +49,28 @@ class Hub
     # The host stops this handler when the connection is lost. A client that ends
     # only the call and keeps its connection just cancels the context, so without
     # this a waiting handler would hold its request slot until the next command.
-    context.on_cancel { @changed.signal }
+    # A condition of its own wakes only this handler: when a whole fleet drops,
+    # one shared condition would wake every remaining handler for each loss.
+    changed = Async::Condition.new
+    context.on_cancel { changed.signal }
+    @handlers << changed
+    follow(cursor, writer, context, changed)
+  ensure
+    @handlers.delete(changed)
+  end
+
+  private
+
+  # Sends each command after the cursor, then waits until the log changes.
+  def follow(cursor, writer, context, changed)
     until context.cancelled?
       command = following(cursor)
-      next @changed.wait unless command
+      next changed.wait unless command
 
       writer.send_message(command) # Waits while the appliance reads too slowly.
       cursor = command.id
     end
   end
-
-  private
 
   def oldest_id = @next_id - @log.size
 
