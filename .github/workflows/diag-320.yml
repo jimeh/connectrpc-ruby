@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [symbols]
+        variant: [fix, nofix]
     env:
       CI_EXPECTED_RUBY_VERSION: "3.4.12"
       BUNDLE_GEMFILE: ${{ github.workspace }}/gems/connectrpc-hyper/Gemfile
@@ -50,12 +50,12 @@ jobs:
           export_path: false
           install: false
           cache: false
-      - name: Keep symbols and line tables
-        if: matrix.variant == 'symbols'
+      - name: Revert the link fix (control)
+        if: matrix.variant == 'nofix'
         run: |
-          sed -i 's/^strip = "debuginfo"$/strip = "none"\ndebug = "line-tables-only"/' gems/connectrpc-hyper/Cargo.toml
-          sed -i 's/"-Cstrip=symbols -Clink-arg/"-Clink-arg/' gems/connectrpc-hyper/scripts/platforms.rb
-          git diff
+          git fetch --no-tags --depth=1 origin 45dd56132590605c81cb553b4af42f1d63f970bc
+          git checkout FETCH_HEAD -- gems/connectrpc-hyper/ext/connectrpc_hyper/extconf.rb gems/connectrpc-hyper/ext/connectrpc_hyper/Cargo.toml gems/connectrpc-hyper/scripts/cross.rb
+          git diff --stat HEAD
       - name: Build
         env:
           PLATFORM: x64-mingw-ucrt
@@ -74,9 +74,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [symbols]
+        variant: [fix]
         ruby: ["3.4", "4.0"]
-        shard: [a, b]
+        shard: [a, b, c]
+        include:
+          - { variant: nofix, ruby: "3.4", shard: a }
+          - { variant: nofix, ruby: "4.0", shard: a }
     defaults:
       run:
         shell: bash
@@ -115,12 +118,19 @@ jobs:
       - name: Use the artifact
         working-directory: gems/connectrpc-hyper
         run: ruby scripts/use_artifact.rb ../../vendor/hyper/cross/x64-mingw-ucrt
+      - name: Run the Windows linking and push example specs
+        id: specs
+        continue-on-error: true
+        working-directory: gems/connectrpc-hyper
+        run: bundle exec rspec spec/windows_linking_spec.rb spec/push_example_spec.rb
       - name: Loop the sender
         working-directory: gems/connectrpc-hyper
         env:
-          DIAG_ITERATIONS: "25"
-          DIAG_VARIANTS: plain,certfile,threads1,cdb
-        run: bundle exec rspec diag/loop_spec.rb -e "loops the sender"
+          DIAG_ITERATIONS: "40"
+          DIAG_VARIANTS: plain
+        run: |
+          echo "specs outcome: ${{ steps.specs.outcome }}"
+          bundle exec rspec diag/loop_spec.rb -e "loops the sender"
       - name: Copy the extension
         if: always()
         run: cp gems/connectrpc-hyper/lib/connectrpc/hyper/*/connectrpc_hyper.so "$DIAG_OUT/" 2>/dev/null; ls -la "$DIAG_OUT"
