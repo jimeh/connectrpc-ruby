@@ -103,7 +103,7 @@ push, each appliance can have eight connections. Send from one process, or use
 
 Each open connection costs the sender one file descriptor and, in the runs,
 about 43 kB of memory. On loopback, a broadcast to 1,000 appliances over open
-connections took about 145 ms, and with a new connection for each call about
+connections took about 143 ms, and with a new connection for each call about
 370 ms. On a network each new connection also waits for its handshake's round
 trips.
 
@@ -115,10 +115,12 @@ trip, and the threads decide how many wait at the same time: expect about
 `appliances / threads * round trip` on top of the figures below.
 
 Appliances that do not answer need more threads than healthy ones. Each call to
-one holds its thread until the deadline, so a broadcast takes at least
-`ceil(unanswering appliances / threads) * deadline`. In the runs, 50 silent
-appliances among 1,000 and a 1 s deadline made a broadcast take 7.1 s with 8
-threads, 2.1 s with 32 and 1.2 s with 64. Set a short deadline, use enough
+one holds its thread until the deadline, or until `connect_timeout` when that
+is shorter and the dial gets no answer. A broadcast then takes about
+`ceil(unanswering appliances / threads)` times that wait. A call that joins a
+dial another call started can end sooner. In the runs, 50 silent appliances
+among 1,000 and a 1 s deadline made a broadcast take 7.1 s with 8 threads,
+2.1 s with 32 and 1.2 s with 64. Set a short deadline, use enough
 threads, and stop calling an appliance that has failed several times until it
 recovers. A refused connection fails at once and costs almost nothing.
 
@@ -156,8 +158,9 @@ answer the dial. They do not cover this case.
 The service runs [`examples/push/stream_hub.rb`](../examples/push/stream_hub.rb),
 and each appliance runs
 [`examples/push/stream_appliance.rb`](../examples/push/stream_appliance.rb).
-The hub keeps a log of commands. Each stream's handler has its own position in
-that log, sends what follows it and then waits to be woken:
+The hub keeps a log of commands and, for each stream's handler, a condition
+that a new command signals. Each handler has its own position in that log,
+sends what follows it and then waits to be woken:
 
 ```ruby
 def subscribe(request, writer, context)
@@ -170,10 +173,25 @@ def subscribe(request, writer, context)
   # The host stops this handler when the connection is lost. A client that ends
   # only the call and keeps its connection just cancels the context, so without
   # this a waiting handler would hold its request slot until the next command.
-  context.on_cancel { @changed.signal }
+  # A condition of its own wakes only this handler: when a whole fleet drops,
+  # one shared condition would wake every remaining handler for each loss.
+  changed = Async::Condition.new
+  context.on_cancel { changed.signal }
+  @handlers << changed
+  follow(cursor, writer, context, changed)
+ensure
+  @handlers.delete(changed)
+end
+```
+
+`follow` sends each command after the cursor and waits whenever it has caught
+up:
+
+```ruby
+def follow(cursor, writer, context, changed)
   until context.cancelled?
     command = following(cursor)
-    next @changed.wait unless command
+    next changed.wait unless command
 
     writer.send_message(command) # Waits while the appliance reads too slowly.
     cursor = command.id
@@ -205,7 +223,8 @@ own, or Falcon's native listener
 ([connectrpc-falcon](../gems/connectrpc-falcon/README.md)), which can serve a
 Rack or Rails application from the same process. Both use the same HTTP/2
 server and take the same limits. In the runs, Falcon took about 1.4 times as
-long as the Async `Host` to take back a fleet that reconnected at once.
+long as the Async `Host` to take back 1,000 appliances that reconnected at once,
+and about 1.1 times as long for 100.
 
 Falcon also serves Connect server streaming over HTTP/1.1, for appliances or
 proxies that cannot use HTTP/2. HTTP/1.1 has no PING, so `keepalive` does not
@@ -241,15 +260,18 @@ A restart of the service or a network failure drops every stream at once, and
 every appliance comes back at the same time. In the runs, 1,000 appliances that
 came back at once, without jitter, all had their streams again after about
 3.1-3.2 s on the Async `Host` and 4.5-4.6 s on Falcon. The host's one thread was
-busy throughout: each returning appliance cost it about 3 ms on the Async `Host`
-and 4.5 ms on Falcon. During that time the process does little else. Two things keep it short:
+busy throughout, which comes to about 3.1-3.2 ms for each returning appliance on
+the Async `Host` and 4.5-4.6 ms on Falcon. With 100 appliances it came to about
+2.4 and 2.6 ms. During that time the process does little else. Two things keep
+it short:
 
 - The appliances wait a random time before they reconnect, and wait longer
   after each failure. The example waits a random time of up to 5 s first, and
   doubles that limit after each failure, up to 60 s. Choose the first limit
   from the size of the fleet: 1,000 appliances over 5 s are 200 handshakes a
-  second, which kept the runs' hosts about 60% busy on the Async `Host` and 90%
-  on Falcon.
+  second. At the cost per appliance measured with 1,000, that would keep the
+  host about 60% busy on the Async `Host` and 90% on Falcon. The runs did not
+  measure reconnects spread out over time.
 - Split a large fleet over several processes, so each restart drops a part.
 
 ## Puma, Rails and Sidekiq
@@ -338,10 +360,10 @@ Each open connection added about 43 kB to the sender's memory. Idle, with a PING
 every 10 s, the 1,000 open connections used 0.4% of one CPU.
 
 With 5% of 1,000 appliances refusing connections, a broadcast over open
-connections took 153 ms. With 5% not answering and a 1 s deadline, it took
-7.1 s from 8 threads, 2.1 s from 32 and 1.2 s from 64. With 8 or 64 threads
-and every appliance healthy, it took 149 and 153 ms: on loopback, more threads
-did not help.
+connections took 153 ms on Ruby 3.4.12 and 145 ms on 4.0.9, close to a healthy
+fleet. With 5% not answering and a 1 s deadline, it took 7.1 s from 8 threads,
+2.1 s from 32 and 1.2 s from 64. With 8 or 64 threads and every appliance
+healthy, it took 148 and 153 ms: on loopback, more threads did not help.
 
 Held streams, Async `Host` and Falcon, one reactor each:
 
