@@ -23,6 +23,7 @@ require "open3"
 require "rb_sys/version"
 require "rubygems/package"
 require "tmpdir"
+require_relative "pe_imports"
 require_relative "platforms"
 require_relative "../../../scripts/package_build"
 
@@ -140,5 +141,14 @@ binaries = gem.contents.grep(%r{\Alib/connectrpc/hyper/[^/]+/connectrpc_hyper\.(
 minors = binaries.map { |file| file.split("/")[3] }.sort
 abort "Expected extensions for Ruby #{HyperPlatforms::RUBY_MINORS}, found #{binaries}" unless
   minors == HyperPlatforms::RUBY_MINORS
+if platform.end_with?("mingw-ucrt")
+  Dir.mktmpdir("connectrpc-hyper-imports-") do |extracted|
+    gem.extract_files(extracted, "lib/connectrpc/hyper/*/connectrpc_hyper.so")
+    binaries.each do |binary|
+      aliases = PEImports.ruby_aliases(File.binread(File.join(extracted, binary)))
+      abort "#{binary} imports #{aliases.join(', ')} from Ruby's DLL, not the system DLLs" if aliases.any?
+    end
+  end
+end
 puts "Built #{archive} (#{File.size(archive)} bytes; SHA256 #{sha256}#{'; rebuilt identically' if twice}; Ruby " \
      "#{minors.join(', ')}; requires Ruby #{spec.required_ruby_version}; image #{image})"
