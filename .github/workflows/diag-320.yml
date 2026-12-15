@@ -74,12 +74,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [fix]
+        variant: [fix, nofix]
         ruby: ["3.4", "4.0"]
         shard: [a, b, c]
-        include:
-          - { variant: nofix, ruby: "3.4", shard: a }
-          - { variant: nofix, ruby: "4.0", shard: a }
     defaults:
       run:
         shell: bash
