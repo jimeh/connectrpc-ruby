@@ -2285,9 +2285,31 @@ signals Context cancellation first, as
 [delivery, cancellation and metadata](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata)
 describes; credit accounting adds no lifecycle instrumentation.
 
+### Finished task retention
+
+Async 2.46.0's `Async::List#remove!` clears a removed node's `head` but leaves
+its `tail` pointing at the node that followed it. Hosts create every request's
+handler task under one session task, so a finished handler that anything still
+references, such as a closure, would keep every handler removed after it
+reachable, each with its task result
+([async#485](https://github.com/socketry/async/issues/485)). On load, this
+package prepends a private module to `Async::List`, process-wide, whose
+`remove!` also clears the removed node's `tail`. That affects every
+`Async::List` in the process, including the ones inside `Async::Barrier` and
+`Async::Semaphore`; async reads a node's `tail` only while the node is in a
+list. A load-time probe removes a node from a scratch list and installs the
+module only if the loaded async left that node's `tail` set, so an async
+release that clears it gets no patch. The upstream contract guard checks the
+shape of async's own `remove!` before the module wraps it.
+
+Hosts, transports and timed reads also hand responses and payload bytes out of
+their per-request tasks through a promise or local rather than the task's
+result, so a held finished task keeps neither.
+
 ### Upstream contract guard
 
-This package replaces or calls a few async-http and protocol-http2 hooks.
+This package replaces or calls a few async, async-http and protocol-http2
+hooks.
 `require "connectrpc/async"` checks each hook's owner, visibility and parameter
 shape once per process, in about a millisecond. If any check fails, require
 raises one error that names each broken contract, the installed gem version

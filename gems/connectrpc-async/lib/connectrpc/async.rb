@@ -48,6 +48,9 @@ require_relative "async/threaded_transport"
 require_relative "async/threaded_stream"
 require_relative "async/per_call_transport"
 require_relative "async/http1_transport"
+require_relative "async/list_unlink"
 require_relative "async/upstream_contract"
 
+# The contract checks async's own List#remove! before ListUnlink wraps it.
 ConnectRPC::Async.const_get(:Internal)::UpstreamContract.verify!
+ConnectRPC::Async.const_get(:Internal)::ListUnlink.install

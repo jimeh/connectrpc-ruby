@@ -264,6 +264,8 @@ module ConnectRPC
             outcome ||= [:error, Error.new(:unavailable, STOPPED)]
             transaction { settle(call, outcome) }
           end
+          # The settled outcome reaches the caller; the task's result stays nil.
+          nil
         end
 
         def emit_rejections

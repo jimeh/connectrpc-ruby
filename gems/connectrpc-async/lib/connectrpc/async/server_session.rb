@@ -464,6 +464,9 @@ module ConnectRPC
           publishes = request.respond_to?(:stream) ||
                       (@application.respond_to?(:publication?, true) && @application.send(:publication?, request))
           publication = Internal::Publication.new if publishes
+          # The handler's own result stays nil: a finished task keeps its result
+          # for as long as anything holds that task.
+          returned = nil
           handler = ::Async::Task.new(@lifetime, finished: false) do |task|
             @identities[task] = resource.snapshot.authenticated_leaf
             work = lambda do
@@ -480,7 +483,8 @@ module ConnectRPC
             work = -> { lifecycle.send(:with_processing_completion, &application_work) } if lifecycle && publication
             result = lifecycle ? lifecycle.activate(&work) : work.call
             publication.publish(result) if publication && !publication.published?
-            result
+            returned = result unless publication
+            nil
           rescue Exception => e # rubocop:disable Lint/RescueException -- cancellation also completes publication
             failure = e
             raise unless publication && e.is_a?(StandardError)
@@ -493,7 +497,13 @@ module ConnectRPC
           end
           resource.track(handler)
           handler.run
-          response = publication ? publication.response : handler.wait
+          if publication
+            response = publication.response
+          else
+            handler.wait
+            # wait returns nil for a stopped handler, whose response stays nil.
+            response = returned if handler.completed?
+          end
           retirement&.head_resolved(response&.status)
           exchange.http_status = response&.status if exchange
           if !request.respond_to?(:stream) && response

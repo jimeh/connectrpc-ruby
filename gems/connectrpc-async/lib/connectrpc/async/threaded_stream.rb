@@ -146,6 +146,8 @@ module ConnectRPC
             outcome ||= [:error, Error.new(:unavailable, STOPPED)]
             transaction { settle(stream, outcome) }
           end
+          # The settled outcome reaches the caller; the task's result stays nil.
+          nil
         end
 
         # Serves the caller's commands until it exits normally or breaks the

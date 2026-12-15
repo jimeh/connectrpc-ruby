@@ -74,7 +74,13 @@ module ConnectRPC
             STREAM_HOOKS.map { |gem, *hook| [gem, "#{H2}::#{side}::Stream", *hook] }
           end,
           # ReadAhead reads the wrapped socket.
-          ["io-stream", "IO::Stream::Buffered", :io, :public, "()", "IO::Stream::Buffered"]
+          ["io-stream", "IO::Stream::Buffered", :io, :public, "()", "IO::Stream::Buffered"],
+          # ListUnlink wraps async's own remove! and reads and writes the links
+          # of list nodes and tasks.
+          ["async", "Async::List", :remove!, :private, "(_)", "Async::List"],
+          *[%w[Async::List::Node Async::List::Node], %w[Async::Task Async::Node]].flat_map do |receiver, owner|
+            [["async", receiver, :head, :public, "()", owner], ["async", receiver, :tail=, :public, "(_)", owner]]
+          end
         ].freeze
 
         def self.verify!(package: "connectrpc-async", version: VERSION, hooks: HOOKS, tested: TESTED,
@@ -127,8 +133,15 @@ module ConnectRPC
           def self.describe(receiver, name)
             target = Object.const_get(receiver)
             method = target.instance_method(name)
-            visibility = if target.public_method_defined?(name) then :public
-                         elsif target.protected_method_defined?(name) then :protected
+            inherit = true
+            # Describe the upstream definition beneath our own prepended patch.
+            if method.owner.equal?(ListUnlink)
+              method = method.super_method or return "nothing"
+              target = method.owner
+              inherit = false
+            end
+            visibility = if target.public_method_defined?(name, inherit) then :public
+                         elsif target.protected_method_defined?(name, inherit) then :protected
                          else :private
                          end
             format(name, visibility, shape(method.parameters), method.owner)

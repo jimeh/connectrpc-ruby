@@ -550,6 +550,11 @@
     "ConnectRPC::Async::Internal::KeepaliveMonitor#time": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::KeepaliveMonitor#wake": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
   },
+  "gems/connectrpc-async/lib/connectrpc/async/list_unlink.rb": {
+    "ConnectRPC::Async::Internal::ListUnlink#remove!": {"kind":"method","visibility":"private","parameters":"node","classification":"internal"},
+    "ConnectRPC::Async::Internal::ListUnlink.install": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ListUnlink.retains_tail?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
+  },
   "gems/connectrpc-async/lib/connectrpc/async/per_call_transport.rb": {
     "ConnectRPC::Async::PerCallTransport#call": {"kind":"method","visibility":"public","parameters":"request","classification":"supported"},
     "ConnectRPC::Async::PerCallTransport#clock_failure?": {"kind":"method","visibility":"private","parameters":"deadline, error","classification":"internal"},

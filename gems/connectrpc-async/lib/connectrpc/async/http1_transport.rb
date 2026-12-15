@@ -207,10 +207,13 @@ module ConnectRPC
             check_operation!(operation)
             yield
           end
+          # The event carries the outcome; the task's own result stays nil.
           event.resolve([:result, value])
+          nil
         rescue StandardError => e
           request.lifecycle&.record_failure(e)
           event.resolve([:error, e])
+          nil
         ensure
           event.resolve([:stopped, nil])
         end

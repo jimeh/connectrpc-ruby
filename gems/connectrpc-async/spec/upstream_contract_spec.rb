@@ -372,6 +372,21 @@ RSpec.describe "connectrpc-async upstream contract" do
         "See https://github.com/jimeh/connectrpc-ruby/issues/68."
       )
     end
+
+    it "fails require by name, before ListUnlink wraps it, when async's List#remove! changes shape" do
+      output = require_async(<<~RUBY)
+        Async::List.class_eval do
+          def remove!(node, *) = super(node)
+          public :remove!
+        end
+      RUBY
+      expect_async_error(
+        output,
+        "async #{Async::VERSION}: Async::List#remove! expected private remove!(_) from Async::List, " \
+        "found public remove!(_, *) from Async::List"
+      )
+    end
+
     it "fails require by name when io-stream no longer keeps a mutable read buffer" do
       output = require_async(<<~RUBY)
         require "io/stream"
@@ -495,6 +510,18 @@ RSpec.describe "connectrpc-async upstream contract" do
         output.start(parent: task)
         expect(observed).to eq([[nil, false]])
       end
+    end
+
+    it "async List#remove! leaves a removed node's tail on the node that followed it " \
+       "(delete ListUnlink, its install and its contract entries)" do
+      remove = Async::List.instance_method(:remove!)
+      remove = remove.super_method if remove.owner.equal?(AsyncHelpers::INTERNAL::ListUnlink)
+      list = Async::List.new
+      removed = Async::List::Node.new
+      following = Async::List::Node.new
+      [removed, following].each { |node| list.append(node) }
+      remove.bind_call(list, removed)
+      expect([removed.head, removed.tail, list.to_a]).to eq([nil, following, [following]])
     end
 
     it "protocol-http1 write_body(nil) after a request head emits content-length: 0 " \

@@ -69,6 +69,9 @@ module ConnectRPC
             else
               serve(env, outcome)
             end
+            # The outcome carries the response; a held finished task keeps
+            # its own result.
+            nil
           end
         end
         raise value if raised

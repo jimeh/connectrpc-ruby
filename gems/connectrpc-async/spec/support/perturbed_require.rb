@@ -3,10 +3,10 @@
 require "rbconfig"
 
 # Requires a library in a fresh process after a perturbation that simulates an
-# upstream change. Bounded: a child that outlives the deadline is killed and
-# the example fails with its output.
+# upstream change, then runs `after` once it loaded. Bounded: a child that
+# outlives the deadline is killed and the example fails with its output.
 module PerturbedRequire
-  def require_perturbed(library, perturbation, seconds: 60)
+  def require_perturbed(library, perturbation, after: "", seconds: 60)
     script = <<~RUBY
       $stdout.sync = true
       require "async"
@@ -17,6 +17,7 @@ module PerturbedRequire
       begin
         require #{library.dump}
         puts "loaded"
+        #{after}
       rescue StandardError => e
         puts e.class.name, e.message
       end
