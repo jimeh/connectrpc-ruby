@@ -1,0 +1,3 @@
+longest chain: 115 finished tasks
+chain task references: 115 x [Async::Promise + Async::Task]
+Async::Task roots=[] references=[Async::Promise, Async::Task]
