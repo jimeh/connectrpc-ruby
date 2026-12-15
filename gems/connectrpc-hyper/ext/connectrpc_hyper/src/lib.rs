@@ -772,6 +772,21 @@ fn runtime_start_bound(bound: f64) {
     runtime::start_bound(seconds(bound));
 }
 
+/// For specs: calls the Win32 `Sleep` on a thread Ruby did not create, as
+/// winpthreads' lock waits under aws-lc do on runtime threads, and returns
+/// true once that thread ended. The declaration names no library, so `Sleep`
+/// binds by link order as theirs does: Ruby's import library exports it as
+/// rb_w32_Sleep, which faults without a Ruby thread (#320; see extconf.rb).
+#[cfg(windows)]
+fn win32_sleep_on_native_thread() -> bool {
+    unsafe extern "system" {
+        // SAFETY: kernel32's Sleep takes a millisecond count and touches no
+        // caller memory.
+        safe fn Sleep(milliseconds: u32);
+    }
+    std::thread::spawn(|| Sleep(0)).join().is_ok()
+}
+
 #[magnus::init]
 fn init(ruby: &Ruby) -> Result<(), Error> {
     let connectrpc = ruby.define_module("ConnectRPC")?;
@@ -785,6 +800,11 @@ fn init(ruby: &Ruby) -> Result<(), Error> {
     native.define_singleton_method("wait_bodies", function!(wait_bodies, 0))?;
     native.define_singleton_method("fail_runtime_starts", function!(fail_runtime_starts, 1))?;
     native.define_singleton_method("runtime_start_bound", function!(runtime_start_bound, 1))?;
+    #[cfg(windows)]
+    native.define_singleton_method(
+        "win32_sleep_on_native_thread",
+        function!(win32_sleep_on_native_thread, 0),
+    )?;
 
     let cancel: RClass = native.define_class("Cancel", ruby.class_object())?;
     cancel.define_singleton_method("new", function!(Cancel::new, 0))?;

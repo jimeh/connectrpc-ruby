@@ -78,14 +78,7 @@ RSpec.describe "examples/push/direct_sender.rb" do
   # A failure message that shows how the sender ended as well as what it printed.
   def report(output, status) = "#{status.inspect}\n#{output}"
 
-  # On Windows the sending process sometimes crashes with SIGSEGV once it uses
-  # its transport (tracked in #320).
-  def skip_on_windows
-    skip "the sender can crash on Windows, tracked in #320" if Gem.win_platform?
-  end
-
   it "delivers the command once to each healthy appliance, names the refused one and fails" do
-    skip_on_windows
     refusing_port do |port|
       refused = "https://127.0.0.1:#{port}"
       output, status = push("reload", appliances[0].url, refused, appliances[1].url, env: { "COMMAND_ID" => "42" })
@@ -106,7 +99,6 @@ RSpec.describe "examples/push/direct_sender.rb" do
   end
 
   it "succeeds when every appliance answers, with one new id for all of them" do
-    skip_on_windows
     output, status = push("reload", *appliances.map(&:url))
     expect(status).to be_success, report(output, status)
     first, second = appliances.map(&:received)
