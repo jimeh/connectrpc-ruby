@@ -565,8 +565,9 @@ into one of three tiers, and internal gems follow the train:
    that tasks and the scheduler still inherit them. A consumed child must end
    detached with a nil `tail` and its siblings still linked, and
    `Children#each` must visit every child once while the current one is
-   consumed. A failed check leaves the patch inactive. `upstream_contract_spec.rb` pins the
-   leak itself as worked around. It also fails require under a `Children`
+   consumed. The checks run with the patch active on their own fiber only,
+   and it becomes active for the process once they pass.
+   `upstream_contract_spec.rb` pins the leak itself as worked around. It also fails require under a `Children`
    that bypasses the patch and under an iteration that follows a removed
    node's `tail`. Every CI run and the daily pins-lifted canary resolve the
    newest allowed async. The coupling retires when async clears the tail

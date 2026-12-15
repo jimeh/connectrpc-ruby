@@ -65,11 +65,15 @@ module ConnectRPC
             end
           ].freeze
 
-          # Installs ListUnlink when the loaded async needs it, then returns
-          # the check failures, including a probe that raised.
+          # Installs ListUnlink when the loaded async needs it, runs the checks
+          # with it on trial and activates it only when they pass. Returns the
+          # failures, including a probe that raised.
           def self.install
-            ListUnlink.install
-            failures
+            pending = ListUnlink.needed?
+            ListUnlink.install if pending
+            found = pending ? ListUnlink.trial { failures } : failures
+            ListUnlink.activate if pending && found.empty?
+            found
           rescue StandardError => e
             [UpstreamContract.failure("async", "Async::List probe raised #{e.class}: #{e.message}")]
           end
@@ -168,15 +172,14 @@ module ConnectRPC
           raise UpstreamContractError, report(package, version, failures, tested)
         end
 
-        # Installs ListUnlink when the loaded async needs it, then checks the
+        # Installs ListUnlink when the loaded async needs it and checks the
         # removal then in effect, so the checks hold whether the patch or async
-        # itself clears the tail. A failure leaves the patch inactive.
+        # itself clears the tail. The patch activates only once they pass.
         # connectrpc-async's require runs it for every package.
         def self.install_list_unlink!
           failures = ListContract.install
           return if failures.empty?
 
-          ListUnlink.deactivate
           raise UpstreamContractError, report("connectrpc-async", VERSION, failures, TESTED)
         end
 

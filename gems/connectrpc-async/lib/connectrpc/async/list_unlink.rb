@@ -11,24 +11,38 @@ module ConnectRPC
       # set, so a fixed async gets no patch. Async reads a node's tail only
       # while the node is linked; a re-appended node gets a new tail.
       module ListUnlink
+        TRIAL = :connectrpc_list_unlink_trial
         @active = false
 
-        def self.install
-          return if ::Async::List.include?(self) || !retains_tail?
+        # Whether the patch still has to be installed and activated: the
+        # loaded async leaves a removed node's tail set. While inactive the
+        # probe measures async's own removal, so a retried require decides
+        # afresh.
+        def self.needed? = !@active && retains_tail?
 
-          ::Async::List.prepend(self)
+        # Prepends the patch, inactive; the caller activates it once the boot
+        # checks pass under trial.
+        def self.install
+          ::Async::List.prepend(self) unless ::Async::List.include?(self)
+          nil
+        end
+
+        # Clears tails only on the calling fiber while the block runs, so other
+        # threads and fibers never see an unverified patch, whatever ends it.
+        def self.trial
+          previous = Thread.current[TRIAL]
+          Thread.current[TRIAL] = true
+          yield
+        ensure
+          Thread.current[TRIAL] = previous
+        end
+
+        def self.activate
           @active = true
           nil
         end
 
-        # A prepend cannot be undone, so a failed boot check turns the clear
-        # off instead and leaves async's own removal in effect.
-        def self.deactivate
-          @active = false
-          nil
-        end
-
-        def self.active? = @active
+        def self.active? = @active || Thread.current[TRIAL] == true
 
         # Behavioural probe on a scratch list, so it follows the loaded async
         # rather than its version.

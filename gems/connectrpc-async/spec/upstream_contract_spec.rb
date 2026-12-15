@@ -436,6 +436,46 @@ RSpec.describe "connectrpc-async upstream contract" do
       )
     end
 
+    # The checks run with the patch on trial on their own fiber, so no exit
+    # from them, even one past StandardError, leaves it active elsewhere.
+    it "never shows another thread the patch while its checks run, nor keeps it after they escape" do
+      output = require_perturbed("connectrpc/async", <<~RUBY)
+        halt = Class.new(Exception) # rubocop:disable Lint/InheritException
+        Async::Node.class_eval do
+          define_method(:consume) do
+            unlink = ConnectRPC::Async.const_get(:Internal)::ListUnlink
+            seen = Thread.new { unlink.active? }.value
+            at_exit { puts "another thread saw active=\#{seen}; after the escape active=\#{unlink.active?}" }
+            raise halt
+          end
+        end
+      RUBY
+      expect(output).to include("another thread saw active=false; after the escape active=false")
+      expect(output).not_to include("loaded")
+    end
+
+    it "activates the patch when a retried require passes the checks a transient error failed" do
+      output = require_perturbed("connectrpc/async", <<~RUBY, finally: <<~CHECK)
+        Async::Children.prepend(Module.new do
+          define_method(:each) do |&block|
+            raise IOError, "transient" unless $retried
+
+            super(&block)
+          end
+        end)
+      RUBY
+        $retried = true
+        begin
+          require "connectrpc/async"
+          puts "retry loaded active=\#{ConnectRPC::Async.const_get(:Internal)::ListUnlink.active?}"
+        rescue StandardError => e
+          puts "retry failed: \#{e.message}"
+        end
+      CHECK
+      expect(output).to include("Async::List#each while Async::Node#consume removes raised IOError: transient")
+      expect(output).to include("retry loaded active=true")
+    end
+
     it "fails require by name when the Async::List probe raises" do
       output = require_async(<<~RUBY)
         Async::List::Node.class_eval do

@@ -552,10 +552,12 @@
   },
   "gems/connectrpc-async/lib/connectrpc/async/list_unlink.rb": {
     "ConnectRPC::Async::Internal::ListUnlink#remove!": {"kind":"method","visibility":"private","parameters":"node","classification":"internal"},
+    "ConnectRPC::Async::Internal::ListUnlink.activate": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ListUnlink.active?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
-    "ConnectRPC::Async::Internal::ListUnlink.deactivate": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ListUnlink.install": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
-    "ConnectRPC::Async::Internal::ListUnlink.retains_tail?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
+    "ConnectRPC::Async::Internal::ListUnlink.needed?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ListUnlink.retains_tail?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ListUnlink.trial": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
   },
   "gems/connectrpc-async/lib/connectrpc/async/per_call_transport.rb": {
     "ConnectRPC::Async::PerCallTransport#call": {"kind":"method","visibility":"public","parameters":"request","classification":"supported"},

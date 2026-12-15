@@ -2329,8 +2329,9 @@ behavior, whether or not the fix installed. Require removes a child from a
 plain `Async::Node` tree, through the same node and list methods a finishing
 task's removal reaches, and fails unless the child ends detached with a nil
 `tail` and its siblings linked. It also consumes children while iterating and
-fails unless every child is visited once and the list stays linked. A failed
-check leaves the fix inactive.
+fails unless every child is visited once and the list stays linked. The
+checks run with the fix active on their own fiber only; it becomes active for
+the process once they pass.
 async-http and protocol-http2 stay patch-pinned because the semantics their
 replaced hooks depend on cannot be proven at boot; the daily
 [pins-lifted canary](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#pins-lifted-canary) runs these
