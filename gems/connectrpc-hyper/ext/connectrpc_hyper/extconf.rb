@@ -24,10 +24,10 @@ end
 create_rust_makefile("connectrpc/hyper/connectrpc_hyper") do |extension|
   # Cargo.lock is part of the package; a source install builds exactly it.
   extension.extra_cargo_args += ["--locked"]
-  if libruby
-    # Not in extension.features: rb_sys lets RB_SYS_CARGO_FEATURES replace
-    # those, which would bring back the early Ruby link.
-    extension.extra_cargo_args += ["--features=rb-sys/no-link-ruby"]
-    extension.extra_rustc_args += libruby.flat_map { |arg| ["-C", "link-arg=#{arg}"] }
-  end
+  extension.extra_rustc_args += libruby.flat_map { |arg| ["-C", "link-arg=#{arg}"] } if libruby
 end
+
+# The generated Makefile lets the environment or make's command line replace
+# RB_SYS_CARGO_FEATURES and RB_SYS_EXTRA_CARGO_ARGS, which would drop the
+# feature and bring back the early Ruby link; an override append survives both.
+File.write("Makefile", "\noverride RB_SYS_EXTRA_CARGO_ARGS += --features=rb-sys/no-link-ruby\n", mode: "a") if libruby
