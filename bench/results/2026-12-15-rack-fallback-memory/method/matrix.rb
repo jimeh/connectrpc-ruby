@@ -7,7 +7,8 @@
 # After each run the heap dump pair goes through holders.rb into
 # holders.jsonl beside results.jsonl, and the dumps are deleted. A run that
 # drive.rb reports as failed keeps its dumps and is not analyzed. The matrix
-# options, seed and variant order included, go to matrix.json. Usage:
+# options, seed and variant order included, are appended to matrix.jsonl,
+# one line per invocation. Usage:
 #
 #   ruby bench/results/2026-12-15-rack-fallback-memory/method/matrix.rb \
 #     --out vendor/bench/rack-fallback/matrix --window 240 --dump-at 210
@@ -15,6 +16,7 @@ require "fileutils"
 require "json"
 require "optparse"
 require "open3"
+require "time"
 
 METHOD = __dir__
 SCENARIOS = { "64k-c64" => [65_536, 64], "1m-c8" => [1_048_576, 8] }.freeze
@@ -40,7 +42,8 @@ FileUtils.mkdir_p(dumps)
 results = File.join(options[:out], "results.jsonl")
 holders = File.join(options[:out], "holders.jsonl")
 order = VARIANTS.shuffle(random: Random.new(options[:seed]))
-File.write(File.join(options[:out], "matrix.json"), JSON.pretty_generate(options.merge(order: order)))
+invocation = options.except(:out).merge(order: order, started_at: Time.now.utc.iso8601)
+File.open(File.join(options[:out], "matrix.jsonl"), "a") { |file| file.puts(JSON.generate(invocation)) }
 failures = 0
 options[:rubies].each do |ruby|
   (1..options[:rounds]).each do |round|

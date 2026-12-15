@@ -17,9 +17,9 @@
 # process environment records, the driver's and host's summaries) and every
 # probe line, tagged with the run's id. Raw work files stay in a temporary
 # directory unless --keep names one. The script exits 1, after writing the
-# record, when either side reports a failure, the driver completes no call,
-# a probe fails, or the ablation was requested and not installed, so a
-# failed run cannot pass as a measurement.
+# record with the failures in it, when either side reports a failure, the
+# driver completes no call in the window, a probe fails, or the ablation was
+# requested and not installed, so a failed run cannot pass as a measurement.
 require "fileutils"
 require "json"
 require "open3"
@@ -99,14 +99,15 @@ module Diagnosis
       host[:side].command("cmd" => "finish")
       host_record = host[:side].event("record", timeout: 300)
       host[:side].close
-      write(work, probe_out, schedule, host, load_record, host_record)
-      failures(probe_out, load_record, host_record)
+      failures = failures(probe_out, load_record, host_record)
+      write(probe_out, schedule, host, load_record, host_record, failures)
+      failures
     end
 
     def failures(probe_out, load_record, host_record)
       probes = File.foreach(probe_out).map { |line| JSON.parse(line) }
       failures = [load_record["failure"], host_record["failure"]].compact.map { |failure| "side failure: #{failure}" }
-      failures << "the driver completed no call" unless load_record["calls"].to_i.positive?
+      failures << "the driver completed no call in the window" unless load_record["completed"].to_i.positive?
       probes.select { |line| line["probe"] == "failed" || line["error"] }.each do |line|
         name = line["probe"] == "failed" ? "thread" : line["label"] || line["probe"]
         failures << "probe #{name} failed: #{line['error']}"
@@ -198,10 +199,10 @@ module Diagnosis
       sleep(2)
     end
 
-    def write(_work, probe_out, schedule, host, load_record, host_record)
+    def write(probe_out, schedule, host, load_record, host_record, failures)
       settings = @options.except(:out, :keep, :dump_dir)
       run = { "type" => "run", "run" => @id, "settings" => settings, "schedule" => schedule,
-              "load_average_at_start" => @load_at_start,
+              "load_average_at_start" => @load_at_start, "failures" => failures,
               "environment" => Bench::Environment.run(machine: @options[:machine], settings: settings),
               "host_environment" => host[:environment], "driver_environment" => @driver_environment,
               "driver" => load_record.slice("calls", "completed", "dials", "failure", "histogram"),

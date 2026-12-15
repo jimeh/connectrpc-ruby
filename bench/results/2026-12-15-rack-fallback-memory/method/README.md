@@ -42,9 +42,11 @@ library or the harness changed.
    also holds the load average at the start; the matrix's records have it
    only at the end.
 6. `drive.rb` exits 1 when either side reports a failure, the driver
-   completes no call, a probe fails, or the ablation was requested and not
-   installed. `matrix.rb` then keeps that run's dumps and skips its
-   analysis, and `summarize.rb` marks the run as failed in its per-run tables.
+   completes no call in the window, a probe fails, or the ablation was
+   requested and not installed. It stores that list in the run record as
+   `failures`. `matrix.rb` then keeps that run's dumps and skips its
+   analysis, and `summarize.rb` marks the run as failed in its per-run
+   tables.
    These checks were added after the matrix ran; every matrix run passed
    them.
 
@@ -81,7 +83,8 @@ variants: `falcon-h1` and `falcon-h1-rack`, each with and without the
 ablation. Round 1 uses a seeded order (seed 316) and round 2 the reverse, so
 each variant runs in mirrored positions. With seed 316 that puts the
 controls at positions 1 and 4 and the ablation runs at 2 and 3. `matrix.rb`
-now writes its options and the order to `matrix.json`. A run takes about 5
+now appends its options and the order to `matrix.jsonl`, one line per
+invocation. A run takes about 5
 minutes, and the 32 runs took about 2 h 40 min.
 
 ## The anchor runs

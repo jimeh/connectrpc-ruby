@@ -51,8 +51,9 @@ We hit this in a server. connectrpc-ruby runs each request handler as a
 child of one long-lived session task, so handlers are siblings that mostly
 finish in order, and a block created while a handler runs (a request
 task's, for example) captures the handler as a local. While such a block is
-reachable, the handlers removed after its own stay reachable with their
-responses. We have not checked whether async-http or Falcon parent their
+reachable, the handler's successor at removal stays reachable, and that
+task's successor, and so on, with their responses. We have not checked
+whether async-http or Falcon parent their
 own request tasks the same way. In
 [connectrpc-ruby's benchmark](https://github.com/jimeh/connectrpc-ruby/issues/316)
 on Falcon over HTTP/1.1, RSS rose by 159-7,231 MiB in 15 of 16 runs of

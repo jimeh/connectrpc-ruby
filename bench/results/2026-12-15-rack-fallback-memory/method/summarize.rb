@@ -3,8 +3,8 @@
 # Renders the per-run tables of summary.md from drive.rb's results.jsonl and
 # holders.rb's holders.jsonl (one object per line with "run" and its report).
 # Window figures use the samples from the window's start up to the first
-# heap dump, which slows the host. A run whose driver or host reported a
-# failure is marked in the per-run tables; matrix.rb does not analyze its dumps.
+# heap dump, which slows the host. A run that drive.rb recorded as failed is
+# marked in the per-run tables; matrix.rb does not analyze its dumps.
 # Usage: ruby summarize.rb RESULTS_JSONL [HOLDERS_JSONL] > summary.md
 require "json"
 
@@ -56,8 +56,11 @@ module Summarize # rubocop:disable Metrics/ModuleLength
     entry[:probes].select { |line| line["probe"] == "sample" && line["at"] < census["at"] }.last&.fetch("rss_kb")
   end
 
+  # The run id, with drive.rb's recorded failures. Records from before
+  # drive.rb stored them carry only the sides' own failures.
   def label(entry)
-    failures = [entry[:run].dig("driver", "failure"), entry[:run].dig("host", "failure")].compact
+    run = entry[:run]
+    failures = run["failures"] || [run.dig("driver", "failure"), run.dig("host", "failure")].compact
     failures.empty? ? entry[:id] : "#{entry[:id]} (failed: #{failures.join('; ')})"
   end
 

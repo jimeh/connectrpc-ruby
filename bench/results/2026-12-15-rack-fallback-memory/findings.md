@@ -99,11 +99,14 @@ form task to task, and what references each chain's first task.
 - A separate run in `anchors/` held a 44,656-task chain, with 3,212 MiB in
   the second dump. 44,464 of those tasks were already tasks in the first
   dump, so the chain persisted across the GC. It is held as described below.
-- The other chains' first tasks had no named holder (see below). In the
-  four smaller anchor dumps, at most a third of the
-  tasks in the longest such chain had been tasks in the first dump (from 1
-  of 127 to 73 of 230). Those chains are mostly tasks that finished during
-  the pair, so they show the link forming, not retention.
+- The other chains' first tasks had no named holder (see below). A chain
+  whose first task nothing references is not retained, whatever its
+  length: it shows the link forming. In the three native anchor dumps the
+  longest chain is of this kind, and only 1 of 160, 3 of 115 and 67 of 223
+  of its tasks had been tasks in the first dump, so they mostly finished
+  during the pair. Age alone does not separate the two kinds: the rack `a1`
+  anchor's 127-task chain is held by a closure environment, and only 1 of
+  its tasks was in the first dump.
 - Ablation runs had 44-140 MiB in the second dump: the requests in flight
   and the process's own objects.
 
@@ -150,8 +153,10 @@ census, `GC.compact` and `malloc_trim(0)`.
   samples are the record here.
 - After the full GC, live slots were 101-112 thousand in every run, below
   or near every run's figure at the window's start (104-203 thousand), and
-  `mallinfo2` counted 24-37 MiB in use by malloc. The Ruby heap had
-  returned to about its pre-load size.
+  `mallinfo2` counted 24-37 MiB in use by malloc. The live objects had
+  returned to their pre-load count. The Ruby heap's pages had not: up to
+  3,214 pages (about 200 MiB) stayed allocated after the GC, against 79-122
+  at boot.
 - RSS did not return. After the full GC it was at most 101 MiB below its
   value when the load stopped, for example 4,831 MiB in
   `3.4.12-falcon-h1-1048576-c8-r1p1`. `mallinfo2` counted 76-4,808 MiB free
@@ -253,8 +258,8 @@ Go driver, and the ablation removed the growth with the watcher running.
   50 MiB with no chain longer than one task.
 - The seeded order put every control at position 1 or 4 and every ablation
   run at position 2 or 3, in both rounds. Position is therefore not
-  balanced across the ablation contrast. The effect (8-49 MiB against
-  159-7,231 MiB, and chains of 1 against 26-18,208) is far larger than an
+  balanced across the ablation contrast. The effect (6-49 MiB against
+  22-7,231 MiB, and chains of 1 against 26-18,208) is far larger than an
   order effect would plausibly be.
 - Growth varies widely between rounds of the same variant, for example
   1,500 and 176 MiB for the Ruby 3.4.12 fallback at 64 KiB. A chain grows
