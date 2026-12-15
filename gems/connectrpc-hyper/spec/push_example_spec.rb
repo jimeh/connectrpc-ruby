@@ -62,9 +62,11 @@ RSpec.describe "examples/push/direct_sender.rb" do
     socket.close
   end
 
-  # Returns the sender's output and exit status.
+  # Returns the sender's output and exit status. Unbuffered output keeps the
+  # lines the sender wrote before a crash.
   def push(*arguments, env: {})
-    command = [RbConfig.ruby, File.join(ROOT, "examples/push/direct_sender.rb"), *arguments]
+    sender = File.join(ROOT, "examples/push/direct_sender.rb")
+    command = [RbConfig.ruby, "-e", "$stdout.sync = true; load ARGV.shift", sender, *arguments]
     Open3.popen2e({ "CA_FILE" => ca_file, **env }, *command) do |stdin, output, child|
       stdin.close
       unless child.join(60)
