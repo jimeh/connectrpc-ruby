@@ -222,7 +222,7 @@ Two hosts can hold the streams: the Async `Host`
 own, or Falcon's native listener
 ([connectrpc-falcon](../gems/connectrpc-falcon/README.md)), which can serve a
 Rack or Rails application from the same process. Both use the same HTTP/2
-server and take the same limits. In the runs, Falcon took about 1.4 times as
+server and take the same limits. In the runs, Falcon took about 1.4-1.5 times as
 long as the Async `Host` to take back 1,000 appliances that reconnected at once,
 and about 1.1 times as long for 100.
 
@@ -262,8 +262,8 @@ came back at once, without jitter, all had their streams again after about
 3.1-3.2 s on the Async `Host` and 4.5-4.6 s on Falcon. The host's one thread was
 busy throughout, which comes to about 3.1-3.2 ms for each returning appliance on
 the Async `Host` and 4.5-4.6 ms on Falcon. With 100 appliances it came to about
-2.4 and 2.6 ms. During that time the process does little else. Two things keep
-it short:
+2.3-2.4 and 2.5-2.6 ms. During that time the process does little else. Two
+things keep it short:
 
 - The appliances wait a random time before they reconnect, and wait longer
   after each failure. The example waits a random time of up to 5 s first, and

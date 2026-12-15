@@ -60,8 +60,9 @@ Exploratory observations from the same groups:
 - `hyper-cold-*` builds a new `Transport` for each broadcast, so each call opens
   a pooled connection. At 1,000 servers on Ruby 3.4.12 it took 320.9, 330.7 and
   377.3 ms at 64, 32 and 8 threads, and per call 361.6, 372.2 and 418.0 ms.
-  Opening a connection is most of the cost, but per call was about 41 ms slower
-  at each thread count, with ranges that do not overlap. The records do not
+  Most of the increase over warm connections was already there in the cold
+  runs, but per call was about 41 ms slower than cold at each thread count,
+  with ranges that do not overlap. The records do not
   show which part of opening a connection, the TLS handshake or the rest, takes
   the time, nor what per call adds.
 - The figures grow about linearly with the fleet. On Ruby 3.4.12 with 32
@@ -83,13 +84,13 @@ deadline. `hyper-warm-t8` and `hyper-warm-t64` differ only in the thread count.
 | 4.0.9 | 7,057.0 ms [7,055.2-7,057.9] | 1,148.4 ms [1,144.7-1,154.6] | 83.7% |
 
 A call to a silent server holds its thread for the whole deadline, unless it
-joins a dial that an earlier call started (below). The median completion
-follows `ceil(50 / threads)` waves of 1 s: 7 waves with 8 threads, 2 with 32
-(2,068 ms on Ruby 3.4.12) and 1 with 64. It is an estimate rather than a bound:
-calls that joined an earlier dial ended sooner, and every 64-thread run had a
-broadcast under 1 s, the shortest 790 ms. With 64 threads the last healthy
-server had received its call after 158 ms. Every call to a silent server
-failed, and none was refused.
+joins a dial that an earlier call started and that dial times out first
+(below). The median completion follows `ceil(50 / threads)` waves of 1 s: 7
+waves with 8 threads, 2 with 32 (2,068 ms on Ruby 3.4.12) and 1 with 64. It is
+an estimate rather than a bound: some calls that joined an earlier dial ended
+sooner, and every 64-thread run had a broadcast under 1 s, the shortest 790 ms.
+With 64 threads the last healthy server had received its call after 158 ms.
+Every call to a silent server failed, and none was refused.
 
 Exploratory observations from the same groups:
 
@@ -208,8 +209,9 @@ These differences carry no finding.
 
 The benchmark's handler waits on a queue of its own, which the publisher fills
 (D10). The guide's example hub keeps one shared log and wakes every handler
-through a condition of its own, so no queue per stream can grow. Both wake one fiber per
-stream for each broadcast and write one message on each stream. The example's
+through each handler's own condition, so no queue per stream can grow. Both
+wake one fiber per stream for each broadcast and write one message on each
+stream. The example's
 `load_state` and resynchronization paths are not part of the benchmark.
 
 ## What this baseline does not cover
