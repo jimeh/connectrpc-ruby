@@ -787,12 +787,15 @@ wrappers, and rb-sys linked it before the system import libraries, so GNU ld
 bound those names in the CRT startup, aws-lc and winpthreads to Ruby's DLL.
 When several first TLS handshakes contended aws-lc's entropy lock, winpthreads
 yielded through `Sleep`, and `rb_w32_Sleep` dereferenced the NULL execution
-context of a tokio worker. On Windows the extension now enables rb-sys's
-`no-link-ruby` feature, and `extconf.rb` drops Ruby from rb_sys's library list
-and links it last, after every system library. `scripts/cross.rb` rejects a
+context of a tokio worker. For a shared MinGW Ruby, `extconf.rb` now enables
+rb-sys's `no-link-ruby` feature, drops Ruby from rb_sys's library list and
+links it last, after every system library. `scripts/cross.rb` rejects a
 Windows archive that imports anything other than `rb_*`/`ruby_*` names from
 Ruby's DLL, and `windows_linking_spec.rb` calls the linked `Sleep` on a native
-thread.
+thread. The workaround depends on how rb_sys's `CargoBuilder#libruby_args`
+and the rb-sys build script link Ruby, so an rb_sys or rb-sys update rereads
+both. The import check covers only the cross-built archives; a source install
+on Windows with a newer rb_sys gem has no such check.
 
 ## Follow-ups
 

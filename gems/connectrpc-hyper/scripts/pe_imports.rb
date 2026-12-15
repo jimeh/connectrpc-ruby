@@ -40,7 +40,8 @@ module PEImports
       descriptor = offset(u32(@optional + 120))
       until (name = u32(descriptor + 12)).zero?
         lookup = u32(descriptor)
-        imports[string(name)] = names(offset(lookup.zero? ? u32(descriptor + 16) : lookup))
+        # A DLL may have several descriptors.
+        (imports[string(name)] ||= []).concat(names(offset(lookup.zero? ? u32(descriptor + 16) : lookup)))
         descriptor += 20
       end
       imports

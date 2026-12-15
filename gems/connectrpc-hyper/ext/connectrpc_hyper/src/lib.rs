@@ -781,7 +781,9 @@ fn runtime_start_bound(bound: f64) {
 fn win32_sleep_on_native_thread() -> bool {
     unsafe extern "system" {
         // SAFETY: kernel32's Sleep takes a millisecond count and touches no
-        // caller memory.
+        // caller memory. That holds only while Sleep binds to kernel32, as
+        // extconf.rb arranges and scripts/cross.rb checks; bound to
+        // rb_w32_Sleep it faults here, which ends the spec's child process.
         safe fn Sleep(milliseconds: u32);
     }
     std::thread::spawn(|| Sleep(0)).join().is_ok()
