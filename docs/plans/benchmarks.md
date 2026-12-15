@@ -1113,7 +1113,8 @@ put the baseline near four hours.
 
 **Held pushes.** The handler registers its client, sends one hello message and
 then waits on a queue per stream. A publisher task in the host's reactor puts
-one message on each queue. This is the design the guide describes.
+one message on each queue. The guide's example instead keeps one shared log and
+wakes every handler at once. Both wake one fiber per stream for each message.
 
 - *Identity.* A client names itself by index and generation, counted from its
   first connection. The host keys registrations by both, and a handler that
