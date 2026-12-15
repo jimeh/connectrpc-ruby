@@ -554,27 +554,26 @@ into one of three tiers, and internal gems follow the train:
 
    async (connectrpc-async, `>= 2.46.0, < 3`) is in this tier. Its retirement
    joins use only the public task API, but `Internal::ListUnlink` prepends a
-   private `remove!` to `Async::List` that clears a removed node's `tail`, so
-   a finished task that something still holds does not keep the siblings
-   removed after it ([async#485](https://github.com/socketry/async/issues/485)).
-   At require, the contract checks the shapes of the list and node methods
-   that the patch and its checks use. A probe then installs the patch only
-   while async leaves the tail set. Two behavioral checks follow on plain
-   `Async::Node` trees, through the `Node#consume`, `Node#remove_child` and
-   `Children#remove` a finishing task's removal also reaches; shape rows pin
-   that tasks and the scheduler still inherit them. A consumed child must end
-   detached with a nil `tail` and its siblings still linked, and
-   `Children#each` must visit every child once while the current one is
-   consumed. The checks run with the patch active on their own fiber only,
-   and it becomes active for the process once they pass.
-   `upstream_contract_spec.rb` pins the leak itself as worked around. It also fails require under a `Children`
-   that bypasses the patch and under an iteration that follows a removed
-   node's `tail`. Every CI run and the daily pins-lifted canary resolve the
-   newest allowed async. The coupling retires when async clears the tail
-   itself: the probe then installs nothing, and the worked-around example
-   names what to delete. A future async that reads a removed node's `tail`,
-   or removes a finished task, on a path the checks do not drive would not
-   fail at boot.
+   private `remove!` to `Async::List` that clears a removed node's `tail`, so a
+   finished task that something still holds does not keep the siblings removed
+   after it ([async#485](https://github.com/socketry/async/issues/485)). At
+   require, the contract checks the shapes of the list and node methods that the
+   patch and its checks use. A probe then installs the patch only while async
+   leaves the tail set. Two behavioral checks follow on plain `Async::Node`
+   trees, through the `Node#consume`, `Node#remove_child` and `Children#remove`
+   a finishing task's removal also reaches; shape rows pin that tasks and the
+   scheduler still inherit them. A consumed child must end detached with a nil
+   `tail` and its siblings still linked, and `Children#each` must visit every
+   child once while the current one is consumed. The checks run with the patch
+   active on their own fiber only, and it becomes active for the process once
+   they pass. `upstream_contract_spec.rb` pins the leak itself as worked around.
+   It also fails require under a `Children` that bypasses the patch and under an
+   iteration that follows a removed node's `tail`. Every CI run and the daily
+   pins-lifted canary resolve the newest allowed async. The coupling retires
+   when async clears the tail itself: the probe then installs nothing, and the
+   worked-around example names what to delete. A future async that reads a
+   removed node's `tail`, or removes a finished task, on a path the checks do
+   not drive would not fail at boot.
 3. **Patch-pinned.** Everything else coupled to private internals keeps a
    patch-only `~> x.y.z` requirement, named with its reason in the gemspec
    comment:

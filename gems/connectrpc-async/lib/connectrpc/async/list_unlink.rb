@@ -7,9 +7,10 @@ module ConnectRPC
       # tail, the node that followed it. A finished task that something still
       # holds then keeps every sibling removed after it, each with its
       # promise's result, reachable (socketry/async#485). Prepended to
-      # Async::List process-wide only while the loaded async leaves the tail
-      # set, so a fixed async gets no patch. Async reads a node's tail only
-      # while the node is linked; a re-appended node gets a new tail.
+      # Async::List only while the loaded async leaves the tail set, so a
+      # fixed async gets no patch, and active process-wide only once the boot
+      # checks pass. Async reads a node's tail only while the node is linked;
+      # a re-appended node gets a new tail.
       module ListUnlink
         TRIAL = :connectrpc_list_unlink_trial
         @active = false
