@@ -46,7 +46,10 @@ library or the harness changed.
    requested and not installed. It stores that list in the run record as
    `failures`. `matrix.rb` then keeps that run's dumps and skips its
    analysis, and `summarize.rb` marks the run as failed in its per-run
-   tables.
+   tables. A probe that never writes its completion marker, for example
+   because the sampler thread died, makes `drive.rb` raise before it writes
+   the run record. That run exits non-zero with no record, so it has no
+   summary row.
    These checks were added after the matrix ran; every matrix run passed
    them.
 

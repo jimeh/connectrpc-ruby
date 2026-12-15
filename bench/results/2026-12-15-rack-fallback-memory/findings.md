@@ -258,9 +258,11 @@ Go driver, and the ablation removed the growth with the watcher running.
   50 MiB with no chain longer than one task.
 - The seeded order put every control at position 1 or 4 and every ablation
   run at position 2 or 3, in both rounds. Position is therefore not
-  balanced across the ablation contrast. The effect (6-49 MiB against
-  22-7,231 MiB, and chains of 1 against 26-18,208) is far larger than an
-  order effect would plausibly be.
+  balanced across the ablation contrast. The growth ranges overlap (6-49
+  MiB against 22-7,231 MiB), but the classification does not: 15 of 16
+  controls grew by more than 50 MiB against none of the 16 ablation runs,
+  and the longest chains were 26-18,208 tasks against 1. That contrast is
+  far larger than an order effect would plausibly be.
 - Growth varies widely between rounds of the same variant, for example
   1,500 and 176 MiB for the Ruby 3.4.12 fallback at 64 KiB. A chain grows
   until its holder lets go, so its size depends on timing.
