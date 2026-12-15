@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [stock, symbols]
+        variant: [symbols]
     env:
       CI_EXPECTED_RUBY_VERSION: "3.4.12"
       BUNDLE_GEMFILE: ${{ github.workspace }}/gems/connectrpc-hyper/Gemfile
@@ -74,7 +74,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        variant: [stock, symbols]
+        variant: [symbols]
         ruby: ["3.4", "4.0"]
         shard: [a, b]
     defaults:
@@ -106,35 +106,21 @@ jobs:
           Get-CimInstance Win32_Processor | Format-List Name,Manufacturer,NumberOfCores,NumberOfLogicalProcessors
           ruby -v
           ruby -e 'puts RbConfig::CONFIG.values_at("CC", "CFLAGS", "LDFLAGS").inspect'
-      - name: Enable WER local dumps
+      - name: Find cdb
         shell: pwsh
         run: |
-          New-Item -ItemType Directory -Force -Path "$env:DIAG_OUT\dumps" | Out-Null
-          $key = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps\ruby.exe'
-          New-Item -Path $key -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpFolder -PropertyType ExpandString -Value "$env:DIAG_OUT\dumps" -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpType -PropertyType DWord -Value 2 -Force | Out-Null
-          New-ItemProperty -Path $key -Name DumpCount -PropertyType DWord -Value 4 -Force | Out-Null
-          Get-ItemProperty $key
+          $cdb = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe' | Select-Object -First 1
+          Write-Output "DIAG_CDB=$($cdb.FullName)" | Out-File -FilePath $env:GITHUB_ENV -Append
+          Write-Output $cdb.FullName
       - name: Use the artifact
         working-directory: gems/connectrpc-hyper
         run: ruby scripts/use_artifact.rb ../../vendor/hyper/cross/x64-mingw-ucrt
       - name: Loop the sender
         working-directory: gems/connectrpc-hyper
         env:
-          DIAG_ITERATIONS: "40"
+          DIAG_ITERATIONS: "25"
+          DIAG_VARIANTS: plain,certfile,threads1,cdb
         run: bundle exec rspec diag/loop_spec.rb -e "loops the sender"
-      - name: Analyze dumps
-        if: always()
-        shell: pwsh
-        run: |
-          $cdb = Get-ChildItem -Path 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe','C:\Program Files\Windows Kits\10\Debuggers\x64\cdb.exe' -ErrorAction SilentlyContinue | Select-Object -First 1
-          Get-ChildItem "$env:DIAG_OUT\dumps" -ErrorAction SilentlyContinue | Format-Table Name,Length
-          if (-not $cdb) { Write-Output "cdb not found"; exit 0 }
-          Get-ChildItem "$env:DIAG_OUT\dumps\*.dmp" -ErrorAction SilentlyContinue | Select-Object -First 2 | ForEach-Object {
-            Write-Output "===== $($_.Name)"
-            & $cdb.FullName -z $_.FullName -c ".exr -1; .ecxr; r; kn 60; u @rip L8; ub @rip L16; ~*kn 40; lm; q" 2>&1 | Out-String -Width 400 | Write-Output
-          }
       - name: Copy the extension
         if: always()
         run: cp gems/connectrpc-hyper/lib/connectrpc/hyper/*/connectrpc_hyper.so "$DIAG_OUT/" 2>/dev/null; ls -la "$DIAG_OUT"
