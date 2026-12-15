@@ -1,0 +1,50 @@
+syntax = "proto3";
+
+// Schema for the two ways to push messages to a fleet of appliances in
+// examples/push. A deployment needs only one of the two services.
+package push.v1;
+
+// Served by every appliance. The sender calls each one.
+service Appliance {
+  // Applies a command. A repeated id succeeds without applying it again, so a
+  // sender that got no answer can safely send the same command again.
+  rpc Deliver(Command) returns (DeliverResponse);
+}
+
+// Served by the central service. Every appliance holds one Subscribe call open.
+service Hub {
+  // Sends the commands that follow after_id, then each new one as it is
+  // published. The call stays open until one side goes away.
+  //
+  // The hub keeps only its latest commands. It fails the call with out_of_range
+  // when it cannot continue right after after_id, because it has dropped the
+  // commands that followed, or because the id is not from its log. The
+  // appliance then has to load its state another way. An appliance that reads
+  // too slowly can also get this error later in the call.
+  //
+  // An accepted call sends its response headers at once. push-position holds
+  // the id that the call starts after, which is after_id unless that was 0. An
+  // appliance that sent 0 then loads its complete state, while the call is open
+  // so that no command falls between the two. It takes push-position as its
+  // position before it applies anything. A refused call has no such header.
+  rpc Subscribe(SubscribeRequest) returns (stream Command);
+}
+
+message Command {
+  // Never 0. Hub ids go up by one from a first id above 1, so that no position
+  // is 0, and a restarted hub continues from the clock instead of using old ids
+  // again. Ids of direct commands only have to differ.
+  uint64 id = 1;
+  string body = 2;
+}
+
+message SubscribeRequest {
+  string appliance_id = 1;
+  // The appliance's position: the last command it applied, or push-position if
+  // it has applied none since. 0 means that it knows no position in the hub's
+  // log: it gets every command the hub still holds, which says nothing about
+  // the commands before those. 0 is never out of range.
+  uint64 after_id = 2;
+}
+
+message DeliverResponse {}

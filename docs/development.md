@@ -73,7 +73,8 @@ Mise owns setup ordering and verification composition.
 | `mise run example` | Run a typed ephemeral localhost Rack/NetHTTP example in both codecs. |
 | `mise run example:server -- NAME [--mtls]` | Serve a [runnable example](../examples/README.md) server until Ctrl-C; `PORT` overrides 8080. `--mtls` (Async, Falcon) requires client certificates. |
 | `mise run example:client -- NAME [RPC [ARGS...]]` | Call the running example server; `--list` prints servers, clients, RPCs and options. |
-| `mise run example:verify` | Run every supported example pairing and representative refusals on ephemeral ports. |
+| `mise run example:push -- NAME [ARGS...]` | Run a [push example](../examples/README.md#push-to-a-fleet): `hub` with `appliance ID [URL]`, or `direct-appliance` with `direct MESSAGE URL...`. |
+| `mise run example:verify` | Run every supported example pairing, the push examples and representative refusals on ephemeral ports. |
 | `mise run fixture:build` | Rebuild the shared descriptor fixture from its explicit Ruby schema builder. |
 | `mise run fixture:check` | Compare the checked-in descriptor bytes to the builder. |
 | `mise run setup:interop` | Install task-local Go 1.27.3 and download checksum-locked modules. |
@@ -1362,15 +1363,15 @@ every cleanup after a failing one and report the first error.
 
 ## Benchmarks
 
-The benchmark harness implements phases 1 and 2 of the
-[benchmark plan](plans/benchmarks.md). It is non-gating: CI runs its
+The benchmark harness implements phases 1 and 2 and the fleet groups (D10) of
+the [benchmark plan](plans/benchmarks.md). It is non-gating: CI runs its
 self-test and the Go peer's tests, never a measurement.
 
 ```sh
 mise run bench -- --list                       # groups, kinds and run counts
 mise run bench -- warm-connect-16b-c8          # one group, 3 rounds
 mise run bench -- warm-connect-1k-c8           # a primary group, 5 rounds
-mise run bench -- primary                      # both phases' primary comparisons
+mise run bench -- primary                      # every primary comparison
 mise run bench -- --rounds 1 --warmup 1 --window 2 'warm-*'
 mise run bench -- --ruby 4.0.9 --yjit warm-connect-1k-c8
 mise run bench -- --ruby 3.4.12,4.0.9 phase1   # both Rubies, one results directory
@@ -1379,6 +1380,8 @@ mise run bench -- --cpus server=0-1,driver=2-3 phase2   # the Ruby hosts
 mise run bench -- --variant falcon-h1,falcon-h1-rack host-connect-1k-c8
 mise run bench -- demo-grpc-web-hosts           # gRPC-Web against the hosts
 mise run bench -- --plant driver=gzip_request host-connect-16b-c1
+mise run bench -- --ruby 3.4.12,4.0.9 fleet     # one process, up to 1,000 peers
+mise run bench -- --rounds 1 --warmup 1 --window 2 fleet-call-n100 push-one-n100
 mise run bench -- --render vendor/bench/<dir>  # rerender summary.md
 mise run bench:components                      # in-process component costs
 mise run falcon:bench:http1 -- --no-watcher    # HTTP/1 watcher ablation
@@ -1397,15 +1400,15 @@ list: every selected group runs on the first Ruby, then on the next,
 including its Go references and open-loop calibration, into the same
 directory.
 
-`phase1` and `phase2` select a phase's matrix, `all` both, and `primary`
-every phase's primary groups; demonstrations run only by name. Phase 2's
-hosts are `falcon-h1` (Falcon's native route over HTTP/1.1, Connect only),
-`falcon-h1-rack` (Falcon's Rack fallback, Connect only), `falcon-h2` (the
-same Falcon listener over HTTP/2) and `async-host` (`ConnectRPC::Async::Host`),
-each under its package launcher's `bench host_server` command
-(`bench/ruby/host_server.rb`) with its documented defaults. `--variant` takes
-host ids too and keeps the Go references and pairs the remaining entries
-need.
+`phase1`, `phase2` and `fleet` select one matrix, `all` all three, and
+`primary` the primary groups of all three; demonstrations run only by name.
+Phase 2's hosts are `falcon-h1` (Falcon's native route over HTTP/1.1, Connect
+only), `falcon-h1-rack` (Falcon's Rack fallback, Connect only), `falcon-h2`
+(the same Falcon listener over HTTP/2) and `async-host`
+(`ConnectRPC::Async::Host`), each under its package launcher's
+`bench host_server` command (`bench/ruby/host_server.rb`) with its documented
+defaults. `--variant` takes host ids too and keeps the Go references and pairs
+the remaining entries need.
 
 `--cpus` pins each role with `taskset`. The Go server, the Falcon host and
 every phase 2 host take the `server` set; a Ruby client and the Go reference
@@ -1488,8 +1491,24 @@ three rounds whose ranges do not overlap. A primary comparison, and an
 attribution pair in a primary group, with fewer than five rounds is labelled
 exploratory and carries no finding.
 
-`phase1` and `phase2` each take hours with the default windows, so use short
-`--warmup`/`--window` values and `--rounds 1` for smoke runs.
+`phase1`, `phase2` and `fleet` each take hours with the default windows, so
+use short `--warmup`/`--window` values and `--rounds 1` for smoke runs.
+
+The fleet groups measure one Ruby process with 100, 500 or 1,000 peers. In the
+`fleet-*` groups a Ruby client calls every server of a Go fleet
+(`connectrpc-bench-peer fleet`), each on its own loopback port; in the `push-*`
+groups a Ruby host pushes to held streams opened by a Go subscriber
+(`connectrpc-bench-peer subscribe`). Completion and reconnect times are per
+broadcast or cycle, and lower is better. Each group has its own warm-up and
+window, which `--warmup` and `--window` override; the idle groups need a window
+longer than their 10 s PING interval, and the broadcast and one-client push
+groups one that holds a scheduled push. `--variant` also takes the entry ids
+`--list` prints, such as `hyper-warm-t32`. A run fails unless every server or
+client got every message exactly once, and the failure names the server or
+client. A selection the machine's open-file or listen-queue limits cannot hold
+is refused before anything starts. With `--cpus`, the Go fleet and the Ruby
+push host take the `server` set, the Ruby client the `client` set and the Go
+subscriber the `driver` set.
 
 `--plant ROLE=KIND` (repeatable, development only) injects a fault into every
 selected run to check that the harness catches it on real sides:
@@ -1497,7 +1516,11 @@ selected run to check that the harness catches it on real sides:
 every call; the Go driver or Ruby client is named) and
 `driver=corrupt_request` or `driver=gzip_request` (the Go driver corrupts or
 gzips its requests; a Ruby host's request check names the host, and a Go
-reference run names its driver). When both sides fail, the run keeps both
+reference run names its driver). The fleet groups take `server=corrupt` and
+`server=status` on the Go fleet, `client=miss`, `client=duplicate` and
+`client=extra_connection` on the Ruby client, `server=miss` and
+`server=duplicate` on the Ruby push host, and `driver=missing_stream` on the
+Go subscriber. When both sides fail, the run keeps both
 failures and names the side whose request check failed. The settings record
 the plant, and the summary marks the run as planted and not a baseline. Not
 every side takes a plant: a Ruby client's run has no Go driver, so it takes
@@ -1518,7 +1541,8 @@ and timing faults, and requires each to fail with the right side and kind.
 It also signals a stub supervisor (`bench/stubs/runner.rb`): after SIGTERM the
 record says `interrupted` and no side process survives, and after SIGKILL the
 results directory holds only `results.jsonl`. It runs in the ordinary `test`
-task in under two minutes. `bench:peer` runs the Go
+task in about two minutes. `spec/bench_fleet_spec.rb` does the same for the
+fleet groups in about another minute. `bench:peer` runs the Go
 peer's own tests, which count and assign connections against the real
 connect-go and grpc-go servers.
 

@@ -8,6 +8,7 @@
 #   mise run bench -- primary --cpus client=1-2,server=3-4 --machine desk
 #   mise run bench -- phase1 --ruby 3.4.12,4.0.9 --label baseline
 #   mise run bench -- phase2 --cpus driver=1-2,server=3-4 --ruby 3.4.12,4.0.9
+#   mise run bench -- fleet-call-n100 --rounds 1 --variant hyper-warm-t32
 #   mise run bench -- host-connect-1k-c8 --rounds 1 --plant driver=gzip_request
 #   mise run bench -- --render vendor/bench/20261214T120000-smoke
 #
@@ -31,9 +32,11 @@ options = { rounds: nil, primary_rounds: nil, cpus: {}, yjit: false, rubies: [RU
             machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil, plants: {} }
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: mise run bench -- [options] SCENARIO..."
-  opts.separator "SCENARIO is a group id or shell pattern, `primary`, `phase1`, `phase2` or `all`; see --list."
-  opts.on("--list", "Print the phase 1 and phase 2 matrices and exit") { options[:list] = true }
-  opts.on("--variant LIST", Array, "Only these Ruby variants or hosts (and the references they need)") do |list|
+  opts.separator "SCENARIO is a group id or shell pattern, `primary`, `phase1`, `phase2`, `fleet` or `all`; " \
+                 "see --list."
+  opts.on("--list", "Print the phase 1, phase 2 and fleet matrices and exit") { options[:list] = true }
+  opts.on("--variant LIST", Array,
+          "Only these Ruby variants, hosts or entry ids (and the references they need)") do |list|
     options[:variants] = list
   end
   opts.on("--rounds N", Integer, "Rounds for every group (default 3, primary groups 5)") do |n|
@@ -55,15 +58,19 @@ parser = OptionParser.new do |opts|
   opts.on("--label LABEL", /\A[\w.-]+\z/, "Results directory label") { |v| options[:label] = v }
   opts.on("--machine NAME", "Machine label recorded with the results") { |v| options[:machine] = v }
   opts.on("--seed N", Integer, "Order seed (default 1)") { |n| options[:seed] = n }
-  opts.on("--warmup SECONDS", Float, "Warm-up per run (default 5)") { |v| options[:timing][:warmup] = v }
-  opts.on("--window SECONDS", Float, "Measurement window per run (default 10)") { |v| options[:timing][:window] = v }
+  opts.on("--warmup SECONDS", Float, "Warm-up per run (default 5, fleet groups 3)") do |v|
+    options[:timing][:warmup] = v
+  end
+  opts.on("--window SECONDS", Float, "Measurement window per run (default 10, some fleet groups 20)") do |v|
+    options[:timing][:window] = v
+  end
   opts.on("--drain SECONDS", Float, "Drain budget after the window (default 35)") { |v| options[:timing][:drain] = v }
   opts.on("--baseline DIR", "List version drift against a committed baseline directory") do |dir|
     options[:baseline] = File.join(dir, "results.jsonl")
   end
   opts.on("--render DIR", "Render DIR/summary.md from its results.jsonl and exit") { |dir| options[:render] = dir }
-  opts.on("--plant ROLE=KIND", "Self-test fault in every run (server=corrupt|status, " \
-                               "driver=corrupt_request|gzip_request), rejected when a selected run has no " \
+  plants = Bench::Sides::PLANTS.map { |role, kinds| "#{role}=#{kinds.join('|')}" }.join(", ")
+  opts.on("--plant ROLE=KIND", "Self-test fault in every run (#{plants}), rejected when a selected run has no " \
                                "side that takes it; never for a baseline") do |pair|
     role, kind = pair.split("=", 2)
     raise OptionParser::InvalidArgument, pair unless Bench::Sides::PLANTS.fetch(role.to_sym, []).include?(kind)
@@ -94,6 +101,10 @@ rescue ArgumentError => e
 end
 abort "No group keeps a Ruby variant after --variant" if groups.empty?
 groups = groups.map { |group| group.with(yjit: true) } if options[:yjit]
+
+fleet_timing = options[:timing].slice(:warmup, :window)
+refusals = Bench::Fleet.refusals(groups, Bench::Environment.limits, window: fleet_timing[:window])
+abort "This machine or window cannot run a selected group:\n  #{refusals.join("\n  ")}" unless refusals.empty?
 
 timing = Bench::Timing.default.with(**options[:timing])
 rounds = options[:rounds] || 3
@@ -127,7 +138,8 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
   }
   settings["plants"] = options[:plants] unless options[:plants].empty?
   runner = Bench::Runner.new(groups: groups, sides: sides, out: out, settings: settings, timing: timing,
-                             seed: options[:seed], rounds: rounds, primary_rounds: primary_rounds)
+                             seed: options[:seed], rounds: rounds, primary_rounds: primary_rounds,
+                             fleet_timing: fleet_timing)
   warn "Writing #{out}"
   Bench::Runner.trap_term
   begin

@@ -355,6 +355,64 @@ Browsers also need CORS: pass a `cors:` policy to the server, or return one from
 [browser fixture](../browser/) for an official browser client against real Ruby
 hosts.
 
+## Push to a fleet
+
+A central service that pushes messages to hundreds of appliances can call each
+appliance, or let each appliance hold a stream open to the service.
+[The fleet guide](../docs/fleets.md) explains both designs and how to choose.
+The examples in [push/](push/) show one pair of files for each. They share
+[one schema](proto/push/v1/push.proto) and do not use the demo servers, clients
+or state file.
+
+| File | Shows |
+| --- | --- |
+| [push/direct_sender.rb](push/direct_sender.rb) | Calling every appliance with `ConnectRPC::Hyper::Transport` from a fixed number of threads, and reporting the failed ones |
+| [push/direct_appliance.rb](push/direct_appliance.rb) | An appliance that serves those calls and applies a repeated command once |
+| [push/stream_hub.rb](push/stream_hub.rb) | A hub that sends each command to every held stream, and replays what an appliance missed |
+| [push/stream_appliance.rb](push/stream_appliance.rb) | An appliance that holds a stream open, reconnects with backoff and resumes after its last command |
+
+The hub and both appliances need the Async bundle (`mise run async:setup`). The
+direct sender needs the hyper bundle (`mise run hyper:setup`), which compiles a
+Rust extension. Without it, only `direct` is unavailable.
+
+With held streams, each line you type in the first terminal reaches every
+appliance:
+
+```sh
+# Terminal 1
+mise run example:push -- hub
+
+# Terminal 2, and as many more as you like
+mise run example:push -- appliance kitchen
+```
+
+Stop the hub and start it again to see an appliance reconnect and find that it
+has to resynchronize. `appliance ID` calls `http://127.0.0.1:$PORT`, where `PORT`
+defaults to 8080; add a URL to call another hub.
+
+With direct calls, the sender names every appliance:
+
+```sh
+# Terminal 1
+PORT=8081 mise run example:push -- direct-appliance
+
+# Terminal 2
+mise run example:push -- direct "reload config" http://127.0.0.1:8081 http://127.0.0.1:8082
+```
+
+Nothing listens on port 8082, so the sender lists that appliance and exits 1:
+
+```text
+failed  http://127.0.0.1:8082 (unavailable: HTTP transport failed: connection refused)
+ok      http://127.0.0.1:8081
+Command 1797278961840265 failed for 1 of 2. Send it again with COMMAND_ID=1797278961840265 to:
+http://127.0.0.1:8082
+```
+
+`THREADS` (32) sets how many calls run at once, `TIMEOUT` (5) the seconds each
+call may take, `COMMAND_ID` the id of a command to send again, and `CA_FILE` the
+certificate authority for `https://` URLs.
+
 ## Other examples
 
 - [Testing](../gems/connectrpc-testing/README.md) calls generated clients in
@@ -374,7 +432,11 @@ supported client, RPC and option combination plus representative refusals, and
 then stops the server with INT or TERM. It then runs the `async` and `falcon`
 servers again with `--mtls` for a representative set of calls, checks the
 `demo-client` header on each, and renews the certificates to check that each
-server presents the new one without a restart. CI runs it in the "Runnable examples" job.
+server presents the new one without a restart. Last, it runs the
+[push examples](#push-to-a-fleet) except the direct sender: a lost connection, a
+position outside the hub's log, a hub restart and a command delivered twice. CI
+runs it in the "Runnable examples" job. The direct sender needs the hyper
+bundle, so `mise run hyper:test` runs it against appliances over TLS.
 
 For every supported call, the verifier finds the server's
 [call log](#server-call-log) line with the client's `demo-request-id`. It checks

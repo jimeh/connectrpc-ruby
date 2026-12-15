@@ -65,6 +65,7 @@ Metrics/BlockLength:
     - scripts/generated_integration.rb
     - scripts/generated_interop.rb
     - scripts/example_verify.rb
+    - scripts/example_push_verify.rb
     - scripts/interop.rb
     - scripts/grpc_keepalive_interop.rb
     - scripts/conformance.rb
@@ -115,6 +116,7 @@ Metrics/MethodLength:
     - gems/connectrpc-async/scripts/**/*.rb
     - gems/connectrpc-falcon/scripts/**/*.rb
     - scripts/example_verify.rb
+    - scripts/example_push_verify.rb
     - scripts/interop.rb
     - scripts/grpc_keepalive_interop.rb
     - scripts/conformance.rb
@@ -168,6 +170,7 @@ Metrics/AbcSize:
     - gems/connectrpc-async/scripts/**/*.rb
     - gems/connectrpc-falcon/scripts/**/*.rb
     - scripts/example_verify.rb
+    - scripts/example_push_verify.rb
     - scripts/interop.rb
     - scripts/grpc_keepalive_interop.rb
     - scripts/conformance.rb
@@ -180,9 +183,11 @@ Metrics/ParameterLists:
   Exclude:
     - bench/**/*.rb
 
-# The version-pinned log parser keeps its complete protocol cases together.
+# The version-pinned log parser keeps its complete protocol cases together, and
+# the push verifier its scenarios.
 Metrics/ClassLength:
   Exclude:
+    - scripts/example_push_verify.rb
     - bench/**/*.rb
     - scripts/bench.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb

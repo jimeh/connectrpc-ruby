@@ -3,6 +3,7 @@
 require "open3"
 require "rbconfig"
 require_relative "environment"
+require_relative "fleet_sides"
 require_relative "matrix"
 require_relative "supervisor"
 
@@ -19,11 +20,15 @@ module Bench
   # driver set, or the client set without one. Given sets must not overlap,
   # and a Go process's GOMAXPROCS is its set's CPU count.
   #
-  # plants (development only, `--plant`): role (:server, :driver) => kind,
-  # passed to that side's config in every run. The Falcon watcher host takes
-  # no server plant and a Ruby client's run has no driver, so #unplanted
-  # names the selected runs a plant would miss.
+  # plants (development only, `--plant`): role (:server, :client, :driver)
+  # => kind, passed to each run's side that takes that kind. The Falcon
+  # watcher host takes no server plant and a Ruby client's run has no driver,
+  # so #unplanted names the selected runs a plant would miss.
+  #
+  # The sides of fleet runs (D10) are in bench/lib/fleet_sides.rb.
   class Sides
+    include FleetSides
+
     PEER = File.join(ROOT, "vendor/bench/go/peer")
     LAUNCHERS = {
       async: "gems/connectrpc-async/scripts/run.rb", hyper: "gems/connectrpc-hyper/scripts/run.rb",
@@ -31,7 +36,12 @@ module Bench
     }.freeze
     SETUP_TASKS = { core: "setup", async: "async:setup", hyper: "hyper:setup", falcon: "falcon:setup" }.freeze
     # Development-only plants each role accepts (`--plant ROLE=KIND`).
-    PLANTS = { server: %w[corrupt status], driver: %w[corrupt_request gzip_request] }.freeze
+    PLANTS = { server: %w[corrupt status miss duplicate], client: %w[miss duplicate extra_connection],
+               driver: %w[corrupt_request gzip_request missing_stream] }.freeze
+    # The kinds that the Go server and the phase 2 hosts, and the Go driver,
+    # take. Every other kind belongs to a side of a fleet run.
+    SERVER_PLANTS = %w[corrupt status].freeze
+    DRIVER_PLANTS = %w[corrupt_request gzip_request].freeze
     BUNDLE_DIRS = { core: "vendor/bundle", async: "vendor/async/bundle", hyper: "vendor/hyper/bundle",
                     falcon: "vendor/falcon/bundle" }.freeze
     PROXY_VARIABLES = %w[HTTP_PROXY HTTPS_PROXY NO_PROXY ALL_PROXY http_proxy https_proxy no_proxy all_proxy].freeze
@@ -167,15 +177,23 @@ module Bench
       end
     end
 
-    # The plant roles whose fault one run's sides carry. A Ruby client's
-    # config holds no plant, so only the Go driver counts as :driver.
+    # The plant roles whose fault one run's sides carry. Outside the fleet
+    # runs a Ruby client's config holds no plant, so only the Go driver
+    # counts as :driver.
     def planted_roles(group, entry)
+      return fleet_planted_roles(group, entry) if group.fleet
+
       server, client = group.loop == :first_call ? first_call(group, entry, "") : run(group, entry, work: "")
       { server: server, driver: client }.select { |_role, spec| spec.config["plant"] }.keys
     end
 
+    # A role's planted fault, when the side takes its kind.
+    def plant(role, kinds) = kinds.include?(@plants[role]) ? @plants[role] : nil
+
     # The server and client SideSpecs for one closed- or open-loop run.
     def run(group, entry, work:, loop_config: {})
+      return fleet_run(group, entry, work) if group.fleet
+
       case entry.kind
       when :client then [go_server(group, entry, work), ruby_client(group, entry, work, loop_config)]
       when :reference then [go_server(group, entry, work), go_driver(group, entry, work)]
@@ -198,7 +216,7 @@ module Bench
       config = { "protocol" => group.protocol, "tls" => entry.tls, "max_streams" => group.max_streams || 0,
                  "ledger_path" => File.join(work, Reconcile::LEDGER_FILE),
                  "connections_path" => File.join(work, Reconcile::CONNECTIONS_FILE),
-                 "response_delay_ms" => group.server_delay_ms || 0, "plant" => @plants[:server] }.compact
+                 "response_delay_ms" => group.server_delay_ms || 0, "plant" => plant(:server, SERVER_PLANTS) }.compact
       config.merge!("cert_file" => @certificates.fetch(:cert_file), "key_file" => @certificates.fetch(:key_file)) if
         entry.tls
       SideSpec.new(name: "Go #{group.protocol == 'grpc' ? 'grpc-go' : 'connect-go'} server", role: :server,
@@ -210,7 +228,8 @@ module Bench
                  "connections" => entry.connections.to_s, "concurrency" => group.concurrency,
                  "payload" => group.payload_bytes, "call_timeout_s" => CALL_TIMEOUT_S,
                  "records_path" => File.join(work, "client.calls"),
-                 "dials_path" => File.join(work, Reconcile::DIALS_FILE), "plant" => @plants[:driver] }.compact
+                 "dials_path" => File.join(work, Reconcile::DIALS_FILE),
+                 "plant" => plant(:driver, DRIVER_PLANTS) }.compact
       config["ca_file"] = @certificates.fetch(:ca_file) if entry.tls
       name = entry.kind == :reference ? "#{entry.id} driver" : "Go driver"
       role = load_role(group)
@@ -249,7 +268,8 @@ module Bench
       command, chdir, env = ruby_command(host.package, "host_server", role: :server)
       config = { "host" => host.id, "package" => host.package.to_s, "path" => host.path, "protocol" => group.protocol,
                  "payload" => group.payload_bytes, "tls" => entry.tls,
-                 "totals_path" => File.join(work, Reconcile::TOTALS_FILE), "plant" => @plants[:server] }.compact
+                 "totals_path" => File.join(work, Reconcile::TOTALS_FILE),
+                 "plant" => plant(:server, SERVER_PLANTS) }.compact
       config.merge!("cert_file" => @certificates.fetch(:cert_file), "key_file" => @certificates.fetch(:key_file)) if
         entry.tls
       SideSpec.new(name: "Ruby #{entry.id} host", role: :server, command: command, env: env, chdir: chdir,

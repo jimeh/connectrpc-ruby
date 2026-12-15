@@ -5,7 +5,8 @@ module Bench
   # "Phase 2 matrix"): phase 1's rank 1 client groups and the Falcon HTTP/1.1
   # watcher ablation, and phase 2's rank 2 Ruby hosts under the Go driver,
   # each with its Go references (D5), primary comparisons (D6) and
-  # connection rules (D3). `mise run bench -- --list` prints both phases.
+  # connection rules (D3). The fleet groups (D10) are in fleet_matrix.rb.
+  # `mise run bench -- --list` prints them all.
   module Matrix # rubocop:disable Metrics/ModuleLength
     PAYLOADS = { "16b" => 16, "1k" => 1024, "64k" => 65_536, "1m" => 1_048_576 }.freeze
     PROTOCOLS = %w[connect grpc].freeze
@@ -46,7 +47,11 @@ module Bench
     # kind: :client (a Ruby client against the Go server), :server (phase
     # 1's Falcon watcher host under the Go driver), :host (a phase 2 Ruby
     # host under the Go driver) or :reference (Go to Go).
-    Entry = Data.define(:id, :kind, :variant, :tls, :http, :connections, :patched) do
+    # Only fleet entries (fleet_matrix.rb) have a connection state, a thread
+    # count or a keepalive interval of their own.
+    Entry = Data.define(:id, :kind, :variant, :tls, :http, :connections, :patched, :state, :threads, :keepalive) do
+      def initialize(state: nil, threads: nil, keepalive: nil, **) = super
+
       def ruby? = kind != :reference
 
       def topology
@@ -57,9 +62,10 @@ module Bench
     # loop: :closed, :open or :first_call. rule: :full_reuse (pooled entries
     # open no connection in the window; per-call entries one per call),
     # :open (connections recorded with outcomes) or :exempt (first calls).
+    # fleet: a fleet group's Fleet::Scenario, whose loop and rule are :fleet.
     Group = Data.define(:id, :kind, :protocol, :payload, :concurrency, :loop, :rule, :entries, :primary, :pairs,
                         :yjit, :timeslice, :rate, :reference_from, :calibration, :max_streams, :demo,
-                        :server_delay_ms) do
+                        :server_delay_ms, :fleet) do
       def payload_bytes = PAYLOADS.fetch(payload)
       def ruby_entries = entries.select(&:ruby?)
       def references = entries.reject(&:ruby?)
@@ -94,7 +100,7 @@ module Bench
     def group(**fields)
       defaults = { primary: false, pairs: [], yjit: false, timeslice: nil, rate: nil, reference_from: nil,
                    calibration: nil, max_streams: nil, demo: false, loop: :closed, rule: :full_reuse,
-                   server_delay_ms: nil }
+                   server_delay_ms: nil, fleet: nil }
       Group.new(**defaults, **fields)
     end
 
@@ -265,20 +271,23 @@ module Bench
 
     def phase2 = @phase2 ||= [*host_warm_groups, *host_fresh_groups, *host_yjit_groups].freeze
 
-    def all = @all ||= [*phase1, *demo_groups, *phase2, *host_demo_groups].freeze
+    def all = @all ||= [*phase1, *demo_groups, *phase2, *host_demo_groups, *fleet].freeze
 
     def find(id) = all.find { |group| group.id == id }
 
-    # Shell-style patterns over group ids; "phase1" and "phase2" select a
-    # phase's matrix, "all" both, and "primary" every phase's primary groups.
+    # Shell-style patterns over group ids; "phase1", "phase2" and "fleet"
+    # select a phase's matrix, "all" every one, and "primary" every phase's
+    # primary groups.
     # Demonstrations run only by name.
     def select(patterns)
+      phases = phase1 + phase2 + fleet
       patterns.flat_map do |pattern|
         matches = case pattern
                   when "phase1" then phase1
                   when "phase2" then phase2
-                  when "all" then phase1 + phase2
-                  when "primary" then (phase1 + phase2).select(&:primary)
+                  when "fleet" then fleet
+                  when "all" then phases
+                  when "primary" then phases.select(&:primary)
                   else all.select { |group| File.fnmatch?(pattern, group.id) }
                   end
         raise ArgumentError, "no scenario matches #{pattern.inspect}; see --list" if matches.empty?
@@ -287,7 +296,8 @@ module Bench
       end.uniq
     end
 
-    # --variant: only these Ruby variants or hosts, with the references
+    # --variant: only these Ruby variants, hosts or entry ids (a fleet entry
+    # shares its variant with the other thread counts), with the references
     # their topologies need and the pairs both of whose members remain.
     # Phase 1's Falcon watcher entries always stay, since they are the
     # group's subject rather than a selectable variant.
@@ -295,7 +305,9 @@ module Bench
       return groups unless variants
 
       groups.filter_map do |group|
-        ruby = group.ruby_entries.select { |entry| variants.include?(entry.variant) || entry.kind == :server }
+        ruby = group.ruby_entries.select do |entry|
+          variants.intersect?([entry.variant, entry.id]) || entry.kind == :server
+        end
         next if ruby.empty?
 
         topologies = ruby.map(&:topology)
@@ -329,7 +341,8 @@ module Bench
 
     def list(rubies: RUBIES, rounds: 3, primary_rounds: 5)
       phases = [["Phase 1 matrix (docs/plans/benchmarks.md, D1)", phase1, KIND_LABELS, demo_groups],
-                ["Phase 2 matrix (docs/plans/benchmarks.md, D1)", phase2, HOST_KIND_LABELS, host_demo_groups]]
+                ["Phase 2 matrix (docs/plans/benchmarks.md, D1)", phase2, HOST_KIND_LABELS, host_demo_groups],
+                ["Fleet matrix (docs/plans/benchmarks.md, D10)", fleet, FLEET_KIND_LABELS, []]]
       phases.map do |title, groups, labels, demos|
         section(title, groups, labels, demos, rubies: rubies, rounds: rounds, primary_rounds: primary_rounds)
       end.join("\n\n")
@@ -350,12 +363,14 @@ module Bench
                  "#{comparisons} primary comparisons across #{rubies.size} Rubies (#{rubies.join(', ')}), " \
                  "#{totals['primary_comparisons_per_ruby']} per Ruby.", "")
       groups.each { |group| lines.concat(describe(group)) }
-      lines << "Demonstrations (outside the matrix; run by name):"
+      lines << "Demonstrations (outside the matrix; run by name):" unless demos.empty?
       demos.each { |group| lines.concat(describe(group)) }
       lines.join("\n")
     end
 
     def describe(group)
+      return describe_fleet(group) if group.fleet
+
       notes = []
       notes << "primary, pairs #{group.pairs.map { |pair| pair.join(' vs ') }.join('; ')}" if group.primary
       notes << "rate #{(group.rate * 100).round}% of #{group.calibration}" if group.rate
@@ -375,3 +390,5 @@ module Bench
     end
   end
 end
+
+require_relative "fleet_matrix"

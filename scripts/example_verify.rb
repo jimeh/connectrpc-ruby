@@ -3,6 +3,7 @@
 # Starts every runnable example server on an ephemeral port, runs every
 # supported client call against it plus representative refusals, then stops it.
 # The Async and Falcon servers run again with --mtls for a representative set.
+# Last, example_push_verify.rb runs the push examples.
 require "fileutils"
 require "io/wait"
 require "json"
@@ -25,9 +26,9 @@ WORKERS = 4
 # One child process in its own process group, with combined output captured
 # by a reader thread and every wait bounded.
 class Child
-  def initialize(env, command)
+  def initialize(env, command, input: File::NULL)
     @reader, writer = IO.pipe
-    @pid = Process.spawn(env, *command, out: writer, err: writer, in: File::NULL, pgroup: true, chdir: ROOT)
+    @pid = Process.spawn(env, *command, out: writer, err: writer, in: input, pgroup: true, chdir: ROOT)
     writer.close
     @waiter = Process.detach(@pid)
     @output = +""
@@ -111,6 +112,8 @@ class Child
     end
   end
 end
+
+require_relative "example_push_verify"
 
 # evidence is the method name and facts the server must log for the call
 # (around its request ID), or nil when no server line is checked. headers holds
@@ -565,6 +568,8 @@ begin
       child.close
     end
   end
+  totals[:push], problems = PushExamples.new.run
+  failures.concat(problems)
 ensure
   FileUtils.rm_rf(File.join(ROOT, state_dir))
 end
@@ -574,4 +579,4 @@ unless failures.empty?
   abort "Runnable examples failed: #{failures.size} problem(s)"
 end
 puts "Runnable examples passed: #{totals[:servers]} server runs, #{totals[:allowed]} supported calls, " \
-     "#{totals[:refused]} refusals"
+     "#{totals[:refused]} refusals, #{totals[:push]} push checks"
