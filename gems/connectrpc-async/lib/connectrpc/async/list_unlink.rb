@@ -11,10 +11,24 @@ module ConnectRPC
       # set, so a fixed async gets no patch. Async reads a node's tail only
       # while the node is linked; a re-appended node gets a new tail.
       module ListUnlink
+        @active = false
+
         def self.install
-          ::Async::List.prepend(self) if !::Async::List.include?(self) && retains_tail?
+          return if ::Async::List.include?(self) || !retains_tail?
+
+          ::Async::List.prepend(self)
+          @active = true
           nil
         end
+
+        # A prepend cannot be undone, so a failed boot check turns the clear
+        # off instead and leaves async's own removal in effect.
+        def self.deactivate
+          @active = false
+          nil
+        end
+
+        def self.active? = @active
 
         # Behavioural probe on a scratch list, so it follows the loaded async
         # rather than its version.
@@ -33,7 +47,7 @@ module ConnectRPC
         # its head; such a node keeps the tail that append gave it.
         def remove!(node)
           removed = super
-          node.tail = nil if node.head.nil?
+          node.tail = nil if ListUnlink.active? && node.head.nil?
           removed
         end
       end

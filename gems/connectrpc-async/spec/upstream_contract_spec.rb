@@ -403,7 +403,7 @@ RSpec.describe "connectrpc-async upstream contract" do
     end
 
     it "fails require by name when async's List#each follows a removed node's tail" do
-      output = require_async(<<~RUBY)
+      output = require_perturbed("connectrpc/async", <<~RUBY, finally: <<~CHECK)
         Async::List.class_eval do
           def each
             return to_enum unless block_given?
@@ -417,11 +417,32 @@ RSpec.describe "connectrpc-async upstream contract" do
           end
         end
       RUBY
+        parent = Async::Node.new
+        children = Array.new(4) { Async::Node.new(parent) }
+        visited = []
+        parent.children.each do |child|
+          visited << children.index(child)
+          child.consume if children.index(child).even?
+        end
+        active = ConnectRPC::Async.const_get(:Internal)::ListUnlink.active?
+        puts "after the failed require: active=\#{active} visited=\#{visited.join(',')}"
+      CHECK
+      # A rescued failure must not leave the rejected patch clearing tails.
+      expect(output).to include("after the failed require: active=false visited=0,1,2,3")
       expect_async_error(
         output,
         "async #{Async::VERSION}: Async::List#each expected to visit children 0, 1, 2, 3 and leave 1, 3 linked " \
         "while Async::Node#consume removes 0 and 2, found visited 0 and left 1, 2, 3 linked"
       )
+    end
+
+    it "fails require by name when the Async::List probe raises" do
+      output = require_async(<<~RUBY)
+        Async::List::Node.class_eval do
+          def initialize(owner) = super()
+        end
+      RUBY
+      expect_async_error(output, "async #{Async::VERSION}: Async::List probe raised ArgumentError")
     end
 
     it "fails require by name when io-stream no longer keeps a mutable read buffer" do

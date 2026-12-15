@@ -54,5 +54,4 @@ require_relative "async/upstream_contract"
 # The contract checks async's own List#remove! before ListUnlink wraps it,
 # then checks how removal and iteration behave with the wrap in place.
 ConnectRPC::Async.const_get(:Internal)::UpstreamContract.verify!
-ConnectRPC::Async.const_get(:Internal)::ListUnlink.install
-ConnectRPC::Async.const_get(:Internal)::UpstreamContract.verify_list!
+ConnectRPC::Async.const_get(:Internal)::UpstreamContract.install_list_unlink!

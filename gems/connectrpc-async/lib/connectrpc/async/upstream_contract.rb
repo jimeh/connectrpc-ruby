@@ -44,9 +44,10 @@ module ConnectRPC
         ].freeze
         # ListUnlink wraps async's own List#remove! and reads and writes the
         # links of list nodes and tasks. Its probe and the behavioral checks
-        # below append and remove directly, or consume plain Async::Node trees,
-        # which take the removal path a finishing task takes (Task#consume,
-        # Node#remove_child, Children#remove) without a reactor.
+        # below append and remove directly, or consume plain Async::Node trees
+        # without a reactor. A finishing task reaches the same Node#consume,
+        # Node#remove_child and Children#remove; the rows pin that tasks and
+        # the scheduler still inherit them.
         module ListContract
           # Rows as in UpstreamContract::HOOKS, which includes them.
           HOOKS = [
@@ -59,8 +60,19 @@ module ConnectRPC
             end,
             ["async", "Async::Node", :consume, :public, "()", "Async::Node"],
             ["async", "Async::Task", :consume, :public, "()", "Async::Node"],
-            ["async", "Async::Node", :remove_child, :protected, "(_)", "Async::Node"]
+            *%w[Async::Node Async::Task Async::Scheduler].map do |receiver|
+              ["async", receiver, :remove_child, :protected, "(_)", "Async::Node"]
+            end
           ].freeze
+
+          # Installs ListUnlink when the loaded async needs it, then returns
+          # the check failures, including a probe that raised.
+          def self.install
+            ListUnlink.install
+            failures
+          rescue StandardError => e
+            [UpstreamContract.failure("async", "Async::List probe raised #{e.class}: #{e.message}")]
+          end
 
           # A removed task must not keep its successor (socketry/async#485),
           # and iteration must not need a removed node's tail.
@@ -156,13 +168,15 @@ module ConnectRPC
           raise UpstreamContractError, report(package, version, failures, tested)
         end
 
-        # Runs after ListUnlink.install, against whatever removal is then in
-        # effect, so it holds whether the patch or async itself clears the
-        # tail. connectrpc-async's require runs it for every package.
-        def self.verify_list!
-          failures = list_failures
+        # Installs ListUnlink when the loaded async needs it, then checks the
+        # removal then in effect, so the checks hold whether the patch or async
+        # itself clears the tail. A failure leaves the patch inactive.
+        # connectrpc-async's require runs it for every package.
+        def self.install_list_unlink!
+          failures = ListContract.install
           return if failures.empty?
 
+          ListUnlink.deactivate
           raise UpstreamContractError, report("connectrpc-async", VERSION, failures, TESTED)
         end
 

@@ -552,6 +552,8 @@
   },
   "gems/connectrpc-async/lib/connectrpc/async/list_unlink.rb": {
     "ConnectRPC::Async::Internal::ListUnlink#remove!": {"kind":"method","visibility":"private","parameters":"node","classification":"internal"},
+    "ConnectRPC::Async::Internal::ListUnlink.active?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ListUnlink.deactivate": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ListUnlink.install": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ListUnlink.retains_tail?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
   },
@@ -1019,16 +1021,17 @@
   "gems/connectrpc-async/lib/connectrpc/async/upstream_contract.rb": {
     "ConnectRPC::Async::Internal::UpstreamContract.failure": {"kind":"method","visibility":"public","parameters":"gem, text","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract.hook_failures": {"kind":"method","visibility":"public","parameters":"hooks","classification":"internal"},
+    "ConnectRPC::Async::Internal::UpstreamContract.install_list_unlink!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract.installed": {"kind":"method","visibility":"public","parameters":"gem","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract.list_failures": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract.read_buffer_failures": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract.report": {"kind":"method","visibility":"public","parameters":"package, version, failures, tested","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract.verify!": {"kind":"method","visibility":"public","parameters":"package: \"connectrpc-async\", version: VERSION, hooks: HOOKS, tested: TESTED, read_buffer: package == \"connectrpc-async\"","classification":"internal"},
-    "ConnectRPC::Async::Internal::UpstreamContract.verify_list!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract::Hook.describe": {"kind":"method","visibility":"public","parameters":"receiver, name","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract::Hook.format": {"kind":"method","visibility":"public","parameters":"name, visibility, parameters, owner","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract::Hook.shape": {"kind":"method","visibility":"public","parameters":"parameters","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract::ListContract.failures": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::UpstreamContract::ListContract.install": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract::ListContract.iteration": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract::ListContract.linked?": {"kind":"method","visibility":"public","parameters":"list, nodes","classification":"internal"},
     "ConnectRPC::Async::Internal::UpstreamContract::ListContract.removal": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
