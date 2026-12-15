@@ -357,8 +357,15 @@ module ConnectRPC
         def read(length, timeout: nil)
           return read_fragment(length) unless timeout
 
-          task = ::Async::Task.current.async(finished: false) { read_fragment(length) }
+          # The bytes leave through a local, so the finished task's result
+          # holds no payload.
+          fragment = nil
+          task = ::Async::Task.current.async(finished: false) do
+            fragment = read_fragment(length)
+            nil
+          end
           Internal.wait(task, Internal.now + timeout)
+          fragment
         ensure
           if task && !task.finished?
             cleanup = ::Async::Task.current.async(finished: false) do

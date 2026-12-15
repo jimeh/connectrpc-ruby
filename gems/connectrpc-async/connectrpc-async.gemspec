@@ -33,8 +33,11 @@ Gem::Specification.new do |spec|
   #   its flow-control accounting.
   # - io-stream: Internal::ReadAhead appends bytes it reads ahead of the HTTP/1.1 parser to
   #   Buffered's private @read_buffer, which every parser read consumes first.
+  # async is guarded coupling (same section): Internal::ListUnlink wraps Async::List's private
+  # remove! (socketry/async#485), so it keeps its floor and cap below the next major only because
+  # require checks the wrapped removal's shape and behavior.
   # The rest use only public APIs, so they follow the floor policy: the tested release as floor,
-  # capped below 1, or below the next major for async.
+  # capped below 1.
   {
     "connectrpc" => local_requirement, "async-http" => "~> 0.105.0", "async" => [">= 2.46.0", "< 3"],
     "protocol-http2" => "~> 0.29.2", "protocol-http1" => [">= 0.41.1", "< 1"],

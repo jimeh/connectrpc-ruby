@@ -465,7 +465,11 @@ module ConnectRPC
           raise "Task already started!" if @task
 
           work = method(@body.stream? ? :stream : :passthrough)
-          task = @task = ::Async::Task.new(parent, &work)
+          # A streaming body's call can return what it wrote; drop it.
+          task = @task = ::Async::Task.new(parent) do |owned|
+            work.call(owned)
+            nil
+          end
           yield task
           task.run
           task
@@ -1343,6 +1347,7 @@ module ConnectRPC
 
         # No connection-wide barrier: reset and response failures are local to
         # this stream. Application work is a separately stoppable host task.
+        # Every exit leaves the worker a scalar result, never the stream.
         def each(task: ::Async::Task.current)
           while (request = requests.dequeue)
             next if request.stream.closed?
@@ -1468,13 +1473,13 @@ module ConnectRPC
           streams.size + (@refusals&.size || 0)
         end
 
-        # A refusal is delivered once its reset is written; returns the
-        # refused stream then, or nil if the stream had already closed.
+        # A refusal is delivered once its reset is written; returns true
+        # then, or nil if the stream had already closed.
         def refuse(stream)
           return if stream.closed?
 
           stream.send_reset_stream(::Protocol::HTTP2::Error::REFUSED_STREAM)
-          stream
+          true
         end
 
         # A response still held here never reached its stream, so its body
@@ -1496,6 +1501,7 @@ module ConnectRPC
                    ::Protocol::HTTP2::Error::INTERNAL_ERROR
                  end
           stream.send_reset_stream(code) unless stream.closed?
+          nil
         rescue ::Protocol::HTTP2::ProtocolError, IOError, SystemCallError
           nil
         end

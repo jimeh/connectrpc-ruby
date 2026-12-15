@@ -132,12 +132,15 @@ module ConnectRPC
         check_request!(request)
         event = ::Async::Promise.new
         registration = request.cancellation&.on_cancel { event.resolve([:cancellation, nil]) }
+        # The event carries the outcome; the task's own result stays nil.
         child = @lifetime.async(finished: false) do
           result = activate(request, &work)
           event.resolve([:result, result])
+          nil
         rescue StandardError => e
           request.lifecycle&.record_failure(e)
           event.resolve([:error, e])
+          nil
         ensure
           event.resolve([:stopped, nil])
         end
@@ -265,12 +268,15 @@ module ConnectRPC
         begin
           registration = request.cancellation&.on_cancel { event.resolve([:cancellation, nil]) }
           check_request!(request)
+          # The event carries the outcome; the task's own result stays nil.
           operation[:task] = @lifetime.async(finished: false) do
             result = activate(request) { exchange(operation) }
             event.resolve([:response, result])
+            nil
           rescue StandardError => e
             request.lifecycle&.record_failure(e)
             event.resolve([:error, e])
+            nil
           ensure
             event.resolve([:stopped, nil])
           end
@@ -497,7 +503,10 @@ module ConnectRPC
       def output_retired?(output, expires)
         return true unless output && !output.finished?
 
-        joiner = ::Async::Task.current.async(finished: false) { Internal.join(output) }
+        joiner = ::Async::Task.current.async(finished: false) do
+          Internal.join(output)
+          nil
+        end
         begin
           Internal.wait(joiner, expires)
         rescue ::Async::TimeoutError
@@ -549,6 +558,7 @@ module ConnectRPC
             response.stream.reset_in_cleanup
             response.close
           end
+          nil
         end
         # A caller's own Async timeout landing during cleanup is re-raised
         # unchanged once cleanup has used its budget and released the lease.

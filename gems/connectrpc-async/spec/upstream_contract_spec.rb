@@ -46,6 +46,10 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(contract.hook_failures(contract::HOOKS)).to eq([])
     end
 
+    it "passes the boot-time list removal and iteration checks on the installed stack" do
+      expect(contract.list_failures).to eq([])
+    end
+
     it "names only tested versions that the gemspec allows" do
       gemspec = Gem::Specification.load(File.expand_path("../connectrpc-async.gemspec", __dir__))
       requirements = gemspec.runtime_dependencies.to_h { |dependency| [dependency.name, dependency.requirement] }
@@ -372,6 +376,115 @@ RSpec.describe "connectrpc-async upstream contract" do
         "See https://github.com/jimeh/connectrpc-ruby/issues/68."
       )
     end
+
+    it "fails require by name, before ListUnlink wraps it, when async's List#remove! changes shape" do
+      output = require_async(<<~RUBY)
+        Async::List.class_eval do
+          def remove!(node, *) = super(node)
+          public :remove!
+        end
+      RUBY
+      expect_async_error(
+        output,
+        "async #{Async::VERSION}: Async::List#remove! expected private remove!(_) from Async::List, " \
+        "found public remove!(_, *) from Async::List"
+      )
+    end
+
+    # Async::List#remove! keeps its shape, so only the behavioral check sees
+    # that task removal no longer reaches ListUnlink.
+    it "fails require by name when async's Children removes a task without the wrapped List#remove!" do
+      output = require_async("Async::Children.send(:alias_method, :remove!, :remove!)")
+      expect_async_error(
+        output,
+        "async #{Async::VERSION}: Async::Node#consume expected the removed child detached with a nil tail and " \
+        "its siblings linked, found tail kept"
+      )
+    end
+
+    it "fails require by name when async's List#each follows a removed node's tail" do
+      output = require_perturbed("connectrpc/async", <<~RUBY, finally: <<~CHECK)
+        Async::List.class_eval do
+          def each
+            return to_enum unless block_given?
+
+            current = tail
+            until current.nil? || current.equal?(self)
+              yield current
+              current = current.tail
+            end
+            self
+          end
+        end
+      RUBY
+        parent = Async::Node.new
+        children = Array.new(4) { Async::Node.new(parent) }
+        visited = []
+        parent.children.each do |child|
+          visited << children.index(child)
+          child.consume if children.index(child).even?
+        end
+        active = ConnectRPC::Async.const_get(:Internal)::ListUnlink.active?
+        puts "after the failed require: active=\#{active} visited=\#{visited.join(',')}"
+      CHECK
+      # A rescued failure must not leave the rejected patch clearing tails.
+      expect(output).to include("after the failed require: active=false visited=0,1,2,3")
+      expect_async_error(
+        output,
+        "async #{Async::VERSION}: Async::List#each expected to visit children 0, 1, 2, 3 and leave 1, 3 linked " \
+        "while Async::Node#consume removes 0 and 2, found visited 0 and left 1, 2, 3 linked"
+      )
+    end
+
+    # The checks run with the patch on trial on their own fiber, so no exit
+    # from them, even one past StandardError, leaves it active elsewhere.
+    it "never shows another thread the patch while its checks run, nor keeps it after they escape" do
+      output = require_perturbed("connectrpc/async", <<~RUBY)
+        halt = Class.new(Exception) # rubocop:disable Lint/InheritException
+        Async::Node.class_eval do
+          define_method(:consume) do
+            unlink = ConnectRPC::Async.const_get(:Internal)::ListUnlink
+            seen = Thread.new { unlink.active? }.value
+            at_exit { puts "another thread saw active=\#{seen}; after the escape active=\#{unlink.active?}" }
+            raise halt
+          end
+        end
+      RUBY
+      expect(output).to include("another thread saw active=false; after the escape active=false")
+      expect(output).not_to include("loaded")
+    end
+
+    it "activates the patch when a retried require passes the checks a transient error failed" do
+      output = require_perturbed("connectrpc/async", <<~RUBY, finally: <<~CHECK)
+        Async::Children.prepend(Module.new do
+          define_method(:each) do |&block|
+            raise IOError, "transient" unless $retried
+
+            super(&block)
+          end
+        end)
+      RUBY
+        $retried = true
+        begin
+          require "connectrpc/async"
+          puts "retry loaded active=\#{ConnectRPC::Async.const_get(:Internal)::ListUnlink.active?}"
+        rescue StandardError => e
+          puts "retry failed: \#{e.message}"
+        end
+      CHECK
+      expect(output).to include("Async::List#each while Async::Node#consume removes raised IOError: transient")
+      expect(output).to include("retry loaded active=true")
+    end
+
+    it "fails require by name when the Async::List probe raises" do
+      output = require_async(<<~RUBY)
+        Async::List::Node.class_eval do
+          def initialize(owner) = super()
+        end
+      RUBY
+      expect_async_error(output, "async #{Async::VERSION}: Async::List probe raised ArgumentError")
+    end
+
     it "fails require by name when io-stream no longer keeps a mutable read buffer" do
       output = require_async(<<~RUBY)
         require "io/stream"
@@ -495,6 +608,18 @@ RSpec.describe "connectrpc-async upstream contract" do
         output.start(parent: task)
         expect(observed).to eq([[nil, false]])
       end
+    end
+
+    it "async List#remove! leaves a removed node's tail on the node that followed it " \
+       "(delete ListUnlink, its install and its contract entries)" do
+      remove = Async::List.instance_method(:remove!)
+      remove = remove.super_method if remove.owner.equal?(AsyncHelpers::INTERNAL::ListUnlink)
+      list = Async::List.new
+      removed = Async::List::Node.new
+      following = Async::List::Node.new
+      [removed, following].each { |node| list.append(node) }
+      remove.bind_call(list, removed)
+      expect([removed.head, removed.tail, list.to_a]).to eq([nil, following, [following]])
     end
 
     it "protocol-http1 write_body(nil) after a request head emits content-length: 0 " \
