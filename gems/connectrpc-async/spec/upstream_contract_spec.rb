@@ -46,6 +46,10 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(contract.hook_failures(contract::HOOKS)).to eq([])
     end
 
+    it "passes the boot-time list removal and iteration checks on the installed stack" do
+      expect(contract.list_failures).to eq([])
+    end
+
     it "names only tested versions that the gemspec allows" do
       gemspec = Gem::Specification.load(File.expand_path("../connectrpc-async.gemspec", __dir__))
       requirements = gemspec.runtime_dependencies.to_h { |dependency| [dependency.name, dependency.requirement] }
@@ -384,6 +388,39 @@ RSpec.describe "connectrpc-async upstream contract" do
         output,
         "async #{Async::VERSION}: Async::List#remove! expected private remove!(_) from Async::List, " \
         "found public remove!(_, *) from Async::List"
+      )
+    end
+
+    # Async::List#remove! keeps its shape, so only the behavioral check sees
+    # that task removal no longer reaches ListUnlink.
+    it "fails require by name when async's Children removes a task without the wrapped List#remove!" do
+      output = require_async("Async::Children.send(:alias_method, :remove!, :remove!)")
+      expect_async_error(
+        output,
+        "async #{Async::VERSION}: Async::Node#consume expected the removed child detached with a nil tail and " \
+        "its siblings linked, found tail kept"
+      )
+    end
+
+    it "fails require by name when async's List#each follows a removed node's tail" do
+      output = require_async(<<~RUBY)
+        Async::List.class_eval do
+          def each
+            return to_enum unless block_given?
+
+            current = tail
+            until current.nil? || current.equal?(self)
+              yield current
+              current = current.tail
+            end
+            self
+          end
+        end
+      RUBY
+      expect_async_error(
+        output,
+        "async #{Async::VERSION}: Async::List#each expected to visit children 0, 1, 2, 3 and leave 1, 3 linked " \
+        "while Async::Node#consume removes 0 and 2, found visited 0 and left 1, 2, 3 linked"
       )
     end
 

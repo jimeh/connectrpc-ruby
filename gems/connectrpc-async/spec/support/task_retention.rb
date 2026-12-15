@@ -12,6 +12,10 @@ module TaskRetention
   # The objects reachable from `root`, by identity. Classes, VM internals,
   # fibers, threads, schedulers and `excluded` (the live session's lifetime
   # task, which the held task's removal detached it from) are not entered.
+  # Skipping VM internals (ObjectSpace::InternalObjectWrapper) also skips a
+  # Proc's captured locals, so the walk cannot see what a closure keeps. A
+  # finished task clears its @block and @fiber, so the retention it checks
+  # runs through plain instance variables and the promise's value.
   def retained_from(root, excluded:)
     seen = {}.compare_by_identity
     stack = [root]

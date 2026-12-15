@@ -42,6 +42,75 @@ module ConnectRPC
           ["async-http", :finish_output, :public, "(_ = ?)", "#{H2}::Stream"],
           ["protocol-http2", :request_window_update, :public, "()", "Protocol::HTTP2::FlowControlled"]
         ].freeze
+        # ListUnlink wraps async's own List#remove! and reads and writes the
+        # links of list nodes and tasks. Its probe and the behavioral checks
+        # below append and remove directly, or consume plain Async::Node trees,
+        # which take the removal path a finishing task takes (Task#consume,
+        # Node#remove_child, Children#remove) without a reactor.
+        module ListContract
+          # Rows as in UpstreamContract::HOOKS, which includes them.
+          HOOKS = [
+            ["async", "Async::List", :remove!, :private, "(_)", "Async::List"],
+            ["async", "Async::List", :append, :public, "(_)", "Async::List"],
+            ["async", "Async::List", :remove, :public, "(_)", "Async::List"],
+            *[%w[Async::List::Node Async::List::Node], %w[Async::Task Async::Node]].flat_map do |receiver, owner|
+              [["async", receiver, :head, :public, "()", owner], ["async", receiver, :tail, :public, "()", owner],
+               ["async", receiver, :tail=, :public, "(_)", owner]]
+            end,
+            ["async", "Async::Node", :consume, :public, "()", "Async::Node"],
+            ["async", "Async::Task", :consume, :public, "()", "Async::Node"],
+            ["async", "Async::Node", :remove_child, :protected, "(_)", "Async::Node"]
+          ].freeze
+
+          # A removed task must not keep its successor (socketry/async#485),
+          # and iteration must not need a removed node's tail.
+          def self.failures = [removal, iteration].compact
+
+          def self.removal
+            parent = ::Async::Node.new
+            removed, *siblings = Array.new(3) { ::Async::Node.new(parent) }
+            removed.consume
+            found = { "parent" => removed.parent, "head" => removed.head, "tail" => removed.tail }
+                    .filter_map { |link, node| "#{link} kept" unless node.nil? }
+            found << "siblings unlinked" unless linked?(parent.children, siblings)
+            return if found.empty?
+
+            UpstreamContract.failure("async", "Async::Node#consume expected the removed child detached with a nil " \
+                                              "tail and its siblings linked, found #{found.join(', ')}")
+          rescue StandardError => e
+            UpstreamContract.failure("async", "Async::Node#consume raised #{e.class}: #{e.message}")
+          end
+
+          def self.iteration
+            parent = ::Async::Node.new
+            children = Array.new(4) { ::Async::Node.new(parent) }
+            visited = []
+            parent.children.each do |child|
+              visited << child
+              child.consume if children.index(child).even?
+            end
+            return if visited == children && linked?(parent.children, children.values_at(1, 3))
+
+            index = ->(nodes) { nodes.map { |node| children.index(node) }.join(", ") }
+            UpstreamContract.failure(
+              "async", "Async::List#each expected to visit children 0, 1, 2, 3 and leave 1, 3 linked while " \
+                       "Async::Node#consume removes 0 and 2, found visited #{index.call(visited)} and left " \
+                       "#{index.call(parent.children.to_a)} linked"
+            )
+          rescue StandardError => e
+            UpstreamContract.failure("async", "Async::List#each while Async::Node#consume removes raised " \
+                                              "#{e.class}: #{e.message}")
+          end
+
+          # Exactly `nodes`, in order, with head links that mirror the tail links.
+          def self.linked?(list, nodes)
+            return false unless list.to_a == nodes && list.size == nodes.size
+
+            [list, *nodes].zip([*nodes, list]).all? { |node, following| following.head.equal?(node) }
+          end
+        end
+        private_constant :ListContract
+
         # gem, receiver, method, visibility, parameter shape, defining owner.
         # Positional names are ignored; "?" marks a default value.
         HOOKS = [
@@ -75,12 +144,7 @@ module ConnectRPC
           end,
           # ReadAhead reads the wrapped socket.
           ["io-stream", "IO::Stream::Buffered", :io, :public, "()", "IO::Stream::Buffered"],
-          # ListUnlink wraps async's own remove! and reads and writes the links
-          # of list nodes and tasks.
-          ["async", "Async::List", :remove!, :private, "(_)", "Async::List"],
-          *[%w[Async::List::Node Async::List::Node], %w[Async::Task Async::Node]].flat_map do |receiver, owner|
-            [["async", receiver, :head, :public, "()", owner], ["async", receiver, :tail=, :public, "(_)", owner]]
-          end
+          *ListContract::HOOKS
         ].freeze
 
         def self.verify!(package: "connectrpc-async", version: VERSION, hooks: HOOKS, tested: TESTED,
@@ -91,6 +155,18 @@ module ConnectRPC
 
           raise UpstreamContractError, report(package, version, failures, tested)
         end
+
+        # Runs after ListUnlink.install, against whatever removal is then in
+        # effect, so it holds whether the patch or async itself clears the
+        # tail. connectrpc-async's require runs it for every package.
+        def self.verify_list!
+          failures = list_failures
+          return if failures.empty?
+
+          raise UpstreamContractError, report("connectrpc-async", VERSION, failures, TESTED)
+        end
+
+        def self.list_failures = ListContract.failures
 
         def self.report(package, version, failures, tested)
           verified = tested.map { |gem, release| "#{gem} #{release}" }.join(", ")

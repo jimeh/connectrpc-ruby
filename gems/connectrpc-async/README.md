@@ -2299,8 +2299,10 @@ package prepends a private module to `Async::List`, process-wide, whose
 `Async::Semaphore`; async reads a node's `tail` only while the node is in a
 list. A load-time probe removes a node from a scratch list and installs the
 module only if the loaded async left that node's `tail` set, so an async
-release that clears it gets no patch. The upstream contract guard checks the
-shape of async's own `remove!` before the module wraps it.
+release that clears it gets no patch. The
+[upstream contract guard](#upstream-contract-guard) checks the shape of async's
+own `remove!` before the module wraps it, then checks the removal and
+iteration behavior with the module in place.
 
 Hosts, transports and timed reads also hand responses and payload bytes out of
 their per-request tasks through a promise or local rather than the task's
@@ -2317,10 +2319,17 @@ and the versions the package was verified with. That replaces a hang or
 misbehavior at runtime. There is no switch to skip the check.
 `connectrpc/falcon` checks its async-http `Endpoint` hooks the same way. The
 guards cover the patch-pinned async-http and protocol-http2 hooks. Async itself
-is not patch-pinned: the retirement joins use only its public task API
-(`Task#wait`, the task state predicates, `children` and `transient?`), so the
-gemspec allows `async >= 2.46.0, < 3`, the floor-and-cap tier in the
-[dependency policy](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#gem-dependency-constraints).
+is not patch-pinned. The retirement joins use only its public task API
+(`Task#wait`, the task state predicates, `children` and `transient?`), but the
+[finished task retention](#finished-task-retention) fix wraps its private
+`List#remove!`, so async is guarded coupling in the
+[dependency policy](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#gem-dependency-constraints):
+the gemspec allows `async >= 2.46.0, < 3` because require also checks that
+behavior. After the fix installs, require removes a child from a plain
+`Async::Node` tree, the path a finishing task's removal takes, and fails unless
+the child ends detached with a nil `tail` and its siblings linked. It also
+consumes children while iterating and fails unless every child is visited once
+and the list stays linked.
 async-http and protocol-http2 stay patch-pinned because the semantics their
 replaced hooks depend on cannot be proven at boot; the daily
 [pins-lifted canary](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#pins-lifted-canary) runs these
