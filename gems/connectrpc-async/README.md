@@ -174,10 +174,13 @@ HEAD request, or a Rack response that protocol-rack converts with no body (a
 nil body or status 204, 205 or 304), is closed before the HEADERS are written
 and still reports a clean completion; see [delivery, cancellation and
 metadata](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#delivery-cancellation-and-metadata).
-Such a body's `close` runs while the Host holds the connection's frame-writing
-guard. A `close` that waits there for another response on the same connection
-to finish stalls, because that response needs the guard to write END_STREAM,
-and the connection's other streams stall with it.
+protocol-rack's adapter closes those bodies while it converts the response,
+before the Host takes the connection's frame-writing guard. The body of a HEAD
+response that reaches the Host, and any body whose stream closes while its
+HEADERS are being written, closes while the Host holds that guard. A `close`
+that waits there for another response on the same connection to finish stalls,
+because that response needs the guard to write END_STREAM, and the connection's
+other streams stall with it.
 
 The fallback inherits the Host's HTTP/2-only listener, so it serves only
 HTTP/2 clients: h2c with prior knowledge, or TLS with ALPN `h2`. For example,

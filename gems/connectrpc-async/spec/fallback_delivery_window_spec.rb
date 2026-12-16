@@ -233,7 +233,7 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
   # A body whose read or write fails closes with that failure before its
   # output waits for the frame guard to reset the stream, so a sibling HEAD
   # body whose close holds the guard and waits for that body cannot stall
-  # both.
+  # both. The stream is still reset afterwards.
   failures = {
     "read" => [RuntimeError, "body read failed", lambda { |body, _stream|
       body.define_singleton_method(:read) { raise "body read failed" }
@@ -278,7 +278,7 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
         end
         with_host(fallback) do |_, connect|
           connection = connect.call
-          connection.call(page)
+          response = connection.call(page)
           reading.dequeue
           head = task.async do
             connection.call(Protocol::HTTP::Request["HEAD", "/page", {}, nil, scheme: "http", authority: "127.0.0.1"])
@@ -290,6 +290,10 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           expect(closes.first).to be_a(error_class)
           expect(closes.first.message).to eq(message)
           expect(task.with_timeout(2) { head.wait }.status).to eq(200)
+          # The stream is still reset once the body has closed.
+          expect { task.with_timeout(2) { response.read } }.to raise_error(Protocol::HTTP2::StreamError) { |error|
+            expect(error.code).to eq(Protocol::HTTP2::Error::INTERNAL_ERROR)
+          }
         ensure
           get_closed.resolve(true) unless get_closed.resolved?
         end
