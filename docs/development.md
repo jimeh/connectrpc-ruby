@@ -1406,8 +1406,19 @@ mise run bench -- --ruby 3.4.12,4.0.9 fleet     # one process, up to 1,000 peers
 mise run bench -- --rounds 1 --warmup 1 --window 2 fleet-call-n100 push-one-n100
 mise run bench -- --render vendor/bench/<dir>  # rerender summary.md
 mise run bench:components                      # in-process component costs
-mise run falcon:bench:http1 -- --no-watcher    # HTTP/1 watcher ablation
+mise run bench -- falcon-h1-16b-c1             # HTTP/1 watcher ablation
 ```
+
+For a quick Falcon HTTP/1.1 check, run the native route alone in one short
+round:
+
+```sh
+mise run bench -- --rounds 1 --warmup 1 --window 2 --variant falcon-h1 host-connect-16b-c1
+```
+
+Add `falcon-h1-rack` to `--variant` for the Rack fallback. This replaces the
+retired `falcon:bench:http1`
+([#318](https://github.com/jimeh/connectrpc-ruby/issues/318)).
 
 `bench` builds the Go peer through `bench:peer`, which pins the same Go,
 connect-go, grpc-go and protobuf versions as `interop/`, shares its module
