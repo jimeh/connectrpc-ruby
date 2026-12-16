@@ -312,11 +312,12 @@ raised `unavailable`.
   over the reset. The `cause` is the original exception.
 - A response that ended with END_STREAM is complete. A later reset neither
   changes the result nor drops response bytes the caller has not read.
-- A write that finds the reset raises the same code. Core's client and bidi
-  streams report it, and so does a server-streaming call whose request is still
-  being sent, unless the code is `unavailable`. Messages that arrived before
-  such a reset are then not delivered, and a reset with a code other than
-  `NO_ERROR` always drops the response bytes not read yet.
+- A write that finds the reset raises the same code. Before the response
+  ended, a reset other than `NO_ERROR` is also its `cause`, as for a read.
+  Core's client and bidi streams report it, and so does a server-streaming call
+  whose request is still being sent, unless the code is `unavailable`. Messages
+  that arrived before such a reset are then not delivered, and a reset with a
+  code other than `NO_ERROR` always drops the response bytes not read yet.
 
 ### Safe unary GET
 
@@ -1223,6 +1224,14 @@ nil or finite positive seconds, `keepalive` is nil or a `Keepalive`, and
 - Native gRPC unary calls and all streams are never resent. Otherwise, once
   request HEADERS start, a failed call is never resent; only a separate later
   call reconnects.
+- A refused call that is not resent, such as a client or bidi stream, fails
+  with `unavailable` and the `Protocol::HTTP::RefusedError` as its `cause`,
+  whether its next write or its read meets the refusal first, and also when a
+  GOAWAY refused it during its request head. The cause alone does not prove
+  the server never processed the call: the pinned async-http also reports a
+  failed request HEADERS write as `RefusedError`. On native gRPC, a
+  `RST_STREAM(REFUSED_STREAM)` keeps gRPC's own `unavailable` status, `HTTP/2
+  stream reset`, without a cause.
 
 ### Keepalive
 

@@ -325,6 +325,9 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
   # What a gRPC call reports for a reset before its response head.
   GRPC_RESETS = { 8 => ["canceled", "HTTP/2 stream reset"],
                   0 => ["internal", "HTTP/2 NO_ERROR reset without gRPC status"] }.freeze
+  # The cause chain of a call the peer refused, by the refusal's frame.
+  REFUSALS = { reset: [[Protocol::HTTP::RefusedError, "Stream refused."]],
+               goaway: [[Protocol::HTTP::RefusedError, "GOAWAY: request not processed."]] }.freeze
 
   # A call that HELD_RESETS does not resend fails as for a reset before the
   # response head: with the reset's code on its cause chain, none for an
@@ -1480,6 +1483,165 @@ RSpec.describe "Connect calls reset by the peer" do
       recorder.await(:client)
       completion = recorder.completion(:client)
       expect([completion.outcome.code, completion.outcome.error]).to eq(["OK", nil])
+    end
+  end
+end
+
+# Client-streaming and bidi calls are never resent, so a refused one fails
+# unavailable with the refusal as its cause, whichever side meets it first:
+# the producer writing its next message or the call's reader.
+RSpec.describe "Streaming calls the peer refused" do
+  include PerCallHelpers
+  include ConnectResetPeer
+
+  # Calls that send one message, close the request and read the replies. A
+  # send that fails appends its error to `failed_sends`.
+  def streaming_calls(origin, failed_sends = [], protocol: :connect)
+    client = ->(transport) { core_client(origin, transport, protocol: protocol) }
+    send = lambda do |io|
+      io.send_message(message("x"))
+    rescue ConnectRPC::Error => e
+      failed_sends << e
+      raise
+    end
+    client_stream = lambda do |transport|
+      method = half_open_method(ConnectRPC::ClientStreamMethod)
+      [client.call(transport).client_stream(method, timeout: 10) { send.call(it) }.message.name]
+    end
+    bidi = lambda do |transport|
+      received = []
+      client.call(transport).bidi_stream(half_open_method(ConnectRPC::BidiStreamMethod), timeout: 10) do |duplex|
+        send.call(duplex)
+        duplex.close_send
+        duplex.each { received << it.name }
+      end
+      received
+    end
+    { client: client_stream, bidi: bidi }
+  end
+
+  def expect_refused(error, refusal)
+    expect(outcome(error)).to eq(["unavailable", "HTTP/2 transport failed"])
+    expect(causes(error)).to eq(ConnectResetPeer::REFUSALS.fetch(refusal))
+  end
+
+  # Runs a `kind` call whose stream the peer ends with `frame` once its first
+  # message arrived, so after its request head: a reset with `code`, or a
+  # GOAWAY below the stream. Once the client's reader has closed the stream,
+  # the call meets the end on `side`: a second message (:write) or the
+  # response (:read). Yields the call's error, the second message's error,
+  # nil for :read, the peer and the Transport.
+  def ended_after_head(kind, frame, side, protocol: :connect, code: Protocol::HTTP2::Error::REFUSED_STREAM)
+    steps = lambda do |stream, _, _|
+      next stream.send_reset_stream(code) if frame == :reset
+
+      goaway_below(stream, last: 0)
+    end
+    with_reset_peer(steps) do |origin, peer|
+      on_reactor(origin) do |transport, task|
+        client = core_client(origin, transport, protocol: protocol)
+        method = half_open_method(ConnectResetPeer::METHODS.fetch(kind))
+        written = nil
+        meet = lambda do |io|
+          io.send_message(message("x"))
+          stream = half_open_operation(transport).fetch(:response).stream
+          wait_until(task, "refusal closed the stream") { stream.closed? }
+          next unless side == :write
+
+          # The write itself must fail, not only the call's later read.
+          written = error_of { io.send_message(message("y")) }
+          raise written
+        end
+        error = error_of do
+          if kind == :client
+            client.client_stream(method, timeout: 10) { meet.call(it) }
+          else
+            client.bidi_stream(method, timeout: 10) do |duplex|
+              meet.call(duplex)
+              duplex.each { nil }
+            end
+          end
+        end
+        yield error, written, peer, transport
+      end
+    end
+  end
+
+  %i[client bidi].each do |kind|
+    it "reports a GOAWAY refusal during the request head as the cause of a #{kind} stream" do
+      attempts = 0
+      steps = lambda do |stream, _, incoming|
+        next answer_sibling(incoming) if incoming.path == "/half/sibling"
+        next goaway_below(stream) if (attempts += 1) == 1
+
+        answer(incoming)
+      end
+      with_reset_peer(steps, wait_data: false) do |origin, peer|
+        failed_sends = []
+        call = streaming_calls(origin, failed_sends).fetch(kind)
+        answered_during_head(origin, peer, :receive_goaway, call) do |outcome, transport, id|
+          expect_refused(outcome, :goaway)
+          # The first send meets the refusal.
+          expect(failed_sends.size).to eq(1)
+          expect_refused(failed_sends.first, :goaway)
+          expect(client_resets(peer, id)).to be_empty
+          # Never resent.
+          expect(peer.headers_frames.size).to eq(2)
+          expect(call.call(transport)).to eq(["reply"])
+        end
+      end
+    end
+  end
+
+  [%i[connect client], %i[connect bidi], %i[grpc bidi]].each do |protocol, kind|
+    it "reports a GOAWAY refusal during the request head as the cause of a lone #{protocol} #{kind} stream" do
+      with_reset_peer(refusing_second, wait_data: false) do |origin, peer|
+        failed_sends = []
+        call = streaming_calls(origin, failed_sends, protocol: protocol).fetch(kind)
+        refused_alone(origin, call) do |run|
+          goaway_handled(run)
+          run.gate.release.enqueue(true)
+          expect_refused(settled(run), :goaway)
+          expect(failed_sends.size).to eq(1)
+          expect_refused(failed_sends.first, :goaway)
+          expect_lone_retired(peer, run, headers: 2)
+          expect(call.call(run.transport)).to eq(["reply"])
+          expect(peer.accepted).to eq(2)
+        end
+      end
+    end
+  end
+
+  # The producer's write must report the refusal, not the cancellation of the
+  # stream's output task, which also closes the producer's side.
+  %i[client bidi].product(%i[reset goaway], %i[write read]).each do |kind, refusal, side|
+    frame = refusal == :reset ? "REFUSED_STREAM reset" : "GOAWAY"
+    it "reports a #{frame} refusal after the request head as the cause of a #{kind} stream's next #{side}" do
+      ended_after_head(kind, refusal, side) do |error, written, peer, transport|
+        expect_refused(error, refusal)
+        expect_refused(written, refusal) if side == :write
+        expect(peer.headers_frames.size).to eq(1)
+        expect(lease_usage(transport)).to eq(0)
+      end
+    end
+  end
+
+  # Any error that closes the stream before the response ended reaches the
+  # producer's next write the same way.
+  it "reports a CANCEL reset after the request head as the cause of a bidi stream's next write" do
+    ended_after_head(:bidi, :reset, :write, code: Protocol::HTTP2::Error::CANCEL) do |_, written, _, _|
+      expect(outcome(written)).to eq(["canceled", ConnectResetPeer::RESET])
+      expect(causes(written).map(&:first)).to eq([Protocol::HTTP2::StreamError])
+      expect(wire_code(written)).to eq(Protocol::HTTP2::Error::CANCEL)
+    end
+  end
+
+  # gRPC keeps its own status for a REFUSED_STREAM reset.
+  it "reports a GOAWAY refusal after the request head as the cause of a gRPC bidi stream's next write" do
+    ended_after_head(:bidi, :goaway, :write, protocol: :grpc) do |error, written, peer, _|
+      expect_refused(error, :goaway)
+      expect_refused(written, :goaway)
+      expect(peer.headers_frames.size).to eq(1)
     end
   end
 end
