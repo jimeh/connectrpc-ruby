@@ -273,7 +273,7 @@ pub struct CallState {
     local_port: AtomicU16,
     /// The protocol of the lease the current attempt's body rides on:
     /// `dispatch` sets it, and `respond` replaces it before it hands a
-    /// retry's body to hyper. A write reads it once per decision (`write`,
+    /// retry's body to hyper. A write reads it for each decision (`write`,
     /// `response_end`, `ended`), so a retry onto another protocol changes
     /// how the next decision waits (#221). Today a stream's attempts share
     /// one protocol: the Ruby transport passes its `http2` as `require_h2`,
@@ -627,7 +627,8 @@ impl CallState {
                 restored.set(self.restored.notified());
             }
             // Read at each poll: a retry may have moved the body to a lease
-            // of the other protocol while this write waited.
+            // of the other protocol while this write waited. Nothing wakes
+            // the write for that move, so it takes effect at its next wake.
             if !self.is_h2() {
                 return Poll::Pending;
             }
@@ -939,10 +940,10 @@ async fn respond(
             let mut lease = core
                 .acquire(&spec.origin, require_h2, Some(exclude), deadline)
                 .await?;
-            // From here the body rides on this lease: a write that finds it
-            // dropped decides its wait by this protocol (`CallState::h2`).
-            h2.store(lease.is_h2(), Ordering::SeqCst);
             let request = spec.build(body, deadline, lease.is_h2())?;
+            // Before hyper holds the body: a write that finds it dropped
+            // decides its wait by this lease's protocol (`CallState::h2`).
+            h2.store(lease.is_h2(), Ordering::SeqCst);
             let (sent, _) = send(&mut lease, request, &core.holds);
             Ok((lease, sent))
         };
