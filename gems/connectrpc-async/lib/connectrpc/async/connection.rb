@@ -1099,7 +1099,8 @@ module ConnectRPC
         # HEADERS are flushed, and fails the whole connection on a reset of
         # an idle stream. A peer that read the HEADERS may reset the stream
         # while a full socket holds the flush. That reset waits here for the
-        # flush and then ends only this stream, as in connect-go.
+        # flush and then ends only this stream, as in connect-go; a close
+        # before the flush returns takes its outcome instead (see #closed).
         #
         # A head with END_STREAM then becomes half_closed_local even when the
         # reader closed the stream during the flush, or the whole response
@@ -1153,9 +1154,18 @@ module ConnectRPC
 
         # A response that ended was fully received, so a close with an error,
         # as by connection retirement, keeps its unread bytes for the caller.
+        #
+        # A reset held during the request head's flush closed the stream
+        # first; see #send_headers. A later close before the flush returns,
+        # as by a GOAWAY refusal, takes the reset's outcome instead, as it
+        # would after the flush. A drained connection still waits for the
+        # head's writer, so the call reads that outcome.
         def closed(error)
           @closed_run = true
-          refused_during_head(error) if @head_flushing
+          if @head_flushing
+            refused_during_head(error)
+            error = held_reset_error(error)
+          end
           detach_input if @response_ended
           super
         end
@@ -1168,11 +1178,7 @@ module ConnectRPC
           # The first reset during the request HEADERS flush; see #send_headers.
           return @head_reset ||= frame if @head_flushing && state == :idle
 
-          if @response_complete
-            detach_input unless @grpc_call
-          elsif state != :idle
-            @peer_reset = frame.unpack
-          end
+          record_reset(frame.unpack) unless state == :idle
           super
         end
 
@@ -1204,6 +1210,30 @@ module ConnectRPC
           input = @input
           @input = nil
           input&.retire
+        end
+
+        # Records a peer reset with `code` of a stream past idle.
+        def record_reset(code)
+          if @response_complete
+            detach_input unless @grpc_call
+          else
+            @peer_reset = code
+          end
+        end
+
+        # Spends the held reset, if any, recording it as #receive_reset_stream
+        # does, and returns the error protocol-http2's close! derives from its
+        # code; `error` without one.
+        def held_reset_error(error)
+          reset = @head_reset or return error
+          @head_reset = nil
+          code = reset.unpack
+          record_reset(code)
+          case code
+          when ::Protocol::HTTP2::Error::REFUSED_STREAM then ::Protocol::HTTP::RefusedError.new("Stream refused.")
+          when ::Protocol::HTTP2::Error::NO_ERROR then nil
+          else ::Protocol::HTTP2::StreamError.for(code)
+          end
         end
 
         # Runs in the reader without yielding.

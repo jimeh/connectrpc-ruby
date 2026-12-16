@@ -1199,6 +1199,8 @@ nil or finite positive seconds, `keepalive` is nil or a `Keepalive`, and
   as when the socket is full. When that leaves the connection with no stream,
   the connection retires only once the head write returns, within the
   [cleanup allowance](#cleanup-allowance), so the call still sees the refusal.
+  A reset of the stream that arrived before that GOAWAY decides the call
+  instead, as it does after the head.
   A head write that fails after that GOAWAY abandons the rest of the head,
   because the refusal already proves the server never processed the stream. A
   head that stays stuck past the allowance fails the connection raw-first, and

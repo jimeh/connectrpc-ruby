@@ -46,6 +46,36 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(contract.hook_failures(contract::HOOKS)).to eq([])
     end
 
+    it "protocol-http2 closes a stream that the peer reset with the error ResponseStream#held_reset_error " \
+       "derives from the code" do
+      writes = Class.new do
+        def write_frame(_frame) = nil
+        def flush = nil
+      end
+      error = ->(value) { value && [value.class, value.message, value.respond_to?(:code) ? value.code : nil] }
+      codes = [Protocol::HTTP2::Error::NO_ERROR, Protocol::HTTP2::Error::REFUSED_STREAM,
+               Protocol::HTTP2::Error::CANCEL, Protocol::HTTP2::Error::INTERNAL_ERROR]
+      upstream = codes.to_h do |code|
+        stream = Protocol::HTTP2::Client.new(writes.new).create_stream
+        stream.send_headers([[":method", "GET"]], Protocol::HTTP2::END_STREAM)
+        closed = nil
+        stream.define_singleton_method(:closed) { |value = nil| closed = value }
+        frame = Protocol::HTTP2::ResetStreamFrame.new(stream.id)
+        frame.pack(code)
+        stream.receive_reset_stream(frame)
+        [code, error.call(closed)]
+      end
+      held = codes.to_h do |code|
+        stream = AsyncHelpers::INTERNAL::ResponseStream.allocate
+        frame = Protocol::HTTP2::ResetStreamFrame.new(1)
+        frame.pack(code)
+        stream.instance_variable_set(:@head_reset, frame)
+        [code, error.call(stream.send(:held_reset_error, RuntimeError.new("replaced")))]
+      end
+      expect(held).to eq(upstream)
+      expect(upstream.fetch(Protocol::HTTP2::Error::REFUSED_STREAM).first).to eq(Protocol::HTTP::RefusedError)
+    end
+
     it "passes the boot-time list removal and iteration checks on the installed stack" do
       expect(contract.list_failures).to eq([])
     end

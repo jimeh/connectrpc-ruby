@@ -306,6 +306,36 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
     end
   end
 
+  # Resets the stream with `code`, then sends a GOAWAY below it, in one flush,
+  # so the client's reader handles both while the call's head is held.
+  def reset_then_goaway(stream, code)
+    in_one_write(stream) do
+      stream.send_reset_stream(code)
+      goaway_below(stream)
+    end
+  end
+
+  # A reset the peer sent before its GOAWAY decides the call as when both
+  # arrive after the request head: [call, reset code, retry_refused] map to
+  # whether the call is resent.
+  HELD_RESETS = { ["Connect unary", 8, true] => false, ["Connect GET", 8, true] => false,
+                  ["Connect unary", 0, true] => false, ["Connect unary", 7, true] => true,
+                  ["Connect GET", 7, true] => true, ["Connect unary", 7, false] => false }.freeze
+
+  # A call that HELD_RESETS does not resend fails as for a reset before the
+  # response head: with the reset's code on its cause chain, none for an
+  # orderly close, and a refused call's cause is the reset's refusal, not the
+  # GOAWAY's.
+  def expect_reset_outcome(outcome, code)
+    expect(outcome).to be_a(ConnectRPC::Error)
+    expect(outcome(outcome)).to eq(BEFORE_HEAD.fetch(code))
+    if code == Protocol::HTTP2::Error::REFUSED_STREAM
+      expect(causes(outcome)).to eq([[Protocol::HTTP::RefusedError, "Stream refused."]])
+    else
+      expect(wire_code(outcome)).to eq(code.zero? ? nil : code)
+    end
+  end
+
   def goaway_handled(run) = wait_until(run.task, "GOAWAY handled during the head") { run.goaways.any? }
 
   # The call's result or ConnectRPC::Error, once its task finished.
@@ -826,6 +856,34 @@ RSpec.describe "Connect calls reset by the peer" do
     end
   end
 
+  # The peer resets the call's stream, then refuses it with a GOAWAY, while
+  # its head is held; the GOAWAY's close of the still-idle stream must not
+  # override the held reset.
+  ConnectResetPeer::HELD_RESETS.each do |(name, code, retry_refused), resent|
+    it "decides a #{name} call by the reset code #{code} the peer sent before a GOAWAY refused its request head " \
+       "(retry_refused: #{retry_refused})" do
+      attempts = 0
+      steps = lambda do |stream, _, incoming|
+        next answer_sibling(incoming) if incoming.path == "/half/sibling"
+        next reset_then_goaway(stream, code) if (attempts += 1) == 1
+
+        answer(incoming)
+      end
+      with_reset_peer(steps, wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch(name)
+        policy = ConnectRPC::Async::ConnectionPolicy.new(retry_refused: retry_refused)
+        answered_during_head(origin, peer, :receive_goaway, call,
+                             connection_policy: policy) do |outcome, transport, id|
+          resent ? expect(outcome).to(eq(["reply"])) : expect_reset_outcome(outcome, code)
+          expect(client_resets(peer, id)).to be_empty
+          expect(peer.headers_frames.size).to eq(resent ? 3 : 2)
+          expect(call.call(transport)).to eq(["reply"])
+          expect(peer.accepted).to eq(2)
+        end
+      end
+    end
+  end
+
   # A GOAWAY removes the streams it refuses before it closes them, and its
   # reader can yield in between, as when closing an earlier refused stream
   # stops that stream's output task. A head write that returns in that gap
@@ -908,6 +966,54 @@ RSpec.describe "Connect calls reset by the peer" do
           expect(call.call(run.transport)).to eq(["reply"])
           expect(peer.accepted).to eq(2)
         end
+      end
+    end
+  end
+
+  # The same on a connection the GOAWAY drains: the reader still waits for
+  # the head write, and the call reads the reset.
+  ConnectResetPeer::HELD_RESETS.each do |(name, code, retry_refused), resent|
+    it "decides a lone #{name} call by the reset code #{code} the peer sent before a GOAWAY refused its request " \
+       "head (retry_refused: #{retry_refused})" do
+      attempts = 0
+      steps = lambda do |stream, _, incoming|
+        next reset_then_goaway(stream, code) if (attempts += 1) == 2
+
+        answer(incoming)
+      end
+      with_reset_peer(steps, wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch(name)
+        policy = ConnectRPC::Async::ConnectionPolicy.new(retry_refused: retry_refused)
+        refused_alone(origin, call, connection_policy: policy) do |run|
+          goaway_handled(run)
+          run.gate.release.enqueue(true)
+          outcome = settled(run)
+          resent ? expect(outcome).to(eq(["reply"])) : expect_reset_outcome(outcome, code)
+          expect_lone_retired(peer, run, headers: resent ? 3 : 2)
+          expect(call.call(run.transport)).to eq(["reply"])
+          expect(peer.accepted).to eq(2)
+        end
+      end
+    end
+  end
+
+  # A failed head write after the GOAWAY's proof is abandoned as below, and
+  # the held reset still decides the call.
+  it "fails a lone call by the reset sent before a GOAWAY refused its request head whose held write fails" do
+    attempts = 0
+    steps = lambda do |stream, _, incoming|
+      next reset_then_goaway(stream, Protocol::HTTP2::Error::CANCEL) if (attempts += 1) == 2
+
+      answer(incoming)
+    end
+    with_reset_peer(steps, wait_data: false) do |origin, peer|
+      call = early_calls(origin).fetch("Connect unary")
+      refused_alone(origin, call) do |run|
+        goaway_handled(run)
+        run.gate.release.enqueue(Errno::EPIPE.new)
+        expect_reset_outcome(settled(run), Protocol::HTTP2::Error::CANCEL)
+        expect_lone_retired(peer, run, headers: 2)
+        expect(peer.accepted).to eq(1)
       end
     end
   end
