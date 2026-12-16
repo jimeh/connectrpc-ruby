@@ -6,8 +6,8 @@ module Bench
   # HTTP1Watcher#start, and with `patched: true` makes the resource's private
   # `watch` return before it builds or starts a watcher, so a patched run
   # must count zero starts and an unpatched one more than zero.
-  # bench/ruby/falcon_server.rb loads it into the server process after the
-  # Falcon package. The library itself is unchanged.
+  # bench/ruby/falcon_server.rb installs it in the server process after it
+  # loads the Falcon package. The library itself is unchanged.
   module FalconWatcher
     @starts = 0
     @installed = nil

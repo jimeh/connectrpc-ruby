@@ -103,7 +103,8 @@ through `encode` and `decode` (`docs/design.md:42-43`).
   the Ruby version but not the machine, the dependencies or YJIT (`:122-124`).
   [#318](https://github.com/jimeh/connectrpc-ruby/issues/318) retired the task
   and the script after phase 2 (see [Existing tasks](#existing-tasks)); these
-  line references describe the script as it was.
+  line references describe the script and `mise.toml` as they were when this
+  plan was written.
 - [#273](https://github.com/jimeh/connectrpc-ruby/pull/273) used that method
   before the task existed: 20,000 sequential requests per run, five runs after
   a warm-up, the median reported. It measured about 20% lower Falcon HTTP/1.1
@@ -134,8 +135,8 @@ through `encode` and `decode` (`docs/design.md:42-43`).
 
 Each package launcher runs a named script under its own bundle, for example
 `interop` and `exec` for Falcon
-(`gems/connectrpc-falcon/scripts/run.rb:33-45`) and `window_benchmark` for
-Async (`gems/connectrpc-async/scripts/run.rb:41-46`).
+(`gems/connectrpc-falcon/scripts/run.rb:33`, `:44-45`) and `window_benchmark`
+for Async (`gems/connectrpc-async/scripts/run.rb:41-46`).
 
 ### Load, soak and fuzz tooling
 
@@ -1279,10 +1280,12 @@ toolchain.
 latency proxy that the harness does not model.
 
 `falcon:bench:http1` stayed through phase 1, with one development-only
-addition. Its hand-written Ruby client measures the same host as the harness's
-Go driver does, so absolute numbers will differ between the two. Phase 1 runs
-#279's "watcher never started" ablation against the unpatched server through
-both tools on one revision. The script has no ablation option
+addition. This paragraph keeps the plan as written, and its line references
+point at the script before phase 1. The script's hand-written Ruby client
+measures the same host as the harness's Go driver does, so absolute numbers
+will differ between the two. Phase 1 runs #279's "watcher never started"
+ablation against the unpatched server through both tools on one revision.
+The script has no ablation option
 (`gems/connectrpc-falcon/scripts/http1_benchmark.rb:23-39`), so phase 1 adds
 one. The server child it spawns (`:112`) always requires the shared
 instrumentation the harness uses, which counts watcher starts, and the
@@ -1301,9 +1304,8 @@ values, and alternates patched and unpatched invocations as #279 did. When
 the difference has the same sign in both and lies outside each tool's
 spread, the tools corroborate each other. Otherwise the cross-check is
 reported as inconclusive, with both results, which is a valid outcome: the
-remaining watcher cost may be within either tool's spread. Phase 2's findings
-propose whether to retire the script. `docs/plans/http1-disconnect.md:426-430`
-keeps its numbers as history.
+remaining watcher cost may be within either tool's spread.
+`docs/plans/http1-disconnect.md:426-430` keeps its numbers as history.
 
 Phase 2's findings proposed retiring it
 ([`2026-12-14-phase2/findings.md`](../../bench/results/2026-12-14-phase2/findings.md#retiring-falconbenchhttp1)),
