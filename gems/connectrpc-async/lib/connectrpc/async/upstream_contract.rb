@@ -16,7 +16,7 @@ module ConnectRPC
       # Checked once per process while the package loads, so an upstream
       # change fails require with a named reason instead of hanging later.
       # spec/upstream_contract_spec.rb pins the behavior behind each entry.
-      module UpstreamContract
+      module UpstreamContract # rubocop:disable Metrics/ModuleLength
         ISSUE = "https://github.com/jimeh/connectrpc-ruby/issues/68"
         TESTED = {
           "async" => "2.46.0", "async-http" => "0.105.0", "protocol-http2" => "0.29.2", "io-stream" => "0.14.0"
@@ -136,6 +136,7 @@ module ConnectRPC
           ["async-http", "#{H2}::Output", :stream, :private, "(_)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :passthrough, :private, "(_)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :write, :public, "(_)", "#{H2}::Output"],
+          ["async-http", "#{H2}::Output", :close_write, :public, "(_ = ?)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :send_data, :private, "(_, _, _)", "#{H2}::Output"],
           *%w[Client Server].flat_map { |side| CONNECTION_HOOKS.map { |gem, *hook| [gem, "#{H2}::#{side}", *hook] } },
           ["async-http", "#{H2}::Client", :close, :public, "(_ = ?)", "#{H2}::Connection"],
@@ -144,6 +145,8 @@ module ConnectRPC
           ["async-http", "#{H2}::Server", :each, :public, "(task: ?)", "#{H2}::Server"],
           ["async-http", "#{H2}::Request::Stream", :receive_initial_headers, :public, "(_, _)",
            "#{H2}::Request::Stream"],
+          ["protocol-http2", "#{H2}::Request::Stream", :write_data, :private, "(_, _ = ?, **)", "Protocol::HTTP2::Stream"],
+          ["protocol-http2", "#{H2}::Request::Stream", :write_headers, :private, "(_, _ = ?)", "Protocol::HTTP2::Stream"],
           ["protocol-http2", "#{H2}::Server", :create_stream, :public, "(_ = ?, &)", "Protocol::HTTP2::Connection"],
           ["protocol-http2", "#{H2}::Server", :send_goaway, :public, "(_ = ?, _ = ?)", "Protocol::HTTP2::Connection"],
           *%w[Client Server].flat_map do |side|

@@ -508,12 +508,8 @@ RSpec.describe "Falcon Rack fallback completion" do
           connection = client.client(raw)
           request = Protocol::HTTP::Request["GET", "/held", {}, nil, scheme: "http", authority: "localhost"]
           response = connection.call(request)
-          if protocol == :h2
-            # The stream ends only after completion, so read up to it.
-            expect(response.body.read).to eq("first")
-          else
-            expect(response.read).to eq("firstsecond")
-          end
+          # Over either protocol the response ends before completion runs.
+          expect(response.read).to eq("firstsecond")
           request_task = requests.dequeue
           entered.dequeue
           # The callback holds completion; the original closes after it.
@@ -649,35 +645,14 @@ RSpec.describe "Falcon Rack fallback completion" do
     end
   end
 
-  # A peer reset cancels the stream's output task, the closer here, once.
-  # Before the request task the callback ran on that task, so the reset met
-  # the callback's own deferral there.
-  describe "when the peer resets an HTTP/2 stream during completion" do
-    def held(called, closes)
-      called << Fiber.current
-      body = ["held"]
-      body.define_singleton_method(:close) { closes << Fiber.current }
-      [200, { "content-type" => "text/plain" }, body]
-    end
-
-    def reset_during_completion(rack)
-      falcon(rack_app: rack) do |host, origin|
-        raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
-        connection = Async::HTTP::Protocol::HTTP2.client(raw)
-        request = ->(path) { Protocol::HTTP::Request["GET", path, {}, nil, scheme: "http", authority: "localhost"] }
-        response = connection.call(request.call("/held"))
-        expect(response.body.read).to eq("held")
-        yield host, -> { response.stream.send_reset_stream(Protocol::HTTP2::Error::CANCEL) }, lambda {
-          other = connection.call(request.call("/other"))
-          [other.status, other.read]
-        }
-      ensure
-        AsyncHelpers::INTERNAL.raw_close(raw) if raw
-        connection&.close
-      end
-    end
-
-    it "lets a deferring callback finish its deferred section, then cancels it" do
+  # The stream writes END_STREAM before its body closes, so completion runs
+  # only after the whole response is written, and the client reads it to the
+  # end while a callback holds completion. This request ended with its
+  # HEADERS, so END_STREAM also closes the stream. A stream that never got
+  # END_STREAM out passes the stream's error to the callbacks instead
+  # (fallback_delivery_window_spec.rb).
+  describe "when an HTTP/2 client has read END_STREAM during completion" do
+    it "runs the callback to completion with no error while sibling streams progress" do
       reactor do |task|
         entered = Async::Queue.new
         release = Async::Queue.new
@@ -689,84 +664,41 @@ RSpec.describe "Falcon Rack fallback completion" do
           next [200, { "content-type" => "text/plain" }, ["other"]] unless env["PATH_INFO"] == "/held"
 
           requests.enqueue(Async::Task.current)
-          env["rack.response_finished"] << lambda do |*|
-            Async::Task.current.defer_cancel do
-              entered.enqueue(true)
-              release.dequeue
-              events << :deferred_section
-            end
-            events << :after_deferral
+          env["rack.response_finished"] << lambda do |_env, _status, _headers, error|
+            entered.enqueue(true)
+            release.dequeue
+            events << [:finished, error]
           rescue Async::Cancel
             events << :cancelled
             raise
           end
-          held(called, closes)
+          called << Fiber.current
+          body = ["held"]
+          body.define_singleton_method(:close) { closes << Fiber.current }
+          [200, { "content-type" => "text/plain" }, body]
         end
-        reset_during_completion(rack) do |host, reset, other|
+        falcon(rack_app: rack) do |host, origin|
+          raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
+          connection = Async::HTTP::Protocol::HTTP2.client(raw)
+          request = ->(path) { Protocol::HTTP::Request["GET", path, {}, nil, scheme: "http", authority: "localhost"] }
+          response = connection.call(request.call("/held"))
           request_task = requests.dequeue
           entered.dequeue
-          reset.call
-          wait_observed(task, "the reset to reach the request task", ->(seen) { seen != [false, []] }) do
-            [request_task.cancel_deferred?, events.dup]
-          end
+          expect(task.with_timeout(2) { response.read }).to eq("held")
+          expect(response.stream).to be_closed
+          other = connection.call(request.call("/other"))
+          expect([other.status, other.read]).to eq([200, "other"])
           expect(events).to be_empty
-          # Sibling streams still progress while the callback holds completion.
-          expect(other.call).to eq([200, "other"])
           release.enqueue(true)
           task.with_timeout(2) { request_task.wait }
-          expect(events).to eq(%i[deferred_section cancelled])
-          expect(request_task).to be_cancelled
+          expect(events).to eq([[:finished, nil]])
+          expect(request_task).not_to be_cancelled
           expect(closes).to eq(called)
           expect(host.close(grace: 1)).to be(true)
         ensure
           release&.enqueue(true)
-        end
-      end
-    end
-
-    it "cancels a callback that does not defer once" do
-      reactor do |task|
-        entered = Async::Queue.new
-        release = Async::Queue.new
-        requests = Async::Queue.new
-        events = []
-        called = []
-        closes = []
-        rack = lambda do |env|
-          next [200, { "content-type" => "text/plain" }, ["other"]] unless env["PATH_INFO"] == "/held"
-
-          requests.enqueue(Async::Task.current)
-          env["rack.response_finished"] << lambda do |*|
-            begin
-              entered.enqueue(true)
-              Async::Condition.new.wait
-            rescue Async::Cancel
-              events << :cancelled
-            end
-            release.dequeue
-            events << :released
-          rescue Async::Cancel
-            events << :cancelled_again
-            raise
-          end
-          held(called, closes)
-        end
-        reset_during_completion(rack) do |host, reset, other|
-          request_task = requests.dequeue
-          entered.dequeue
-          reset.call
-          wait_observed(task, "the reset to reach the callback", ->(seen) { !seen.empty? }) { events.dup }
-          # The closer relayed the reset before this connection could serve
-          # another stream, so a second cancellation would have arrived by now.
-          expect(other.call).to eq([200, "other"])
-          expect(events).to eq([:cancelled])
-          release.enqueue(true)
-          task.with_timeout(2) { request_task.wait }
-          expect(events).to eq(%i[cancelled released])
-          expect(closes).to eq(called)
-          expect(host.close(grace: 1)).to be(true)
-        ensure
-          release&.enqueue(true)
+          AsyncHelpers::INTERNAL.raw_close(raw) if raw
+          connection&.close
         end
       end
     end

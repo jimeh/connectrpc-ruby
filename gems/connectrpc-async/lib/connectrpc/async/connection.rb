@@ -568,6 +568,73 @@ module ConnectRPC
         end
       end
 
+      # A server response body. async-http 0.105.0 closes the body before it
+      # writes END_STREAM; this output writes END_STREAM first, so the body's
+      # close, such as a Rack fallback's rack.response_finished callbacks,
+      # learns whether the stream carried the whole response. A body whose
+      # read or write failed closes first, as upstream's does, and streaming
+      # bodies keep upstream's order.
+      class ResponseOutput < Output
+        private
+
+        def passthrough(task)
+          task.annotate("Writing #{@body} to #{@stream}.")
+          stream = @stream
+          while (chunk = @body&.read)
+            write(chunk)
+          end
+        rescue ::Async::Cancel, StandardError => e
+          error = e
+          raise
+        ensure
+          error ? close_failed(error) : finish_body(stream)
+        end
+
+        # The failure is the body's close reason whatever the reset does, so
+        # the body closes before the reset waits for the frame guard, whose
+        # holder may itself wait for this body to close. The body stays set
+        # until the reset returns, as in finish_body. An escape of the reset
+        # wins over one of the close.
+        def close_failed(error)
+          @body&.close(error)
+        ensure
+          begin
+            close_write(error)
+          ensure
+            @body = nil
+          end
+        end
+
+        # The body stays set while END_STREAM waits for the frame guard: a
+        # stream closed meanwhile without an error reads it in close_stream.
+        # The body always closes; an escape of the END_STREAM write wins over
+        # one of the close.
+        def finish_body(stream)
+          close_write
+        rescue Exception => e # rubocop:disable Lint/RescueException -- the body still closes before it propagates
+          failure = e
+          raise
+        ensure
+          body = @body
+          @body = nil
+          begin
+            body&.close(close_reason(stream, failure))
+          rescue Exception # rubocop:disable Lint/RescueException -- the END_STREAM write's escape propagates instead
+            raise unless failure
+          end
+        end
+
+        # Nil once the stream wrote END_STREAM, else why it did not: the
+        # error the stream closed with or its retiring connection's error,
+        # the END_STREAM write's own failure on a stream still open, or a
+        # closed-stream error.
+        def close_reason(stream, failure)
+          return if stream.end_stream_sent?
+
+          stream.unsent_cause || (failure unless stream.closed?) || stream.unsent_error
+        end
+      end
+
       # A client request body. A response that ends while the body is open
       # stops it at the next frame boundary: DATA admission holds the frame
       # guard while it rechecks the response's end, the stream and its credit,
@@ -885,6 +952,15 @@ module ConnectRPC
 
         def enqueued? = !!@request_enqueued
 
+        # Called as the stream's dispatch worker ends. The worker waits for the
+        # response's output, whose body closes after END_STREAM, unless it was
+        # interrupted first.
+        def dispatched! = @dispatched = true
+
+        # Whether the dispatch worker and any response output it started have
+        # finished.
+        def dispatch_finished? = !!@dispatched && (!@response_task || @response_task.finished?)
+
         def detach_cancellation
           @cancellation_source = nil
         end
@@ -917,7 +993,10 @@ module ConnectRPC
           connection.upkeep&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
         end
 
-        def response_written? = @response_written && !@response_reset && (!@grpc || @grpc_terminal_written)
+        def response_written? = end_stream_sent? && (!@grpc || @grpc_terminal_written)
+
+        # Whether this stream wrote END_STREAM before any peer reset.
+        def end_stream_sent? = !!@response_written && !@response_reset
 
         # A body that reaches a closed stream, as when a peer reset arrives
         # while its HEADERS flush, was never sent, so it closes with why.
@@ -927,12 +1006,17 @@ module ConnectRPC
           super { |task| @response_task = task }
         end
 
-        # Why a response this stream did not carry was not sent: the error
-        # that closed the stream, or a closed-stream error for a stream that
-        # closed without one, as by RST_STREAM(NO_ERROR).
+        # Why a response this stream did not carry was not sent: its unsent
+        # cause, or a closed-stream error for a stream that closed without
+        # one, as by RST_STREAM(NO_ERROR).
         def unsent_error
-          @close_error || ::Protocol::HTTP2::StreamClosed.new("HTTP/2 stream closed before the response was sent")
+          unsent_cause || ::Protocol::HTTP2::StreamClosed.new("HTTP/2 stream closed before the response was sent")
         end
+
+        # The error that closed this stream or, while it is still open, the
+        # error its retiring connection closes its streams with. Retirement
+        # stops the stream's output before it closes the stream.
+        def unsent_cause = closed? ? @close_error : connection.resource&.retirement_error
 
         # A peer reset of any code ends the call for the peer.
         def receive_reset_stream(frame)
@@ -961,14 +1045,47 @@ module ConnectRPC
           @response_written = true if flags.anybits?(::Protocol::HTTP2::END_STREAM) && !@response_reset
         end
 
+        # Owned output of a retiring connection, or of a closed stream, must
+        # finish locally rather than attempt another write or reset. It never
+        # waits for the frame guard, whose holder may itself wait for this
+        # output's body to close, as a HEAD response's body closes under it.
+        # The end is decided inside the frame guard: protocol-http2 checks the
+        # stream state before a frame write waits for the guard, so a stream
+        # that closed during that wait would otherwise still get a frame. A
+        # guard the retiring connection refuses has written nothing. A failed
+        # output's reset signals processing first, so cancellation listeners
+        # never run under the guard; the reset's own signal is then a no-op.
         def finish_output(error = nil)
-          # Owned output of a retiring connection must finish locally rather
-          # than attempt another write or reset on its closed socket.
-          return if connection.retiring?
+          return if connection.retiring? || closed?
 
-          writable = !closed? && !@response_reset && error.nil?
-          super
-          @response_written = true if writable && !@response_reset
+          cancelling(error) do
+            connection.synchronize do
+              next if connection.retiring?
+
+              writable = !closed? && !@response_reset && error.nil?
+              super
+              @response_written = true if writable && !@response_reset
+            end
+          end
+        rescue UnusableConnection
+          nil
+        end
+
+        private
+
+        def output_class = ResponseOutput
+
+        # The reader can take a peer reset, or the connection's close, while a
+        # frame that ends the stream flushes. Once the write returns,
+        # protocol-http2 would move that closed stream to half-closed (local),
+        # or close it again without the reset's error. The frame it is handed
+        # back then no longer ends the stream, which stays closed as it was.
+        def write_data(...) = closed_during_write(super)
+        def write_headers(...) = closed_during_write(super)
+
+        def closed_during_write(frame)
+          frame.clear_flags(::Protocol::HTTP2::END_STREAM) if closed?
+          frame
         end
       end
 
@@ -1598,9 +1715,15 @@ module ConnectRPC
           error ||= e
           raise
         ensure
-          incoming.stream.exchange&.finish(written && cleaned && (refused || incoming.stream.response_written?) &&
-            !@resource.finished?, error)
-          @resource.changed
+          stream = incoming.stream
+          begin
+            stream.exchange&.finish(written && cleaned && (refused || stream.response_written?) &&
+              !@resource.finished?, error)
+          ensure
+            stream.dispatched!
+            admission&.send(:complete_admission, stream)
+            @resource.changed
+          end
         end
 
         def close_requests = requests&.close
@@ -1670,6 +1793,10 @@ module ConnectRPC
 
         attr_accessor :raw, :socket, :connection, :task, :generation, :snapshot, :ready, :draining, :upkeep
         attr_reader :tasks, :progress, :activity_at, :keepalive
+        # The error retirement closes the connection's open streams with, set
+        # once retirement starts, before it stops their output tasks; nil
+        # before then or for a retirement without one.
+        attr_reader :retirement_error
         # Called when the connection stops accepting new streams, before any
         # retirement join, so its owner can update accounting promptly.
         attr_writer :on_unusable
@@ -1840,6 +1967,7 @@ module ConnectRPC
           launch = !@cleanup
           if launch
             @aborted = true
+            @retirement_error = error
             # A peer that ends the connection once its streams finished, as a
             # GOAWAY asks, ends a drain cleanly, whether by EOF or a reset. The
             # EOF after our own raw failure is not the peer's.

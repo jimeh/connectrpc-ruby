@@ -385,12 +385,14 @@ dead. Over HTTP/2 this is stricter than plain Falcon, which runs the callbacks
 on async-http's output task, because fiber isolation is a Ruby-specific hazard.
 
 The close that starts completion returns only after the callbacks and closes
-have finished, so request metrics and HTTP/1.1 admission are released
-afterwards, and an HTTP/1.1 keep-alive connection reads its next request only
-then. Over HTTP/2, a peer reset releases the stream's admission slot when the
-stream closes, which can be before the callbacks finish, as before the request
-task existed. A client can still finish reading the response before completion
-finishes, as with plain Falcon, which closes the body after the final flush.
+have finished, so request metrics and host admission are released afterwards,
+and an HTTP/1.1 keep-alive connection reads its next request only then. Over
+HTTP/2 that includes a stream the peer reset, whose admission slot stays held
+until its completion finishes. Over HTTP/2 the stream writes the frame that ends
+the response (END_STREAM) before the body closes, so the whole response is
+written before completion starts. Over either protocol a client can finish
+reading the response before completion finishes; over HTTP/1.1 that is as with
+plain Falcon, which closes the body after the final flush.
 
 Before the request task existed, the closing fiber ran the callbacks itself, so
 a cancellation of that fiber and a callback's `Async::Task#defer_cancel` met on
@@ -405,14 +407,16 @@ a cancellation the closer passed on, the closer defers one too, so a host that
 forces deferring tasks also forces the closer, which passes that force on.
 Forced retirement, `abort` and owner shutdown do this, so a callback that defers
 cancellation is still interrupted within `close(grace:)`. An HTTP/2 peer reset
-cancels the stream's output task only once, so a callback that defers it
-finishes its deferred section and is cancelled as it leaves it, as before. A
-callback that does not defer sees each passed-on cancellation once. When a
-transport task is the closer, retirement also cancels the session's handler
-task, which has already returned and so cancels the request task directly. A
-callback that rescues a cancellation and keeps waiting can then be cancelled
-again. The closer returns, or raises its first interruption, only once the
-request task has settled, so request metrics and HTTP/1.1 admission stay held
+never cancels completion: the stream's output task closes the body only after it
+wrote END_STREAM or the stream closed, and a reset that came first reaches the
+callbacks as their error. A reset after END_STREAM, which a client can still
+send while its request body is open, leaves completion running with a nil error.
+A callback that does not defer sees each passed-on cancellation once.
+When a transport task is the closer, retirement also cancels the session's
+handler task, which has already returned and so cancels the request task
+directly. A callback that rescues a cancellation and keeps waiting can then be
+cancelled again. The closer returns, or raises its first interruption, only once
+the request task has settled, so request metrics and host admission stay held
 until completion finishes. An error that a body's `close` raises, an
 `Async::Stop` included, reaches the closer as before. A cancellation of the
 request task itself does not, unless it arrives while a body's `close` is
@@ -459,20 +463,21 @@ the response's HEADERS are written, or after them and before the body starts.
 The callbacks then receive the error that closed the stream, or a
 `Protocol::HTTP2::StreamClosed` when the stream closed without one, and
 `ConnectRPC::Rack` finishes the call with delivery `aborted`. A reset while the
-body is being written already passed the output task's cancellation. Two cases
-still report a clean completion. Falcon's protocol-rack adapter closes the body
-of a response to a HEAD request, or of one with status 204, 205 or 304, while
-it converts the response, before the HEADERS are written. And async-http closes
-the body once it has read the last chunk, before it writes the frame that ends
-the stream, so a reset in between reaches the callbacks too late.
+body is being written passes the output task's cancellation. A reset or
+connection loss after the last body chunk and before END_STREAM is written
+passes the error that closed the stream, as the body closes only after
+END_STREAM. One case still reports a clean completion: Falcon's protocol-rack
+adapter closes the body of a response to a HEAD request, or of one with status
+204, 205 or 304, while it converts the response, before the HEADERS are written.
 
 Another limitation applies over HTTP/2. If the peer resets a stream while its
 response HEADERS are being written, the stream closes the body while it holds
 the connection's frame-writing guard. A completion callback that then writes a
-frame to that same connection waits for that guard, which stalls the
-connection's other streams until retirement forces the closer and that force
-reaches the request task, within `close(grace:)`. Ordinary Rack
-callbacks do not write frames to their own connection.
+frame to that same connection waits for that guard, and so does one that waits
+for another response on that connection to finish, because that response needs
+the guard to write END_STREAM. Either stalls the connection's other streams
+until retirement forces the closer and that force reaches the request task,
+within `close(grace:)`. Ordinary Rack callbacks do neither.
 
 ## TLS lifecycle
 

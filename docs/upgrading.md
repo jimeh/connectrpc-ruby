@@ -5,6 +5,34 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.7
+
+### Behavior changes
+
+- A Rack fallback over HTTP/2, on connectrpc-falcon or behind the
+  connectrpc-async `Host`'s `fallback:` (a Rails app included), now finishes
+  its response later. The stream writes the frame that ends the response
+  (END_STREAM) first, and only then closes the response body, which runs the
+  `rack.response_finished` callbacks. Before, the body closed, and the
+  callbacks ran, before END_STREAM was written.
+  - The server now writes the whole response, END_STREAM included, before
+    the callbacks run, so a client can finish reading it before they return.
+    Code that relied on the callbacks finishing before the client saw the end
+    of the response, such as a test that reads the response and then expects
+    the callbacks' effects, has to wait for them instead.
+  - A peer reset or connection loss after the last body chunk and before
+    END_STREAM now gives the callbacks the error that closed the stream, and
+    `ConnectRPC::Rack` finishes the call with delivery `aborted` instead of
+    `response_finished`.
+  - A peer reset that arrives after END_STREAM was written no longer cancels
+    the callbacks; they run to completion with a nil error. A client can still
+    send one while its request body is open. Before, the callbacks ran before
+    END_STREAM, so any reset during them cancelled them.
+  - The request's host admission slot (`max_requests`) stays held until the
+    callbacks finish, also for a stream the peer reset. Before, an HTTP/2
+    stream released it when the stream closed. Slow callbacks now count
+    against `max_requests`, as they already did over HTTP/1.1 on Falcon.
+
 ## 0.5.4
 
 ### Behavior changes
