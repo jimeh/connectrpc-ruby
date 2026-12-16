@@ -120,8 +120,11 @@ stage and reset its stream.
   inside the same bounded wait, for the response task to publish its outcome
   (HTTP/1.1 does not wait: hyper also drops a body its own framing ended, a
   declared Content-Length or an HTTP/1.0 connection, while the response is
-  pending), then raises the head's failure, or a body failure it can read
-  without waiting and without taking the receive half from a reader, and
+  pending; the protocol is that of the lease the current attempt's body
+  rides on, which a GOAWAY or unsent retry records before hyper takes the
+  replacement body, #221), then raises the head's failure, or a body
+  failure it can read without waiting and without taking the receive half
+  from a reader, and
   otherwise forced teardown's phrase once `shutdown` fired, or a generic
   failure (`stream closed` on HTTP/2, `connection closed` on HTTP/1.1), which
   core treats as a send failure and recovers the server's status from. A

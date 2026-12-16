@@ -271,7 +271,18 @@ pub struct CallState {
     lease: Mutex<Option<Lease>>,
     inflight: Mutex<Option<Inflight>>,
     local_port: AtomicU16,
-    h2: AtomicBool,
+    /// The protocol of the lease the current attempt's body rides on:
+    /// `dispatch` sets it, and `respond` replaces it before it hands a
+    /// retry's body to hyper. A write reads it once per decision (`write`,
+    /// `response_end`, `ended`), so a retry onto another protocol changes
+    /// how the next decision waits (#221). Today a stream's attempts share
+    /// one protocol: the Ruby transport passes its `http2` as `require_h2`,
+    /// so with true `acquire` hands out only HTTP/2 leases, and with false
+    /// the driver never negotiates HTTP/2 (TLS offers only http/1.1, and
+    /// cleartext is HTTP/1.1). The body still follows its first lease's
+    /// protocol (`Attempt::upload` and `homed`), so a change that lets a
+    /// retry switch protocol rereads those too.
+    h2: Arc<AtomicBool>,
 }
 
 impl CallState {
@@ -310,7 +321,7 @@ impl CallState {
             lease: Mutex::new(None),
             inflight: Mutex::new(Some(inflight)),
             local_port: AtomicU16::new(0),
-            h2: AtomicBool::new(false),
+            h2: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -415,6 +426,7 @@ impl CallState {
             self.spec.clone(),
             Attempt {
                 require_h2: self.require_h2,
+                h2: self.h2.clone(),
                 deadline: self.deadline,
                 ended: self.ended.clone(),
                 upload,
@@ -605,9 +617,6 @@ impl CallState {
     /// (`restore`) wakes this wait to poll again; the notification is
     /// registered before the slot is checked.
     async fn response_end(&self) {
-        if !self.is_h2() {
-            return std::future::pending().await;
-        }
         let mut ended = pin!(self.upload.wait());
         let mut restored = pin!(self.restored.notified());
         std::future::poll_fn(|cx| {
@@ -616,6 +625,11 @@ impl CallState {
             }
             while restored.as_mut().poll(cx).is_ready() {
                 restored.set(self.restored.notified());
+            }
+            // Read at each poll: a retry may have moved the body to a lease
+            // of the other protocol while this write waited.
+            if !self.is_h2() {
+                return Poll::Pending;
             }
             self.probe(cx);
             match self.upload.response_ended() {
@@ -843,6 +857,8 @@ fn apply(
 /// The first dispatch of a streaming call, as `respond` retries it.
 struct Attempt {
     require_h2: bool,
+    /// The call's `CallState::h2`, which a retry updates.
+    h2: Arc<AtomicBool>,
     deadline: Option<Instant>,
     ended: Arc<AtomicBool>,
     /// The upload's end, when the first dispatch went out on HTTP/2.
@@ -871,6 +887,7 @@ async fn respond(
 ) {
     let Attempt {
         require_h2,
+        h2,
         deadline,
         ended,
         upload,
@@ -922,6 +939,9 @@ async fn respond(
             let mut lease = core
                 .acquire(&spec.origin, require_h2, Some(exclude), deadline)
                 .await?;
+            // From here the body rides on this lease: a write that finds it
+            // dropped decides its wait by this protocol (`CallState::h2`).
+            h2.store(lease.is_h2(), Ordering::SeqCst);
             let request = spec.build(body, deadline, lease.is_h2())?;
             let (sent, _) = send(&mut lease, request, &core.holds);
             Ok((lease, sent))
