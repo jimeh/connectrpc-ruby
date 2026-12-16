@@ -663,6 +663,13 @@ module ConnectRPC
           @guard.synchronize { @window_updated.broadcast }
         end
 
+        # Called by the stream's reader when the stream closed with `error`
+        # before the response ended, without yielding: the producer's next
+        # write raises `error`. A producer body's first close decides.
+        def stream_closed(error)
+          @body.close(error) if @body.respond_to?(:write_closed?)
+        end
+
         private
 
         # Returns the unsent remainder, or nil once the chunk was sent or the
@@ -1143,9 +1150,14 @@ module ConnectRPC
         end
 
         # A body attached after the response ended starts retired, so its
-        # output ends at once with the reset.
+        # output ends at once with the reset. One attached after the stream
+        # closed with an error before the response ended, as when a GOAWAY
+        # refused it during its request head, closes with that error, which
+        # the producer's next write raises.
         def send_body(body, trailer = nil, &)
           body.retire if @response_ended && body.respond_to?(:retire)
+          return body.close(@close_error) if closed? && !@response_ended
+
           super { |task| @output_task = task }
         end
 
@@ -1280,6 +1292,11 @@ module ConnectRPC
         # as by a GOAWAY refusal, takes the reset's outcome instead, as it
         # would after the flush. A drained connection still waits for the
         # head's writer, so the call reads that outcome.
+        #
+        # A close with an error before the response ended, such as a refusal,
+        # closes the producer's side with it before upstream stops the
+        # output, whose own close of the body would otherwise hand the
+        # producer the output's cancellation.
         def closed(error)
           @closed_run = true
           if @head_flushing
@@ -1287,6 +1304,10 @@ module ConnectRPC
             error = held_reset_error(error)
           end
           detach_input if @response_ended
+          if error && !@response_ended
+            @close_error = error
+            @output&.stream_closed(error)
+          end
           super
         end
 

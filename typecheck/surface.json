@@ -49,6 +49,7 @@
     "ConnectRPC::Async::Internal::ClientOutput#await_credit": {"kind":"method","visibility":"private","parameters":"stream","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientOutput#committed?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientOutput#response_ended": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ClientOutput#stream_closed": {"kind":"method","visibility":"public","parameters":"error","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientOutput#write": {"kind":"method","visibility":"public","parameters":"chunk","classification":"internal"},
     "ConnectRPC::Async::Internal::Connection#await_refused_head": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Connection#close": {"kind":"method","visibility":"public","parameters":"error = nil","classification":"internal"},
