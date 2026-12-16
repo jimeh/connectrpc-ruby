@@ -536,6 +536,77 @@ RSpec.describe "Connect calls reset by the peer" do
     end
   end
 
+  # The client's write of the request head is held after the whole head
+  # reached the peer, as a full socket holds its flush. The peer resets the
+  # call, then writes an in-flight sibling's response head, which the
+  # client's reader reads only once it has handled the reset. A large head
+  # spans CONTINUATION frames.
+  { [7, :small] => false, [8, :small] => false, [7, :large] => true, [2, :large] => true }
+    .each do |(code, size), continued|
+      it "fails only the call reset with #{code} during its #{size} request head" do
+        siblings = Thread::Queue.new
+        steps = lambda do |stream, reset, incoming|
+          if incoming.path == "/half/sibling"
+            siblings << incoming
+            incoming.body.join
+            next incoming.stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+          end
+          stream.send_reset_stream(reset)
+          # A refused call is sent once more, after the sibling's head.
+          sibling = siblings.pop(timeout: 0)
+          head(sibling) if sibling
+        end
+        with_reset_peer(steps, wait_data: false) do |origin, peer|
+          on_reactor(origin) do |transport, task|
+            close_sibling = Async::Queue.new
+            sibling = task.async(finished: false) do
+              transport.open_stream(stream_request(origin, path: "/half/sibling")) do |exchange|
+                exchange.write("sibling")
+                close_sibling.dequeue
+                exchange.close_send
+                read_all(exchange)
+              end
+            end
+            wait_until(task, "sibling HEADERS") { peer.headers_frames.any? }
+            connection = transport.instance_variable_get(:@resources).first.connection
+            sibling_stream = connection.streams.values.first
+            gate = wrap_client(transport, frame_type: Protocol::HTTP2::HeadersFrame::TYPE, whole: true)
+            gate.armed = true
+            metadata = { "x-reset" => code.to_s }
+            metadata["x-large"] = SecureRandom.hex(20_000) if size == :large
+            call = task.async(finished: false) do
+              error_of do
+                core_client(origin, transport).call(half_open_method(ConnectRPC::Method), message("x"),
+                                                    metadata: metadata, timeout: 10)
+              end
+            end
+            gate.started.dequeue
+            # A connection error instead waits for the held writer to send GOAWAY.
+            wait_until(task, "reset handled") do
+              sibling_stream.response_headers? || guard_waiters(connection).positive?
+            end
+            gate.release.enqueue(true)
+            error = call.wait
+            close_sibling.enqueue(true)
+            expect(sibling.wait).to eq(complete_stream)
+            expect(outcome(error)).to eq(ConnectResetPeer::BEFORE_HEAD.fetch(code))
+            expect(wire_code(error)).to eq(code == 7 ? nil : code)
+            # A later call still opens a stream on the same connection.
+            later = resets(origin, transport, :unary, [8]).fetch(8)
+            expect(outcome(later)).to eq(ConnectResetPeer::BEFORE_HEAD.fetch(8))
+            expect(peer.goaways).to be_empty
+            expect(peer.accepted).to eq(1)
+            # The peer read the reset call's head as one HEADERS frame or with CONTINUATION frames.
+            head_flags = peer.headers_frames[1].last
+            expect(head_flags.anybits?(Protocol::HTTP2::END_HEADERS)).to eq(!continued)
+          ensure
+            gate&.release&.enqueue(true)
+            close_sibling&.enqueue(true)
+          end
+        end
+      end
+    end
+
   it "reports the second code when a refused unary call's retry is reset" do
     attempts = [Protocol::HTTP2::Error::REFUSED_STREAM, Protocol::HTTP2::Error::CANCEL]
     with_reset_peer(->(stream, *) { stream.send_reset_stream(attempts.shift) }) do |origin, peer|

@@ -566,6 +566,31 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(stream.local_window.capacity).to eq(131_072)
     end
 
+    it "protocol-http2 keeps a stream idle while its request HEADERS flush and fails the connection on a reset " \
+       "then (delete ResponseStream#send_headers and the deferral in ResponseStream#receive_reset_stream)" do
+      flushing = Class.new do
+        def initialize(&on_flush) = @on_flush = on_flush
+        def write_frame(_frame) = nil
+        def flush = @on_flush.call
+      end
+      connection = stream = observed = nil
+      connection = Protocol::HTTP2::Client.new(flushing.new do
+        next if observed
+
+        frame = Protocol::HTTP2::ResetStreamFrame.new(stream.id)
+        frame.pack(Protocol::HTTP2::Error::REFUSED_STREAM)
+        observed = [stream.state]
+        begin
+          connection.receive_reset_stream(frame)
+        rescue Protocol::HTTP2::ProtocolError => e
+          observed << e.class
+        end
+      end)
+      stream = connection.create_stream
+      stream.send_headers([[":method", "GET"]], Protocol::HTTP2::END_STREAM)
+      expect(observed).to eq([:idle, Protocol::HTTP2::ProtocolError])
+    end
+
     it "protocol-http2 sizes a new stream's receive window from acknowledged SETTINGS only " \
        "(delete the window raise in Stream#initialize)" do
       connection = Protocol::HTTP2::Client.new(framer.new)
