@@ -633,9 +633,11 @@ RSpec.describe "connectrpc-async upstream contract" do
       end
     end
 
-    it "protocol-http2 marks a stream half_closed_local after request HEADERS with END_STREAM even when the " \
-       "response ended during their flush (delete the close in ResponseStream#send_headers)" do
-      expect(answered_during_head(Protocol::HTTP2::END_STREAM, :ended)).to eq([:half_closed_local, nil])
+    { ended: "response ended", goaway: "reader closed the stream" }.each do |answer, during|
+      it "protocol-http2 marks a stream half_closed_local after request HEADERS with END_STREAM even when the " \
+         "#{during} during their flush (delete the END_STREAM case of ResponseStream#send_headers)" do
+        expect(answered_during_head(Protocol::HTTP2::END_STREAM, answer)).to eq([:half_closed_local, nil])
+      end
     end
 
     it "protocol-http2 sizes a new stream's receive window from acknowledged SETTINGS only " \

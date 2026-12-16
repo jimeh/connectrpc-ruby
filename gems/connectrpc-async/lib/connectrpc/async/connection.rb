@@ -1084,8 +1084,9 @@ module ConnectRPC
         # flush and then ends only this stream, as in connect-go.
         #
         # A head with END_STREAM then becomes half_closed_local even when the
-        # whole response arrived during the flush; the stream closes instead,
-        # as it would had the response arrived after the flush.
+        # reader closed the stream during the flush, or the whole response
+        # arrived; the stream stays closed, or closes, as it would had that
+        # happened after the flush, and cleanup does not reset it.
         def send_headers(headers, flags = 0)
           return super unless state == :idle
 
@@ -1095,8 +1096,11 @@ module ConnectRPC
           ensure
             @head_flushing = false
           end
-          close! if flags.anybits?(::Protocol::HTTP2::END_STREAM) && @response_complete &&
-                    connection.streams[id].equal?(self)
+          if flags.anybits?(::Protocol::HTTP2::END_STREAM)
+            if !connection.streams[id].equal?(self) then @state = :closed
+            elsif @response_complete then close!
+            end
+          end
           reset = @head_reset
           @head_reset = nil
           receive_reset_stream(reset) if reset && !closed?

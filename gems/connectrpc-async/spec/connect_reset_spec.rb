@@ -121,9 +121,9 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
   end
 
   # A Transport to the peer inside a reactor.
-  def on_reactor(origin)
+  def on_reactor(origin, **)
     reactor do |task|
-      transport = ConnectRPC::Async::Transport.new(origin: origin)
+      transport = ConnectRPC::Async::Transport.new(origin: origin, **)
       yield transport, task
     ensure
       transport&.close(grace: 0)
@@ -215,9 +215,9 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
   # its flush, until the client's reader has run the connection's `hook` for
   # the peer's answer. A sibling stream is in flight on the same connection
   # throughout and completes. Yields the call's result or ConnectRPC::Error,
-  # the Transport and the call's first stream ID.
-  def answered_during_head(origin, peer, hook, call)
-    on_reactor(origin) do |transport, task|
+  # the Transport and the call's first stream ID. Options go to the Transport.
+  def answered_during_head(origin, peer, hook, call, **)
+    on_reactor(origin, **) do |transport, task|
       close_sibling = Async::Queue.new
       sibling = task.async(finished: false) do
         transport.open_stream(stream_request(origin, path: "/half/sibling")) do |exchange|
@@ -714,9 +714,12 @@ RSpec.describe "Connect calls reset by the peer" do
     end
   end
 
-  # Only a Connect unary call is sent again after a refusal.
-  { "Connect unary" => true, "Connect GET" => true, "Connect server stream" => false }.each do |name, resent|
-    it "treats a #{name} call that a GOAWAY refused during its request head as refused" do
+  # Only a Connect unary call is sent again after a refusal, and only with
+  # retry_refused.
+  { ["Connect unary", true] => true, ["Connect GET", true] => true, ["Connect GET", false] => false,
+    ["Connect server stream", true] => false }.each do |(name, retry_refused), resent|
+    it "treats a #{name} call that a GOAWAY refused during its request head as refused " \
+       "(retry_refused: #{retry_refused})" do
       attempts = 0
       steps = lambda do |stream, _, incoming|
         next answer_sibling(incoming) if incoming.path == "/half/sibling"
@@ -726,7 +729,9 @@ RSpec.describe "Connect calls reset by the peer" do
       end
       with_reset_peer(steps, wait_data: false) do |origin, peer|
         call = early_calls(origin).fetch(name)
-        answered_during_head(origin, peer, :receive_goaway, call) do |outcome, transport, id|
+        policy = ConnectRPC::Async::ConnectionPolicy.new(retry_refused: retry_refused)
+        answered_during_head(origin, peer, :receive_goaway, call,
+                             connection_policy: policy) do |outcome, transport, id|
           if resent
             expect(outcome).to eq(["reply"])
           else
