@@ -1077,6 +1077,25 @@ module ConnectRPC
           response_ended if request_open && state == :half_closed_remote
         end
 
+        # protocol-http2 moves a stream out of idle only once its request
+        # HEADERS are flushed, and fails the whole connection on a reset of
+        # an idle stream. A peer that read the HEADERS may reset the stream
+        # while a full socket holds the flush. That reset waits here for the
+        # flush and then ends only this stream, as in connect-go.
+        def send_headers(headers, flags = 0)
+          return super unless state == :idle
+
+          begin
+            @head_flushing = true
+            super
+          ensure
+            @head_flushing = false
+          end
+          reset = @head_reset
+          @head_reset = nil
+          receive_reset_stream(reset) if reset && !closed?
+        end
+
         # protocol-http2 opens a stream once its request HEADERS are flushed.
         # A response that ended during that flush already moved the stream to
         # half_closed_remote, and the body attached next starts retired.
@@ -1099,6 +1118,9 @@ module ConnectRPC
         # The latch decides instead of the state, because request HEADERS or
         # an END_STREAM in flight at that end set half_closed_local afterwards.
         def receive_reset_stream(frame)
+          # The first reset during the request HEADERS flush; see #send_headers.
+          return @head_reset ||= frame if @head_flushing && state == :idle
+
           if @response_complete
             detach_input unless @grpc_call
           elsif state != :idle

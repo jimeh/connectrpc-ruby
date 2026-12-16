@@ -206,6 +206,7 @@
     "ConnectRPC::Async::Internal::ResponseStream#response_ended?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ResponseStream#response_headers?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ResponseStream#send_body": {"kind":"method","visibility":"public","parameters":"body, trailer = nil, &","classification":"internal"},
+    "ConnectRPC::Async::Internal::ResponseStream#send_headers": {"kind":"method","visibility":"public","parameters":"headers, flags = 0","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#accept_stream": {"kind":"method","visibility":"public","parameters":"stream_id","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#admission": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#admission=": {"kind":"attribute","visibility":"public","classification":"internal"},
