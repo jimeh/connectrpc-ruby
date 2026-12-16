@@ -571,7 +571,8 @@ module ConnectRPC
       # A server response body. async-http 0.105.0 closes the body before it
       # writes END_STREAM; this output writes END_STREAM first, so the body's
       # close, such as a Rack fallback's rack.response_finished callbacks,
-      # learns whether the stream carried the whole response. Streaming
+      # learns whether the stream carried the whole response. A body whose
+      # read or write failed closes first, as upstream's does, and streaming
       # bodies keep upstream's order.
       class ResponseOutput < Output
         private
@@ -586,15 +587,30 @@ module ConnectRPC
           error = e
           raise
         ensure
-          finish_body(stream, error)
+          error ? close_failed(error) : finish_body(stream)
+        end
+
+        # The failure is the body's close reason whatever the reset does, so
+        # the body closes before the reset waits for the frame guard, whose
+        # holder may itself wait for this body to close. The body stays set
+        # until the reset returns, as in finish_body. An escape of the reset
+        # wins over one of the close.
+        def close_failed(error)
+          @body&.close(error)
+        ensure
+          begin
+            close_write(error)
+          ensure
+            @body = nil
+          end
         end
 
         # The body stays set while END_STREAM waits for the frame guard: a
         # stream closed meanwhile without an error reads it in close_stream.
         # The body always closes; an escape of the END_STREAM write wins over
         # one of the close.
-        def finish_body(stream, error)
-          close_write(error)
+        def finish_body(stream)
+          close_write
         rescue Exception => e # rubocop:disable Lint/RescueException -- the body still closes before it propagates
           failure = e
           raise
@@ -602,19 +618,17 @@ module ConnectRPC
           body = @body
           @body = nil
           begin
-            body&.close(close_reason(stream, error, failure))
+            body&.close(close_reason(stream, failure))
           rescue Exception # rubocop:disable Lint/RescueException -- the END_STREAM write's escape propagates instead
             raise unless failure
           end
         end
 
-        # The error that ended the body's read or write, else nil once the
-        # stream wrote END_STREAM, else why it did not: the error the stream
-        # closed with or its retiring connection's error, the END_STREAM
-        # write's own failure on a stream still open, or a closed-stream
-        # error.
-        def close_reason(stream, error, failure)
-          return error if error
+        # Nil once the stream wrote END_STREAM, else why it did not: the
+        # error the stream closed with or its retiring connection's error,
+        # the END_STREAM write's own failure on a stream still open, or a
+        # closed-stream error.
+        def close_reason(stream, failure)
           return if stream.end_stream_sent?
 
           stream.unsent_cause || (failure unless stream.closed?) || stream.unsent_error

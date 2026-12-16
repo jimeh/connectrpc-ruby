@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "support/flush_hold"
+require_relative "support/keepalive_client"
 
 # A fallback response body closes once its stream has written END_STREAM, or
 # with why the stream did not, so a body's close, such as protocol-rack's
@@ -225,6 +226,129 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
         expect(task.with_timeout(2) { head.wait }.status).to eq(200)
       ensure
         get_closed.resolve(true) unless get_closed.resolved?
+      end
+    end
+  end
+
+  # A body whose read or write fails closes with that failure before its
+  # output waits for the frame guard to reset the stream, so a sibling HEAD
+  # body whose close holds the guard and waits for that body cannot stall
+  # both.
+  failures = {
+    "read" => [RuntimeError, "body read failed", lambda { |body, _stream|
+      body.define_singleton_method(:read) { raise "body read failed" }
+    }],
+    "write" => [IOError, "body write failed", lambda { |_body, stream|
+      stream.singleton_class.prepend(Module.new do
+        define_method(:write_data) { |*| raise IOError, "body write failed" }
+      end)
+    }]
+  }
+  failures.each do |name, (error_class, message, fail_on)|
+    it "closes a fallback body whose #{name} failed while a sibling HEAD body's close holds the frame guard" do
+      reactor do |task|
+        closes = []
+        reading = Async::Queue.new
+        gate = Async::Promise.new
+        head_closing = Async::Queue.new
+        get_closed = Async::Promise.new
+        failing = Protocol::HTTP::Body::Buffered.wrap(["page"])
+        failing.define_singleton_method(:close) do |error = nil|
+          closes << error
+          get_closed.resolve(true)
+          super(error)
+        end
+        sibling = Protocol::HTTP::Body::Buffered.wrap(["unused"])
+        sibling.define_singleton_method(:close) do |error = nil|
+          head_closing.enqueue(true)
+          get_closed.wait
+          super(error)
+        end
+        fallback = lambda do |request|
+          next Protocol::HTTP::Response[200, {}, sibling] if request.method == "HEAD"
+
+          fail_on.call(failing, request.stream)
+          gated = failing.method(:read)
+          failing.define_singleton_method(:read) do
+            reading.enqueue(true)
+            gate.wait
+            gated.call
+          end
+          Protocol::HTTP::Response[200, {}, failing]
+        end
+        with_host(fallback) do |_, connect|
+          connection = connect.call
+          connection.call(page)
+          reading.dequeue
+          head = task.async do
+            connection.call(Protocol::HTTP::Request["HEAD", "/page", {}, nil, scheme: "http", authority: "127.0.0.1"])
+          end
+          head_closing.dequeue
+          gate.resolve(true)
+          wait_until(task, "the failed body to close") { closes.any? }
+          expect(closes.size).to eq(1)
+          expect(closes.first).to be_a(error_class)
+          expect(closes.first.message).to eq(message)
+          expect(task.with_timeout(2) { head.wait }.status).to eq(200)
+        ensure
+          get_closed.resolve(true) unless get_closed.resolved?
+        end
+      end
+    end
+  end
+
+  # A body that waits too long for credit closes with ResponseBodyTimeout
+  # before its stream's CANCEL waits for the frame guard, here held by a
+  # sibling HEAD body's close that waits for that body.
+  describe "response write progress" do
+    include KeepaliveClient
+
+    def page_request(client, method)
+      stream = client.connection.next_stream_id
+      raw_headers(client, stream, [[":method", method], [":scheme", "http"], [":authority", "127.0.0.1"],
+                                   [":path", "/page"]], end_stream: true)
+      stream
+    end
+
+    it "closes a fallback body that timed out on credit while a sibling HEAD body's close holds the frame guard" do
+      reactor do |task|
+        closes = []
+        head_closing = Async::Queue.new
+        get_closed = Async::Promise.new
+        stalled = Protocol::HTTP::Body::Buffered.wrap(["page"])
+        stalled.define_singleton_method(:close) do |error = nil|
+          closes << error
+          get_closed.resolve(true)
+          super(error)
+        end
+        sibling = Protocol::HTTP::Body::Buffered.wrap(["unused"])
+        sibling.define_singleton_method(:close) do |error = nil|
+          head_closing.enqueue(true)
+          get_closed.wait
+          super(error)
+        end
+        fallback = ->(request) { Protocol::HTTP::Response[200, {}, request.method == "HEAD" ? sibling : stalled] }
+        host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, idle_timeout: nil,
+                                           keepalive: ConnectRPC::Async::ServerKeepalive.new(time: nil)).start
+        clock = ConnectionPeer::FakeClock.new
+        host_session(host).instance_variable_set(:@clock, clock)
+        client = keepalive_client(task, host.port, settings: { KeepaliveClient::INITIAL_WINDOW_SIZE => 0 })
+        get = page_request(client, "GET")
+        wait_until(task, "GET response HEADERS") { client.wire.headers[get].positive? }
+        ping_through(task, client, "credit00")
+        expect(clock.sleepers.select { |sleeper| sleeper.seconds == 60 }.map(&:due)).to eq([60])
+        head = page_request(client, "HEAD")
+        head_closing.dequeue
+        clock.advance(60)
+        wait_until(task, "the timed-out body to close") { closes.any? }
+        expect(closes.size).to eq(1)
+        expect(closes.first.class.name).to eq("ConnectRPC::Async::Internal::ResponseBodyTimeout")
+        wait_until(task, "HEAD response HEADERS") { client.wire.headers[head].positive? }
+        wait_until(task, "CANCEL") { client.wire.resets[get] == KeepaliveClient::CANCEL }
+      ensure
+        get_closed.resolve(true) unless get_closed.resolved?
+        close_keepalive_client(client) if client
+        host&.close(grace: 0)
       end
     end
   end
