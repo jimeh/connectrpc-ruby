@@ -350,14 +350,18 @@ RSpec.describe "Connection observer" do
       end
     end
 
+    # Nothing can release a hold point once its driver is collected, so the
+    # example below ends only after the bound lets its dial finish: the dial's
+    # connection closes when the core that holds the point is dropped. An
+    # after hook waits even when the example failed, and RSpec reports a
+    # timeout here beside that failure rather than in its place.
+    after { peer.wait_closed("raw", from: @collected_from) if @collected_from }
+
     # The caller leaves; the pool dial keeps the driver core alive, but the
-    # collected transport's driver closes the observer at once. Nothing can
-    # release the hold point once its driver is collected, so the example
-    # ends only after the bound lets the dial finish: the dial's connection
-    # closes when the core that holds the point is dropped.
+    # collected transport's driver closes the observer at once.
     it "publishes closed and no verdict when a transport is collected while its pool dial is held" do
       log = ObservedLog.new
-      from = peer.mark
+      @collected_from = peer.mark
       # Built on a thread that exits, so no stale slot on this thread's
       # machine stack keeps the transport alive.
       thread = Thread.new { held_transport(log) }.value
@@ -368,7 +372,6 @@ RSpec.describe "Connection observer" do
       wait_until("the observer thread exited") { !thread.alive? }
       expect(log.of(:attempt_finished)).to be_empty
       expect(log.recorder.gauges).to eq([[:closed], 0, 0, 0])
-      peer.wait_closed("raw", from: from)
     end
 
     # Returns the observer thread; nothing here outlives the call but it.
