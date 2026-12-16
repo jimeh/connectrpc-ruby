@@ -1582,6 +1582,7 @@
   "gems/connectrpc-sentry/lib/connectrpc/sentry/subscriber.rb": {
     "ConnectRPC::Sentry::Subscriber#capture_only": {"kind":"method","visibility":"private","parameters":"call, rpc, clear:","classification":"internal"},
     "ConnectRPC::Sentry::Subscriber#client": {"kind":"method","visibility":"private","parameters":"call, rpc","classification":"internal"},
+    "ConnectRPC::Sentry::Subscriber#header_text": {"kind":"method","visibility":"private","parameters":"entries","classification":"internal"},
     "ConnectRPC::Sentry::Subscriber#incoming": {"kind":"method","visibility":"private","parameters":"carrier","classification":"internal"},
     "ConnectRPC::Sentry::Subscriber#initialize": {"kind":"method","visibility":"public","parameters":"capture_exceptions: true","classification":"supported"},
     "ConnectRPC::Sentry::Subscriber#inject": {"kind":"method","visibility":"private","parameters":"call, span","classification":"internal"},

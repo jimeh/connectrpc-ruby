@@ -74,8 +74,17 @@ module ConnectRPC
       def incoming(carrier)
         trace = carrier["sentry-trace"]
         baggage = carrier["baggage"]
-        { "sentry-trace" => (trace.first if trace&.size == 1),
-          "baggage" => (baggage.join(",") if baggage && !baggage.empty?) }.compact
+        { "sentry-trace" => (header_text(trace) if trace&.size == 1),
+          "baggage" => (header_text(baggage) if baggage && !baggage.empty?) }.compact
+      end
+
+      # Carrier values keep their host encoding, which may be invalid or not
+      # ASCII-compatible (UTF-16LE). Their bytes are joined and read as UTF-8
+      # when valid and as binary otherwise, so neither the join nor Sentry's
+      # own header parsing raises on an encoding.
+      def header_text(entries)
+        text = entries.map(&:b).join(",").force_encoding(Encoding::UTF_8)
+        text.valid_encoding? ? text : text.b
       end
 
       # Targets match the URL form Sentry's own HTTP integrations use.
