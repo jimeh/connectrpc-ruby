@@ -607,14 +607,20 @@ module ConnectRPC
 
       # Capacity is only consulted here, so pruning is as prompt as a close
       # hook. A reservation ends with its stream or connection; an admitted
-      # stream ends once its processor completed and its stream closed.
+      # stream ends once its processor completed, its stream closed and its
+      # dispatch finished. The dispatch outlives the stream's END_STREAM or
+      # reset while the response body closes, as a Rack fallback's completion
+      # callbacks run then. Its worker also completes the admission as it
+      # ends.
       def prune_admissions
         @admitted.delete_if do |key, state|
           next false unless key.respond_to?(:closed?)
 
-          state == :reserved ? key.closed? || key.connection.retiring? : state == true && key.closed?
+          state == :reserved ? key.closed? || key.connection.retiring? : state == true && stream_finished?(key)
         end
       end
+
+      def stream_finished?(stream) = stream.closed? && stream.dispatch_finished?
 
       def complete_admission(key, processor: false, wire: false)
         # An absent admission is terminal. Late or duplicate events cannot
@@ -623,7 +629,7 @@ module ConnectRPC
 
         @admitted[key] = true if processor
         if key.respond_to?(:closed?)
-          @admitted.delete(key) if @admitted[key] == true && (@aborting || key.closed?)
+          @admitted.delete(key) if @admitted[key] == true && (@aborting || stream_finished?(key))
         else
           @h1_wire[key] = true if wire
           if @admitted[key] == true && @h1_wire[key]

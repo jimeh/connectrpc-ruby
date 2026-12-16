@@ -154,12 +154,17 @@ request gets a bare 501. A plain CONNECT has no `:path`, so the Host resets its
 stream, with or without a fallback. A fallback response with status 101 or a
 `protocol` is closed and replaced by 501.
 
-A fallback response body that its stream never carries is closed with the
-reason. This happens when the client resets the stream, or the connection
-closes, before the Host writes the response's HEADERS, or after the HEADERS and
-before the body starts. The body's `close` then receives the error that closed
-the stream, or a `Protocol::HTTP2::StreamClosed` when the stream closed without
-one, as with `RST_STREAM(NO_ERROR)`. A Rack app behind protocol-rack's adapter
+A fallback response body closes once its stream has written the frame that
+ends the response (END_STREAM), with no error, so the client has the whole
+response before the body's `close` runs. A body that its stream does not carry
+to that end is closed with the reason. When the client resets the stream, or
+the connection closes, before the Host writes the response's HEADERS, before
+the body starts, or after the last body chunk and before END_STREAM, the body's
+`close` receives the error that closed the stream, or a
+`Protocol::HTTP2::StreamClosed` when the stream closed without one, as with
+`RST_STREAM(NO_ERROR)`. A reset while the body is being read or written passes
+the output task's cancellation. The Host holds the request's admission slot
+until the body's `close` returns. A Rack app behind protocol-rack's adapter
 passes that error to its `rack.response_finished` callbacks, so
 `ConnectRPC::Rack` finishes the call with delivery `aborted`. A response to a
 HEAD request, or a Rack response that protocol-rack converts with no body (a
