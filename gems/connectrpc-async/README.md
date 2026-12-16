@@ -1227,8 +1227,9 @@ nil or finite positive seconds, `keepalive` is nil or a `Keepalive`, and
 - A refused call that is not resent, such as a client or bidi stream, fails
   with `unavailable` and the `Protocol::HTTP::RefusedError` as its `cause`,
   whether its next write or its read meets the refusal first, and also when a
-  GOAWAY refused it during its request head. A caller can tell from that cause
-  that the server never processed the call. On native gRPC, a
+  GOAWAY refused it during its request head. The cause alone does not prove
+  the server never processed the call: the pinned async-http also reports a
+  failed request HEADERS write as `RefusedError`. On native gRPC, a
   `RST_STREAM(REFUSED_STREAM)` keeps gRPC's own `unavailable` status, `HTTP/2
   stream reset`, without a cause.
 
