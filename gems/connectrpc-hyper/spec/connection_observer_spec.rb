@@ -368,7 +368,7 @@ RSpec.describe "Connection observer" do
       wait_until("the observer thread exited") { !thread.alive? }
       expect(log.of(:attempt_finished)).to be_empty
       expect(log.recorder.gauges).to eq([[:closed], 0, 0, 0])
-      peer.wait_event(/\Araw conn-closed /, from: from)
+      peer.wait_closed("raw", from: from)
     end
 
     # Returns the observer thread; nothing here outlives the call but it.
