@@ -1086,7 +1086,9 @@ module ConnectRPC
         # A head with END_STREAM then becomes half_closed_local even when the
         # reader closed the stream during the flush, or the whole response
         # arrived; the stream stays closed, or closes, as it would had that
-        # happened after the flush, and cleanup does not reset it.
+        # happened after the flush, and cleanup does not reset it. A GOAWAY
+        # removes a refused stream before it closes it, so only a close that
+        # ran counts: until it runs, the refusal must still reach the call.
         def send_headers(headers, flags = 0)
           return super unless state == :idle
 
@@ -1097,8 +1099,8 @@ module ConnectRPC
             @head_flushing = false
           end
           if flags.anybits?(::Protocol::HTTP2::END_STREAM)
-            if !connection.streams[id].equal?(self) then @state = :closed
-            elsif @response_complete then close!
+            if @closed_run then @state = :closed
+            elsif @response_complete && connection.streams[id].equal?(self) then close!
             end
           end
           reset = @head_reset
@@ -1124,6 +1126,7 @@ module ConnectRPC
         # A response that ended was fully received, so a close with an error,
         # as by connection retirement, keeps its unread bytes for the caller.
         def closed(error)
+          @closed_run = true
           detach_input if @response_ended
           super
         end

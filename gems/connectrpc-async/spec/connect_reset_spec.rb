@@ -751,6 +751,57 @@ RSpec.describe "Connect calls reset by the peer" do
     end
   end
 
+  # A GOAWAY removes the streams it refuses before it closes them, and its
+  # reader can yield in between, as when closing an earlier refused stream
+  # stops that stream's output task. A head write that returns in that gap
+  # leaves the refusal to the close.
+  it "resends a Connect GET whose request head write returned while a GOAWAY refused it" do
+    attempts = 0
+    steps = lambda do |stream, _, incoming|
+      next answer_sibling(incoming) if incoming.path == "/half/sibling"
+      next goaway_below(stream) if (attempts += 1) == 1
+
+      answer(incoming)
+    end
+    with_reset_peer(steps, wait_data: false) do |origin, peer|
+      on_reactor(origin) do |transport, task|
+        close_sibling = Async::Queue.new
+        sibling = task.async(finished: false) do
+          transport.open_stream(stream_request(origin, path: "/half/sibling")) do |exchange|
+            exchange.write("sibling")
+            close_sibling.dequeue
+            exchange.close_send
+            read_all(exchange)
+          end
+        end
+        wait_until(task, "sibling HEADERS") { peer.headers_frames.any? }
+        connection = transport.instance_variable_get(:@resources).first.connection
+        gate = wrap_client(transport, frame_type: Protocol::HTTP2::HeadersFrame::TYPE, whole: true)
+        gate.armed = true
+        call = early_calls(origin).fetch("Connect GET")
+        result = task.async(finished: false) { call.call(transport) }
+        gate.started.dequeue
+        stream = connection.streams.values.max_by(&:id)
+        written = ->(reader) { wait_until(reader, "head write returned") { stream.state != :idle } }
+        connection.define_singleton_method(:close_if_drained!) do
+          super()
+          next if streams.key?(stream.id) || stream.state != :idle
+
+          gate.release.enqueue(true)
+          written.call(Async::Task.current)
+        end
+        expect(result.wait).to eq(["reply"])
+        close_sibling.enqueue(true)
+        expect(sibling.wait).to eq(complete_stream)
+        expect(client_resets(peer, stream.id)).to be_empty
+        expect([peer.headers_frames.size, peer.accepted]).to eq([3, 2])
+      ensure
+        gate&.release&.enqueue(true)
+        close_sibling&.enqueue(true)
+      end
+    end
+  end
+
   it "reports the second code when a refused unary call's retry is reset" do
     attempts = [Protocol::HTTP2::Error::REFUSED_STREAM, Protocol::HTTP2::Error::CANCEL]
     with_reset_peer(->(stream, *) { stream.send_reset_stream(attempts.shift) }) do |origin, peer|
