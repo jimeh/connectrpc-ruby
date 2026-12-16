@@ -17,6 +17,20 @@ RSpec.describe "Trace propagation" do
     rack_post(app, "incoming", headers: headers)
   end
 
+  # Serves one call whose carrier holds headers as given, values that Rack
+  # cannot carry included (repeated or in any encoding).
+  def carried(headers)
+    app = ConnectRPC::Rack.new(server: echo_server(instrumentation: bus))
+    env = Rack::MockRequest.env_for(ECHO::ECHO.path, method: "POST", "CONTENT_TYPE" => "application/proto",
+                                                     input: MESSAGE.new.to_proto)
+    server = app.instance_variable_get(:@server)
+    lifecycle = server.start_call(path: ECHO::ECHO.path, http_method: "POST",
+                                  headers: { "content-type" => ["application/proto"], **headers })
+    server.call(path: ECHO::ECHO.path, http_method: "POST", headers: { "content-type" => ["application/proto"] },
+                input: env["rack.input"], lifecycle: lifecycle)
+    lifecycle.finish(delivery: :unobserved)
+  end
+
   # Records the request metadata the server received.
   def outgoing(instrumentation, base_url: "https://example.invalid", metadata: {})
     seen = {}
@@ -98,20 +112,27 @@ RSpec.describe "Trace propagation" do
       incoming(trace: "not-a-trace")
       traceparent = "#{upstream_trace}-#{upstream_parent}-1"
       incoming(trace: traceparent, baggage: "sentry-trace_id=#{upstream_trace},sentry-org_id=2")
-      app = ConnectRPC::Rack.new(server: echo_server(instrumentation: bus))
-      env = Rack::MockRequest.env_for(ECHO::ECHO.path, method: "POST", "CONTENT_TYPE" => "application/proto",
-                                                       input: MESSAGE.new.to_proto)
-      server = app.instance_variable_get(:@server)
-      lifecycle = server.start_call(path: ECHO::ECHO.path, http_method: "POST",
-                                    headers: { "content-type" => ["application/proto"],
-                                               "sentry-trace" => [traceparent, traceparent] })
-      server.call(path: ECHO::ECHO.path, http_method: "POST", headers: { "content-type" => ["application/proto"] },
-                  input: env["rack.input"], lifecycle: lifecycle)
-      lifecycle.finish(delivery: :unobserved)
+      carried("sentry-trace" => [traceparent, traceparent])
       traces = rpc_transactions.map { |event| trace_of(event) }
       expect(traces.size).to eq(3)
       expect(traces.map { |trace| trace[:trace_id] }).not_to include(upstream_trace)
       expect(traces.map { |trace| trace[:parent_span_id] }).to eq([nil, nil, nil])
+    end
+
+    # Carrier values keep the host's encoding; the after hook's empty
+    # lifecycle_errors shows that reading them raised nowhere.
+    it "reads carrier values in any encoding as their bytes" do
+      traceparent = "#{upstream_trace}-#{upstream_parent}-1"
+      carried("sentry-trace" => [traceparent],
+              "baggage" => ["other=vendor".encode("UTF-16LE"),
+                            "sentry-trace_id=#{upstream_trace},sentry-release=upstream@1,other=v\u00e9ndor",
+                            "vendor=\xFF".b])
+      carried("sentry-trace" => [traceparent.encode("UTF-16LE")])
+      continued, fresh = rpc_transactions
+      expect(trace_of(continued)).to include(trace_id: upstream_trace, parent_span_id: upstream_parent)
+      expect(continued.dynamic_sampling_context).to eq("trace_id" => upstream_trace, "release" => "upstream@1")
+      expect(trace_of(fresh)).to include(parent_span_id: nil)
+      expect(trace_of(fresh)[:trace_id]).not_to eq(upstream_trace)
     end
 
     it "keeps incoming dynamic sampling context and builds head context for new traces" do

@@ -1145,11 +1145,12 @@ records it.
 
 `hyper:check` runs the properties inside `cargo test --lib` with the fixed
 seed: 1,000 generated cases for each frame tap property and 1,500 for
-`connect_head.hyper`. `mise run hyper:fuzz` runs only them
-(`cargo test --locked --lib fuzz_ -- --nocapture` on `hyper:check`'s target
-directory) and prints a line per property with its corpus, pending, generated
-and discarded counts. To run one property, name it in `CONNECTRPC_FUZZ_ONLY`,
-as in `CONNECTRPC_FUZZ_ONLY=frame_tap.write mise run hyper:fuzz`. Test binary
+`connect_head.hyper`. `mise run hyper:fuzz` runs only them (it builds the
+test binary with `cargo test --locked --lib --no-run` on `hyper:check`'s
+target directory and runs it with `fuzz_ --nocapture`) and prints a line per
+property with its corpus, pending, generated and discarded counts. To run one
+property, name it in `CONNECTRPC_FUZZ_ONLY`, as in
+`CONNECTRPC_FUZZ_ONLY=frame_tap.write mise run hyper:fuzz`. Test binary
 arguments follow `--`. A test name there does not narrow the run, since the
 task passes its own `fuzz_` filter and libtest runs every test that matches
 any filter; `--skip fuzz_frame_tap_read` does. A relative

@@ -133,11 +133,13 @@ RSpec.describe "Connection observer" do
     # preface wait for a known time; both verdicts' durations include it.
     it "measures a ready and a failed verdict from dial start, across the time before the preface" do
       transport, log = observed(**tls_options)
-      driver(transport).hold("connect:handshaken", 0.3)
+      rejected = driver(transport)
+      rejected.hold("connect:handshaken", 0.3)
       expect(code_of { ok(peer["connect_mtls"], transport) }).to eq("unavailable")
       log.wait("the rejection's verdict") { |events| events.any? { |event| event.type == :attempt_finished } }
       mtls, log2 = observed(**tls_options(mtls: true))
-      driver(mtls).hold("connect:handshaken", 0.3)
+      accepted = driver(mtls)
+      accepted.hold("connect:handshaken", 0.3)
       mtls_client = client(peer["connect_mtls"], transport: mtls, protocol: :connect)
       expect(mtls_client.unary(MSG.new, timeout: 5).message).to eq(MSG.new)
       log2.settle(:ready, [1, 0, 0])
@@ -145,6 +147,8 @@ RSpec.describe "Connection observer" do
       ready, = log2.of(:attempt_finished)
       expect([failed.outcome, ready.outcome]).to match([eq(:tls).or(eq(:closed)), :ready])
       expect([failed.duration, ready.duration]).to all(be >= 0.3)
+    ensure
+      [rejected, accepted].each { |held| held&.release("connect:handshaken") }
     end
 
     # h2 fails the connection for the invalid frames. A valid GOAWAY before
@@ -172,7 +176,7 @@ RSpec.describe "Connection observer" do
         # The tap recognised SETTINGS (or gave up reading) all the same.
         expect(native_driver.reached("wire:settings")).to eq(type == 4 ? 1 : 0)
       ensure
-        native_driver&.release("dispatcher")
+        %w[wire:settings dispatcher].each { |point| native_driver&.release(point) }
       end
     end
 
@@ -314,6 +318,8 @@ RSpec.describe "Connection observer" do
       expect(log.of(:attempt_finished)).to be_empty
       expect(log.of(:connection_closed)).to be_empty
       expect(log.recorder.gauges).to eq([[:closed], 0, 0, 0])
+    ensure
+      native_driver&.release("dial:deciding")
     end
 
     # A per-call dial finishes its handshake while forced teardown is parked
@@ -344,10 +350,18 @@ RSpec.describe "Connection observer" do
       end
     end
 
+    # Nothing can release a hold point once its driver is collected, so the
+    # example below ends only after the bound lets its dial finish: the dial's
+    # connection closes when the core that holds the point is dropped. An
+    # after hook waits even when the example failed, and RSpec reports a
+    # timeout here beside that failure rather than in its place.
+    after { peer.wait_closed("raw", from: @collected_from) if @collected_from }
+
     # The caller leaves; the pool dial keeps the driver core alive, but the
     # collected transport's driver closes the observer at once.
     it "publishes closed and no verdict when a transport is collected while its pool dial is held" do
       log = ObservedLog.new
+      @collected_from = peer.mark
       # Built on a thread that exits, so no stale slot on this thread's
       # machine stack keeps the transport alive.
       thread = Thread.new { held_transport(log) }.value

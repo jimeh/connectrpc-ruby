@@ -6,14 +6,16 @@
 # current directory, since the test binary runs in the crate's.
 #
 #   ruby scripts/fuzz.rb [TEST ARGS...]
-#     cargo test --locked --lib on hyper:check's target directory, printing
-#     each property's counts; arguments go to the test binary. The run
-#     reports to a temporary CONNECTRPC_FUZZ_REPORT directory, and a test
-#     binary that exits 0 still fails when those records show that no
-#     property ran or one did not run in full, checked as the campaign lane
-#     checks them (scripts/fuzz_campaign_hyper.rb): libtest arguments can
-#     skip the test that would report an unknown CONNECTRPC_FUZZ_ONLY name or
-#     a replay that ran no row.
+#     Builds the test binary with cargo test --locked --lib --no-run on
+#     hyper:check's target directory, then runs it from the crate's directory
+#     with the `fuzz_` filter and --nocapture, printing each property's
+#     counts; arguments go to the test binary. A failed build exits with
+#     cargo's status. The run reports to a temporary CONNECTRPC_FUZZ_REPORT
+#     directory, and a test binary that exits 0 still fails when those
+#     records show that no property ran or one did not run in full, checked
+#     as the campaign lane checks them (scripts/fuzz_campaign_hyper.rb):
+#     libtest arguments can skip the test that would report an unknown
+#     CONNECTRPC_FUZZ_ONLY name or a replay that ran no row.
 #   ruby scripts/fuzz.rb --binary PATH [TEST ARGS...]
 #     The campaign launcher (scripts/fuzz_campaign.rb --lane hyper): runs that
 #     prebuilt test binary serially and, once it exits 0, appends the
@@ -54,23 +56,52 @@ if ARGV.first == "--binary"
   exit_as(status)
 end
 
-# Ctrl-C reaches cargo directly, through the terminal's process group. TERM,
-# HUP and QUIT sent to this process alone, as mise forwards TERM to its task,
-# are passed on to cargo. Either way this process waits for cargo to end, so
-# the report directory outlives it, and then exits by the same signal.
+# Ctrl-C reaches cargo and the test binary directly, through the terminal's
+# process group. TERM, HUP and QUIT sent to this process alone, as mise
+# forwards TERM to its task, are passed on to whichever of them is running;
+# cargo would not pass them on to the test binary. Either way this process
+# waits for the child to end, so the report directory outlives it, and then
+# exits by the same signal.
 FORWARDED = %w[TERM HUP QUIT].freeze
 Signal.trap("INT") { nil }
-status, problems = Dir.mktmpdir("connectrpc-hyper-fuzz-") do |report|
-  pid = Process.spawn(environment.merge("CONNECTRPC_FUZZ_REPORT" => report),
-                      "cargo", "test", "--locked", "--lib", "fuzz_", "--", "--nocapture", *ARGV, chdir: package)
-  FORWARDED.each do |signal|
-    Signal.trap(signal) do
-      Process.kill(signal, pid)
-    rescue Errno::ESRCH
-      nil
-    end
+child = nil
+received = nil
+FORWARDED.each do |signal|
+  Signal.trap(signal) do
+    received ||= signal
+    Process.kill(signal, child) if child
+  rescue Errno::ESRCH
+    nil
   end
-  _, status = Process.wait2(pid)
+end
+
+# Waits for the child pid, passing on at once a forwarded signal that arrived
+# before it was known.
+supervise = lambda do |pid|
+  child = pid
+  Process.kill(received, pid) if received
+  Process.wait2(pid).last
+ensure
+  child = nil
+end
+
+# Cargo's diagnostics and progress stay on stderr; its JSON messages on
+# stdout name the test binary.
+reader, writer = IO.pipe
+pid = Process.spawn(environment, "cargo", "test", "--locked", "--lib", "--no-run",
+                    "--message-format=json-render-diagnostics", chdir: package, out: writer)
+writer.close
+messages = Thread.new { reader.read }
+status = supervise.call(pid)
+output = messages.value
+reader.close
+exit_as(status) unless status.success?
+binary = FuzzCampaign::Hyper::Build.executable(output) || abort("hyper:fuzz: cargo built no test binary")
+
+status, problems = Dir.mktmpdir("connectrpc-hyper-fuzz-") do |report|
+  pid = Process.spawn(environment.merge("CONNECTRPC_FUZZ_REPORT" => report), binary, "fuzz_", "--nocapture", *ARGV,
+                      chdir: File.join(package, "ext/connectrpc_hyper"))
+  status = supervise.call(pid)
   next [status, []] unless status.success?
 
   FuzzCampaign::Records.append(report, type: "finished")
