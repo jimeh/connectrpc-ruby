@@ -324,6 +324,9 @@ module ConnectRPC
             end
           ensure
             @writers.delete(task)
+            # After the delete: releasing the guard can already have resumed a
+            # queued dispatcher.
+            writer_left(task)
           end
         end
 
@@ -395,6 +398,8 @@ module ConnectRPC
 
         # The reader closes with its failure, or with nil once a GOAWAY closed
         # the connection. A drain may keep the resource after the peer left.
+        # The reader's abort first waits for a refused request head to leave
+        # the frame guard; an interrupted wait still aborts.
         def close(error = nil)
           close_requests
           if @defer_close
@@ -402,7 +407,11 @@ module ConnectRPC
           elsif @resource && @reader_task&.current? && @resource.outlives_peer?(error)
             @resource.peer_departed!
           elsif @resource
-            @resource.abort(error)
+            begin
+              await_refused_head if @reader_task&.current?
+            ensure
+              @resource.abort(error)
+            end
           else
             super
           end
@@ -418,12 +427,21 @@ module ConnectRPC
         # Retirement fails raw TCP, and abort marks the resource finished,
         # before close! marks this connection closed. Session retirement fails
         # every raw socket before it aborts each resource.
-        def retiring? = closed? || !!@resource&.finished? || !!@resource&.send(:raw_failed?)
+        def retiring? = closed? || retirement_started?
+
+        # Whether this side has started retiring the connection, unlike a
+        # connection only closed by protocol state.
+        def retirement_started? = !!@resource&.finished? || !!@resource&.send(:raw_failed?)
 
         private
 
         # Only server connections have a request queue.
         def close_requests = nil
+
+        # Only client connections hold a refused request head; see
+        # ClientConnection#refused_head.
+        def writer_left(_task) = nil
+        def await_refused_head = nil
 
         # Run inside the frame guard, just before a frame or a header block
         # is encoded.
@@ -691,20 +709,7 @@ module ConnectRPC
         end
 
         def receive_reset_stream(frame)
-          if @grpc
-            @grpc_reset = frame.unpack
-            if @grpc_reset == ::Protocol::HTTP2::Error::NO_ERROR
-              fields = @grpc_initial_end_stream ? @grpc_initial_headers : @grpc_trailers
-              statuses = fields && fields["grpc-status"]
-              unless statuses && statuses.size == 1 && !GRPCProtocol.status_number(statuses.first).nil?
-                @grpc_error ||= Error.new(:internal, "HTTP/2 NO_ERROR reset without gRPC status")
-              end
-            else
-              code = { 3 => :resource_exhausted, 7 => :unavailable, 8 => :canceled,
-                       11 => :resource_exhausted, 12 => :permission_denied }.fetch(@grpc_reset, :internal)
-              @grpc_error ||= Error.new(code, "HTTP/2 stream reset")
-            end
-          end
+          record_grpc_reset(frame.unpack) if @grpc
           @input&.retire(nil, discard: true) unless state == :idle || frame.unpack == ::Protocol::HTTP2::Error::NO_ERROR
           super
         end
@@ -810,6 +815,22 @@ module ConnectRPC
         private
 
         def output_class = Output
+
+        # The gRPC status a peer reset with `code` gives the call.
+        def record_grpc_reset(code)
+          @grpc_reset = code
+          if code == ::Protocol::HTTP2::Error::NO_ERROR
+            fields = @grpc_initial_end_stream ? @grpc_initial_headers : @grpc_trailers
+            statuses = fields && fields["grpc-status"]
+            unless statuses && statuses.size == 1 && !GRPCProtocol.status_number(statuses.first).nil?
+              @grpc_error ||= Error.new(:internal, "HTTP/2 NO_ERROR reset without gRPC status")
+            end
+          else
+            status = { 3 => :resource_exhausted, 7 => :unavailable, 8 => :canceled,
+                       11 => :resource_exhausted, 12 => :permission_denied }.fetch(code, :internal)
+            @grpc_error ||= Error.new(status, "HTTP/2 stream reset")
+          end
+        end
 
         # Called for an accepted DATA frame with END_STREAM, before its reader
         # can see the body end. Only a client response stream records it.
@@ -1081,7 +1102,8 @@ module ConnectRPC
         # HEADERS are flushed, and fails the whole connection on a reset of
         # an idle stream. A peer that read the HEADERS may reset the stream
         # while a full socket holds the flush. That reset waits here for the
-        # flush and then ends only this stream, as in connect-go.
+        # flush and then ends only this stream, as in connect-go; a close
+        # before the flush returns takes its outcome instead (see #closed).
         #
         # A head with END_STREAM then becomes half_closed_local even when the
         # reader closed the stream during the flush, or the whole response
@@ -1089,14 +1111,24 @@ module ConnectRPC
         # happened after the flush, and cleanup does not reset it. A GOAWAY
         # removes a refused stream before it closes it, so only a close that
         # ran counts: until it runs, the refusal must still reach the call.
+        #
+        # A GOAWAY that refused the stream during the flush proves the peer
+        # never processes it, so once it drained the connection a failed
+        # flush abandons the rest of the head and the call reads the refusal.
+        # Our own retirement also wakes the flush with a write failure; that
+        # failure, and any without the proof, is raised.
         def send_headers(headers, flags = 0)
           return super unless state == :idle
 
           begin
             @head_flushing = true
+            @head_writer = ::Async::Task.current
             super
+          rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+            raise unless @refused_head && !connection.retirement_started?
           ensure
             @head_flushing = false
+            @head_writer = nil
           end
           if flags.anybits?(::Protocol::HTTP2::END_STREAM)
             if @closed_run then @state = :closed
@@ -1125,8 +1157,18 @@ module ConnectRPC
 
         # A response that ended was fully received, so a close with an error,
         # as by connection retirement, keeps its unread bytes for the caller.
+        #
+        # A reset held during the request head's flush closed the stream
+        # first; see #send_headers. A later close before the flush returns,
+        # as by a GOAWAY refusal, takes the reset's outcome instead, as it
+        # would after the flush. A drained connection still waits for the
+        # head's writer, so the call reads that outcome.
         def closed(error)
           @closed_run = true
+          if @head_flushing
+            refused_during_head(error)
+            error = held_reset_error(error)
+          end
           detach_input if @response_ended
           super
         end
@@ -1139,11 +1181,7 @@ module ConnectRPC
           # The first reset during the request HEADERS flush; see #send_headers.
           return @head_reset ||= frame if @head_flushing && state == :idle
 
-          if @response_complete
-            detach_input unless @grpc_call
-          elsif state != :idle
-            @peer_reset = frame.unpack
-          end
+          record_reset(frame.unpack) unless state == :idle
           super
         end
 
@@ -1177,6 +1215,31 @@ module ConnectRPC
           input&.retire
         end
 
+        # Records a peer reset with `code` of a stream past idle.
+        def record_reset(code)
+          if @response_complete
+            detach_input unless @grpc_call
+          else
+            @peer_reset = code
+          end
+        end
+
+        # Spends the held reset, if any, recording it as #receive_reset_stream
+        # does, and returns the error protocol-http2's close! derives from its
+        # code; `error` without one.
+        def held_reset_error(error)
+          reset = @head_reset or return error
+          @head_reset = nil
+          code = reset.unpack
+          record_grpc_reset(code) if @grpc
+          record_reset(code)
+          case code
+          when ::Protocol::HTTP2::Error::REFUSED_STREAM then ::Protocol::HTTP::RefusedError.new("Stream refused.")
+          when ::Protocol::HTTP2::Error::NO_ERROR then nil
+          else ::Protocol::HTTP2::StreamError.for(code)
+          end
+        end
+
         # Runs in the reader without yielding.
         def response_ended
           output = @output
@@ -1184,6 +1247,26 @@ module ConnectRPC
 
           @response_ended = true
           output.response_ended
+        end
+
+        # Runs in the reader, inside protocol-http2's receive_goaway, when a
+        # GOAWAY closes this stream while its request head flushes. Upstream
+        # removes every refused stream, then decides the connection's state,
+        # before it closes any, so `streams` holds only accepted ones. A
+        # connection the GOAWAY left with no stream at all ends its reader,
+        # whose abort would cancel the head's writer; the connection waits
+        # for that writer instead. With an accepted stream left, the
+        # connection drains, or an error GOAWAY fails it at once.
+        def refused_during_head(error)
+          return unless error.is_a?(::Protocol::HTTP::RefusedError)
+          return unless connection.goaway_received? && id > connection.goaway_stream_id
+          return unless connection.closed? && connection.streams.empty?
+
+          writer = @head_writer
+          return unless writer && connection.writers.key?(writer)
+
+          @refused_head = true
+          connection.refused_head(writer)
         end
       end
 
@@ -1211,6 +1294,13 @@ module ConnectRPC
           @resource&.unusable
         end
 
+        # Records `writer`, still flushing the request head of a stream that
+        # a GOAWAY refused and that left this connection with no stream. See
+        # ResponseStream#refused_during_head.
+        def refused_head(writer)
+          @refused_head_writer = writer
+        end
+
         # Starts the task that writes connection credit and receive-window
         # growth, before the reader starts, whether or not windows grow. The
         # reader only records what to send, so a frame write that waits for
@@ -1228,6 +1318,33 @@ module ConnectRPC
         end
 
         private
+
+        # Wakes the reader's wait once the refused head's writer has left the
+        # frame guard.
+        def writer_left(task)
+          return unless task.equal?(@refused_head_writer)
+
+          @refused_head_writer = nil
+          @refused_head_left&.resolve(true)
+        end
+
+        # The reader's abort would cancel the refused head's writer inside
+        # its flush, before the call reads the refusal. The reader has
+        # stopped reading, so it waits, within the cleanup allowance as a
+        # refused stream's output does before a resend, for that writer to
+        # leave the frame guard. On expiry the abort fails the stuck frame's
+        # connection, and the call is not resent.
+        def await_refused_head
+          writer = @refused_head_writer or return
+          return unless @writers.key?(writer)
+
+          @refused_head_left = ::Async::Promise.new
+          Internal.wait_event(@refused_head_left, Internal.now + Internal::CLEANUP_SECONDS)
+        rescue Internal::Expired
+          nil
+        ensure
+          @refused_head_left = nil
+        end
 
         # Whether the writer task runs and can still reach the peer.
         def receive_window_writer?

@@ -46,6 +46,36 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(contract.hook_failures(contract::HOOKS)).to eq([])
     end
 
+    it "protocol-http2 closes a stream that the peer reset with the error ResponseStream#held_reset_error " \
+       "derives from the code" do
+      writes = Class.new do
+        def write_frame(_frame) = nil
+        def flush = nil
+      end
+      error = ->(value) { value && [value.class, value.message, value.respond_to?(:code) ? value.code : nil] }
+      codes = [Protocol::HTTP2::Error::NO_ERROR, Protocol::HTTP2::Error::REFUSED_STREAM,
+               Protocol::HTTP2::Error::CANCEL, Protocol::HTTP2::Error::INTERNAL_ERROR]
+      upstream = codes.to_h do |code|
+        stream = Protocol::HTTP2::Client.new(writes.new).create_stream
+        stream.send_headers([[":method", "GET"]], Protocol::HTTP2::END_STREAM)
+        closed = nil
+        stream.define_singleton_method(:closed) { |value = nil| closed = value }
+        frame = Protocol::HTTP2::ResetStreamFrame.new(stream.id)
+        frame.pack(code)
+        stream.receive_reset_stream(frame)
+        [code, error.call(closed)]
+      end
+      held = codes.to_h do |code|
+        stream = AsyncHelpers::INTERNAL::ResponseStream.allocate
+        frame = Protocol::HTTP2::ResetStreamFrame.new(1)
+        frame.pack(code)
+        stream.instance_variable_set(:@head_reset, frame)
+        [code, error.call(stream.send(:held_reset_error, RuntimeError.new("replaced")))]
+      end
+      expect(held).to eq(upstream)
+      expect(upstream.fetch(Protocol::HTTP2::Error::REFUSED_STREAM).first).to eq(Protocol::HTTP::RefusedError)
+    end
+
     it "passes the boot-time list removal and iteration checks on the installed stack" do
       expect(contract.list_failures).to eq([])
     end
@@ -638,6 +668,35 @@ RSpec.describe "connectrpc-async upstream contract" do
          "#{during} during their flush (delete the END_STREAM case of ResponseStream#send_headers)" do
         expect(answered_during_head(Protocol::HTTP2::END_STREAM, answer)).to eq([:half_closed_local, nil])
       end
+    end
+
+    # socketry/protocol-http2#43. A fix that opened the stream before the
+    # flush would not by itself stop retirement cancelling the dispatch
+    # writer, so connect_reset_spec.rb's lone-stream examples stay.
+    it "protocol-http2 closes a drained connection, then a stream it refused, while the stream's request HEADERS " \
+       "flush (delete ResponseStream#refused_during_head, ClientConnection#refused_head with the reader's wait " \
+       "and the write-failure rescue in ResponseStream#send_headers)" do
+      connection = nil
+      observed = []
+      connection = Protocol::HTTP2::Client.new(flushing.new do
+        next unless observed.empty?
+
+        frame = Protocol::HTTP2::GoawayFrame.new
+        frame.pack(0, Protocol::HTTP2::Error::NO_ERROR, "")
+        connection.receive_goaway(frame)
+      end)
+      stream = connection.create_stream
+      stream.define_singleton_method(:close) do |error = nil|
+        observed << [state, connection.closed?]
+        super(error)
+      end
+      stream.define_singleton_method(:closed) do |error|
+        observed << [state, error.class, error.message, connection.streams.empty?, id > connection.goaway_stream_id]
+        super(error)
+      end
+      stream.send_headers([[":method", "GET"]], Protocol::HTTP2::END_STREAM)
+      expect(observed).to eq([[:idle, true],
+                              [:closed, Protocol::HTTP::RefusedError, "GOAWAY: request not processed.", true, true]])
     end
 
     it "protocol-http2 sizes a new stream's receive window from acknowledged SETTINGS only " \
