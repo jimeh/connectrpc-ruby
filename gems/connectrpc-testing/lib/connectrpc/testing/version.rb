@@ -2,6 +2,6 @@
 
 module ConnectRPC
   module Testing
-    VERSION = "0.5.4" # x-release-please-version
+    VERSION = "0.5.5" # x-release-please-version
   end
 end

@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.5](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.4...v0.5.5) (2026-12-15)
+
+
+### Bug Fixes
+
+* **async:** stop hosts retaining finished handlers and their responses ([#324](https://github.com/jimeh/connectrpc-ruby/issues/324)) ([31ab271](https://github.com/jimeh/connectrpc-ruby/commit/31ab2716745b494037ffb79ffbca5afd5833542d))
+* **hyper:** stop intermittent SIGSEGV on Windows during concurrent TLS connects ([#323](https://github.com/jimeh/connectrpc-ruby/issues/323)) ([29b012c](https://github.com/jimeh/connectrpc-ruby/commit/29b012cfbe5e136a4c438813a4b04749b891e9f5))
+
 ## [0.5.4](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.3...v0.5.4) (2026-12-14)
 
 
