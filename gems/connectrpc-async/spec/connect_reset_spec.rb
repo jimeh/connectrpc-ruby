@@ -757,9 +757,11 @@ RSpec.describe "Connect calls reset by the peer" do
   # leaves the refusal to the close.
   it "resends a Connect GET whose request head write returned while a GOAWAY refused it" do
     attempts = 0
+    # The peer sends its GOAWAY once the example has hooked the reader.
+    hooked = Thread::Queue.new
     steps = lambda do |stream, _, incoming|
       next answer_sibling(incoming) if incoming.path == "/half/sibling"
-      next goaway_below(stream) if (attempts += 1) == 1
+      next goaway_below(stream) if (attempts += 1) == 1 && hooked.pop
 
       answer(incoming)
     end
@@ -790,12 +792,14 @@ RSpec.describe "Connect calls reset by the peer" do
           gate.release.enqueue(true)
           written.call(Async::Task.current)
         end
+        hooked << true
         expect(result.wait).to eq(["reply"])
         close_sibling.enqueue(true)
         expect(sibling.wait).to eq(complete_stream)
         expect(client_resets(peer, stream.id)).to be_empty
         expect([peer.headers_frames.size, peer.accepted]).to eq([3, 2])
       ensure
+        hooked << true
         gate&.release&.enqueue(true)
         close_sibling&.enqueue(true)
       end
