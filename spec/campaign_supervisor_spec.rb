@@ -916,7 +916,9 @@ RSpec.describe FuzzCampaign::Hyper do
           sleep(0.01) until File.size?(started) || Fuzz.now > deadline
           expect(File.size?(started)).to be_truthy, "the #{phase} never started"
           Process.kill(signal, launcher)
-          _, status = Process.wait2(launcher)
+          deadline = Fuzz.now + 10
+          sleep(0.01) until (status = Process.wait2(launcher, Process::WNOHANG)&.last) || Fuzz.now > deadline
+          expect(status).to be_truthy, "the launcher did not exit after #{signal}"
           seen, report, existed = File.exist?(received) ? JSON.parse(File.read(received)) : []
           expect([status.termsig, seen]).to eq([Signal.list.fetch(signal), signal])
           expect([existed, File.exist?(report)]).to eq([true, false]) if phase == :binary
