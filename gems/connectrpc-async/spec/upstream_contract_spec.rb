@@ -640,6 +640,35 @@ RSpec.describe "connectrpc-async upstream contract" do
       end
     end
 
+    # socketry/protocol-http2#43. A fix that opened the stream before the
+    # flush would not by itself stop retirement cancelling the dispatch
+    # writer, so connect_reset_spec.rb's lone-stream examples stay.
+    it "protocol-http2 closes a drained connection, then a stream it refused, while the stream's request HEADERS " \
+       "flush (delete ResponseStream#refused_during_head, ClientConnection#refused_head with the reader's wait " \
+       "and the write-failure rescue in ResponseStream#send_headers)" do
+      connection = nil
+      observed = []
+      connection = Protocol::HTTP2::Client.new(flushing.new do
+        next unless observed.empty?
+
+        frame = Protocol::HTTP2::GoawayFrame.new
+        frame.pack(0, Protocol::HTTP2::Error::NO_ERROR, "")
+        connection.receive_goaway(frame)
+      end)
+      stream = connection.create_stream
+      stream.define_singleton_method(:close) do |error = nil|
+        observed << [state, connection.closed?]
+        super(error)
+      end
+      stream.define_singleton_method(:closed) do |error|
+        observed << [state, error.class, error.message, connection.streams.empty?, id > connection.goaway_stream_id]
+        super(error)
+      end
+      stream.send_headers([[":method", "GET"]], Protocol::HTTP2::END_STREAM)
+      expect(observed).to eq([[:idle, true],
+                              [:closed, Protocol::HTTP::RefusedError, "GOAWAY: request not processed.", true, true]])
+    end
+
     it "protocol-http2 sizes a new stream's receive window from acknowledged SETTINGS only " \
        "(delete the window raise in Stream#initialize)" do
       connection = Protocol::HTTP2::Client.new(framer.new)

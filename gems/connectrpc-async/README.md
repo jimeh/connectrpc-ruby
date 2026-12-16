@@ -1195,6 +1195,14 @@ nil or finite positive seconds, `keepalive` is nil or a `Keepalive`, and
   reuse a healthy connection or wait for capacity. A second refusal, or a
   refused output frame that stays stuck, fails the call with `unavailable`. Any
   other reset of the resent call raises [its own code](#connect-stream-resets).
+- A GOAWAY can refuse a stream while its request head is still being written,
+  as when the socket is full. When that leaves the connection with no stream,
+  the connection retires only once the head write returns, within the
+  [cleanup allowance](#cleanup-allowance), so the call still sees the refusal.
+  A head write that fails after that GOAWAY abandons the rest of the head,
+  because the refusal already proves the server never processed the stream. A
+  head that stays stuck past the allowance fails the connection raw-first, and
+  the call fails with `unavailable` without a resend.
 - Native gRPC unary calls and all streams are never resent. Otherwise, once
   request HEADERS start, a failed call is never resent; only a separate later
   call reconnects.
@@ -1771,7 +1779,8 @@ deadline for actual retirement. The fallback allowance triggers destructive
 cleanup; it is not a hard deadline for that cleanup.
 
 The allowance covers HTTP/2 cleanup after a call ends, the refused-stream
-output retirement before a resend, HTTP/1 cleanup (also capped by the RPC
+output retirement before a resend, the wait for a refused request head before
+its drained connection retires, HTTP/1 cleanup (also capped by the RPC
 deadline), the cleanup of a timed read, the `ThreadedTransport` waits past
 a deadline, cancellation or close grace for a stalled owner thread, and
 `PerCallTransport`'s close budget, its reserve before the deadline and its

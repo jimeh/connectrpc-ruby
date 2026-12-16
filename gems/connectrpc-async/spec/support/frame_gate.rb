@@ -8,7 +8,8 @@ class FrameGate < SimpleDelegator
 
   # With `whole`, the held write first reaches the socket in full, so the
   # peer can answer the frame while its writer is still inside the write.
-  # `flags` holds only frames carrying every given flag bit.
+  # `flags` holds only frames carrying every given flag bit. An exception
+  # enqueued on `release` fails the held write with it, as a socket would.
   def initialize(socket, frame_type: nil, stream_id: nil, flags: nil, whole: false)
     super(socket)
     @whole = whole
@@ -28,7 +29,9 @@ class FrameGate < SimpleDelegator
     bytes = buffer.to_s
     __getobj__.write(@whole ? bytes : bytes.byteslice(0, 5))
     @started.enqueue(true)
-    @release.dequeue
+    released = @release.dequeue
+    raise released if released.is_a?(Exception)
+
     __getobj__.write(bytes.byteslice(5..)) unless @whole
     @written = true
     bytes.bytesize

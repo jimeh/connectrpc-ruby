@@ -203,10 +203,11 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
     end
   end
 
-  # A graceful GOAWAY whose last stream ID is below the stream.
-  def goaway_below(stream)
+  # A GOAWAY with `code`, graceful by default, whose last stream ID is below
+  # the stream, or with `last` instead.
+  def goaway_below(stream, code = Protocol::HTTP2::Error::NO_ERROR, last: stream.id - 2)
     frame = Protocol::HTTP2::GoawayFrame.new
-    frame.pack(stream.id - 2, Protocol::HTTP2::Error::NO_ERROR, "")
+    frame.pack(last, code, "")
     stream.connection.write_frame(frame)
   end
 
@@ -255,6 +256,80 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
       gate&.release&.enqueue(true)
       close_sibling&.enqueue(true)
     end
+  end
+
+  # A call held in its request head on a connection with no other stream;
+  # see #refused_alone. `goaways` lists the GOAWAY frames the client's reader
+  # has handled, and `result` is the call's task.
+  LoneHead = Struct.new(:transport, :task, :resource, :gate, :result, :goaways)
+
+  # Runs `call` on a Transport whose only connection already carried one
+  # finished call, with no other stream open, and yields a LoneHead once the
+  # client's write of the call's request head is held after the whole head
+  # reached the peer. The call's task returns its result or ConnectRPC::Error.
+  # Options go to the Transport. Its receive windows stay static: io-stream
+  # flushes pending writes before each socket read, so a BDP PING ACK read
+  # after the head write started would leave the reader waiting behind the
+  # held write, before it reads the GOAWAY.
+  def refused_alone(origin, call, **)
+    on_reactor(origin, dynamic_receive_windows: false, **) do |transport, task|
+      expect(invoke(core_client(origin, transport), :unary, 0)).to eq(["reply"])
+      resource = transport.instance_variable_get(:@resources).first
+      goaways = []
+      resource.connection.define_singleton_method(:receive_goaway) do |frame|
+        super(frame)
+      ensure
+        goaways << frame
+      end
+      gate = wrap_client(transport, frame_type: Protocol::HTTP2::HeadersFrame::TYPE, whole: true)
+      gate.armed = true
+      result = task.async(finished: false) do
+        call.call(transport)
+      rescue ConnectRPC::Error => e
+        e
+      end
+      gate.started.dequeue
+      yield LoneHead.new(transport, task, resource, gate, result, goaways)
+    ensure
+      gate&.release&.enqueue(true)
+    end
+  end
+
+  # Peer steps that answer each call but the second, whose stream a GOAWAY
+  # with `code` refuses.
+  def refusing_second(code = Protocol::HTTP2::Error::NO_ERROR)
+    attempts = 0
+    lambda do |stream, _, incoming|
+      next goaway_below(stream, code) if (attempts += 1) == 2
+
+      answer(incoming)
+    end
+  end
+
+  def goaway_handled(run) = wait_until(run.task, "GOAWAY handled during the head") { run.goaways.any? }
+
+  # The call's result or ConnectRPC::Error, once its task finished.
+  def settled(run, within: 2)
+    wait_until(run.task, "call settled", within: within) { run.result.finished? }
+    run.result.wait
+  end
+
+  # The error's class and message, and those of each cause.
+  def causes(error)
+    found = []
+    found << [error.class, error.message] while (error = error.cause)
+    found
+  end
+
+  # The first connection retired with its leases returned. The peer's reader
+  # for it has ended, so it read every frame the client sent, and it saw
+  # `headers` HEADERS in all and no reset of the held stream.
+  def expect_lone_retired(peer, run, headers:)
+    wait_until(run.task, "peer's first connection reader ended") { peer.connections.first.closed? }
+    expect(client_resets(peer, peer.headers_frames[1][1])).to be_empty
+    expect(peer.headers_frames.size).to eq(headers)
+    expect(run.resource.send(:retirement_completed?)).to be(true)
+    expect(lease_usage(run.transport)).to eq(0)
   end
 end
 
@@ -802,6 +877,276 @@ RSpec.describe "Connect calls reset by the peer" do
         hooked << true
         gate&.release&.enqueue(true)
         close_sibling&.enqueue(true)
+      end
+    end
+  end
+
+  # The same refusals on a connection with no other stream, which the GOAWAY
+  # drains, by an error GOAWAY too: the reader waits for the head write to
+  # return before it retires the connection.
+  internal_error = Protocol::HTTP2::Error::INTERNAL_ERROR
+  { ["Connect unary", true, 0] => true, ["Connect unary", true, internal_error] => true,
+    ["Connect GET", true, 0] => true, ["Connect GET", false, 0] => false,
+    ["Connect server stream", true, 0] => false }.each do |(name, retry_refused, code), resent|
+    goaway = code.zero? ? "a GOAWAY" : "an INTERNAL_ERROR GOAWAY"
+    it "treats a lone #{name} call that #{goaway} refused during its request head as refused " \
+       "(retry_refused: #{retry_refused})" do
+      with_reset_peer(refusing_second(code), wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch(name)
+        policy = ConnectRPC::Async::ConnectionPolicy.new(retry_refused: retry_refused)
+        refused_alone(origin, call, connection_policy: policy) do |run|
+          goaway_handled(run)
+          run.gate.release.enqueue(true)
+          outcome = settled(run)
+          if resent
+            expect(outcome).to eq(["reply"])
+          else
+            expect(outcome(outcome)).to eq(["unavailable", "HTTP/2 transport failed"])
+            expect(causes(outcome)).to eq([[Protocol::HTTP::RefusedError, "GOAWAY: request not processed."]])
+          end
+          expect_lone_retired(peer, run, headers: resent ? 3 : 2)
+          expect(call.call(run.transport)).to eq(["reply"])
+          expect(peer.accepted).to eq(2)
+        end
+      end
+    end
+  end
+
+  # The GOAWAY already proved the peer never processes the stream, so the
+  # unsent rest of the head is abandoned with the drained connection.
+  it "resends a lone Connect unary call whose held request head write fails after a GOAWAY refused it" do
+    with_reset_peer(refusing_second, wait_data: false) do |origin, peer|
+      call = early_calls(origin).fetch("Connect unary")
+      refused_alone(origin, call) do |run|
+        goaway_handled(run)
+        run.gate.release.enqueue(Errno::EPIPE.new)
+        expect(settled(run)).to eq(["reply"])
+        expect_lone_retired(peer, run, headers: 3)
+        expect(peer.accepted).to eq(2)
+      end
+    end
+  end
+
+  # Without the GOAWAY's proof a failed head write fails the call: before
+  # any GOAWAY, or after one whose last stream ID includes the stream.
+  { "before any GOAWAY" => nil, "after a GOAWAY that accepted the stream" => true }.each do |moment, goaway|
+    it "never resends a lone call whose held request head write fails #{moment}" do
+      attempts = 0
+      steps = lambda do |stream, _, incoming|
+        next goaway_below(stream, last: stream.id) if (attempts += 1) == 2 && goaway
+        next if attempts == 2
+
+        answer(incoming)
+      end
+      with_reset_peer(steps, wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch("Connect unary")
+        refused_alone(origin, call) do |run|
+          goaway ? goaway_handled(run) : wait_until(run.task, "peer read the head") { peer.headers_frames.size == 2 }
+          run.gate.release.enqueue(Errno::EPIPE.new)
+          outcome = settled(run)
+          # The pinned async-http reports the failed write as a refusal.
+          expect(outcome(outcome)).to eq(["unavailable", "HTTP/2 transport failed"])
+          expect(causes(outcome).map(&:first)).to eq([Protocol::HTTP::RefusedError, Errno::EPIPE])
+          expect(peer.headers_frames.size).to eq(2)
+          expect(call.call(run.transport)).to eq(["reply"])
+          expect(peer.headers_frames.size).to eq(3)
+          expect(peer.accepted).to eq(goaway ? 2 : 1)
+          expect(lease_usage(run.transport)).to eq(0)
+        end
+      end
+    end
+  end
+
+  # A frame that stays stuck still fails its connection, bounded by the
+  # cleanup allowance. Our own raw-first shutdown can instead wake the held
+  # write with EPIPE, which proves nothing.
+  { "stays stuck" => false, "fails on the client's own raw shutdown" => true }.each do |ending, raw|
+    it "fails without resending a lone refused call whose held request head #{ending}" do
+      stub_const("ConnectRPC::Async::Internal::CLEANUP_SECONDS", 0.2)
+      with_reset_peer(refusing_second, wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch("Connect unary")
+        refused_alone(origin, call) do |run|
+          if raw
+            gate = run.gate
+            run.resource.define_singleton_method(:fail_raw) do
+              super()
+              gate.release.enqueue(Errno::EPIPE.new)
+            end
+          end
+          goaway_handled(run)
+          outcome = settled(run)
+          expect(outcome).to be_a(ConnectRPC::Error)
+          if raw
+            expect(outcome(outcome)).to eq(["unavailable", "HTTP/2 transport failed"])
+            expect(causes(outcome).map(&:first)).to eq([Protocol::HTTP::RefusedError, Errno::EPIPE])
+          else
+            expect(outcome(outcome)).to eq(["unavailable", "HTTP/2 connection closed"])
+          end
+          expect_lone_retired(peer, run, headers: 2)
+          expect(call.call(run.transport)).to eq(["reply"])
+          expect(peer.accepted).to eq(2)
+        end
+      end
+    end
+  end
+
+  # A second call waits for the frame guard behind the held head. It finds
+  # the connection unusable once the guard is free, before any stream ID, and
+  # returns to acquisition.
+  it "reroutes a call queued behind a lone request head that a GOAWAY refused" do
+    attempts = 0
+    queued = Thread::Queue.new
+    steps = lambda do |stream, _, incoming|
+      next goaway_below(stream) if (attempts += 1) == 2 && queued.pop
+
+      answer(incoming)
+    end
+    with_reset_peer(steps, wait_data: false) do |origin, peer|
+      call = early_calls(origin).fetch("Connect unary")
+      refused_alone(origin, call) do |run|
+        second = run.task.async(finished: false) { call.call(run.transport) }
+        wait_until(run.task, "second call waits for the frame guard") { run.resource.connection.guard_waiting? }
+        queued << true
+        goaway_handled(run)
+        run.gate.release.enqueue(true)
+        expect(settled(run)).to eq(["reply"])
+        wait_until(run.task, "second call settled") { second.finished? }
+        expect(second.wait).to eq(["reply"])
+        expect_lone_retired(peer, run, headers: 4)
+        expect(peer.accepted).to eq(2)
+      ensure
+        queued << true
+      end
+    end
+  end
+
+  # The reader waits for the held head; a close or the caller's cancellation
+  # in that wait ends the call without a resend, and the connection retires.
+  %i[close cancellation].each do |ending|
+    it "ends a lone refused call held in its request head on #{ending} without resending" do
+      source = ConnectRPC::CancellationSource.new
+      with_reset_peer(refusing_second, wait_data: false) do |origin, peer|
+        call = lambda do |transport|
+          outgoing = unary_request(origin)
+          outgoing.cancellation = source.token
+          transport.call(outgoing)
+        end
+        refused_alone(origin, call) do |run|
+          goaway_handled(run)
+          if ending == :close
+            closer = run.task.async { run.transport.close(grace: 0) }
+            expect(outcome(settled(run)).first).to eq("unavailable")
+            closer.wait
+          else
+            source.cancel
+            expect(outcome(settled(run)).first).to eq("canceled")
+          end
+          expect_lone_retired(peer, run, headers: 2)
+          expect(peer.accepted).to eq(1)
+        end
+      end
+    end
+  end
+
+  # An error GOAWAY that leaves an accepted stream fails it at once, without
+  # waiting for the refused stream's held head.
+  it "fails an accepted sibling at once when an error GOAWAY refuses a held request head" do
+    # A wait for the held head would outlast the sibling's wait below.
+    stub_const("ConnectRPC::Async::Internal::CLEANUP_SECONDS", 30)
+    steps = lambda do |stream, _, incoming|
+      next if incoming.path == "/half/sibling"
+
+      goaway_below(stream, Protocol::HTTP2::Error::INTERNAL_ERROR)
+    end
+    with_reset_peer(steps, wait_data: false) do |origin, peer|
+      on_reactor(origin, dynamic_receive_windows: false) do |transport, task|
+        sibling = task.async(finished: false) do
+          transport.open_stream(stream_request(origin, path: "/half/sibling")) do |exchange|
+            exchange.write("sibling")
+            read_all(exchange)
+          end
+        rescue ConnectRPC::Error => e
+          e
+        end
+        wait_until(task, "sibling HEADERS") { peer.headers_frames.any? }
+        resource = transport.instance_variable_get(:@resources).first
+        goaways = []
+        resource.connection.define_singleton_method(:receive_goaway) do |frame|
+          super(frame)
+        ensure
+          goaways << frame
+        end
+        gate = wrap_client(transport, frame_type: Protocol::HTTP2::HeadersFrame::TYPE, whole: true)
+        gate.armed = true
+        result = task.async(finished: false) do
+          early_calls(origin).fetch("Connect unary").call(transport)
+        rescue ConnectRPC::Error => e
+          e
+        end
+        gate.started.dequeue
+        wait_until(task, "GOAWAY handled during the head") { goaways.any? }
+        wait_until(task, "sibling failed while the head is held") { sibling.finished? }
+        expect(outcome(sibling.wait).first).to eq("unavailable")
+        gate.release.enqueue(true)
+        expect(outcome(result.wait)).to eq(["unavailable", "HTTP/2 connection closed"])
+        expect(peer.headers_frames.size).to eq(2)
+        expect(lease_usage(transport)).to eq(0)
+      ensure
+        gate&.release&.enqueue(true)
+      end
+    end
+  end
+
+  # A one-off call's connection usually carries no other stream.
+  it "resends a PerCallTransport call that a GOAWAY refused during its request head on a second connection" do
+    attempts = 0
+    steps = lambda do |stream, _, incoming|
+      next goaway_below(stream, last: 0) if (attempts += 1) == 1
+
+      answer(incoming)
+    end
+    with_reset_peer(steps, wait_data: false) do |origin, peer|
+      gates = []
+      goaways = []
+      allow_any_instance_of(ConnectRPC::Async::Transport).to receive(:setup_connection)
+        .and_wrap_original do |original, resource|
+        connection = original.call(resource)
+        if gates.empty?
+          # Then the peer sends nothing more until its GOAWAY; see #refused_alone.
+          wait_until(Async::Task.current, "SETTINGS acknowledged") do
+            connection.local_settings.instance_variable_get(:@queue).empty?
+          end
+          connection.define_singleton_method(:receive_goaway) do |frame|
+            super(frame)
+          ensure
+            goaways << frame
+          end
+          gate = FrameGate.new(resource.socket, frame_type: Protocol::HTTP2::HeadersFrame::TYPE, whole: true)
+          connection.stream.instance_variable_set(:@io, gate)
+          gate.armed = true
+          gates << gate
+        end
+        connection
+      end
+      with_boundaries do |boundaries|
+        reactor do |task|
+          result = task.async(finished: false) do
+            per_call.call(unary_request(origin))
+          rescue ConnectRPC::Error => e
+            e
+          end
+          wait_until(task, "request head held") { gates.any? }
+          gates.first.started.dequeue
+          wait_until(task, "GOAWAY handled during the head") { goaways.any? }
+          gates.first.release.enqueue(true)
+          response = result.wait
+          expect(response).not_to be_a(ConnectRPC::Error)
+          expect([response.status, response.body]).to eq([200, reply])
+        ensure
+          gates.each { |gate| gate.release.enqueue(true) }
+        end
+        expect([peer.accepted, peer.headers_frames.size]).to eq([2, 2])
+        expect_released(boundaries.take.first, dials: 2)
       end
     end
   end
