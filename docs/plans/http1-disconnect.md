@@ -428,6 +428,10 @@ throughput, non-gating. On one machine, Ruby 3.4.12, as the median of three
 alternating rounds of five runs, it measured 3,133 requests per second on one
 connection with a task per request and 3,419 with the parked task (3,703 and
 3,952 on four connections).
+[#318](https://github.com/jimeh/connectrpc-ruby/issues/318) later retired
+that task; the benchmark harness's `falcon-h1-16b-c1` and `falcon-h1-16b-c8`
+groups run the watcher ablation now (see
+[Benchmarks](../development.md#benchmarks)).
 
 Alternatives:
 

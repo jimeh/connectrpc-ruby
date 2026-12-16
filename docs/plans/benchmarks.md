@@ -101,6 +101,9 @@ through `encode` and `decode` (`docs/design.md:42-43`).
   with `taskset` (`:15-18`, `:108-116`). The client is hand-written HTTP/1.1
   over a raw socket that fails on anything but a 200 (`:83-106`). It records
   the Ruby version but not the machine, the dependencies or YJIT (`:122-124`).
+  [#318](https://github.com/jimeh/connectrpc-ruby/issues/318) retired the task
+  and the script after phase 2 (see [Existing tasks](#existing-tasks)); these
+  line references describe the script as it was.
 - [#273](https://github.com/jimeh/connectrpc-ruby/pull/273) used that method
   before the task existed: 20,000 sequential requests per run, five runs after
   a warm-up, the median reported. It measured about 20% lower Falcon HTTP/1.1
@@ -130,8 +133,8 @@ through `encode` and `decode` (`docs/design.md:42-43`).
   thread's 100 ms time slice (`gems/connectrpc-async/README.md:1433-1437`).
 
 Each package launcher runs a named script under its own bundle, for example
-`http1_benchmark` and `exec` for Falcon
-(`gems/connectrpc-falcon/scripts/run.rb:41-44`) and `window_benchmark` for
+`interop` and `exec` for Falcon
+(`gems/connectrpc-falcon/scripts/run.rb:33-45`) and `window_benchmark` for
 Async (`gems/connectrpc-async/scripts/run.rb:41-46`).
 
 ### Load, soak and fuzz tooling
@@ -591,7 +594,7 @@ relative to the group, not targets.
 
 **Isolation.** Client, server and load driver are separate processes on
 loopback. A supervisor, `scripts/bench.rb`, starts them, pins each to a
-disjoint CPU set with `taskset` when given one, as `http1_benchmark.rb` does,
+disjoint CPU set with `taskset` when given one, as `http1_benchmark.rb` did,
 and sets `GOMAXPROCS` for a Go side to the size of its CPU set so the value is
 explicit and recorded. Pinning is optional because it needs a machine with
 spare cores; an unpinned run is recorded as unpinned. The supervisor follows
@@ -600,7 +603,7 @@ and a cleanup budget, and a report even when a side hangs or fails.
 
 **Measurement window.** Each run warms up for a fixed duration, then measures
 for a fixed duration. The supervisor marks the window's start and end on every
-side through a control pipe, as `http1_benchmark.rb` stops its server through
+side through a control pipe, as `http1_benchmark.rb` stopped its server through
 stdin (`:70-72`), and each side replies with its counters (D3). Phase 1 starts
 with 5 seconds of warm-up and 10 seconds of measurement, then sets the values
 from its observed run-to-run spread and records them. The supervisor runs
@@ -1275,11 +1278,11 @@ toolchain.
 `async:bench:windows` stays as it is: it answers a tuning question through a
 latency proxy that the harness does not model.
 
-`falcon:bench:http1` also stays, with one development-only addition. Its
-hand-written Ruby client measures the same host as the harness's Go driver
-does, so absolute numbers will differ between the two. Phase 1 runs #279's
-"watcher never started" ablation against the unpatched server through both
-tools on one revision. The script has no ablation option
+`falcon:bench:http1` stayed through phase 1, with one development-only
+addition. Its hand-written Ruby client measures the same host as the harness's
+Go driver does, so absolute numbers will differ between the two. Phase 1 runs
+#279's "watcher never started" ablation against the unpatched server through
+both tools on one revision. The script has no ablation option
 (`gems/connectrpc-falcon/scripts/http1_benchmark.rb:23-39`), so phase 1 adds
 one. The server child it spawns (`:112`) always requires the shared
 instrumentation the harness uses, which counts watcher starts, and the
@@ -1301,6 +1304,19 @@ reported as inconclusive, with both results, which is a valid outcome: the
 remaining watcher cost may be within either tool's spread. Phase 2's findings
 propose whether to retire the script. `docs/plans/http1-disconnect.md:426-430`
 keeps its numbers as history.
+
+Phase 2's findings proposed retiring it
+([`2026-12-14-phase2/findings.md`](../../bench/results/2026-12-14-phase2/findings.md#retiring-falconbenchhttp1)),
+and [#318](https://github.com/jimeh/connectrpc-ruby/issues/318) removed the
+task and the script. The harness covers its default run (`falcon-h1`), its
+Rack fallback (`falcon-h1-rack`), its watcher ablation (`falcon-h1-16b-c1` and
+`falcon-h1-16b-c8`) and its CPU pinning (`--cpus`). No harness group runs the
+watcher ablation on the Rack fallback; the Rack fallback memory diagnosis
+([#316](https://github.com/jimeh/connectrpc-ruby/issues/316)) needed neither
+the script nor that ablation
+([`2026-12-15-rack-fallback-memory/findings.md`](../../bench/results/2026-12-15-rack-fallback-memory/findings.md#retiring-falconbenchhttp1-318)).
+The [development guide](../development.md#benchmarks) gives the harness
+command for a quick Falcon HTTP/1.1 check.
 
 ## What the evidence proves
 

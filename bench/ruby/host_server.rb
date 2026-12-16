@@ -96,9 +96,8 @@ module Bench
       host.close(grace: 0)
     end
 
-    # As gems/connectrpc-falcon/scripts/http1_benchmark.rb --fallback does,
-    # the Rack fallback runs with a native server that serves no service,
-    # so every request reaches ConnectRPC::Rack.
+    # The Rack fallback runs with a native server that serves no service, so
+    # every request reaches ConnectRPC::Rack.
     def serve_falcon(server, binding, tls, ready)
       options = if @path == "rack"
                   { server: ::ConnectRPC::Server.new(services: [], binding: binding, handlers: {}),
