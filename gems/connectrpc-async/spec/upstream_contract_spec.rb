@@ -566,13 +566,16 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(stream.local_window.capacity).to eq(131_072)
     end
 
-    it "protocol-http2 keeps a stream idle while its request HEADERS flush and fails the connection on a reset " \
-       "then (delete ResponseStream#send_headers and the deferral in ResponseStream#receive_reset_stream)" do
-      flushing = Class.new do
+    let(:flushing) do
+      Class.new do
         def initialize(&on_flush) = @on_flush = on_flush
         def write_frame(_frame) = nil
         def flush = @on_flush.call
       end
+    end
+
+    it "protocol-http2 keeps a stream idle while its request HEADERS flush and fails the connection on a reset " \
+       "then (delete ResponseStream#send_headers and the deferral in ResponseStream#receive_reset_stream)" do
       connection = stream = observed = nil
       connection = Protocol::HTTP2::Client.new(flushing.new do
         next if observed
@@ -589,6 +592,52 @@ RSpec.describe "connectrpc-async upstream contract" do
       stream = connection.create_stream
       stream.send_headers([[":method", "GET"]], Protocol::HTTP2::END_STREAM)
       expect(observed).to eq([:idle, Protocol::HTTP2::ProtocolError])
+    end
+
+    # Sends request HEADERS with `flags` on a new client stream and, while
+    # they flush, hands the peer's answer to the client as its reader would.
+    # Returns the stream's state and send_headers' ProtocolError message.
+    def answered_during_head(flags, answer)
+      connection = stream = nil
+      answered = false
+      connection = Protocol::HTTP2::Client.new(flushing.new do
+        next if answered
+
+        answered = true
+        case answer
+        when :goaway
+          frame = Protocol::HTTP2::GoawayFrame.new
+          frame.pack(0, Protocol::HTTP2::Error::NO_ERROR, "")
+          connection.receive_goaway(frame)
+        else
+          frame = Protocol::HTTP2::HeadersFrame.new(stream.id, answer == :ended ? Protocol::HTTP2::END_STREAM : 0)
+          frame.pack(connection.encode_headers([[":status", "200"]]))
+          connection.receive_headers(frame)
+        end
+      end)
+      stream = connection.create_stream
+      begin
+        stream.send_headers([[":method", "GET"]], flags)
+        [stream.state, nil]
+      rescue Protocol::HTTP2::ProtocolError => e
+        [stream.state, e.message]
+      end
+    end
+
+    { [0, :head] => [:open, "Cannot open stream in state: open"],
+      [0, :ended] => [:half_closed_remote, "Cannot open stream in state: half_closed_remote"],
+      [0, :goaway] => [:closed, "Cannot open stream in state: closed"] }.each do |(flags, answer), observed|
+      it "protocol-http2 fails a stream left #{observed.first} by the reader while its request HEADERS flush " \
+         "(delete the #{observed.first} case of ResponseStream#open!)" do
+        expect(answered_during_head(flags, answer)).to eq(observed)
+      end
+    end
+
+    { ended: "response ended", goaway: "reader closed the stream" }.each do |answer, during|
+      it "protocol-http2 marks a stream half_closed_local after request HEADERS with END_STREAM even when the " \
+         "#{during} during their flush (delete the END_STREAM case of ResponseStream#send_headers)" do
+        expect(answered_during_head(Protocol::HTTP2::END_STREAM, answer)).to eq([:half_closed_local, nil])
+      end
     end
 
     it "protocol-http2 sizes a new stream's receive window from acknowledged SETTINGS only " \

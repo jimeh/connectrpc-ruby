@@ -1082,6 +1082,13 @@ module ConnectRPC
         # an idle stream. A peer that read the HEADERS may reset the stream
         # while a full socket holds the flush. That reset waits here for the
         # flush and then ends only this stream, as in connect-go.
+        #
+        # A head with END_STREAM then becomes half_closed_local even when the
+        # reader closed the stream during the flush, or the whole response
+        # arrived; the stream stays closed, or closes, as it would had that
+        # happened after the flush, and cleanup does not reset it. A GOAWAY
+        # removes a refused stream before it closes it, so only a close that
+        # ran counts: until it runs, the refusal must still reach the call.
         def send_headers(headers, flags = 0)
           return super unless state == :idle
 
@@ -1091,24 +1098,35 @@ module ConnectRPC
           ensure
             @head_flushing = false
           end
+          if flags.anybits?(::Protocol::HTTP2::END_STREAM)
+            if @closed_run then @state = :closed
+            elsif @response_complete && connection.streams[id].equal?(self) then close!
+            end
+          end
           reset = @head_reset
           @head_reset = nil
           receive_reset_stream(reset) if reset && !closed?
         end
 
-        # protocol-http2 opens a stream once its request HEADERS are flushed.
-        # A response that ended during that flush already moved the stream to
-        # half_closed_remote, and the body attached next starts retired.
+        # protocol-http2 opens a stream once its request HEADERS are flushed,
+        # and fails the call if the stream already left idle. The client's
+        # reader moves it during the flush on the peer's answer: response
+        # HEADERS open it, or end it as half_closed_remote, and a GOAWAY below
+        # it closes it as refused. The stream keeps that state, as it would
+        # had the answer arrived after the flush. A response that ended
+        # retires the body attached next; on a closed stream the body is
+        # closed and the call reads the close.
         def open!
-          return super unless state == :half_closed_remote
+          return super if state == :idle
 
-          @response_ended = true
+          @response_ended = true if state == :half_closed_remote
           self
         end
 
         # A response that ended was fully received, so a close with an error,
         # as by connection retirement, keeps its unread bytes for the caller.
         def closed(error)
+          @closed_run = true
           detach_input if @response_ended
           super
         end

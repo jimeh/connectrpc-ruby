@@ -41,6 +41,7 @@ module ConnectRPC
           ["async-http", :send_headers, :public, "(*, **, &)", "#{H2}::Stream"],
           ["async-http", :finish_output, :public, "(_ = ?)", "#{H2}::Stream"],
           ["protocol-http2", :receive_reset_stream, :public, "(_)", "Protocol::HTTP2::Stream"],
+          ["protocol-http2", :open!, :public, "()", "Protocol::HTTP2::Stream"],
           ["protocol-http2", :request_window_update, :public, "()", "Protocol::HTTP2::FlowControlled"]
         ].freeze
         # ListUnlink wraps async's own List#remove! and reads and writes the
