@@ -43,9 +43,9 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
     peer&.stop
   end
 
-  # Writes a response head in the request's protocol.
+  # Writes a response head in the request's protocol; a GET is unary.
   def head(incoming, status: 200, flags: 0, **fields)
-    type = Array(incoming.headers["content-type"]).first
+    type = Array(incoming.headers["content-type"]).first || HalfOpenPeer::CONTENT_TYPES.fetch(:unary)
     incoming.stream.send_headers([[":status", status.to_s], ["content-type", type],
                                   *fields.map { |name, value| [name.to_s.tr("_", "-"), value.to_s] }], flags)
   end
@@ -185,6 +185,76 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
     incoming.body.join
     head(incoming)
     incoming.stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+  end
+
+  # Answers a call in its protocol with `reply` once its request ended. With
+  # `early`, the response head goes first, before the request body is read.
+  def answer(incoming, early: false)
+    head(incoming) if early
+    incoming.body&.join
+    head(incoming) unless early
+    stream = incoming.stream
+    case Array(incoming.headers["content-type"]).first
+    when HalfOpenPeer::CONTENT_TYPES.fetch(:grpc)
+      stream.send_data(half_open_envelope(0, reply))
+      stream.send_headers([%w[grpc-status 0]], Protocol::HTTP2::END_STREAM)
+    when HalfOpenPeer::CONTENT_TYPES.fetch(:connect) then stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
+    else stream.send_data(reply, Protocol::HTTP2::END_STREAM)
+    end
+  end
+
+  # A graceful GOAWAY whose last stream ID is below the stream.
+  def goaway_below(stream)
+    frame = Protocol::HTTP2::GoawayFrame.new
+    frame.pack(stream.id - 2, Protocol::HTTP2::Error::NO_ERROR, "")
+    stream.connection.write_frame(frame)
+  end
+
+  # Runs `call` on a Transport while the client's write of the call's request
+  # head is held after the whole head reached the peer, as a full socket holds
+  # its flush, until the client's reader has run the connection's `hook` for
+  # the peer's answer. A sibling stream is in flight on the same connection
+  # throughout and completes. Yields the call's result or ConnectRPC::Error,
+  # the Transport and the call's first stream ID.
+  def answered_during_head(origin, peer, hook, call)
+    on_reactor(origin) do |transport, task|
+      close_sibling = Async::Queue.new
+      sibling = task.async(finished: false) do
+        transport.open_stream(stream_request(origin, path: "/half/sibling")) do |exchange|
+          exchange.write("sibling")
+          close_sibling.dequeue
+          exchange.close_send
+          read_all(exchange)
+        end
+      end
+      wait_until(task, "sibling HEADERS") { peer.headers_frames.any? }
+      connection = transport.instance_variable_get(:@resources).first.connection
+      handled = []
+      connection.define_singleton_method(hook) do |frame|
+        super(frame)
+      ensure
+        handled << frame
+      end
+      gate = wrap_client(transport, frame_type: Protocol::HTTP2::HeadersFrame::TYPE, whole: true)
+      gate.armed = true
+      result = task.async(finished: false) do
+        call.call(transport)
+      rescue ConnectRPC::Error => e
+        e
+      end
+      gate.started.dequeue
+      # Until the sibling's request ends, the peer sends nothing else.
+      wait_until(task, "#{hook} handled during the head") { handled.any? }
+      gate.release.enqueue(true)
+      id = peer.headers_frames[1][1]
+      outcome = result.wait
+      close_sibling.enqueue(true)
+      expect(sibling.wait).to eq(complete_stream)
+      yield outcome, transport, id
+    ensure
+      gate&.release&.enqueue(true)
+      close_sibling&.enqueue(true)
+    end
   end
 end
 
@@ -605,6 +675,76 @@ RSpec.describe "Connect calls reset by the peer" do
         end
       end
     end
+
+  # Calls whose request head the peer answers while the client still writes
+  # it. A GET's head carries END_STREAM; the others open the stream.
+  def early_calls(origin)
+    get = ConnectRPC::Method.new(service: "half", name: "Stream", request_type: AsyncHelpers::MESSAGE,
+                                 response_type: AsyncHelpers::MESSAGE, idempotency: :no_side_effects)
+    { "Connect unary" => ->(transport) { invoke(core_client(origin, transport), :unary, 0) },
+      "Connect GET" => lambda do |transport|
+        [core_client(origin, transport, use_get: true).call(get, message("x"), timeout: 10).message.name]
+      end,
+      "gRPC unary" => ->(transport) { invoke(core_client(origin, transport, protocol: :grpc), :unary, 0) },
+      "Connect server stream" => ->(transport) { invoke(core_client(origin, transport), :server, 0) } }
+  end
+
+  # A GET has no body to wait for, so its whole response arrives at once.
+  { "Connect unary" => :receive_headers, "gRPC unary" => :receive_headers,
+    "Connect server stream" => :receive_headers, "Connect GET" => :receive_data }.each do |name, hook|
+    it "reads the response to a #{name} call whose response #{hook == :receive_data ? 'ended' : 'head arrived'} " \
+       "during its request head" do
+      steps = lambda do |_, _, incoming|
+        next answer_sibling(incoming) if incoming.path == "/half/sibling"
+
+        answer(incoming, early: true)
+      end
+      with_reset_peer(steps, wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch(name)
+        answered_during_head(origin, peer, hook, call) do |outcome, transport, id|
+          expect(outcome).to eq(["reply"])
+          # Neither reset nor sent again.
+          expect(client_resets(peer, id)).to be_empty
+          expect(peer.headers_frames.size).to eq(2)
+          expect(call.call(transport)).to eq(["reply"])
+          expect(peer.goaways).to be_empty
+          expect(peer.accepted).to eq(1)
+        end
+      end
+    end
+  end
+
+  # Only a Connect unary call is sent again after a refusal.
+  { "Connect unary" => true, "Connect GET" => true, "Connect server stream" => false }.each do |name, resent|
+    it "treats a #{name} call that a GOAWAY refused during its request head as refused" do
+      attempts = 0
+      steps = lambda do |stream, _, incoming|
+        next answer_sibling(incoming) if incoming.path == "/half/sibling"
+        next goaway_below(stream) if (attempts += 1) == 1
+
+        answer(incoming)
+      end
+      with_reset_peer(steps, wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch(name)
+        answered_during_head(origin, peer, :receive_goaway, call) do |outcome, transport, id|
+          if resent
+            expect(outcome).to eq(["reply"])
+          else
+            # As for a GOAWAY refusal after the request head.
+            expect(outcome(outcome)).to eq(["unavailable", "HTTP/2 transport failed"])
+            causes = []
+            error = outcome
+            causes << [error.class, error.message] while (error = error.cause)
+            expect(causes).to eq([[Protocol::HTTP::RefusedError, "GOAWAY: request not processed."]])
+          end
+          expect(client_resets(peer, id)).to be_empty
+          expect(peer.headers_frames.size).to eq(resent ? 3 : 2)
+          expect(call.call(transport)).to eq(["reply"])
+          expect(peer.accepted).to eq(2)
+        end
+      end
+    end
+  end
 
   it "reports the second code when a refused unary call's retry is reset" do
     attempts = [Protocol::HTTP2::Error::REFUSED_STREAM, Protocol::HTTP2::Error::CANCEL]

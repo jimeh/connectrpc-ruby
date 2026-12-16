@@ -1082,6 +1082,10 @@ module ConnectRPC
         # an idle stream. A peer that read the HEADERS may reset the stream
         # while a full socket holds the flush. That reset waits here for the
         # flush and then ends only this stream, as in connect-go.
+        #
+        # A head with END_STREAM then becomes half_closed_local even when the
+        # whole response arrived during the flush; the stream closes instead,
+        # as it would had the response arrived after the flush.
         def send_headers(headers, flags = 0)
           return super unless state == :idle
 
@@ -1091,18 +1095,25 @@ module ConnectRPC
           ensure
             @head_flushing = false
           end
+          close! if flags.anybits?(::Protocol::HTTP2::END_STREAM) && @response_complete &&
+                    connection.streams[id].equal?(self)
           reset = @head_reset
           @head_reset = nil
           receive_reset_stream(reset) if reset && !closed?
         end
 
-        # protocol-http2 opens a stream once its request HEADERS are flushed.
-        # A response that ended during that flush already moved the stream to
-        # half_closed_remote, and the body attached next starts retired.
+        # protocol-http2 opens a stream once its request HEADERS are flushed,
+        # and fails the call if the stream already left idle. The client's
+        # reader moves it during the flush on the peer's answer: response
+        # HEADERS open it, or end it as half_closed_remote, and a GOAWAY below
+        # it closes it as refused. The stream keeps that state, as it would
+        # had the answer arrived after the flush. A response that ended
+        # retires the body attached next; on a closed stream the body is
+        # closed and the call reads the close.
         def open!
-          return super unless state == :half_closed_remote
+          return super if state == :idle
 
-          @response_ended = true
+          @response_ended = true if state == :half_closed_remote
           self
         end
 
