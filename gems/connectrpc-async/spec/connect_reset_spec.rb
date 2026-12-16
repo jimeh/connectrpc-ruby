@@ -320,14 +320,20 @@ module ConnectResetPeer # rubocop:disable Metrics/ModuleLength
   # whether the call is resent.
   HELD_RESETS = { ["Connect unary", 8, true] => false, ["Connect GET", 8, true] => false,
                   ["Connect unary", 0, true] => false, ["Connect unary", 7, true] => true,
-                  ["Connect GET", 7, true] => true, ["Connect unary", 7, false] => false }.freeze
+                  ["Connect GET", 7, true] => true, ["Connect unary", 7, false] => false,
+                  ["gRPC unary", 8, true] => false, ["gRPC unary", 0, true] => false }.freeze
+  # What a gRPC call reports for a reset before its response head.
+  GRPC_RESETS = { 8 => ["canceled", "HTTP/2 stream reset"],
+                  0 => ["internal", "HTTP/2 NO_ERROR reset without gRPC status"] }.freeze
 
   # A call that HELD_RESETS does not resend fails as for a reset before the
   # response head: with the reset's code on its cause chain, none for an
   # orderly close, and a refused call's cause is the reset's refusal, not the
   # GOAWAY's.
-  def expect_reset_outcome(outcome, code)
+  def expect_reset_outcome(outcome, code, name = "Connect unary")
     expect(outcome).to be_a(ConnectRPC::Error)
+    return expect(outcome(outcome)).to(eq(GRPC_RESETS.fetch(code))) if name.start_with?("gRPC")
+
     expect(outcome(outcome)).to eq(BEFORE_HEAD.fetch(code))
     if code == Protocol::HTTP2::Error::REFUSED_STREAM
       expect(causes(outcome)).to eq([[Protocol::HTTP::RefusedError, "Stream refused."]])
@@ -874,7 +880,7 @@ RSpec.describe "Connect calls reset by the peer" do
         policy = ConnectRPC::Async::ConnectionPolicy.new(retry_refused: retry_refused)
         answered_during_head(origin, peer, :receive_goaway, call,
                              connection_policy: policy) do |outcome, transport, id|
-          resent ? expect(outcome).to(eq(["reply"])) : expect_reset_outcome(outcome, code)
+          resent ? expect(outcome).to(eq(["reply"])) : expect_reset_outcome(outcome, code, name)
           expect(client_resets(peer, id)).to be_empty
           expect(peer.headers_frames.size).to eq(resent ? 3 : 2)
           expect(call.call(transport)).to eq(["reply"])
@@ -988,7 +994,7 @@ RSpec.describe "Connect calls reset by the peer" do
           goaway_handled(run)
           run.gate.release.enqueue(true)
           outcome = settled(run)
-          resent ? expect(outcome).to(eq(["reply"])) : expect_reset_outcome(outcome, code)
+          resent ? expect(outcome).to(eq(["reply"])) : expect_reset_outcome(outcome, code, name)
           expect_lone_retired(peer, run, headers: resent ? 3 : 2)
           expect(call.call(run.transport)).to eq(["reply"])
           expect(peer.accepted).to eq(2)

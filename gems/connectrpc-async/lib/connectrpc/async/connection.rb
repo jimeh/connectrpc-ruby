@@ -709,20 +709,7 @@ module ConnectRPC
         end
 
         def receive_reset_stream(frame)
-          if @grpc
-            @grpc_reset = frame.unpack
-            if @grpc_reset == ::Protocol::HTTP2::Error::NO_ERROR
-              fields = @grpc_initial_end_stream ? @grpc_initial_headers : @grpc_trailers
-              statuses = fields && fields["grpc-status"]
-              unless statuses && statuses.size == 1 && !GRPCProtocol.status_number(statuses.first).nil?
-                @grpc_error ||= Error.new(:internal, "HTTP/2 NO_ERROR reset without gRPC status")
-              end
-            else
-              code = { 3 => :resource_exhausted, 7 => :unavailable, 8 => :canceled,
-                       11 => :resource_exhausted, 12 => :permission_denied }.fetch(@grpc_reset, :internal)
-              @grpc_error ||= Error.new(code, "HTTP/2 stream reset")
-            end
-          end
+          record_grpc_reset(frame.unpack) if @grpc
           @input&.retire(nil, discard: true) unless state == :idle || frame.unpack == ::Protocol::HTTP2::Error::NO_ERROR
           super
         end
@@ -828,6 +815,22 @@ module ConnectRPC
         private
 
         def output_class = Output
+
+        # The gRPC status a peer reset with `code` gives the call.
+        def record_grpc_reset(code)
+          @grpc_reset = code
+          if code == ::Protocol::HTTP2::Error::NO_ERROR
+            fields = @grpc_initial_end_stream ? @grpc_initial_headers : @grpc_trailers
+            statuses = fields && fields["grpc-status"]
+            unless statuses && statuses.size == 1 && !GRPCProtocol.status_number(statuses.first).nil?
+              @grpc_error ||= Error.new(:internal, "HTTP/2 NO_ERROR reset without gRPC status")
+            end
+          else
+            status = { 3 => :resource_exhausted, 7 => :unavailable, 8 => :canceled,
+                       11 => :resource_exhausted, 12 => :permission_denied }.fetch(code, :internal)
+            @grpc_error ||= Error.new(status, "HTTP/2 stream reset")
+          end
+        end
 
         # Called for an accepted DATA frame with END_STREAM, before its reader
         # can see the body end. Only a client response stream records it.
@@ -1228,6 +1231,7 @@ module ConnectRPC
           reset = @head_reset or return error
           @head_reset = nil
           code = reset.unpack
+          record_grpc_reset(code) if @grpc
           record_reset(code)
           case code
           when ::Protocol::HTTP2::Error::REFUSED_STREAM then ::Protocol::HTTP::RefusedError.new("Stream refused.")
