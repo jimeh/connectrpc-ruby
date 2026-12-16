@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.6](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.5...v0.5.6) (2026-12-16)
+
+
+### Bug Fixes
+
+* **async:** keep a reset during the request head from failing the connection ([#327](https://github.com/jimeh/connectrpc-ruby/issues/327)) ([c5ed495](https://github.com/jimeh/connectrpc-ruby/commit/c5ed495f34805e72bb1de2d58a62dc1d67fca75c))
+
 ## [0.5.5](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.4...v0.5.5) (2026-12-15)
 
 
