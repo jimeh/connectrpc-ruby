@@ -797,25 +797,56 @@ RSpec.describe FuzzCampaign::Hyper do
   end
 
   # The focused `mise run hyper:fuzz` path of the launcher, with a scripted
-  # `cargo` on PATH in place of `cargo test`: it gets the launcher's arguments
-  # and writes the records the Rust harness writes. Returns the exit status
-  # and stderr.
-  def launch(body, *, env: {})
+  # `cargo` on PATH in place of the build: by default it prints the JSON
+  # message naming a scripted test binary, which gets the launcher's
+  # arguments and writes the records the Rust harness writes. build replaces
+  # the scripted build's Ruby source. Returns the PATH directory.
+  def scripted(body, build: nil)
     bin = File.join(File.dirname(@directory), "bin")
+    binary = File.join(bin, "test-binary")
     FileUtils.mkdir_p(bin)
-    File.write(File.join(bin, "cargo"), "#!#{RbConfig.ruby}\nrequire \"json\"\n#{binary_helpers}\n#{body}\n")
-    File.chmod(0o755, File.join(bin, "cargo"))
+    File.write(binary, "#!#{RbConfig.ruby}\nrequire \"json\"\n#{binary_helpers}\n#{body}\n")
+    build ||= <<~RUBY
+      abort "arguments" unless ARGV == %w[test --locked --lib --no-run --message-format=json-render-diagnostics]
+      puts JSON.generate(reason: "compiler-artifact", profile: { test: false }, executable: nil)
+      puts JSON.generate(reason: "compiler-artifact", profile: { test: true }, executable: #{binary.inspect})
+    RUBY
+    File.write(File.join(bin, "cargo"), "#!#{RbConfig.ruby}\nrequire \"json\"\n#{build}\n")
+    [binary, File.join(bin, "cargo")].each { |file| File.chmod(0o755, file) }
+    bin
+  end
+
+  def launcher_environment(bin)
     variables = %w[SEED CASES ONLY CASE REPLAY REPORT PROGRESS].to_h { |name| ["CONNECTRPC_FUZZ_#{name}", nil] }
-    _, errors, status = Open3.capture3(variables.merge("PATH" => "#{bin}:#{ENV.fetch('PATH')}", **env), RbConfig.ruby,
+    variables.merge("PATH" => "#{bin}:#{ENV.fetch('PATH')}")
+  end
+
+  # Runs the launcher on scripted; returns the exit status and stderr.
+  def launch(body, *, env: {}, build: nil)
+    _, errors, status = Open3.capture3(launcher_environment(scripted(body, build: build)).merge(env), RbConfig.ruby,
                                        File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"),
                                        *)
     [status.exitstatus, errors]
   end
 
+  # A child that records the signal it gets, and whether the report
+  # directory still existed then, before it dies by that signal.
+  def stopper(signal, started, received) = <<~RUBY
+    Signal.trap(#{signal.inspect}) do
+      report = ENV.fetch("CONNECTRPC_FUZZ_REPORT", nil)
+      File.write(#{received.inspect}, JSON.generate([#{signal.inspect}, report, report && File.directory?(report)]))
+      Signal.trap(#{signal.inspect}, "SYSTEM_DEFAULT")
+      Process.kill(#{signal.inspect}, Process.pid)
+    end
+    File.write(#{started.inspect}, Process.pid.to_s)
+    sleep
+  RUBY
+
   describe "the focused launcher" do
-    it "passes a run whose records show every selected property passed in full" do
+    it "builds the test binary, then runs it from the crate with the fuzz_ filter" do
       status, errors = launch(<<~RUBY)
-        abort "arguments" unless ARGV == %w[test --locked --lib fuzz_ -- --nocapture]
+        abort "arguments" unless ARGV == %w[fuzz_ --nocapture]
+        abort "directory \#{Dir.pwd}" unless Dir.pwd.end_with?("/gems/connectrpc-hyper/ext/connectrpc_hyper")
         clean_run(cases: 1.0, base: 3)
       RUBY
       expect([status, errors]).to eq([0, ""])
@@ -823,6 +854,17 @@ RSpec.describe FuzzCampaign::Hyper do
 
     it "keeps a failing test binary's exit status" do
       expect(launch("clean_run(cases: 1.0, base: 3)\nexit 3")).to eq([3, ""])
+    end
+
+    it "exits with a failed build's status without running the test binary" do
+      ran = File.join(File.dirname(@directory), "ran")
+      status, errors = launch("File.write(#{ran.inspect}, '')", build: "warn 'error: could not compile'\nexit 101")
+      expect([status, errors, File.exist?(ran)]).to eq([101, "error: could not compile\n", false])
+    end
+
+    it "fails a build that names no test binary" do
+      status, errors = launch("", build: "puts JSON.generate(reason: 'build-finished', success: true)")
+      expect([status, errors]).to eq([1, "hyper:fuzz: cargo built no test binary\n"])
     end
 
     it "fails an exit 0 whose test binary arguments selected no property test" do
@@ -847,48 +889,37 @@ RSpec.describe FuzzCampaign::Hyper do
                     env: { "CONNECTRPC_FUZZ_REPLAY" => replay })).to eq([0, ""])
     end
 
-    it "exits by the signal that ended cargo" do
-      bin = File.join(File.dirname(@directory), "bin")
-      FileUtils.mkdir_p(bin)
-      File.write(File.join(bin, "cargo"), "#!#{RbConfig.ruby}\nProcess.kill(\"INT\", Process.pid)\nsleep\n")
-      File.chmod(0o755, File.join(bin, "cargo"))
-      _, status = Open3.capture2e({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, RbConfig.ruby,
-                                  File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"))
-      expect(status.termsig).to eq(Signal.list.fetch("INT"))
+    it "exits by the signal that ended the build or the test binary" do
+      interrupt = "Process.kill(\"INT\", Process.pid)\nsleep"
+      [{ build: interrupt }, {}].each do |options|
+        _, status = Open3.capture2e(launcher_environment(scripted(interrupt, **options)), RbConfig.ruby,
+                                    File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"))
+        expect(status.termsig).to eq(Signal.list.fetch("INT")), options.inspect
+      end
     end
 
     # A signal sent to the launcher alone, as mise forwards TERM to its task,
-    # must reach cargo rather than leave it running without its report
-    # directory.
-    %w[TERM HUP QUIT].each do |signal|
-      it "forwards #{signal} to cargo and exits by it" do
+    # must reach the running child rather than leave it running without its
+    # report directory: cargo would not pass it on to the test binary.
+    [["TERM", :build], ["TERM", :binary], ["HUP", :binary], ["QUIT", :binary]].each do |signal, phase|
+      it "forwards #{signal} to the #{phase == :build ? 'build' : 'test binary'} and exits by it" do
         base = File.dirname(@directory)
-        bin = File.join(base, "bin")
-        started = File.join(base, "cargo.pid")
-        received = File.join(base, "cargo.signal")
-        FileUtils.mkdir_p(bin)
-        File.write(File.join(bin, "cargo"), <<~RUBY)
-          #!#{RbConfig.ruby}
-          Signal.trap(#{signal.inspect}) do
-            File.write(#{received.inspect}, #{signal.inspect})
-            Signal.trap(#{signal.inspect}, "SYSTEM_DEFAULT")
-            Process.kill(#{signal.inspect}, Process.pid)
-          end
-          File.write(#{started.inspect}, Process.pid.to_s)
-          sleep
-        RUBY
-        File.chmod(0o755, File.join(bin, "cargo"))
-        launcher = Process.spawn({ "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }, RbConfig.ruby,
+        started = File.join(base, "child.pid")
+        received = File.join(base, "child.signal")
+        script = stopper(signal, started, received)
+        bin = phase == :build ? scripted("", build: script) : scripted(script)
+        launcher = Process.spawn(launcher_environment(bin), RbConfig.ruby,
                                  File.join(FuzzCampaign::ROOT, "gems/connectrpc-hyper/scripts/fuzz.rb"),
                                  out: File::NULL, err: File::NULL, pgroup: true)
         begin
           deadline = Fuzz.now + 10
           sleep(0.01) until File.size?(started) || Fuzz.now > deadline
-          expect(File.size?(started)).to be_truthy, "cargo never started"
+          expect(File.size?(started)).to be_truthy, "the #{phase} never started"
           Process.kill(signal, launcher)
           _, status = Process.wait2(launcher)
-          expect([status.termsig, File.exist?(received) && File.read(received)])
-            .to eq([Signal.list.fetch(signal), signal])
+          seen, report, existed = File.exist?(received) ? JSON.parse(File.read(received)) : []
+          expect([status.termsig, seen]).to eq([Signal.list.fetch(signal), signal])
+          expect([existed, File.exist?(report)]).to eq([true, false]) if phase == :binary
         ensure
           begin
             Process.kill("KILL", -launcher)
