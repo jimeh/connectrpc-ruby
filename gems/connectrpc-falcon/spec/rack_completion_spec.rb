@@ -646,9 +646,11 @@ RSpec.describe "Falcon Rack fallback completion" do
   end
 
   # The stream writes END_STREAM before its body closes, so completion runs
-  # once the client has the whole response, and the client has no open stream
-  # left to reset. A stream that never got END_STREAM out passes the stream's
-  # error to the callbacks instead (fallback_delivery_window_spec.rb).
+  # only after the whole response is written, and the client reads it to the
+  # end while a callback holds completion. This request ended with its
+  # HEADERS, so END_STREAM also closes the stream. A stream that never got
+  # END_STREAM out passes the stream's error to the callbacks instead
+  # (fallback_delivery_window_spec.rb).
   describe "when an HTTP/2 client has read END_STREAM during completion" do
     it "runs the callback to completion with no error while sibling streams progress" do
       reactor do |task|

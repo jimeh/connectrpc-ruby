@@ -57,14 +57,21 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
   end
 
   # Once the body's DATA frame is written, a task of the example's own takes
-  # the connection's frame guard and keeps it until the stream closes. The
-  # output then announces that it is finishing, and waits for the guard to
-  # write END_STREAM.
-  def hold_guard(parent, stream, entered)
+  # the connection's frame guard and keeps it until the stream closes, whose
+  # error it records in `closed_with`. The output then announces that it is
+  # finishing, and waits for the guard to write END_STREAM. With
+  # `output_cancelled`, a cancelled holder keeps the guard until the output's
+  # wait for it is cancelled too.
+  def hold_guard(parent, stream, entered, closed_with = [], output_cancelled: nil)
     closed = Async::Promise.new
     holder = nil
     hook = Module.new do
-      define_method(:closed) { |error| super(error).tap { closed.resolve(true) } }
+      define_method(:closed) do |error|
+        super(error).tap do
+          closed_with << error
+          closed.resolve(true)
+        end
+      end
       define_method(:write_data) do |data, flags = 0, **options|
         super(data, flags, **options).tap do
           next if holder || flags.anybits?(Protocol::HTTP2::END_STREAM)
@@ -73,6 +80,10 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
             connection.synchronize do
               entered.enqueue(:guard_held)
               closed.wait
+            rescue Async::Cancel
+              raise unless output_cancelled
+
+              output_cancelled.wait
             end
           end
         end
@@ -80,6 +91,9 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
       define_method(:finish_output) do |*args|
         entered.enqueue(:finishing)
         super(*args)
+      rescue Async::Cancel
+        output_cancelled&.resolve(true)
+        raise
       end
     end
     stream.singleton_class.prepend(hook)
@@ -129,12 +143,114 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
     end
   end
 
+  # Retirement stops the output while END_STREAM waits for the frame guard,
+  # or the output finds the connection retiring once it holds the guard.
+  # Either way the body closes with the error the connection closes its
+  # streams with, not that cancellation or a closed-stream error.
+  { "once it holds the frame guard" => false, "while it waits for the frame guard" => true }.each do |name, stopped|
+    it "closes a fallback body with the connection's error when the client disconnects before END_STREAM (#{name})" do
+      reactor do |task|
+        closes = []
+        closing = Async::Queue.new
+        entered = Async::Queue.new
+        release = Async::Promise.new
+        release.resolve(true)
+        output_cancelled = Async::Promise.new if stopped
+        streams = []
+        closed_with = []
+        fallback = lambda do |request|
+          streams << request.stream
+          hold_guard(task, request.stream, entered, closed_with, output_cancelled: output_cancelled)
+          Protocol::HTTP::Response[200, {}, held_body(closes, closing, release)]
+        end
+        with_host(fallback) do |host|
+          raw, connection = h2c(host)
+          response = connection.call(page)
+          expect(response.body.read).to eq("page")
+          expect(entered.dequeue).to eq(:guard_held)
+          expect(entered.dequeue).to eq(:finishing)
+          raw.shutdown(Socket::SHUT_RDWR)
+          closing.dequeue
+          wait_until(task, "the connection to close the stream") { streams.first.closed? }
+          expect(output_cancelled).to be_resolved if stopped
+          expect(closed_with.size).to eq(1)
+          expect(closed_with.first).to be_a(EOFError)
+          expect(closes).to eq(closed_with)
+        ensure
+          connection&.close
+          AsyncHelpers::INTERNAL.raw_close(raw) if raw
+        end
+      end
+    end
+  end
+
+  # A HEAD response closes its body while it holds the frame guard. A reset
+  # stream's output closes its body without waiting for that guard, so a
+  # sibling HEAD body whose close waits for that body cannot stall both.
+  it "closes a reset fallback body while a sibling HEAD body's close holds the frame guard" do
+    reactor do |task|
+      closes = []
+      reading = Async::Queue.new
+      head_closing = Async::Queue.new
+      get_closed = Async::Promise.new
+      stalled = Protocol::HTTP::Body::Buffered.wrap([])
+      stalled.define_singleton_method(:read) do
+        reading.enqueue(true)
+        Async::Promise.new.wait
+      end
+      stalled.define_singleton_method(:close) do |error = nil|
+        closes << error
+        get_closed.resolve(true)
+        super(error)
+      end
+      sibling = Protocol::HTTP::Body::Buffered.wrap(["unused"])
+      sibling.define_singleton_method(:close) do |error = nil|
+        head_closing.enqueue(true)
+        get_closed.wait
+        super(error)
+      end
+      fallback = ->(request) { Protocol::HTTP::Response[200, {}, request.method == "HEAD" ? sibling : stalled] }
+      with_host(fallback) do |_, connect|
+        connection = connect.call
+        response = connection.call(page)
+        reading.dequeue
+        head = task.async do
+          connection.call(Protocol::HTTP::Request["HEAD", "/page", {}, nil, scheme: "http", authority: "127.0.0.1"])
+        end
+        head_closing.dequeue
+        response.stream.send_reset_stream(Protocol::HTTP2::Error::CANCEL)
+        wait_until(task, "the reset stream's body to close") { closes.any? }
+        expect(closes.size).to eq(1)
+        expect(closes.first).to be_a(Async::Cancel)
+        expect(task.with_timeout(2) { head.wait }.status).to eq(200)
+      ensure
+        get_closed.resolve(true) unless get_closed.resolved?
+      end
+    end
+  end
+
+  # A body that adds a trailer once read to its end, so the stream ends with
+  # a trailer HEADERS frame rather than an empty DATA frame.
+  def trailing_body(headers, closes, closing, release)
+    body = held_body(closes, closing, release)
+    body.define_singleton_method(:read) do
+      super().tap { |chunk| headers.add("digest", "sha-256=X48E9qOokqqrvdts8nOJRJN3OWDUoyWxBf7kbu9DBPE=") unless chunk }
+    end
+    body
+  end
+
   # The reader takes the reset while the writer flushes END_STREAM. Once the
   # write returns, protocol-http2 would move a stream whose request is still
   # open to half-closed (local), and close one whose request ended a second
-  # time, without the reset's error.
-  { "ended" => nil, "open" => -> { Protocol::HTTP::Body::Writable.new } }.each do |name, request_body|
-    it "keeps a stream closed with a reset that arrives while END_STREAM flushes (#{name} request)" do
+  # time, without the reset's error. The END_STREAM is an empty DATA frame,
+  # or a trailer HEADERS frame.
+  ends = {
+    "DATA" => [Protocol::HTTP2::DataFrame, ->(_headers, *held) { held_body(*held) }],
+    "trailer HEADERS" => [Protocol::HTTP2::HeadersFrame, ->(headers, *held) { trailing_body(headers, *held) }]
+  }
+  requests = { "ended" => nil, "open" => -> { Protocol::HTTP::Body::Writable.new } }
+  ends.to_a.product(requests.to_a).each do |(frame_name, (frame_class, body_for)), (name, request_body)|
+    it "keeps a stream closed with a reset that arrives while its END_STREAM #{frame_name} flushes (#{name} request)" do
       reactor do |task|
         closes = []
         closing = Async::Queue.new
@@ -146,9 +262,10 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           stream = request.stream
           streams << stream
           gates << hold_after_flush(stream.connection) do |frame|
-            frame.is_a?(Protocol::HTTP2::DataFrame) && frame.end_stream? && frame.stream_id == stream.id
+            frame.is_a?(frame_class) && frame.end_stream? && frame.stream_id == stream.id
           end
-          Protocol::HTTP::Response[200, {}, held_body(closes, closing, release)]
+          headers = Protocol::HTTP::Headers.new
+          Protocol::HTTP::Response[200, headers, instance_exec(headers, closes, closing, release, &body_for)]
         end
         with_host(fallback) do |_, connect|
           connection = connect.call
@@ -197,6 +314,56 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           closing.dequeue
           expect_slot_held(task, connect, release)
           expect(closes).to eq([nil])
+        ensure
+          release.resolve(true) unless release.resolved?
+        end
+      end
+    end
+
+    # Retirement can stop the dispatch worker while it waits for the output
+    # of a stream the peer reset, whose body's close defers cancellation. The
+    # slot stays held until that output finishes, not only until the worker
+    # ends.
+    it "holds a reset fallback's slot while its body closes after retirement stopped its dispatch" do
+      reactor do |task|
+        reading = Async::Queue.new
+        closing = Async::Queue.new
+        release = Async::Promise.new
+        dispatched = Async::Promise.new
+        resources = []
+        stalled = lambda do
+          body = Protocol::HTTP::Body::Buffered.wrap([])
+          body.define_singleton_method(:read) do
+            reading.enqueue(true)
+            Async::Promise.new.wait
+          end
+          body.define_singleton_method(:close) do |error = nil|
+            Async::Task.current.defer_cancel do
+              closing.enqueue(true)
+              release.wait
+            end
+            super(error)
+          end
+          body
+        end
+        fallback = lambda do |request|
+          next Protocol::HTTP::Response[200, {}, ["next"]] if request.path == "/next"
+
+          resources << request.stream.connection.resource
+          request.stream.singleton_class.prepend(Module.new do
+            define_method(:dispatched!) { super().tap { dispatched.resolve(true) } }
+          end)
+          Protocol::HTTP::Response[200, {}, stalled.call]
+        end
+        with_host(fallback, max_requests: 1) do |_, connect|
+          response = connect.call.call(page)
+          reading.dequeue
+          response.stream.send_reset_stream(Protocol::HTTP2::Error::CANCEL)
+          closing.dequeue
+          retiring = task.async { resources.first.abort }
+          dispatched.wait
+          expect_slot_held(task, connect, release)
+          task.with_timeout(2) { retiring.wait }
         ensure
           release.resolve(true) unless release.resolved?
         end

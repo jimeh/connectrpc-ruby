@@ -610,13 +610,14 @@ module ConnectRPC
 
         # The error that ended the body's read or write, else nil once the
         # stream wrote END_STREAM, else why it did not: the error the stream
-        # closed with, the END_STREAM write's own failure on a stream still
-        # open, or a closed-stream error.
+        # closed with or its retiring connection's error, the END_STREAM
+        # write's own failure on a stream still open, or a closed-stream
+        # error.
         def close_reason(stream, error, failure)
           return error if error
           return if stream.end_stream_sent?
 
-          stream.close_error || (failure unless stream.closed?) || stream.unsent_error
+          stream.unsent_cause || (failure unless stream.closed?) || stream.unsent_error
         end
       end
 
@@ -917,8 +918,7 @@ module ConnectRPC
         include Stream
 
         attr_accessor :exchange
-        # The error this stream closed with, nil for an orderly close.
-        attr_reader :close_error, :response_task
+        attr_reader :response_task
 
         def initialize(...)
           @cancellation_source = CancellationSource.new
@@ -992,12 +992,17 @@ module ConnectRPC
           super { |task| @response_task = task }
         end
 
-        # Why a response this stream did not carry was not sent: the error
-        # that closed the stream, or a closed-stream error for a stream that
-        # closed without one, as by RST_STREAM(NO_ERROR).
+        # Why a response this stream did not carry was not sent: its unsent
+        # cause, or a closed-stream error for a stream that closed without
+        # one, as by RST_STREAM(NO_ERROR).
         def unsent_error
-          @close_error || ::Protocol::HTTP2::StreamClosed.new("HTTP/2 stream closed before the response was sent")
+          unsent_cause || ::Protocol::HTTP2::StreamClosed.new("HTTP/2 stream closed before the response was sent")
         end
+
+        # The error that closed this stream or, while it is still open, the
+        # error its retiring connection closes its streams with. Retirement
+        # stops the stream's output before it closes the stream.
+        def unsent_cause = closed? ? @close_error : connection.resource&.retirement_error
 
         # A peer reset of any code ends the call for the peer.
         def receive_reset_stream(frame)
@@ -1026,18 +1031,20 @@ module ConnectRPC
           @response_written = true if flags.anybits?(::Protocol::HTTP2::END_STREAM) && !@response_reset
         end
 
-        # Owned output of a retiring connection must finish locally rather
-        # than attempt another write or reset on its closed socket. The end
-        # is decided inside the frame guard: protocol-http2 checks the stream
-        # state before a frame write waits for the guard, so a stream that
-        # closed during that wait would otherwise still get a frame. A guard
-        # the retiring connection refuses has written nothing. A failed
+        # Owned output of a retiring connection, or of a closed stream, must
+        # finish locally rather than attempt another write or reset. It never
+        # waits for the frame guard, whose holder may itself wait for this
+        # output's body to close, as a HEAD response's body closes under it.
+        # The end is decided inside the frame guard: protocol-http2 checks the
+        # stream state before a frame write waits for the guard, so a stream
+        # that closed during that wait would otherwise still get a frame. A
+        # guard the retiring connection refuses has written nothing. A failed
         # output's reset signals processing first, so cancellation listeners
         # never run under the guard; the reset's own signal is then a no-op.
         def finish_output(error = nil)
-          return if connection.retiring?
+          return if connection.retiring? || closed?
 
-          cancelling(error && !closed?) do
+          cancelling(error) do
             connection.synchronize do
               next if connection.retiring?
 
@@ -1772,6 +1779,10 @@ module ConnectRPC
 
         attr_accessor :raw, :socket, :connection, :task, :generation, :snapshot, :ready, :draining, :upkeep
         attr_reader :tasks, :progress, :activity_at, :keepalive
+        # The error retirement closes the connection's open streams with, set
+        # once retirement starts, before it stops their output tasks; nil
+        # before then or for a retirement without one.
+        attr_reader :retirement_error
         # Called when the connection stops accepting new streams, before any
         # retirement join, so its owner can update accounting promptly.
         attr_writer :on_unusable
@@ -1942,6 +1953,7 @@ module ConnectRPC
           launch = !@cleanup
           if launch
             @aborted = true
+            @retirement_error = error
             # A peer that ends the connection once its streams finished, as a
             # GOAWAY asks, ends a drain cleanly, whether by EOF or a reset. The
             # EOF after our own raw failure is not the peer's.

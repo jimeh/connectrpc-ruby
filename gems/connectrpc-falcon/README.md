@@ -389,10 +389,10 @@ have finished, so request metrics and host admission are released afterwards,
 and an HTTP/1.1 keep-alive connection reads its next request only then. Over
 HTTP/2 that includes a stream the peer reset, whose admission slot stays held
 until its completion finishes. Over HTTP/2 the stream writes the frame that ends
-the response (END_STREAM) before the body closes, so the client has the whole
-response before completion starts. Over HTTP/1.1 a client can still finish
-reading the response before completion finishes, as with plain Falcon, which
-closes the body after the final flush.
+the response (END_STREAM) before the body closes, so the whole response is
+written before completion starts. Over either protocol a client can finish
+reading the response before completion finishes; over HTTP/1.1 that is as with
+plain Falcon, which closes the body after the final flush.
 
 Before the request task existed, the closing fiber ran the callbacks itself, so
 a cancellation of that fiber and a callback's `Async::Task#defer_cancel` met on
@@ -409,8 +409,9 @@ Forced retirement, `abort` and owner shutdown do this, so a callback that defers
 cancellation is still interrupted within `close(grace:)`. An HTTP/2 peer reset
 never cancels completion: the stream's output task closes the body only after it
 wrote END_STREAM or the stream closed, and a reset that came first reaches the
-callbacks as their error. A client that has read END_STREAM has no stream left
-to reset. A callback that does not defer sees each passed-on cancellation once.
+callbacks as their error. A reset after END_STREAM, which a client can still
+send while its request body is open, leaves completion running with a nil error.
+A callback that does not defer sees each passed-on cancellation once.
 When a transport task is the closer, retirement also cancels the session's
 handler task, which has already returned and so cancels the request task
 directly. A callback that rescues a cancellation and keeps waiting can then be
@@ -472,10 +473,11 @@ adapter closes the body of a response to a HEAD request, or of one with status
 Another limitation applies over HTTP/2. If the peer resets a stream while its
 response HEADERS are being written, the stream closes the body while it holds
 the connection's frame-writing guard. A completion callback that then writes a
-frame to that same connection waits for that guard, which stalls the
-connection's other streams until retirement forces the closer and that force
-reaches the request task, within `close(grace:)`. Ordinary Rack
-callbacks do not write frames to their own connection.
+frame to that same connection waits for that guard, and so does one that waits
+for another response on that connection to finish, because that response needs
+the guard to write END_STREAM. Either stalls the connection's other streams
+until retirement forces the closer and that force reaches the request task,
+within `close(grace:)`. Ordinary Rack callbacks do neither.
 
 ## TLS lifecycle
 
