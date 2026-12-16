@@ -537,24 +537,17 @@ RSpec.describe "Connect calls reset by the peer" do
   end
 
   # The client's write of the request head is held after the whole head
-  # reached the peer, as a full socket holds its flush. The peer resets the
-  # call, then writes an in-flight sibling's response head, which the
-  # client's reader reads only once it has handled the reset. A large head
-  # spans CONTINUATION frames.
+  # reached the peer, as a full socket holds its flush, until the client's
+  # reader has handled the peer's reset of the call. A sibling stream is in
+  # flight on the same connection throughout. A large head spans CONTINUATION
+  # frames.
   { [7, :small] => false, [8, :small] => false, [7, :large] => true, [2, :large] => true }
     .each do |(code, size), continued|
       it "fails only the call reset with #{code} during its #{size} request head" do
-        siblings = Thread::Queue.new
         steps = lambda do |stream, reset, incoming|
-          if incoming.path == "/half/sibling"
-            siblings << incoming
-            incoming.body.join
-            next incoming.stream.send_data(complete_stream, Protocol::HTTP2::END_STREAM)
-          end
+          next answer_sibling(incoming) if incoming.path == "/half/sibling"
+
           stream.send_reset_stream(reset)
-          # A refused call is sent once more, after the sibling's head.
-          sibling = siblings.pop(timeout: 0)
-          head(sibling) if sibling
         end
         with_reset_peer(steps, wait_data: false) do |origin, peer|
           on_reactor(origin) do |transport, task|
@@ -569,7 +562,13 @@ RSpec.describe "Connect calls reset by the peer" do
             end
             wait_until(task, "sibling HEADERS") { peer.headers_frames.any? }
             connection = transport.instance_variable_get(:@resources).first.connection
-            sibling_stream = connection.streams.values.first
+            # Stream IDs whose RST_STREAM the reader handled, or failed on.
+            handled = []
+            connection.define_singleton_method(:receive_reset_stream) do |frame|
+              super(frame)
+            ensure
+              handled << frame.stream_id
+            end
             gate = wrap_client(transport, frame_type: Protocol::HTTP2::HeadersFrame::TYPE, whole: true)
             gate.armed = true
             metadata = { "x-reset" => code.to_s }
@@ -581,16 +580,16 @@ RSpec.describe "Connect calls reset by the peer" do
               end
             end
             gate.started.dequeue
-            # A connection error instead waits for the held writer to send GOAWAY.
-            wait_until(task, "reset handled") do
-              sibling_stream.response_headers? || guard_waiters(connection).positive?
-            end
+            id = connection.streams.keys.max
+            wait_until(task, "reset handled during the head") { handled.include?(id) }
             gate.release.enqueue(true)
             error = call.wait
             close_sibling.enqueue(true)
             expect(sibling.wait).to eq(complete_stream)
             expect(outcome(error)).to eq(ConnectResetPeer::BEFORE_HEAD.fetch(code))
             expect(wire_code(error)).to eq(code == 7 ? nil : code)
+            # A refused call is sent once more, on a new stream.
+            expect(peer.sent_resets.map { it[1] }).to eq(code == 7 ? [id, id + 2] : [id])
             # A later call still opens a stream on the same connection.
             later = resets(origin, transport, :unary, [8]).fetch(8)
             expect(outcome(later)).to eq(ConnectResetPeer::BEFORE_HEAD.fetch(8))
