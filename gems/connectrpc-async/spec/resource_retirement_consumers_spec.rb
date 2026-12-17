@@ -4,7 +4,7 @@ require_relative "support/retirement_helpers"
 
 module RetirementOutputFixture
   class Body < Protocol::HTTP::Body::Readable
-    attr_reader :started, :gate, :child_gate, :child
+    attr_reader :started, :gate, :child_gate, :child, :stops
     attr_accessor :resource
 
     def initialize(transient:)
@@ -13,6 +13,7 @@ module RetirementOutputFixture
       @started = Async::Queue.new
       @gate = RetirementHelpers::CleanupGate.new
       @child_gate = RetirementHelpers::CleanupGate.new
+      @stops = []
     end
 
     def read
@@ -25,6 +26,13 @@ module RetirementOutputFixture
       # Exercise real output unwind and reentry, including a child created only
       # after cancellation. Neither task is a substitute for a lifecycle owner.
       @resource.abort
+      # The dispatch worker stops a close that starts once its connection
+      # retires, where that close first yields; this one outlives the stop.
+      begin
+        Async::Task.current.yield
+      rescue Async::Cancel => e
+        @stops << e
+      end
       @child = Async::Task.current.async(finished: false) { @child_gate.hold }
       @gate.hold(error)
     end
@@ -142,8 +150,11 @@ RSpec.describe "Shared retirement output and client consumers" do
         expect(disposals).to eq([first_error])
         expect(disposals.first).to equal(first_error)
         # Pinned protocol disposal also stops the already-finished output.
-        # Count cancellation of live work, including ordinary parent cascade.
-        expect(cancellations.count(false)).to eq(1)
+        # Count cancellation of live work: retirement stops a transient output
+        # as a root, and the dispatch worker stops an ordinary one and then its
+        # close.
+        expect(cancellations.count(false)).to eq(transient ? 1 : 2)
+        expect(body.stops.size).to eq(transient ? 0 : 1)
         expect(retirement_complete?(resource)).to be(true)
         expect(call.wait).to be_a(ConnectRPC::Error)
       ensure
