@@ -165,7 +165,7 @@ module Bench
           next unless event["type"] == "sample" && event["elapsed"]
 
           data = event["generations"]
-          next unless data&.any? { |counts| counts["calls"] }
+          next unless data
 
           [event["elapsed"].floor, data.sum { |counts| counts.fetch("ok", 0) }]
         end

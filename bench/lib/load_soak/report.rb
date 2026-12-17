@@ -17,6 +17,7 @@ module Bench
       SETTINGS = { callers: 64, warmup: 1, deadline: 4, grace: 3, stream_window: 65_536,
                    connection_window: 262_144, fault_per_thousand: 1 }.freeze
       GAUGES = %w[active pending closing].freeze
+      VARIABLE = (GAUGES + %w[last_refused_id last_cutoff]).freeze
       RETIRING = %w[retiring_active retiring_pending retiring_closing].freeze
 
       ASYNC = %w[heads responses response_overlap goaways goaway_overlap goaway_refused head_refused
@@ -107,17 +108,20 @@ module Bench
         raise "missing #{missing.join(', ')}" unless missing.empty?
       end
 
-      # Measurement appends generations. Even changing gauges keep their keys
-      # once observed. Warm-up has its own counters and must stay out of this check.
+      # Counts accumulate within each generation. Gauges and last observed IDs
+      # can decrease but must remain present. Warm-up has separate counters.
       def retains?(previous, data)
         previous.each_with_index.all? do |counts, i|
-          data[i] && counts.each_key.all? { |key| data[i].key?(key) }
+          current = data[i]
+          current && counts.all? do |key, value|
+            current.key?(key) && (current[key] >= value || VARIABLE.include?(key))
+          end
         end
       end
 
       def check_progress(progress, role, data, second)
         calls = data.sum { |c| c.fetch("calls", 0) }
-        progress[role] = [calls, second] unless progress.dig(role, 0) == calls
+        progress[role] = [calls, second] if !progress.key?(role) || calls > progress[role].first
         raise "stalled caller group #{role}" if second - progress[role].last > 5
       end
 

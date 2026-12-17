@@ -128,17 +128,17 @@ RSpec.describe Bench::LoadSoak::Report do
       "environment" => ->(e) { e.fetch("settings").delete("seed") },
       "controls" => ->(e) { e["status"] = 1 },
       "prepared" => ->(e) { e["environment"] = {} },
-      "measure" => ->(e) { e["end"] = nil },
+      "measure" => ->(e) { e["end"] += 1_000_000_000 },
       "sample" => ->(e) { e["elapsed"] += 1 },
       "switch" => ->(e) { e["switched"] -= 1_000_000_000 },
       "drain" => ->(e) { e["final"] = true },
-      "finish" => ->(e) { e["generations"].first.delete("ok") }
+      "finish" => ->(e) { e["generations"].first["ok"] += 1 }
     }
     changes.each do |type, change|
       edited = lines.dup
       index = lines.index { |line| line.include?(%("type":"#{type}")) }
       edited[index] = JSON.parse(lines[index]).tap(&change).to_json
-      expect(described_class.render(edited)).to include("incomplete"), type
+      expect(described_class.render(edited).lines[2].strip).to eq("**incomplete**"), type
     end
   end
 
@@ -157,6 +157,28 @@ RSpec.describe Bench::LoadSoak::Report do
     expect(described_class.render(rows)).to include("incomplete", "Last sample at 1.01 s.", "`ok` 2")
   end
 
+  it "rejects a balanced finish that erases deadlines from an earlier generation" do
+    edited = lines.dup
+    index = lines.index do |line|
+      line.include?('"type":"finish"') && line.include?('"lane":"async"') && line.include?('"role":"driver"')
+    end
+    event = JSON.parse(lines.fetch(index))
+    first = event["generations"].first
+    first["ok"] += first.fetch("error.deadline_exceeded.context")
+    first["error.deadline_exceeded.context"] = 0
+    edited[index] = event.to_json
+    report = described_class.render(edited)
+    expect(report).to include("**failed or incomplete**", "`error.deadline_exceeded.context` | 384 / 28348")
+  end
+
+  it "allows current gauges and last stream IDs to fall while preserving each generation's counters" do
+    initial = { "calls" => 5, "active" => 2, "pending" => 2, "closing" => 1,
+                "last_refused_id" => 9, "last_cutoff" => 7 }
+    later = initial.transform_values { 0 }.merge("calls" => 5)
+    expect(described_class.retains?([initial], [later, { "calls" => 5 }])).to be(true)
+    expect(described_class.retains?([initial], [later.merge("calls" => 4), { "calls" => 6 }])).to be(false)
+  end
+
   it "rejects a stuck caller group independently of successes or another group's progress" do
     progress = {}
     6.times do |second|
@@ -165,6 +187,16 @@ RSpec.describe Bench::LoadSoak::Report do
     end
     expect { described_class.check_progress(progress, "client", [{ "calls" => 64 }, {}], 6) }
       .to raise_error(/stalled caller group client/)
+    expect { described_class.check_progress(progress, "client", [{ "calls" => 63 }], 6) }
+      .to raise_error(/stalled caller group client/)
+  end
+
+  it "counts the first sample before any caller starts as zero successes" do
+    rows = samples([0, 0, 0, 0, 0, 0, 0, 1])
+    rows[0] = { type: "sample", lane: "falcon", role: "client", elapsed: 0, generations: [{}] }.to_json
+    expect(described_class.render(rows)).to include(
+      "client had no increase in successes from 0 s through 6 s (0). Successes increased at 7 s."
+    )
   end
 
   it "reports a flat final interval even when calls keep starting and cleanup succeeds" do
