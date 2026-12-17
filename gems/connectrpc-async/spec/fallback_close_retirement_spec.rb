@@ -6,13 +6,12 @@ require_relative "support/keepalive_client"
 # A plain Host fallback body closes on its stream's output task, after the
 # stream wrote END_STREAM, or once a failure ended its read or write. A HEAD
 # response's body, or one whose stream a peer reset before it was sent, closes
-# on the dispatch worker. A close
-# that defers cancellation, as a Rack fallback's rack.response_finished
-# callback may, still ends when the connection retires: forced retirement,
-# abort and owner shutdown interrupt it within close(grace:), whether it was
-# running when retirement started or started because retirement ended the
-# body's read or write, and the stream's host admission slot is released once
-# it has.
+# on the dispatch worker. A close that defers cancellation, as a Rack
+# fallback's rack.response_finished callback may, still ends when the
+# connection retires: forced retirement, abort and owner shutdown interrupt it
+# within close(grace:), whether it was running when retirement started or
+# started because retirement ended the body's read or write, and the stream's
+# host admission slot is released once it has.
 RSpec.describe "HTTP/2 fallback body close under retirement" do
   include FlushHold
 

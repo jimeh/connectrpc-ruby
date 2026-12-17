@@ -1810,15 +1810,14 @@ module ConnectRPC
         # Async's cancellation of the worker's children would. When the body's
         # close had not started, that cancellation ends the body's read or
         # write instead, and the close that follows is stopped the same way
-        # once it has started. The
-        # worker then waits until the output has settled, so the worker's own
-        # end delivers it no further cancellation: a Falcon completion closer
-        # relays each one it receives to its request task. A transient output
-        # is left to retirement, which stops it as a root, as the worker's own
-        # cancellation never reaches it. A further interruption of the worker
-        # does not end that wait: its first is raised once the output has
-        # settled. The output's own failure is
-        # its own to report.
+        # once it has started. The worker then waits until the output has
+        # settled, so the worker's own end delivers it no further
+        # cancellation: a Falcon completion closer relays each one it receives
+        # to its request task. A transient output is left to retirement, which
+        # stops it as a root, as the worker's own cancellation never reaches
+        # it. A further interruption of the worker does not end that wait: its
+        # first is raised once the output has settled. The output's own
+        # failure is its own to report.
         def stop_output(stream)
           output = stream.response_task
           body = stream.response_output

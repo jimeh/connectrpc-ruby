@@ -174,12 +174,15 @@ is already running when retirement starts, including one on the dispatch for a
 HEAD response or for a body whose stream a peer reset while its HEADERS
 flushed, and one that starts once retirement ends the body's read, write or
 wait for flow-control credit. The Host does not repeat a `close` that
-retirement interrupted. The stream's dispatch stops that `close` once and, when
-it defers the cancellation, forces it through the deferral once. A `close` that
-rescues the cancellation inside its deferral finishes its cleanup there, and
-retirement and the admission slot wait for that cleanup. A response that never reached its
-stream is closed by its dispatch after retirement's cancellation, and a
-deferring `close` there is not yet interrupted
+retirement interrupted. Retirement stops that `close` once and, when it defers
+the cancellation, forces it through the deferral once. A `close` that rescues
+the cancellation inside its deferral can finish its cleanup there, and
+retirement and the admission slot wait for that cleanup. Retirement can still
+force that cleanup a second time, as when another stream on the connection is
+blocked writing DATA
+([#348](https://github.com/jimeh/connectrpc-ruby/issues/348)). A response that
+never reached its stream is closed by its dispatch after retirement's
+cancellation, and a deferring `close` there is not yet interrupted
 ([#341](https://github.com/jimeh/connectrpc-ruby/issues/341)). A Rack app
 behind protocol-rack's adapter passes that error to its
 `rack.response_finished` callbacks, so
