@@ -18,8 +18,12 @@ module ConnectRPC
                      request_body_timeout: 60, response_body_timeout: 60, frame_write_timeout: 60,
                      stream_receive_window: 65_536,
                      connection_receive_window: 16_777_216, dynamic_receive_windows: true,
-                     max_receive_window: MAX_RECEIVE_WINDOW)
+                     max_receive_window: MAX_RECEIVE_WINDOW,
+                     http1_max_request_head_bytes: HTTP1Resource::DEFAULT_MAX_REQUEST_HEAD_BYTES)
         raise ArgumentError, "cache must be true or false" unless [true, false].include?(cache)
+        unless http1_max_request_head_bytes.is_a?(Integer) && http1_max_request_head_bytes.positive?
+          raise ArgumentError, "http1_max_request_head_bytes must be a positive Integer"
+        end
 
         configured = if endpoint.is_a?(::IO::Endpoint::BoundEndpoint)
                        endpoint.endpoint
@@ -53,6 +57,7 @@ module ConnectRPC
           alpn_protocols: %w[h2 http/1.1],
           http1: lambda { |stream, **options|
             HTTP1Resource.new(stream, request_body_timeout: request_body_timeout,
+                                      max_request_head_bytes: http1_max_request_head_bytes,
                                       unary_route: method(:http1_unary_route?), **options)
           },
           stop_accepting: method(:stop_accepting), on_request_rejected: -> { @request_total.increment },

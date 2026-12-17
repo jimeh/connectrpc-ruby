@@ -105,7 +105,8 @@ Include `ConnectRPC::Falcon::Environment` in each service:
   `keepalive:`, and since 0.3.0 `max_concurrent_streams:`,
   `request_body_timeout:`, `response_body_timeout:`, `frame_write_timeout:`,
   `stream_receive_window:`, `connection_receive_window:`,
-  `dynamic_receive_windows:` and `max_receive_window:`.
+  `dynamic_receive_windows:` and `max_receive_window:`. Since 0.5.7 it also
+  accepts [`http1_max_request_head_bytes:`](#http1-request-head-limit).
 - Since 0.3.0, `connectrpc_close_grace` sets the managed worker stop grace in
   seconds (default 5); see [Shutdown](#shutdown).
 - `url` describes the listener.
@@ -189,6 +190,23 @@ preserves its controller, CSRF and session policy.
 
 TLS negotiates `h2` or `http/1.1`; no ALPN selects HTTP/1.1. Plaintext supports
 HTTP/2 prior knowledge and HTTP/1. The standalone Async Host remains strict h2.
+
+### HTTP/1 request head limit
+
+Since 0.5.7, Falcon accepts up to 1 MiB (1,048,576 bytes) per HTTP/1 request
+head over TCP or TLS, including requests for the Rack fallback. Set
+`http1_max_request_head_bytes:` to a positive Integer on
+`ConnectRPC::Falcon::Server.new` or in `server_options` to change the limit.
+
+Falcon counts the request line and header fields as sent, including whitespace
+and every CRLF through the final blank line. Each pipelined request starts a
+fresh count. Body bytes, chunk framing and trailers do not count. The upstream
+8,192-byte line guard still applies first.
+
+On the first complete line that takes the total over the limit, Falcon stops
+parsing before routing, writes an empty HTTP 431 response with
+`Connection: close` and closes without draining input. A client still writing
+may see a reset instead of the response. HTTP/2 limits are unchanged.
 
 ### Unsupported on this listener
 

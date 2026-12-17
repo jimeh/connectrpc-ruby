@@ -93,7 +93,7 @@ falcon = ConnectRPC::Falcon::Server.new(
   on_tls_error: ->(event) { event[:status][:category]&.to_s },
   keepalive: ConnectRPC::Async::ServerKeepalive.new(time: nil, max_connection_age: 3600),
   max_concurrent_streams: 32, request_body_timeout: 15.5, response_body_timeout: 30.5,
-  frame_write_timeout: 45.5,
+  frame_write_timeout: 45.5, http1_max_request_head_bytes: 65_536,
   stream_receive_window: 1_048_576,
   connection_receive_window: 16_777_216, dynamic_receive_windows: true, max_receive_window: 1_048_576
 )

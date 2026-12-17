@@ -291,6 +291,10 @@ module ConnectRPC
     private_constant :HTTP1WatchLoop
 
     class HTTP1Connection < ::Async::HTTP::Protocol::HTTP1::Server
+      # async-http handles BadRequest itself with a 400.
+      class RequestHeadTooLarge < StandardError; end
+      private_constant :RequestHeadTooLarge
+
       attr_accessor :resource
       attr_reader :request_fields, :request_expires
 
@@ -330,6 +334,29 @@ module ConnectRPC
         end
         @resource.changed
         request
+      rescue RequestHeadTooLarge
+        self.persistent = false
+        write_response(version, 431, {})
+        write_body(version, nil)
+        nil
+      end
+
+      # Chunk framing and trailers also use the line reader, after read_request returns.
+      def read_request
+        @head_remaining = @resource.max_request_head_bytes
+        super
+      ensure
+        @head_remaining = nil
+      end
+
+      def read_line?
+        line = super
+        if line && @head_remaining
+          # Upstream stripped only the CRLF. Count before it parses field whitespace.
+          @head_remaining -= line.bytesize + CRLF.bytesize
+          raise RequestHeadTooLarge if @head_remaining.negative?
+        end
+        line
       end
 
       # This listener never switches protocols, so an Upgrade offer is ignored
@@ -834,16 +861,20 @@ module ConnectRPC
     # request context. Once the peer is known gone, every later request on
     # the connection starts cancelled.
     class HTTP1Resource
+      DEFAULT_MAX_REQUEST_HEAD_BYTES = 1_048_576
+
       # Write and read failures that mean the peer is gone.
       TRANSPORT_ERRORS = [::Protocol::HTTP::RemoteError, SystemCallError, ::OpenSSL::SSL::SSLError].freeze
 
       attr_accessor :raw, :socket, :task, :snapshot, :ready, :draining, :active, :exchange, :input_retirement
-      attr_reader :connection, :generation, :progress, :activity_at
+      attr_reader :connection, :generation, :progress, :activity_at, :max_request_head_bytes
       attr_writer :hygiene
 
       def self.transport_error?(error) = TRANSPORT_ERRORS.any? { |type| error.is_a?(type) }
 
-      def initialize(stream, progress:, generation:, request_body_timeout: nil, unary_route: nil)
+      def initialize(stream, progress:, generation:, request_body_timeout: nil, unary_route: nil,
+                     max_request_head_bytes: DEFAULT_MAX_REQUEST_HEAD_BYTES)
+        @max_request_head_bytes = max_request_head_bytes
         @request_body_timeout = request_body_timeout
         @unary_route = unary_route
         @connection = HTTP1Connection.new(stream, "HTTP/1.1")
