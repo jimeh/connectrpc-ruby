@@ -170,13 +170,14 @@ the output task's cancellation. The Host holds the request's admission slot
 until the body's `close` returns. Forced retirement, an abort and owner
 shutdown interrupt a `close` that defers cancellation, as with
 `Async::Task#defer_cancel`, within `close(grace:)`. This covers a `close` that
-is already running when retirement starts, one that starts once retirement ends
-the body's read, write or wait for flow-control credit, and the `close` that
-upstream starts for a HEAD or bodiless response, which the Host does not
-repeat. The stream's dispatch stops that `close` once and, when it defers the
-cancellation, forces it through the deferral once. A `close` that rescues the
-cancellation inside its deferral finishes its cleanup there, and retirement and
-the admission slot wait for that cleanup. A response that never reached its
+is already running when retirement starts, including one on the dispatch for a
+HEAD response or for a body whose stream a peer reset while its HEADERS
+flushed, and one that starts once retirement ends the body's read, write or
+wait for flow-control credit. The Host does not repeat a `close` that
+retirement interrupted. The stream's dispatch stops that `close` once and, when
+it defers the cancellation, forces it through the deferral once. A `close` that
+rescues the cancellation inside its deferral finishes its cleanup there, and
+retirement and the admission slot wait for that cleanup. A response that never reached its
 stream is closed by its dispatch after retirement's cancellation, and a
 deferring `close` there is not yet interrupted
 ([#341](https://github.com/jimeh/connectrpc-ruby/issues/341)). A Rack app

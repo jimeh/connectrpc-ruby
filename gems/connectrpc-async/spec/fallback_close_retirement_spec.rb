@@ -1,10 +1,12 @@
 # frozen_string_literal: true
 
+require_relative "support/flush_hold"
 require_relative "support/keepalive_client"
 
 # A plain Host fallback body closes on its stream's output task, after the
 # stream wrote END_STREAM, or once a failure ended its read or write. A HEAD
-# response's body closes on the dispatch worker before its HEADERS. A close
+# response's body, or one whose stream a peer reset before it was sent, closes
+# on the dispatch worker. A close
 # that defers cancellation, as a Rack fallback's rack.response_finished
 # callback may, still ends when the connection retires: forced retirement,
 # abort and owner shutdown interrupt it within close(grace:), whether it was
@@ -12,6 +14,8 @@ require_relative "support/keepalive_client"
 # body's read or write, and the stream's host admission slot is released once
 # it has.
 RSpec.describe "HTTP/2 fallback body close under retirement" do
+  include FlushHold
+
   def h2c(host)
     raw = IO::Endpoint.tcp("127.0.0.1", host.port).connect
     [raw, Async::HTTP::Protocol::HTTP2.client(raw)]
@@ -284,6 +288,93 @@ RSpec.describe "HTTP/2 fallback body close under retirement" do
       end
     end
 
+    # A close that starts once retirement ended its body's read gets the
+    # same single stop: when it rescues the forced cancellation inside its
+    # deferral, its cleanup is not interrupted again.
+    it "waits for the cleanup of a close that starts once retirement ends a body read" do
+      reactor do |task|
+        events = []
+        cleaning = Async::Queue.new
+        release = Async::Promise.new
+        body = stalled_body
+        body.define_singleton_method(:close) do |error = nil|
+          Async::Task.current.defer_cancel do
+            Async::Promise.new.wait
+          rescue Async::Cancel
+            events << :rescued
+            cleaning.enqueue(true)
+            begin
+              release.wait
+            rescue Async::Cancel
+              events << :cleanup_interrupted
+              raise
+            end
+            events << :cleaned_up
+          end
+          super(error)
+        end
+        with_host(->(_) { Protocol::HTTP::Response[200, {}, body] }) do |host, connect|
+          expect(connect.call.call(page).body.read).to eq("page")
+          closer = task.async { host.close(grace: 0.05) }
+          cleaning.dequeue
+          release.resolve(true)
+          task.with_timeout(2) { closer.wait }
+          expect(events).to eq(%i[rescued cleaned_up])
+        ensure
+          release.resolve(true) unless release.resolved?
+        end
+      end
+    end
+
+    # A further interruption of the dispatch worker, while it waits for the
+    # body's close to start, does not end that wait: the close is still
+    # stopped once it starts.
+    it "stops a close that starts after a further interruption of the dispatch worker" do
+      reactor do |task|
+        events = []
+        closing = Async::Queue.new
+        release = Async::Promise.new
+        unwinding = Async::Queue.new
+        resume = Async::Promise.new
+        awaiting = Async::Queue.new
+        body = stalled_body
+        stall = body.method(:read)
+        # The cancelled read unwinds only once `resume` resolves.
+        body.define_singleton_method(:read) do
+          stall.call
+        rescue Async::Cancel
+          unwinding.enqueue(Async::Task.current.parent)
+          resume.wait
+          raise
+        end
+        output_class = Class.new(AsyncHelpers::INTERNAL::ResponseOutput) do
+          define_method(:await_closing) do
+            awaiting.enqueue(true)
+            super()
+          end
+        end
+        fallback = lambda do |request|
+          request.stream.singleton_class.prepend(Module.new { define_method(:output_class) { output_class } })
+          Protocol::HTTP::Response[200, {}, deferring_body(events, closing, release, body)]
+        end
+        with_host(fallback) do |host, connect|
+          expect(connect.call.call(page).body.read).to eq("page")
+          closer = task.async { host.close(grace: 0.05) }
+          worker = unwinding.dequeue
+          awaiting.dequeue
+          worker.cancel
+          resume.resolve(true)
+          closing.dequeue
+          wait_until(task, "close(grace:) to return") { closer.finished? }
+          expect(events).to eq([:interrupted])
+          expect(closer.wait).to be(false)
+        ensure
+          resume.resolve(true) unless resume.resolved?
+          release.resolve(true) unless release.resolved?
+        end
+      end
+    end
+
     it "interrupts a deferring close that starts once retirement ends a wait for flow-control credit" do
       reactor do |task|
         events = []
@@ -343,6 +434,73 @@ RSpec.describe "HTTP/2 fallback body close under retirement" do
       ensure
         release.resolve(true) unless release.resolved?
         head&.stop
+      end
+    end
+  end
+
+  # Upstream builds a HEAD response's headers before it closes its body, so a
+  # send that fails first leaves the body to the worker, which closes it once
+  # with the failure.
+  it "closes a HEAD response body once when its send fails before upstream closes it" do
+    reactor do |task|
+      errors = []
+      streams = []
+      body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+      body.define_singleton_method(:close) do |error = nil|
+        errors << error
+        super(error)
+      end
+      headers = Protocol::HTTP::Headers.new
+      headers.define_singleton_method(:header) { raise IOError, "headers failed" }
+      fallback = lambda do |request|
+        streams << request.stream
+        Protocol::HTTP::Response[200, headers, body]
+      end
+      with_host(fallback) do |_, connect|
+        head = Protocol::HTTP::Request["HEAD", "/page", {}, nil, scheme: "http", authority: "127.0.0.1"]
+        expect { connect.call.call(head) }.to raise_error(StandardError)
+        wait_until(task, "the dispatch to finish") { streams.first&.dispatch_finished? }
+        expect(errors.map(&:class)).to eq([IOError])
+      end
+    end
+  end
+
+  # A peer reset while the response's HEADERS flush leaves its body unsent:
+  # the stream closes it on the dispatch worker with why. Retirement forces
+  # that close once, and the worker does not close the body again.
+  it "interrupts a deferring close of a body whose stream a peer reset while its HEADERS flushed" do
+    reactor do |task|
+      events = []
+      closing = Async::Queue.new
+      release = Async::Promise.new
+      errors = []
+      streams = []
+      gates = []
+      fallback = lambda do |request|
+        stream = request.stream
+        streams << stream
+        gates << hold_after_flush(stream.connection) do |frame|
+          frame.is_a?(Protocol::HTTP2::HeadersFrame) && frame.stream_id == stream.id
+        end
+        Protocol::HTTP::Response[200, {}, deferring_body(events, closing, release, errors: errors)]
+      end
+      with_host(fallback) do |host, connect|
+        connection = connect.call
+        response = connection.call(page)
+        gates.first.started.dequeue
+        reset = Protocol::HTTP2::ResetStreamFrame.new(response.stream.id)
+        reset.pack(Protocol::HTTP2::Error::CANCEL)
+        connection.write_frame(reset)
+        wait_until(task, "the server to read the reset") { streams.first.closed? }
+        gates.first.release.enqueue(true)
+        closing.dequeue
+        closer = task.async { host.close(grace: 0.05) }
+        wait_until(task, "close(grace:) to return") { closer.finished? }
+        expect(events).to eq([:interrupted])
+        expect(errors.map(&:class)).to eq([Protocol::HTTP2::StreamError])
+        expect(closer.wait).to be(false)
+      ensure
+        release.resolve(true) unless release.resolved?
       end
     end
   end

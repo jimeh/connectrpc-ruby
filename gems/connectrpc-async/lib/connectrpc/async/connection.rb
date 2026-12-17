@@ -962,6 +962,21 @@ module ConnectRPC
         end
       end
 
+      # A HEAD response's body, which upstream closes on the dispatch worker
+      # before it writes the HEADERS. It records on its stream when that
+      # close starts, so the worker never repeats it.
+      class HeadBody < ::Protocol::HTTP::Body::Wrapper
+        def initialize(body, stream)
+          super(body)
+          @stream = stream
+        end
+
+        def close(error = nil)
+          @stream.response_body_taken!
+          super
+        end
+      end
+
       class RequestStream < ::Async::HTTP::Protocol::HTTP2::Request::Stream
         include Stream
 
@@ -1035,13 +1050,23 @@ module ConnectRPC
         # A body that reaches a closed stream, as when a peer reset arrives
         # while its HEADERS flush, was never sent, so it closes with why.
         def send_body(body, trailer = nil)
-          return body.close(unsent_error) if closed?
+          if closed?
+            response_body_taken!
+            return body.close(unsent_error)
+          end
 
           super do |task|
             @response_task = task
             @response_output = @output
+            response_body_taken!
           end
         end
+
+        # Whether the response's body has left the dispatch worker: its
+        # output owns it, or its close has started.
+        def response_body_taken? = !!@response_body_taken
+
+        def response_body_taken! = @response_body_taken = true
 
         # The response's output, while its body is written and closed.
         attr_reader :response_output
@@ -1756,21 +1781,23 @@ module ConnectRPC
 
         # Hands the response to its stream, returning whether it was sent.
         # The stream can also close, as by a peer reset, while this waits for
-        # the guard; the response then stays unsent. Upstream closes a
-        # response without a body, or one to a HEAD request, before it writes
-        # the HEADERS. Once that close has started the worker no longer owns
-        # the body, so a close that retirement interrupted is not repeated.
+        # the guard; the response then stays unsent. Once the stream's output
+        # owns the body, or its close has started, as upstream's close of a
+        # HEAD response's body before the HEADERS, the worker no longer owns
+        # the body: a send that raises after that, as when retirement
+        # interrupts that close, leaves the worker nothing to close again.
         def deliver_response(incoming, response)
-          return false if incoming.stream.closed?
+          stream = incoming.stream
+          return false if stream.closed?
 
           synchronize do
-            next false if incoming.stream.closed?
+            next false if stream.closed?
 
-            closes = !response&.body || incoming.head?
+            response.body = HeadBody.new(response.body, stream) if response&.body && incoming.head?
             begin
               ::Async::Task.current.defer_cancel { incoming.send_response(response) }
             rescue Exception # rubocop:disable Lint/RescueException -- a started close is never repeated
-              response.body = nil if closes && response
+              response.body = nil if response && stream.response_body_taken?
               raise
             end
             true
@@ -1781,15 +1808,16 @@ module ConnectRPC
         # response's output, such as a fallback body whose close defers
         # cancellation. The worker then stops that output itself, once, as
         # Async's cancellation of the worker's children would. When the body's
-        # close had not started, that cancellation, or retirement's close of
-        # the stream, ends the body's read or write instead, and the close
-        # that follows is stopped the same way once it has started. The
+        # close had not started, that cancellation ends the body's read or
+        # write instead, and the close that follows is stopped the same way
+        # once it has started. The
         # worker then waits until the output has settled, so the worker's own
         # end delivers it no further cancellation: a Falcon completion closer
         # relays each one it receives to its request task. A transient output
         # is left to retirement, which stops it as a root, as the worker's own
         # cancellation never reaches it. A further interruption of the worker
-        # is raised once the output has settled. The output's own failure is
+        # does not end that wait: its first is raised once the output has
+        # settled. The output's own failure is
         # its own to report.
         def stop_output(stream)
           output = stream.response_task
@@ -1801,7 +1829,8 @@ module ConnectRPC
           begin
             body.await_closing unless closing
           rescue Exception => e # rubocop:disable Lint/RescueException -- the output still settles first
-            interruption = e
+            interruption ||= e
+            retry
           end
           stop_once(output) if !closing && body.closing?
           Internal.join_complete(output)
