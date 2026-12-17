@@ -494,37 +494,34 @@ module ConnectRPC
         end
 
         # Bounds each wait for flow-control credit to `seconds` on `clock`.
-        # Only credit ends a wait, so a wakeup that leaves the window empty
-        # does not restart it. On expiry the stream is reset with CANCEL and
-        # the write raises ResponseBodyTimeout.
+        # Only sending a frame ends a wait. If the window is still empty on
+        # expiry the stream is reset with CANCEL and the write raises
+        # ResponseBodyTimeout.
         def bound_progress(clock, seconds)
           @progress_clock = clock
           @progress_seconds = seconds
         end
 
-        # async-http 0.105.0's loop, with its credit wait bounded. One timer
-        # spans a wait until this output sends a frame. The frame size is
-        # read after the wait with no yield before the frame consumes it;
-        # only then is the timer cancelled, which yields. Otherwise sibling
-        # streams woken by the same connection WINDOW_UPDATE could spend the
-        # shared credit first, and the stale send would raise
-        # FlowControlError, resetting the stream with INTERNAL_ERROR.
+        # Wait for credit outside the frame guard. A sibling woken by the
+        # same WINDOW_UPDATE can spend the credit before we get the guard.
+        # In that case retry the same chunk with the original timer.
         def write(chunk)
           timer = nil
           until chunk.empty?
             stream = @stream or raise IOError, "HTTP/2 stream is closed!"
-            maximum_size = stream.available_frame_size
-            unless maximum_size.positive?
+            unless stream.available_frame_size.positive?
               timer ||= credit_timer if @progress_seconds
               next await_credit(stream)
             end
 
-            chunk = send_data(stream, chunk, maximum_size)
+            remainder = admit(stream, chunk)
+            next if remainder.equal?(chunk)
+
             if timer
               Internal.cancel(timer)
               timer = nil
             end
-            break unless chunk
+            chunk = remainder or break
           end
         ensure
           Internal.cancel(timer)
@@ -532,8 +529,24 @@ module ConnectRPC
 
         private
 
-        # Returns once the stream has credit to send, with no yield after
-        # reading it. Raises ResponseBodyTimeout once the wait's timer fires.
+        # protocol-http2 debits both windows before write_frame takes the
+        # guard. Acquire it here while cancellation can still abandon the
+        # frame. Return the original chunk if no credit remains, otherwise
+        # send_data returns a shorter remainder or nil.
+        def admit(stream, chunk)
+          stream.connection.synchronize do
+            raise IOError, "HTTP/2 stream is closed!" if !@stream.equal?(stream) || stream.closed?
+            raise UnusableConnection, "HTTP/2 connection closed" if stream.connection.retiring?
+
+            size = stream.available_frame_size
+            next chunk unless size.positive?
+
+            send_data(stream, chunk, size)
+          end
+        end
+
+        # Returns when credit appears, subject to a recheck under the frame
+        # guard. Raises ResponseBodyTimeout if the wait expires without credit.
         def await_credit(stream)
           credited = @guard.synchronize do
             size = stream.available_frame_size

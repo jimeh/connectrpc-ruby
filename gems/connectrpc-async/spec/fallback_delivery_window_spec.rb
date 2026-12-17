@@ -240,7 +240,8 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
     }],
     "write" => [IOError, "body write failed", lambda { |_body, stream|
       stream.singleton_class.prepend(Module.new do
-        define_method(:write_data) { |*| raise IOError, "body write failed" }
+        # Fail in Output#write before DATA admission waits for the guard.
+        define_method(:available_frame_size) { |*| raise IOError, "body write failed" }
       end)
     }]
   }
