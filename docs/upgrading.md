@@ -9,6 +9,15 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 ### Behavior changes
 
+- Falcon now limits each HTTP/1 request head to 1 MiB by default, including
+  the request line, header whitespace and all CRLFs through the blank line.
+  Previously only individual lines had a parser limit. Over the new limit,
+  Falcon sends an empty HTTP 431 and closes before RPC or Rack dispatch.
+  A client still writing may see a reset. If legitimate requests exceed
+  1 MiB, reduce their headers or set `http1_max_request_head_bytes:` to a
+  larger positive Integer on `ConnectRPC::Falcon::Server.new` or in
+  `server_options`, for example `server_options { { http1_max_request_head_bytes: 2_097_152 } }`.
+  The individual line, body and HTTP/2 limits are unchanged.
 - A Rack fallback over HTTP/2, on connectrpc-falcon or behind the
   connectrpc-async `Host`'s `fallback:` (a Rails app included), now finishes
   its response later. The stream writes the frame that ends the response
