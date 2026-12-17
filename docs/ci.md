@@ -220,6 +220,20 @@ age rule. See [development](development.md#pins-lifted-canary). Like the CI
 schedule, GitHub disables this scheduled workflow after 60 days without
 repository activity.
 
+## HTTP/2 conformance baseline
+
+[The h2spec workflow](../.github/workflows/h2spec.yml) runs only on manual
+dispatch with read-only contents access. Each Ubuntu job runs `mise run h2spec`
+for both hosts over h2c and TLS. The Ruby 3.4.12 and 4.0.9 jobs use independent
+backend bundles, a 15-minute timeout and `fail-fast: false`. This workflow is
+outside the pull request and push gates.
+
+Even on failure, each job checks for unexpected workspace changes and uploads
+`vendor/h2spec/<Ruby>/` as `h2spec-ruby-<Ruby>` for 14 days. A green job means
+the exact pass and failure sets matched. On drift, compare the observed JSON
+and raw logs across both artifacts before considering a
+[baseline update](development.md#http2-conformance-baseline).
+
 ## Lifecycle campaign
 
 A separate workflow, [`soak.yml`](../.github/workflows/soak.yml), runs nightly

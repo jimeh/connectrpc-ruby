@@ -167,6 +167,28 @@ description = "Measure in-process component costs (codec, framing, gzip, core cl
 depends = ["setup"]
 run = "mise exec -- bundle _4.0.23_ exec ruby bench/ruby/components.rb"
 
+[tasks."setup:h2spec"]
+description = "Install the checksum-locked HTTP/2 conformance runner"
+run = "mise install --locked github:summerwind/h2spec@2.6.0"
+
+[tasks.h2spec]
+description = "Compare Async and Falcon h2c and TLS against the strict h2spec baseline"
+depends = ["async:setup", "falcon:setup", "setup:h2spec"]
+tools."github:summerwind/h2spec" = "2.6.0"
+run = "ruby scripts/h2spec.rb async falcon"
+
+[tasks."async:h2spec"]
+description = "Compare Async h2c and TLS against the strict h2spec baseline"
+depends = ["async:setup", "setup:h2spec"]
+tools."github:summerwind/h2spec" = "2.6.0"
+run = "ruby scripts/h2spec.rb async"
+
+[tasks."falcon:h2spec"]
+description = "Compare Falcon h2c and TLS against the strict h2spec baseline"
+depends = ["falcon:setup", "setup:h2spec"]
+tools."github:summerwind/h2spec" = "2.6.0"
+run = "ruby scripts/h2spec.rb falcon"
+
 [tasks."setup:conformance"]
 description = "Install the pinned official conformance runner and protoc"
 run = "mise install --locked github:connectrpc/conformance@1.0.6 aqua:protocolbuffers/protobuf/protoc@36.2"
