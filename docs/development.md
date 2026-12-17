@@ -1418,8 +1418,10 @@ The last frame h2spec prints need not be the frame that caused the failure.
   connection before the listener has identified one.
 - `5.1/9,12` send HEADERS after reset or completion. h2spec expects
   `STREAM_CLOSED`. [§5.1](https://www.rfc-editor.org/rfc/rfc9113#section-5.1)
-  allows minimal processing on closed streams. Our server decodes for
-  HPACK synchronization and discards the headers.
+  says an endpoint "MAY treat receipt of any other type of frame on a
+  closed stream as a connection error ... of type STREAM_CLOSED" and
+  permits minimal processing instead. Our server decodes the headers
+  to keep HPACK synchronized, then discards them.
 - `5.3.1/1–2` expect `PROTOCOL_ERROR` for self-dependency in HEADERS and
   PRIORITY. [§5.3.2](https://www.rfc-editor.org/rfc/rfc9113#section-5.3.2)
   deprecates the old scheme and §§6.2–6.3 omit that dependency check.
