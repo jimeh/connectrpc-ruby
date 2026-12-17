@@ -162,6 +162,11 @@ description = "Run benchmark scenarios into vendor/bench (non-gating); `-- --lis
 depends = ["bench:peer"]
 run = "mise exec -- ruby scripts/bench.rb"
 
+[tasks."bench:load-soak"]
+description = "Run local sustained socket workloads, rolling drains and probe controls (non-gating)"
+depends = ["bench:peer"]
+run = "mise exec -- ruby scripts/load_soak.rb"
+
 [tasks."bench:components"]
 description = "Measure in-process component costs (codec, framing, gzip, core client and server, checkers) under the core bundle"
 depends = ["setup"]
