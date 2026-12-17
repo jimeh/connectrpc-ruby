@@ -942,6 +942,7 @@ Tasks, each non-gating and in no `test` or `verify` task:
 | Task | Runs |
 | --- | --- |
 | `mise run bench -- SCENARIO...` | The supervisor with the named scenarios; `--list` prints them. Accepts the variant, round, pinning, YJIT and label options, and a development-only `--plant` that injects a self-test fault into every run, marks the summary as not a baseline, and is rejected before anything starts when a selected run has no side that takes it. |
+| `mise run bench:load-soak` | The separate [sustained load soak](load-soak.md) uses the side supervisor, payload patterns and a dedicated Go peer mode. Its [local controls and measurements](../development.md#sustained-load-soak) stay outside the comparison matrix and CI. |
 | `mise run bench:components` | D4's in-process component measurements under the core bundle. |
 | `mise run bench:peer` | Downloads the module's dependencies into `vendor/interop/mod`, then vets, tests and builds the Go peer under `vendor/bench/go` with `GOFLAGS=-mod=readonly`, as the interop tasks do. The Go tests include D3's connection counts. |
 

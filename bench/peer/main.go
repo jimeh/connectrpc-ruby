@@ -5,9 +5,10 @@
 //	peer load       connect-go unary closed-loop driver (Go references, Ruby hosts)
 //	peer fleet      many connect-go Peer servers, some of them faulty (D10)
 //	peer subscribe  many connect-go clients, each holding one stream (D10)
+//	peer soak       rolling connect-go servers, TCP relay or sustained load driver
 //
 // All speak the control protocol on stdin and stdout (control.go) under
-// scripts/bench.rb, which starts each in its own process group.
+// scripts/bench.rb or scripts/load_soak.rb, each in its own process group.
 package main
 
 import (
@@ -25,13 +26,15 @@ func jsonUnmarshal(data []byte, target any) error {
 
 func main() {
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: peer serve|load|fleet|subscribe")
+		fmt.Fprintln(os.Stderr, "usage: peer serve|load|fleet|subscribe|soak")
 		os.Exit(2)
 	}
 	control := &Control{out: os.Stdout}
 	commands := readCommands(os.Stdin)
 	var err error
 	switch os.Args[1] {
+	case "soak":
+		err = soak(control, commands)
 	case "serve":
 		err = serve(control, commands)
 	case "load":

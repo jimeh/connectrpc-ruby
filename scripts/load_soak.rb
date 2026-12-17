@@ -1,0 +1,20 @@
+# frozen_string_literal: true
+
+require "optparse"
+require_relative "../bench/lib/runner"
+require_relative "../bench/lib/load_soak/runner"
+
+settings = { seed: 342, duration: 20, roll_every: 6 }
+OptionParser.new do |parser|
+  parser.on("--duration SECONDS", Integer) { |n| settings[:duration] = n }
+  parser.on("--roll-every SECONDS", Integer) { |n| settings[:roll_every] = n }
+  parser.on("--seed N", Integer) { |n| settings[:seed] = n }
+end.parse!
+abort "unexpected arguments" unless ARGV.empty?
+abort "choose a positive roll interval shorter than the duration" unless
+  settings[:roll_every].positive? && settings[:duration] > settings[:roll_every]
+abort "seed must fit a uint32" unless settings[:seed].between?(0, (2**32) - 1)
+
+directory = File.join(Bench::ROOT, "vendor/bench/load-soak-#{Time.now.utc.strftime('%Y%m%d-%H%M%S')}-#{Process.pid}")
+Bench::Runner.trap_term
+Bench::LoadSoak::Runner.new(settings, directory).run

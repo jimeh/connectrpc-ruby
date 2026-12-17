@@ -1441,6 +1441,10 @@ keeps the reports for comparison.
 
 ## Lifecycle campaign
 
+For event frequencies under sustained load, see the local
+[load soak](#sustained-load-soak). The lifecycle campaign owns the assertions
+about resource retirement.
+
 The long-running lifecycle campaign repeatedly drives the native clients and
 servers through connection churn and faults, then checks that everything they
 own retires. It is non-gating and belongs to no `test` or `verify` task:
@@ -1710,6 +1714,80 @@ task in about two minutes. `spec/bench_fleet_spec.rb` does the same for the
 fleet groups in about another minute. `bench:peer` runs the Go
 peer's own tests, which count and assign connections against the real
 connect-go and grpc-go servers.
+
+### Sustained load soak
+
+The [load soak](plans/load-soak.md) measures how often HTTP/2 events overlap
+under loopback traffic. It also runs a steady HTTP/1.1 Rack echo for memory
+observations. Run it locally on Linux with the core, Async and Falcon bundles
+installed for the selected Ruby. The task builds the pinned Go peer and runs
+real-socket probe controls in separate package processes before any load.
+
+```sh
+mise run setup ::: async:setup ::: falcon:setup
+mise run bench:load-soak
+MISE_RUBY_VERSION=4.0.9 mise run setup ::: async:setup ::: falcon:setup
+MISE_RUBY_VERSION=4.0.9 mise run bench:load-soak -- --duration 300 --roll-every 60 --seed 342
+```
+
+The default checks operation with 20 seconds per workload and a roll every
+6 seconds. Both options take positive whole seconds, with the roll interval
+shorter than the duration. The second invocation measures 20 minutes in
+total. Use a clean checkout and a quiet machine for a recorded run. Each
+workload warms up for one second and joins the clients. The clients switch
+to fresh counters. The server waits up to four seconds for outstanding
+warm-up work to finish before clearing its counters. The relay keeps the
+initial socket pairs.
+
+Call deadlines are four seconds. Listener retirement has three seconds of
+grace and a separate seven-second supervisor deadline to observe completion.
+A forced drain is recorded. A hung process, failed control, corrupt payload,
+stalled load or missing evidence stops the run with a nonzero exit.
+
+The task prints its directory under `vendor/bench/load-soak-*/`. It streams
+sanitized events to `events.jsonl` and writes `summary.md` even on failure.
+Private stderr stays in `vendor/bench/.work/<run>/`. For a recorded run,
+copy the events and summary to `bench/results/<date>-load-soak/` and add
+findings, limits and the reproduction commands.
+
+Read the results with these boundaries in mind.
+
+- A single Async Transport sends 5% three-message client streams against
+  connect-go. The other calls are unary. The Go driver sends unary Connect
+  protobuf directly through `net/http` so it can cancel immediately after
+  headers, including on its dedicated 192 KiB fallback GETs. Falcon HTTP/2
+  splits its 64 callers evenly between the two clients. HTTP/1.1 uses a
+  separate pool of one connection per Go caller, without injected faults.
+- Each HTTP/2 server generation counts its actual traffic. The client starts
+  a new counting interval when notified of a relay switch. Calls stay with
+  their start interval, stream observations with the attempt and GOAWAYs
+  with their arrival interval. A retry decision counts against the refused
+  attempt. The retry head counts in the interval when the retry starts.
+  Rates use the recorded switch times. Calls can cross a switch and finish
+  after the window. A repeated Go acquisition is distinct from a repeated
+  header write. Neither proves handler execution.
+- For Ruby HTTP/2 fallback responses, `pending` counts bodies from wrapping
+  through the end of close, including reads and writes. `closing` counts
+  only bodies inside close, which can outlast END_STREAM. Each sample gives
+  the current counts for each listener. `retiring_pending` and
+  `retiring_closing` capture the listener when shutdown starts. The
+  `_at_drain` and `_at_expiry` counters sum the corresponding observations
+  on each connection at drain start and grace expiry, before forced cleanup.
+  Preflight holds a read and a close separately through expiry.
+- The seed selects synthetic faults by call ID. Selection, injection, resets
+  observed by Ruby and logical outcomes have separate counts. The same seed
+  cannot reproduce scheduling. Zero events with no opportunities give no
+  frequency estimate. Credit waits can repeat on one output. The last
+  refused stream ID and GOAWAY cutoff are examples within a connection.
+- Samples include RSS in KiB, Ruby live slots and old objects or Go heap
+  bytes, and GC counts. The last sample follows a full GC. On x86-64 glibc
+  with Fiddle and `mallinfo2`, `uordblks` and `fordblks` give allocated and
+  free arena bytes. Missing fields are marked unavailable. RSS alone cannot
+  establish retention. There are no memory or error-rate thresholds.
+
+CI checks the core accounting and Go peer only. The relay, probes and
+synthetic faults affect throughput, so use the benchmark matrix for
+comparisons.
 
 ## Official browser development
 
