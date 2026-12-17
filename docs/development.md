@@ -1308,6 +1308,130 @@ streaming SPI under normal installed discovery outside the checkout, in both
 package load orders. The [streaming guide](streaming.md#completion-policy)
 documents the Connect tail policy and its compatibility tradeoff.
 
+## HTTP/2 conformance baseline
+
+This optional check measures changes in HTTP/2 behavior. A match includes
+known failures and makes no claim of full compliance. It runs separately from
+`verify` and the official Connect and gRPC profiles.
+
+```sh
+mise run h2spec
+MISE_RUBY_VERSION=4.0.9 mise run h2spec
+mise run async:h2spec
+mise run falcon:h2spec
+```
+
+The tasks install their independent backend bundles and run `setup:h2spec`.
+Mise locks the Linux x64 archive for
+[summerwind/h2spec 2.6.0](https://github.com/summerwind/h2spec/releases/tag/v2.6.0)
+by the SHA-256 observed through both release and API downloads. The release
+does not supply a publisher digest. Only setup needs external network access.
+
+[The runner](../scripts/h2spec.rb) starts one process per host and mode in
+parallel. Each binds `127.0.0.1:0` and uses the assigned port. Both the standalone
+Async Host and the in-process Falcon Server serve a native Connect echo. The
+runner verifies it with a local RPC, then runs the full `--strict --timeout 2`
+suite once on `/`. The two-second timeout applies to h2spec waits within a case.
+Only TLS adds `-t -k` for a fresh self-signed certificate. Generic HTTP requests
+need a fallback because they lack RPC framing. The native Protocol::HTTP and
+Rack fallbacks return enough uncompressed data for the flow-control cases.
+The 180-second target deadline covers startup, the suite and shutdown.
+
+Each run prints a fresh directory under `vendor/h2spec/<Ruby>/`. Compare
+`dryrun.log` with each target's `observed.json`, `h2spec.log`, `junit.xml`,
+`exit` and `listener.log`. The console report gives section and ordinal.
+JUnit labels assertion failures as errors. The parser checks case titles
+against `--strict --dryrun`, the failure recap and the summary. The runner
+accepts exit 1 from h2spec only with a complete report that includes failures.
+Missing, duplicate, malformed or skipped results, abnormal exits and signals
+fail the task. All targets run even if one differs. The comparison flags
+added and removed IDs and either direction of a pass/fail change.
+
+### Reading the failures
+
+[The inventory](../scripts/h2spec/baseline.json) combines common IDs with one
+target-specific result. Both Rubies must match the same 147 cases. Async in
+both modes and Falcon TLS pass 122 and fail 25. Falcon h2c passes 121 and
+fails 26. All failures below belong to the
+[`http2` group](https://github.com/summerwind/h2spec/tree/70ac2294010887f48b18e2d64f5cccd48421fad1/http2).
+Numbers after the last slash are case ordinals. Classifications use the
+observed async-http 0.105.0 and protocol-http2 0.29.2 sources, our
+[connection](../gems/connectrpc-async/lib/connectrpc/async/connection.rb)
+and [ingress](../gems/connectrpc-async/lib/connectrpc/async/ingress.rb).
+The last frame h2spec prints need not be the frame that caused the failure.
+
+**Our bugs**
+
+- `5.1.1/2` opens stream 5 then tries to open 3. Our
+  `ServerConnection#receive_headers` decodes and discards all older absent
+  streams, bypassing the upstream check for a decreasing new stream ID.
+  [RFC 9113 §5.1.1](https://www.rfc-editor.org/rfc/rfc9113#section-5.1.1)
+  requires a connection `PROTOCOL_ERROR` for unexpected IDs. It also closes
+  skipped IDs implicitly. We classify this first use of stream 3 as an
+  unexpected ID, though §5.1 allows minimal processing of closed streams.
+- `8.1.2.6/1–2` declare one byte and send four or eight. Our
+  `Stream#process_data` and `Ingress` defer the length check until the
+  consumer reads EOF. The fallback can finish without reading the body,
+  so neither mismatch produces the stream `PROTOCOL_ERROR` required on
+  detection by [§8.1.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.1.1).
+  An early response itself is permitted.
+
+**Upstream bugs**
+
+- `5.1/8,11` send DATA after a peer reset or completed exchange.
+  protocol-http2's `Connection#receive_data` accounts for the window and
+  ignores closed IDs. We conservatively apply the DATA-specific
+  [§6.1](https://www.rfc-editor.org/rfc/rfc9113#section-6.1) requirement
+  for a `STREAM_CLOSED` stream error here. There is tension with §5.1's
+  general permission to process closed streams minimally. Neither case
+  tests racing DATA after the server sent a reset.
+- `6.3/1–2` exercise stream zero and a four-byte PRIORITY frame.
+  protocol-http2's `FRAMES` table ignores type 2. Despite deprecation,
+  [§6.3](https://www.rfc-editor.org/rfc/rfc9113#section-6.3) still requires
+  a connection `PROTOCOL_ERROR` and a stream `FRAME_SIZE_ERROR`, respectively.
+- `8.1.2/1`, `8.1.2.1/1–3`, `8.1.2.2/1` and `8.1.2.3/1–7` cover uppercase
+  names, unknown, response-only or trailing pseudo-fields, Connection,
+  empty paths and missing or repeated method, scheme or path. async-http's
+  request and trailer checks raise protocol-http2's `HeaderError`, which
+  inherits `StreamClosed`. async-http's `Stream#process_headers` resets
+  with that code. [§§8.1.1–8.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.1.1)
+  require `PROTOCOL_ERROR` for these malformed requests.
+- `8.1.2.1/4` and `8.1.2.2/2` reach the fallback. async-http's
+  `Request::Stream#receive_initial_headers` accepts pseudo-fields after a
+  regular field and `te: trailers, deflate`. [§8.3](https://www.rfc-editor.org/rfc/rfc9113#section-8.3)
+  requires pseudo-fields first and [§8.2.2](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2)
+  permits only `trailers` for TE.
+
+**h2spec expectations that differ from RFC 9113**
+
+- `3.5/2` fails only on Falcon h2c. The test sends an invalid preface.
+  [ServerSession](../gems/connectrpc-async/lib/connectrpc/async/server_session.rb)
+  uses async-http's `HTTP#protocol_for`, which selects HTTP/1 without the
+  cleartext HTTP/2 signature. h2spec reads that response as HTTP/2 and
+  reports unexpected EOF. [§§3.3–3.4](https://www.rfc-editor.org/rfc/rfc9113#section-3.3)
+  allow identification by preface. This test assumes an HTTP/2-only
+  connection before the listener has identified one.
+- `5.1/9,12` send HEADERS after reset or completion. h2spec expects
+  `STREAM_CLOSED`. [§5.1](https://www.rfc-editor.org/rfc/rfc9113#section-5.1)
+  allows minimal processing on closed streams. Our server decodes for
+  HPACK synchronization and discards the headers.
+- `5.3.1/1–2` expect `PROTOCOL_ERROR` for self-dependency in HEADERS and
+  PRIORITY. [§5.3.2](https://www.rfc-editor.org/rfc/rfc9113#section-5.3.2)
+  deprecates the old scheme and §§6.2–6.3 omit that dependency check.
+  protocol-http2 strips HEADERS priority data and ignores PRIORITY.
+
+### Refreshing the inventory
+
+Keep the first reports. Repeat the four targets on both Rubies and compare
+IDs, outcomes and diagnostics. Investigate unstable results without retries
+in the task or per-Ruby exceptions. Review each change against the pinned
+cases, RFC and resolved backend sources. Edit the inventory and rationale
+together only for verified changes, including fixes. For tool updates,
+review the download hash, task pins, strict dry run and console format first.
+Run `mise run test -- spec/h2spec_spec.rb`, `mise run check` and both full
+h2spec commands again. The [manual workflow](ci.md#http2-conformance-baseline)
+keeps the reports for comparison.
+
 ## Lifecycle campaign
 
 The long-running lifecycle campaign repeatedly drives the native clients and

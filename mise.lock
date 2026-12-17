@@ -64,6 +64,16 @@ checksum = "sha256:803a9ed1778583f9b98f44b4b77ab06897d1027183ef2064de32a0fb7d688
 url = "https://github.com/connectrpc/conformance/releases/download/v1.0.6/connectconformance-v1.0.6-Linux-x86_64.tar.gz"
 url_api = "https://api.github.com/repos/connectrpc/conformance/releases/assets/640907174"
 
+[[tools."github:summerwind/h2spec"]]
+version = "2.6.0"
+backend = "github:summerwind/h2spec"
+specifiers = ["2.6.0"]
+
+[tools."github:summerwind/h2spec"."platforms.linux-x64"]
+checksum = "sha256:157ee0de702e01ad40e752dbf074b366027e550c8e7504f9450da2809e279318"
+url = "https://github.com/summerwind/h2spec/releases/download/v2.6.0/h2spec_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/summerwind/h2spec/releases/assets/23592744"
+
 [[tools.go]]
 version = "1.27.3"
 backend = "core:go"
