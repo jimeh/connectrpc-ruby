@@ -69,6 +69,8 @@ module H2SpecListener
   end
 end
 
+backends = Gem.loaded_specs.values_at("async-http", "protocol-http2", "protocol-http", "falcon")
+warn "Backend gems: #{backends.compact.map(&:full_name).join(', ')}"
 status = Sync { H2SpecListener.run(*ARGV) }
 abort "h2spec: #{status}" unless [0, 1].include?(status.exitstatus)
 puts status.exitstatus

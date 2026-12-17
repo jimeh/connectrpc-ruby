@@ -60,15 +60,25 @@ module H2Spec
   def dry_run(directory)
     log = File.join(directory, "dryrun.log")
     supervise(%w[h2spec --strict --dryrun], log, File.join(directory, "dryrun.err"), 10)
-    inventory(File.read(log))
+    inventory(File.read(log, encoding: "UTF-8"))
   end
 
   def observe(directory, package, mode, dry)
     command = [RbConfig.ruby, File.join(ROOT, "gems/connectrpc-#{package}/scripts/run.rb"),
                "exec", "ruby", File.join(__dir__, "h2spec/listener.rb"), package, mode, directory]
-    status = File.join(directory, "exit")
-    supervise(command, status, File.join(directory, "listener.log"), 180)
-    results(File.read(File.join(directory, "h2spec.log")), dry, Integer(File.read(status)))
+    supervise(command, File.join(directory, "exit"), File.join(directory, "listener.log"), 180)
+    read_results(directory, dry)
+  end
+
+  def read_results(directory, dry)
+    code = Integer(File.read(File.join(directory, "exit")))
+    cases = results(File.read(File.join(directory, "h2spec.log"), encoding: "UTF-8"), dry, code)
+    # v2.6.0 writes one XML buffer after the summary. A short write
+    # and a completed run with failures both exit 1.
+    xml = File.join(directory, "junit.xml")
+    raise "missing or incomplete JUnit report" unless File.file?(xml) && File.binread(xml).end_with?("</testsuites>")
+
+    cases
   end
 
   def print_result(target, actual, differences)

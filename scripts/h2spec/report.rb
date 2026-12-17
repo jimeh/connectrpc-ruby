@@ -12,10 +12,10 @@ module H2Spec
   VERDICT = /^✔\ ([1-9]\d*:\ .+)$|
              ^using\ source\ address\ 127\.0\.0\.1:\d+\n
              ×\ ([1-9]\d*:\ .+)\n
-             ->\ .+\n
-             Expected:\ .+\n
-             (?:(?:\w+\ Frame.*|Connection\ closed)\n)*
-             Actual:\ .+$/x
+             (?:Error:\ .+|
+                ->\ .+\nExpected:\ .+\n
+                (?:(?:\w+\ Frame.*|Connection\ closed)\n)*
+                Actual:\ .+)$/x
 
   module_function
 

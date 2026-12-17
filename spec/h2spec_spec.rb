@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
-require_relative "../scripts/h2spec/report"
+require "open3"
+require_relative "../scripts/h2spec"
 
 RSpec.describe H2Spec do
   let(:dry) do
@@ -45,6 +46,46 @@ RSpec.describe H2Spec do
     output << "Finished in 0.0100 seconds\n2 tests, 2 passed, 0 skipped, 0 failed\n"
     expect(described_class.results(output, inventory, 0)).to eq(passed => "pass", failed => "pass")
     expect { described_class.results(output, inventory, 1) }.to raise_error(/exit/)
+  end
+
+  it "counts h2spec's per-case Error form in both the body and recap" do
+    error = "#{failure.lines.first(2).join}Error: EOF\n"
+    expect(described_class.results(report.gsub(failure, error), inventory, 1))
+      .to eq(passed => "pass", failed => "fail")
+  end
+
+  it "rejects a missing failure recap and a recap that marks a failed case as passed" do
+    body, _, recap = report.partition("Failures: \n")
+    missing = "#{body}Finished in 2.0100 seconds\n2 tests, 1 passed, 0 skipped, 1 failed\n"
+    wrong = "#{body}Failures: \n#{recap.sub(failure, "✔ 1: idle: Sends a DATA frame\n")}"
+    [missing, wrong].each do |invalid|
+      expect { described_class.results(invalid, inventory, 1) }.to raise_error(/recap/)
+    end
+  end
+
+  it "rejects a missing or truncated JUnit write despite a complete console summary" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "exit"), "1\n")
+      File.write(File.join(dir, "h2spec.log"), report)
+      [nil, "<testsuites><testsuite"].each do |xml|
+        File.write(File.join(dir, "junit.xml"), xml) if xml
+        expect { described_class.read_results(dir, inventory) }.to raise_error(/JUnit/)
+      end
+    end
+  end
+
+  it "reads the UTF-8 verdicts in the C locale" do
+    Dir.mktmpdir do |dir|
+      File.write(File.join(dir, "exit"), "1\n")
+      File.write(File.join(dir, "h2spec.log"), report)
+      File.write(File.join(dir, "junit.xml"), "<testsuites></testsuites>")
+      script = "puts JSON.generate(H2Spec.read_results(ARGV.first, JSON.parse(STDIN.read)))"
+      runner = File.expand_path("../scripts/h2spec", __dir__)
+      output, error, status = Open3.capture3({ "LC_ALL" => "C" }, RbConfig.ruby, "-r", runner, "-e", script, dir,
+                                             stdin_data: JSON.generate(inventory))
+      expect(status.success?).to be(true), error
+      expect(JSON.parse(output)).to eq(passed => "pass", failed => "fail")
+    end
   end
 
   it "rejects skipped, truncated, duplicated, malformed and inconsistent reports" do

@@ -1339,8 +1339,11 @@ The 180-second target deadline covers startup, the suite and shutdown.
 
 Each run prints a fresh directory under `vendor/h2spec/<Ruby>/`. Compare
 `dryrun.log` with each target's `observed.json`, `h2spec.log`, `junit.xml`,
-`exit` and `listener.log`. The console report gives section and ordinal.
-JUnit labels assertion failures as errors. The parser checks case titles
+`exit` and `listener.log`. The listener logs the resolved backend gem versions.
+The console report gives section and ordinal. The parser counts both
+assertion failures and per-case `Error:` results as failures. JUnit labels
+assertion failures as errors. The runner checks for the closing JUnit tag
+because h2spec writes XML after printing the summary. It checks case titles
 against `--strict --dryrun`, the failure recap and the summary. The runner
 accepts exit 1 from h2spec only with a complete report that includes failures.
 Missing, duplicate, malformed or skipped results, abnormal exits and signals
@@ -1390,9 +1393,11 @@ The last frame h2spec prints need not be the frame that caused the failure.
   [§6.3](https://www.rfc-editor.org/rfc/rfc9113#section-6.3) still requires
   a connection `PROTOCOL_ERROR` and a stream `FRAME_SIZE_ERROR`, respectively.
 - `8.1.2/1`, `8.1.2.1/1–3`, `8.1.2.2/1` and `8.1.2.3/1–7` cover uppercase
-  names, unknown, response-only or trailing pseudo-fields, Connection,
-  empty paths and missing or repeated method, scheme or path. async-http's
-  request and trailer checks raise protocol-http2's `HeaderError`, which
+  names, invalid pseudo-fields, Connection, empty paths and missing or
+  repeated method, scheme or path. In `8.1.2.1/3`, the second HEADERS
+  lacks END_STREAM. async-http handles it as initial headers and rejects
+  the repeated `:method`, so the case does not isolate trailer validation.
+  The request checks raise protocol-http2's `HeaderError`, which
   inherits `StreamClosed`. async-http's `Stream#process_headers` resets
   with that code. [§§8.1.1–8.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.1.1)
   require `PROTOCOL_ERROR` for these malformed requests.
