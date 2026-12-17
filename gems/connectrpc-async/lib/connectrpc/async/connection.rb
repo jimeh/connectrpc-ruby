@@ -34,8 +34,8 @@ module ConnectRPC
         max if dynamic
       end
 
-      # Raised before a writer enters the guard of a connection that can no
-      # longer start streams. Nothing has been written for that writer.
+      # A retiring connection refused a write before it started, either
+      # before guard acquisition or at the recheck inside the guard.
       class UnusableConnection < IOError; end
 
       # Keepalive's view of a connection: frame reads, PING ACKs and the work
@@ -479,6 +479,9 @@ module ConnectRPC
 
       # Publish ownership before the pinned output's eager first body read.
       class Output < ::Async::HTTP::Protocol::HTTP2::Output
+        CREDIT_TIMEOUT = "HTTP/2 response body received no flow-control credit within response_body_timeout"
+        private_constant :CREDIT_TIMEOUT
+
         def start(parent: ::Async::Task.current)
           raise "Task already started!" if @task
 
@@ -494,9 +497,8 @@ module ConnectRPC
         end
 
         # Bounds each wait for flow-control credit to `seconds` on `clock`.
-        # Only sending a frame ends a wait. If the window is still empty on
-        # expiry the stream is reset with CANCEL and the write raises
-        # ResponseBodyTimeout.
+        # A grant that a sibling spends before admission does not restart
+        # the wait. Expiry with credit available never interrupts a writer.
         def bound_progress(clock, seconds)
           @progress_clock = clock
           @progress_seconds = seconds
@@ -514,6 +516,7 @@ module ConnectRPC
               next await_credit(stream)
             end
 
+            @admission_timer = timer
             remainder = admit(stream, chunk)
             next if remainder.equal?(chunk)
 
@@ -523,6 +526,12 @@ module ConnectRPC
             end
             chunk = remainder or break
           end
+        rescue ResponseBodyTimeout
+          # The timer may still be delivering this exception to us.
+          timer = nil
+          stream.output_stalled
+          @stream = nil
+          raise
         ensure
           Internal.cancel(timer)
         end
@@ -535,6 +544,7 @@ module ConnectRPC
         # send_data returns a shorter remainder or nil.
         def admit(stream, chunk)
           stream.connection.synchronize do
+            @admission_timer = nil
             raise IOError, "HTTP/2 stream is closed!" if !@stream.equal?(stream) || stream.closed?
             raise UnusableConnection, "HTTP/2 connection closed" if stream.connection.retiring?
 
@@ -543,6 +553,8 @@ module ConnectRPC
 
             send_data(stream, chunk, size)
           end
+        ensure
+          @admission_timer = nil
         end
 
         # Returns when credit appears, subject to a recheck under the frame
@@ -557,23 +569,24 @@ module ConnectRPC
             end
             size.positive?
           end
-          return if credited
-
-          stream.output_stalled
-          @stream = nil
-          raise ResponseBodyTimeout, "HTTP/2 response body received no flow-control credit within response_body_timeout"
+          raise ResponseBodyTimeout, CREDIT_TIMEOUT unless credited
         end
 
-        # Lives only inside one credit wait, which write ends. It only wakes
-        # the waiting output, which resets its own stream, so it never stops
-        # a task.
+        # A broadcast cannot wake a writer queued on the frame semaphore.
+        # Only the timer for that admission may interrupt it. The writer
+        # clears the timer before sending DATA or unwinding into cleanup. Resume
+        # the writer outside @guard because the scheduler runs it immediately.
         def credit_timer
           @stalled = false
+          writer = Fiber.current
           timer = ::Async::Task.new(::Async::Task.current, finished: false) do
             @progress_clock.sleep(@progress_seconds)
             @guard.synchronize do
               @stalled = true
               @window_updated.broadcast
+            end
+            if @admission_timer.equal?(timer) && @stream && !@stream.available_frame_size.positive?
+              Fiber.scheduler.raise(writer, ResponseBodyTimeout, CREDIT_TIMEOUT)
             end
           end
           timer.run
