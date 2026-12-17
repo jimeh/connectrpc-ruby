@@ -312,8 +312,8 @@ module ConnectRPC
       # The error for a peer reset that cut the Connect response short, or nil;
       # see Internal::ConnectReset for `absent`.
       def reset_error(operation, absent)
-        response = operation[:response]
-        reset = response&.stream&.peer_reset
+        response = operation[:response] or return
+        reset = response.stream.outcome.peer_reset
         Internal::ConnectReset.error(reset, status: response.status, absent: absent) if reset
       end
 
@@ -432,10 +432,10 @@ module ConnectRPC
           begin
             connection.read_response(response)
             break
-          rescue ::Protocol::HTTP::RefusedError
+          rescue ::Protocol::HTTP::RefusedError => e
             # Only the header wait proves RFC 9113 non-processing: dispatch can
             # convert a HEADERS write failure into the same error.
-            raise if retried || !@manager.retry_refused? || response.stream.response_headers?
+            raise if retried || !@manager.retry_refused? || !response.stream.outcome.retryable?(e)
 
             retried = true
             retire_refused(operation, response)

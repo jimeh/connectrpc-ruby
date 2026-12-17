@@ -327,6 +327,10 @@ raised `unavailable`.
   403.
 - Cancellation, an expired deadline and an enclosing Async `with_timeout` win
   over the reset. The `cause` is the original exception.
+- If the client receives a reset followed by response HEADERS on the same
+  stream while writing the request head, the reset decides the call.
+  The client discards those HEADERS and skips the retry, even for
+  `REFUSED_STREAM`.
 - A response that ended with END_STREAM is complete. A later reset neither
   changes the result nor drops response bytes the caller has not read.
 - A write that finds the reset raises the same code. Before the response
@@ -1241,6 +1245,11 @@ nil or finite positive seconds, `keepalive` is nil or a `Keepalive`, and
   because the refusal already proves the server never processed the stream. A
   head that stays stuck past the allowance fails the connection raw-first, and
   the call fails with `unavailable` without a resend.
+- A graceful GOAWAY can also finish draining while the client is writing
+  an accepted request head or its final DATA. If the response completed
+  during that write, or a reset ended the stream during the head, the reader
+  gives the writer the same cleanup allowance. This wait does not authorize
+  a retry or excuse a failed head write.
 - Native gRPC unary calls and all streams are never resent. Otherwise, once
   request HEADERS start, a failed call is never resent; only a separate later
   call reconnects.
