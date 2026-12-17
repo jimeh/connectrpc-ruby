@@ -82,6 +82,7 @@
     "ConnectRPC::Async::Internal::Liveness#outputs_pending?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Liveness#read_frame": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Liveness#receive_ping": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
+    "ConnectRPC::Async::Internal::Output#admit": {"kind":"method","visibility":"private","parameters":"stream, chunk","classification":"internal"},
     "ConnectRPC::Async::Internal::Output#await_credit": {"kind":"method","visibility":"private","parameters":"stream","classification":"internal"},
     "ConnectRPC::Async::Internal::Output#bound_progress": {"kind":"method","visibility":"public","parameters":"clock, seconds","classification":"internal"},
     "ConnectRPC::Async::Internal::Output#credit_timer": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},

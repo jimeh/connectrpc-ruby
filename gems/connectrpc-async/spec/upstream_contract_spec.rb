@@ -208,7 +208,11 @@ RSpec.describe "connectrpc-async upstream contract" do
       reactor do |task|
         size = 0
         sent = []
+        connection = Mutex.new
+        connection.define_singleton_method(:retiring?) { false }
         stream = Object.new
+        stream.define_singleton_method(:connection) { connection }
+        stream.define_singleton_method(:closed?) { false }
         stream.define_singleton_method(:available_frame_size) { size }
         stream.define_singleton_method(:send_data) { |chunk, maximum_size:| sent << [chunk, maximum_size] }
         output = AsyncHelpers::INTERNAL::Output.new(stream, Protocol::HTTP::Body::Writable.new)

@@ -34,8 +34,8 @@ module ConnectRPC
         max if dynamic
       end
 
-      # Raised before a writer enters the guard of a connection that can no
-      # longer start streams. Nothing has been written for that writer.
+      # A retiring connection refused a write before it started, either
+      # before guard acquisition or at the recheck inside the guard.
       class UnusableConnection < IOError; end
 
       # Keepalive's view of a connection: frame reads, PING ACKs and the work
@@ -479,6 +479,9 @@ module ConnectRPC
 
       # Publish ownership before the pinned output's eager first body read.
       class Output < ::Async::HTTP::Protocol::HTTP2::Output
+        CREDIT_TIMEOUT = "HTTP/2 response body received no flow-control credit within response_body_timeout"
+        private_constant :CREDIT_TIMEOUT
+
         def start(parent: ::Async::Task.current)
           raise "Task already started!" if @task
 
@@ -494,46 +497,68 @@ module ConnectRPC
         end
 
         # Bounds each wait for flow-control credit to `seconds` on `clock`.
-        # Only credit ends a wait, so a wakeup that leaves the window empty
-        # does not restart it. On expiry the stream is reset with CANCEL and
-        # the write raises ResponseBodyTimeout.
+        # A grant that a sibling spends before admission does not restart
+        # the wait. Expiry with credit available never interrupts a writer.
         def bound_progress(clock, seconds)
           @progress_clock = clock
           @progress_seconds = seconds
         end
 
-        # async-http 0.105.0's loop, with its credit wait bounded. One timer
-        # spans a wait until this output sends a frame. The frame size is
-        # read after the wait with no yield before the frame consumes it;
-        # only then is the timer cancelled, which yields. Otherwise sibling
-        # streams woken by the same connection WINDOW_UPDATE could spend the
-        # shared credit first, and the stale send would raise
-        # FlowControlError, resetting the stream with INTERNAL_ERROR.
+        # Wait for credit outside the frame guard. A sibling woken by the
+        # same WINDOW_UPDATE can spend the credit before we get the guard.
+        # In that case retry the same chunk with the original timer.
         def write(chunk)
           timer = nil
           until chunk.empty?
             stream = @stream or raise IOError, "HTTP/2 stream is closed!"
-            maximum_size = stream.available_frame_size
-            unless maximum_size.positive?
+            unless stream.available_frame_size.positive?
               timer ||= credit_timer if @progress_seconds
               next await_credit(stream)
             end
 
-            chunk = send_data(stream, chunk, maximum_size)
+            @admission_timer = timer
+            remainder = admit(stream, chunk)
+            next if remainder.equal?(chunk)
+
             if timer
               Internal.cancel(timer)
               timer = nil
             end
-            break unless chunk
+            chunk = remainder or break
           end
+        rescue ResponseBodyTimeout
+          # The timer may still be delivering this exception to us.
+          timer = nil
+          stream.output_stalled
+          @stream = nil
+          raise
         ensure
           Internal.cancel(timer)
         end
 
         private
 
-        # Returns once the stream has credit to send, with no yield after
-        # reading it. Raises ResponseBodyTimeout once the wait's timer fires.
+        # protocol-http2 debits both windows before write_frame takes the
+        # guard. Acquire it here while cancellation can still abandon the
+        # frame. Return the original chunk if no credit remains, otherwise
+        # send_data returns a shorter remainder or nil.
+        def admit(stream, chunk)
+          stream.connection.synchronize do
+            @admission_timer = nil
+            raise IOError, "HTTP/2 stream is closed!" if !@stream.equal?(stream) || stream.closed?
+            raise UnusableConnection, "HTTP/2 connection closed" if stream.connection.retiring?
+
+            size = stream.available_frame_size
+            next chunk unless size.positive?
+
+            send_data(stream, chunk, size)
+          end
+        ensure
+          @admission_timer = nil
+        end
+
+        # Returns when credit appears, subject to a recheck under the frame
+        # guard. Raises ResponseBodyTimeout if the wait expires without credit.
         def await_credit(stream)
           credited = @guard.synchronize do
             size = stream.available_frame_size
@@ -544,23 +569,24 @@ module ConnectRPC
             end
             size.positive?
           end
-          return if credited
-
-          stream.output_stalled
-          @stream = nil
-          raise ResponseBodyTimeout, "HTTP/2 response body received no flow-control credit within response_body_timeout"
+          raise ResponseBodyTimeout, CREDIT_TIMEOUT unless credited
         end
 
-        # Lives only inside one credit wait, which write ends. It only wakes
-        # the waiting output, which resets its own stream, so it never stops
-        # a task.
+        # A broadcast cannot wake a writer queued on the frame semaphore.
+        # Only the timer for that admission may interrupt it. The writer
+        # clears the timer before sending DATA or unwinding into cleanup. Resume
+        # the writer outside @guard because the scheduler runs it immediately.
         def credit_timer
           @stalled = false
+          writer = Fiber.current
           timer = ::Async::Task.new(::Async::Task.current, finished: false) do
             @progress_clock.sleep(@progress_seconds)
             @guard.synchronize do
               @stalled = true
               @window_updated.broadcast
+            end
+            if @admission_timer.equal?(timer) && @stream && !@stream.available_frame_size.positive?
+              Fiber.scheduler.raise(writer, ResponseBodyTimeout, CREDIT_TIMEOUT)
             end
           end
           timer.run

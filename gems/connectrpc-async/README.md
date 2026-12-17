@@ -812,13 +812,16 @@ set `max_concurrent_streams` lower explicitly.
   deadlines bound them. The value is finite positive seconds; nil turns the bound off.
 - Since 0.3.0, `response_body_timeout` bounds each wait of a response body on an
   admitted HTTP/2 stream for flow-control credit, like nginx's `send_timeout`.
-  A wait starts when the stream's or the connection's window is used up and
-  ends when credit for this stream arrives; a WINDOW_UPDATE that leaves the
-  stream without credit does not restart it. When a wait exceeds the bound, the
-  server resets the stream with `RST_STREAM(CANCEL)`, the call finishes as not
-  delivered, and the stream's admission slot is released. The connection and
-  its other streams continue. Unary and client-streaming RPCs and fallback
-  responses are bounded. Server-streaming and bidi RPCs are exempt, since their
+  A wait starts when the stream's or the connection's window is used up.
+  A WINDOW_UPDATE does not restart the wait if the stream still lacks credit
+  or a sibling spends the credit before this stream can send DATA. If credit
+  is available at the deadline, the stream can keep waiting for the frame
+  guard. If credit is exhausted at the deadline, even while the stream waits
+  for the guard, the server resets the stream with `RST_STREAM(CANCEL)`.
+  The call finishes as not delivered, and the stream's admission slot is
+  released. The connection and its other streams continue. Unary and
+  client-streaming RPCs and fallback responses are bounded.
+  Server-streaming and bidi RPCs are exempt, since their
   consumers may apply backpressure for as long as they need. The value is
   finite positive seconds; nil turns the bound off.
 - Since 0.3.0, `frame_write_timeout` bounds each frame write on an HTTP/2
