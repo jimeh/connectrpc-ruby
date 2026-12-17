@@ -32,6 +32,13 @@ The [changelog](../CHANGELOG.md) lists every change.
     callbacks finish, also for a stream the peer reset. Before, an HTTP/2
     stream released it when the stream closed. Slow callbacks now count
     against `max_requests`, as they already did over HTTP/1.1 on Falcon.
+- On the connectrpc-async `Host`, forced retirement, an abort and owner
+  shutdown now interrupt a `fallback:` response body whose `close` defers
+  cancellation, such as a `rack.response_finished` callback inside
+  `Async::Task#defer_cancel`, within `close(grace:)`, as connectrpc-falcon
+  already did. Before, such a `close` kept retirement waiting until it
+  returned, and kept its admission slot while the host went on serving other
+  connections.
 
 ## 0.5.4
 

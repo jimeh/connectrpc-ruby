@@ -1671,7 +1671,7 @@ module ConnectRPC
                   written = incoming.stream.response_written?
                 end
               rescue Exception => e # rubocop:disable Lint/RescueException -- cancellation also ends the exchange
-                error = e
+                stop_output(incoming.stream) if (error = e).is_a?(::Async::Cancel)
                 raise unless e.is_a?(StandardError)
 
                 reset(incoming.stream, e)
@@ -1727,6 +1727,29 @@ module ConnectRPC
           end
 
           upkeep.send_receive_window(bandwidth_frames(probe, window))
+        end
+
+        # Retirement can stop a dispatch worker while it waits for its
+        # response's output, such as a fallback body whose close defers
+        # cancellation. The worker then stops that output itself, once, as
+        # Async's cancellation of the worker's children would. When the output
+        # defers that cancellation, it is forced through once, as retirement
+        # forces its deferring roots and writers. An output that had already
+        # deferred an earlier cancellation is forced by that one cancel. The
+        # worker then waits until the output has settled, so the worker's own
+        # end delivers it no second cancellation: a Falcon completion closer
+        # relays each one it receives to its request task. A transient output
+        # is left to retirement, which stops it as a root, as the worker's own
+        # cancellation never reaches it. The output's own failure is its own
+        # to report.
+        def stop_output(stream)
+          output = stream.response_task
+          return if !output || output.transient? || output.finished? || output.current? || !@resource&.finished?
+
+          deferring = output.cancel_deferred?
+          output.cancel
+          output.cancel if !deferring && output.cancel_deferred?
+          Internal.join_complete(output)
         end
 
         # A refusal has no HTTP response; its reset alone completes delivery.

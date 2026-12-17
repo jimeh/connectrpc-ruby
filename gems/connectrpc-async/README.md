@@ -167,7 +167,13 @@ the body starts, or after the last body chunk and before END_STREAM, the body's
 `Protocol::HTTP2::StreamClosed` when the stream closed without one, as with
 `RST_STREAM(NO_ERROR)`. A reset while the body is being read or written passes
 the output task's cancellation. The Host holds the request's admission slot
-until the body's `close` returns. A Rack app behind protocol-rack's adapter
+until the body's `close` returns. Forced retirement, an abort and owner
+shutdown interrupt a `close` that defers cancellation, as with
+`Async::Task#defer_cancel`, within `close(grace:)`: the stream's dispatch stops
+the response's output once and, when the `close` defers that cancellation,
+forces it through the deferral. A `close` that rescues it inside its deferral
+finishes its cleanup there, and retirement and the admission slot wait for that
+cleanup. A Rack app behind protocol-rack's adapter
 passes that error to its `rack.response_finished` callbacks, so
 `ConnectRPC::Rack` finishes the call with delivery `aborted`. A response to a
 HEAD request, or a Rack response that protocol-rack converts with no body (a

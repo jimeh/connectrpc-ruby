@@ -249,6 +249,7 @@
     "ConnectRPC::Async::Internal::ServerConnection#reset": {"kind":"method","visibility":"private","parameters":"stream, error","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#send_bandwidth_frames": {"kind":"method","visibility":"private","parameters":"probe, window","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#send_goaway": {"kind":"method","visibility":"public","parameters":"error_code = 0, message = \"\"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ServerConnection#stop_output": {"kind":"method","visibility":"private","parameters":"stream","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#stream_limit": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#stream_limit=": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#streams_toward_limit": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},

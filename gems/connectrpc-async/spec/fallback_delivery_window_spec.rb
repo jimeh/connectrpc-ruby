@@ -448,12 +448,15 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
       end
     end
 
-    # Retirement can stop the dispatch worker while it waits for the output
-    # of a stream the peer reset, whose body's close defers cancellation. The
-    # slot stays held until that output finishes, not only until the worker
-    # ends.
-    it "holds a reset fallback's slot while its body closes after retirement stopped its dispatch" do
+    # Retirement stops the dispatch worker while it waits for the output of a
+    # stream the peer reset, whose body's close defers cancellation. The
+    # worker forces that cancellation through the deferral, so the close ends
+    # and the slot is released without the body's own release. The slot is
+    # held until then: the worker reports its dispatch finished only after
+    # the output.
+    it "releases a reset fallback's slot once retirement interrupts its deferring body close" do
       reactor do |task|
+        events = []
         reading = Async::Queue.new
         closing = Async::Queue.new
         release = Async::Promise.new
@@ -469,6 +472,9 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
             Async::Task.current.defer_cancel do
               closing.enqueue(true)
               release.wait
+            rescue Async::Cancel
+              events << [:interrupted, dispatched.resolved?]
+              raise
             end
             super(error)
           end
@@ -488,10 +494,15 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           reading.dequeue
           response.stream.send_reset_stream(Protocol::HTTP2::Error::CANCEL)
           closing.dequeue
+          second = connect.call
+          expect { second.call(page("/next")) }.to raise_error(Protocol::HTTP::RefusedError)
           retiring = task.async { resources.first.abort }
           dispatched.wait
-          expect_slot_held(task, connect, release)
+          expect(events).to eq([[:interrupted, false]])
           task.with_timeout(2) { retiring.wait }
+          wait_until(task, "a new call to be admitted") { admitted(second, "/next") }
+          expect(admitted(second, "/next")).to eq([200, "next"])
+          expect(release).not_to be_resolved
         ensure
           release.resolve(true) unless release.resolved?
         end
