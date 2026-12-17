@@ -169,12 +169,19 @@ the body starts, or after the last body chunk and before END_STREAM, the body's
 the output task's cancellation. The Host holds the request's admission slot
 until the body's `close` returns. Forced retirement, an abort and owner
 shutdown interrupt a `close` that defers cancellation, as with
-`Async::Task#defer_cancel`, within `close(grace:)`: the stream's dispatch stops
-the response's output once and, when the `close` defers that cancellation,
-forces it through the deferral. A `close` that rescues it inside its deferral
-finishes its cleanup there, and retirement and the admission slot wait for that
-cleanup. A Rack app behind protocol-rack's adapter
-passes that error to its `rack.response_finished` callbacks, so
+`Async::Task#defer_cancel`, within `close(grace:)`. This covers a `close` that
+is already running when retirement starts, one that starts once retirement ends
+the body's read, write or wait for flow-control credit, and the `close` that
+upstream starts for a HEAD or bodiless response, which the Host does not
+repeat. The stream's dispatch stops that `close` once and, when it defers the
+cancellation, forces it through the deferral once. A `close` that rescues the
+cancellation inside its deferral finishes its cleanup there, and retirement and
+the admission slot wait for that cleanup. A response that never reached its
+stream is closed by its dispatch after retirement's cancellation, and a
+deferring `close` there is not yet interrupted
+([#341](https://github.com/jimeh/connectrpc-ruby/issues/341)). A Rack app
+behind protocol-rack's adapter passes that error to its
+`rack.response_finished` callbacks, so
 `ConnectRPC::Rack` finishes the call with delivery `aborted`. A response to a
 HEAD request, or a Rack response that protocol-rack converts with no body (a
 nil body or status 204, 205 or 304), is closed before the HEADERS are written

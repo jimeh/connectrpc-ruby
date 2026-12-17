@@ -575,6 +575,18 @@ module ConnectRPC
       # read or write failed closes first, as upstream's does, and streaming
       # bodies keep upstream's order.
       class ResponseOutput < Output
+        def initialize(...)
+          super
+          @closing = ::Async::Promise.new
+        end
+
+        # Whether the body's close has started.
+        def closing? = @closing.value == :closing
+
+        # Waits until the body's close has started or the output has ended
+        # without one, as a streaming body's does.
+        def await_closing = @closing.wait
+
         private
 
         def passthrough(task)
@@ -587,7 +599,22 @@ module ConnectRPC
           error = e
           raise
         ensure
-          error ? close_failed(error) : finish_body(stream)
+          begin
+            error ? close_failed(error) : finish_body(stream)
+          ensure
+            @closing.resolve(:ended)
+          end
+        end
+
+        def stream(...)
+          super
+        ensure
+          @closing.resolve(:ended)
+        end
+
+        def close_body(body, error)
+          @closing.resolve(:closing)
+          body&.close(error)
         end
 
         # The failure is the body's close reason whatever the reset does, so
@@ -596,7 +623,7 @@ module ConnectRPC
         # until the reset returns, as in finish_body. An escape of the reset
         # wins over one of the close.
         def close_failed(error)
-          @body&.close(error)
+          close_body(@body, error)
         ensure
           begin
             close_write(error)
@@ -618,7 +645,7 @@ module ConnectRPC
           body = @body
           @body = nil
           begin
-            body&.close(close_reason(stream, failure))
+            close_body(body, close_reason(stream, failure))
           rescue Exception # rubocop:disable Lint/RescueException -- the END_STREAM write's escape propagates instead
             raise unless failure
           end
@@ -1010,8 +1037,14 @@ module ConnectRPC
         def send_body(body, trailer = nil)
           return body.close(unsent_error) if closed?
 
-          super { |task| @response_task = task }
+          super do |task|
+            @response_task = task
+            @response_output = @output
+          end
         end
+
+        # The response's output, while its body is written and closed.
+        attr_reader :response_output
 
         # Why a response this stream did not carry was not sent: its unsent
         # cause, or a closed-stream error for a stream that closed without
@@ -1656,15 +1689,7 @@ module ConnectRPC
                   next written = refuse(incoming.stream)
                 end
                 incoming.stream.exchange.http_status = response&.status if incoming.stream.exchange
-                # The stream can also close, as by a peer reset, while this
-                # waits for the guard; the response then stays unsent.
-                sent = !incoming.stream.closed? && synchronize do
-                  next false if incoming.stream.closed?
-
-                  ::Async::Task.current.defer_cancel { incoming.send_response(response) }
-                  true
-                end
-                if sent
+                if deliver_response(incoming, response)
                   response = nil
                   # send_body schedules output; wait outside the connection guard.
                   incoming.stream.response_task&.wait
@@ -1729,27 +1754,70 @@ module ConnectRPC
           upkeep.send_receive_window(bandwidth_frames(probe, window))
         end
 
+        # Hands the response to its stream, returning whether it was sent.
+        # The stream can also close, as by a peer reset, while this waits for
+        # the guard; the response then stays unsent. Upstream closes a
+        # response without a body, or one to a HEAD request, before it writes
+        # the HEADERS. Once that close has started the worker no longer owns
+        # the body, so a close that retirement interrupted is not repeated.
+        def deliver_response(incoming, response)
+          return false if incoming.stream.closed?
+
+          synchronize do
+            next false if incoming.stream.closed?
+
+            closes = !response&.body || incoming.head?
+            begin
+              ::Async::Task.current.defer_cancel { incoming.send_response(response) }
+            rescue Exception # rubocop:disable Lint/RescueException -- a started close is never repeated
+              response.body = nil if closes && response
+              raise
+            end
+            true
+          end
+        end
+
         # Retirement can stop a dispatch worker while it waits for its
         # response's output, such as a fallback body whose close defers
         # cancellation. The worker then stops that output itself, once, as
-        # Async's cancellation of the worker's children would. When the output
-        # defers that cancellation, it is forced through once, as retirement
-        # forces its deferring roots and writers. An output that had already
-        # deferred an earlier cancellation is forced by that one cancel. The
+        # Async's cancellation of the worker's children would. When the body's
+        # close had not started, that cancellation, or retirement's close of
+        # the stream, ends the body's read or write instead, and the close
+        # that follows is stopped the same way once it has started. The
         # worker then waits until the output has settled, so the worker's own
-        # end delivers it no second cancellation: a Falcon completion closer
+        # end delivers it no further cancellation: a Falcon completion closer
         # relays each one it receives to its request task. A transient output
         # is left to retirement, which stops it as a root, as the worker's own
-        # cancellation never reaches it. The output's own failure is its own
-        # to report.
+        # cancellation never reaches it. A further interruption of the worker
+        # is raised once the output has settled. The output's own failure is
+        # its own to report.
         def stop_output(stream)
           output = stream.response_task
-          return if !output || output.transient? || output.finished? || output.current? || !@resource&.finished?
+          body = stream.response_output
+          return if !output || !body || output.transient? || output.current? || !@resource&.finished?
 
-          deferring = output.cancel_deferred?
-          output.cancel
-          output.cancel if !deferring && output.cancel_deferred?
+          closing = body.closing?
+          stop_once(output)
+          begin
+            body.await_closing unless closing
+          rescue Exception => e # rubocop:disable Lint/RescueException -- the output still settles first
+            interruption = e
+          end
+          stop_once(output) if !closing && body.closing?
           Internal.join_complete(output)
+          raise interruption if interruption
+        end
+
+        # Cancels a task once and, when it defers that cancellation, forces it
+        # through once, as retirement forces its deferring roots and writers.
+        # A task that had already deferred an earlier cancellation is forced
+        # by that one cancel.
+        def stop_once(task)
+          return if task.finished?
+
+          deferring = task.cancel_deferred?
+          task.cancel
+          task.cancel if !deferring && task.cancel_deferred?
         end
 
         # A refusal has no HTTP response; its reset alone completes delivery.

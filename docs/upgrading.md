@@ -38,7 +38,7 @@ The [changelog](../CHANGELOG.md) lists every change.
   `Async::Task#defer_cancel`, within `close(grace:)`, as connectrpc-falcon
   already did. Before, such a `close` kept retirement waiting until it
   returned, and kept its admission slot while the host went on serving other
-  connections.
+  connections. A response that never reached its stream is not yet covered.
 
 ## 0.5.4
 
