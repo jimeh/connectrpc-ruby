@@ -87,8 +87,20 @@ establish retention.
 Record a deadline overrun before cleanup, including the last known generation
 state. Distinguish a forced drain from a hung side. Bound the run and use
 the bench supervisor's process-group TERM and KILL cleanup. Broken controls,
-missing required observations, stalled workloads and corrupt payloads
-invalidate a run. No thresholds apply to error rates or memory growth.
+missing required observations, stalled callers and corrupt payloads
+invalidate a run. Check each caller group for new call starts. More than
+five sampled seconds without a new start fails the run. Separately report
+intervals longer than five seconds without an increase in cumulative
+successes across generations, including any observed recovery. Use only
+consecutive measurement samples. A group can keep starting calls on
+deadline while making no successful progress. No thresholds apply to
+successes, error rates or memory growth.
+
+Validate the recorded environment, controls, per-role samples, roll and
+drain schedule, final snapshots and outcomes before accepting completion.
+Require explicit observations for Ruby HTTP/2 listener gauges, including
+zeros at retirement and when a connection drains or reaches grace expiry.
+Omit unsupported gauges on HTTP/1.1 Rack.
 
 ## Verification
 

@@ -2,11 +2,23 @@
 
 require "json"
 require_relative "../supervisor"
+require_relative "results"
+require_relative "replay"
 require_relative "summary"
 
 module Bench
   module LoadSoak
     module Report
+      extend Results
+
+      LANES = { "transport" => %w[client], "async" => %w[driver], "falcon" => %w[driver client],
+                "rack" => %w[driver] }.freeze
+
+      SETTINGS = { callers: 64, warmup: 1, deadline: 4, grace: 3, stream_window: 65_536,
+                   connection_window: 262_144, fault_per_thousand: 1 }.freeze
+      GAUGES = %w[active pending closing].freeze
+      RETIRING = %w[retiring_active retiring_pending retiring_closing].freeze
+
       ASYNC = %w[heads responses response_overlap goaways goaway_overlap goaway_refused head_refused
                  writer_registered stream_attempts stream_refused retry_decisions retry_heads unsent_reroutes
                  held_reset other_close_error client_wait server_wait expired active_at_expiry
@@ -15,8 +27,16 @@ module Bench
 
       module_function
 
+      def roles(lane)
+        (lane == "rack" ? %w[server] : %w[server relay]) + LANES.fetch(lane)
+      end
+
+      def ruby_side?(lane, role) = role == "client" || (role == "server" && lane != "transport")
+
       def check_controls(pkg, reply)
         raise "control spec failure" unless reply.fetch("status").zero?
+
+        check_health([reply.fetch("counts")])
 
         required = pkg == :async ? BOTH + ASYNC : BOTH
         missing = required.reject { |key| reply.fetch("counts").fetch(key, 0).positive? }
@@ -34,7 +54,7 @@ module Bench
         raise "missing heap sample" unless keys.all? { |key| memory[key].is_a?(Integer) }
       end
 
-      def check_health(generations)
+      def check_health(generations, at: Bench.now)
         raise "missing generations" if generations.empty?
 
         generations.each do |counts|
@@ -43,84 +63,62 @@ module Bench
           raise "broken side" if counts.fetch("broken", 0).positive?
           next unless counts["drain_start"]
 
-          last = counts["drain_end"] || Bench.now
+          last = counts["drain_end"] || at
           if last - counts["drain_start"] > 7_000_000_000
             raise SideFailure.new("server", "hung", "drain deadline exceeded")
           end
         end
       end
 
-      def check_client(counts)
-        check_health([counts])
-        calls = counts.fetch("calls", 0)
-        errors = counts.sum { |key, value| key.start_with?("error.") ? value : 0 }
-        mix = counts.values_at("small", "large", "stream", "fallback").compact.sum
-        raise "stalled client" unless calls.positive?
-        raise "outcomes do not balance" unless calls == counts.fetch("ok", 0) + errors
-        raise "mix does not balance" unless calls == mix
-        raise "injected without selection" if counts.fetch("injected", 0) > counts.fetch("selected", 0)
+      def check_snapshot(lane, role, reply, size, at: Bench.now)
+        memory = reply.fetch("memory")
+        raise "wrong heap sample" if memory.key?("heap_bytes") == ruby_side?(lane, role)
+
+        check_memory(memory)
+        data = reply.fetch("generations")
+        raise "missing generation on #{role}" unless data.size == size
+
+        check_health(data, at: at)
+        data.each { |counts| check_gauges(lane, counts) } if role == "server"
+        data
       end
 
-      def check_server(counts)
-        raise "no generation traffic" unless counts.fetch("requests", 0).positive?
+      # The event counters are sparse. Gauges are written even when the observation is zero.
+      def check_gauges(lane, counts)
+        return if lane == "rack"
 
-        outcomes = counts.values_at("forced", "graceful").compact.sum
-        raise "missing drain" unless counts["drain_start"] && counts["drain_end"] && outcomes == 1
-        raise "invalid drain timing" unless counts["drain_end"] >= counts["drain_start"]
-
-        idle = counts.fetch("pending", 0).zero? && counts.fetch("closing", 0).zero?
-        raise "missing body close" unless idle && counts["closed"] == counts["bodies"]
-      end
-
-      def check_results(lane, results, size)
-        results.each do |role, data|
-          raise "missing generation on #{role}" unless data.size == size
-
-          check_health(data)
-          data.each do |counts|
-            case role
-            when "relay" then raise "no pair" unless counts.fetch("paired", 0).positive?
-            when "server" then check_server(counts)
-            else
-              check_client(counts)
-              raise "no request heads" unless counts.fetch("heads", 0).positive?
-            end
-          end
-        end
-        server = results.fetch("server")
-        require_counts(results.fetch("relay"), %w[paired]) unless lane == "rack"
-        if %w[transport falcon].include?(lane)
-          client = results.fetch("client")
-          require_counts(client, %w[responses output.1024 output.65536])
-          check_attempts(client)
-        end
         if lane == "transport"
-          require_counts(server, %w[checked checked_stream])
-          require_counts(client, %w[stream stream_attempts])
+          required = []
+          required << "active" if counts["requests"]
+          required << "retiring_active" if counts["drain_start"]
+          # Go publishes forced and active_at_expiry under separate locks before drain_end.
+          required << "active_at_expiry" if counts["drain_end"] && counts.fetch("forced", 0).positive?
         else
-          driver = results.fetch("driver")
-          require_counts(driver, %w[acquisitions large])
-          if lane == "rack"
-            raise "unexpected rack traffic" unless driver.first["large"] == driver.first["calls"]
-          else
-            require_counts(driver, %w[small fallback])
-            require_counts(server, %w[fallback_requests closed drains output.1024 output.65536 output.196608])
+          required = GAUGES.dup
+          required.concat(RETIRING) if counts["drain_start"]
+          if counts.fetch("drains", 0).positive?
+            required.push("active_at_drain", "pending_at_drain", "closing_at_drain")
           end
+          if counts.fetch("expired", 0).positive?
+            required.push("active_at_expiry", "pending_at_expiry", "closing_at_expiry")
+          end
+        end
+        missing = required - counts.keys
+        raise "missing #{missing.join(', ')}" unless missing.empty?
+      end
+
+      # Measurement appends generations. Even changing gauges keep their keys
+      # once observed. Warm-up has its own counters and must stay out of this check.
+      def retains?(previous, data)
+        previous.each_with_index.all? do |counts, i|
+          data[i] && counts.each_key.all? { |key| data[i].key?(key) }
         end
       end
 
-      def check_attempts(client)
-        misplaced = client.any? { |counts| counts.fetch("retry_decisions", 0) > counts.fetch("refused", 0) }
-        raise "retry decision without refusal" if misplaced
-
-        total = ->(key) { client.sum { |counts| counts.fetch(key, 0) } }
-        raise "retry without refusal" if total.call("retry_heads") > total.call("retry_decisions")
-        raise "unaccounted attempts" if total.call("heads") > total.call("calls") + total.call("retry_heads")
-        raise "multiple streaming attempts" if total.call("stream_attempts") > total.call("stream")
-      end
-
-      def require_counts(data, keys)
-        keys.each { |key| raise "missing #{key}" unless data.any? { |counts| counts.fetch(key, 0).positive? } }
+      def check_progress(progress, role, data, second)
+        calls = data.sum { |c| c.fetch("calls", 0) }
+        progress[role] = [calls, second] unless progress.dig(role, 0) == calls
+        raise "stalled caller group #{role}" if second - progress[role].last > 5
       end
 
       def render(lines) = Summary.new(lines).render

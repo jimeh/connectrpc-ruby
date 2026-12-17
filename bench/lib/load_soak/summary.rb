@@ -19,10 +19,17 @@ module Bench
       MEMORY = %w[rss_kb heap_bytes heap_live_slots old_objects gc major_gc uordblks fordblks].freeze
 
       def initialize(lines)
+        previous = {}
         @events = lines.filter_map do |line|
           event = JSON.parse(line)
           raise JSON::ParserError unless readable?(event)
 
+          if event["generations"] && event["type"] != "warm"
+            key = event.values_at("lane", "role")
+            raise JSON::ParserError unless Report.retains?(previous.fetch(key, []), event["generations"])
+
+            previous[key] = event["generations"]
+          end
           event
         rescue JSON::ParserError
           @partial = true
@@ -63,22 +70,36 @@ module Bench
         return false unless event.is_a?(Hash) && event["type"].is_a?(String)
         return false if event["lane"] && !event["lane"].is_a?(String)
         return false unless event.fetch("environment", {}).is_a?(Hash)
+        return false unless event.fetch("pending_drains_s", {}).is_a?(Hash)
+
+        elapsed = event["elapsed"]
+        return false unless elapsed.nil? || (elapsed.is_a?(Numeric) && elapsed.finite?)
+
+        if event["type"] == "measure"
+          start, stop = event.values_at("start", "end")
+          return false unless start.is_a?(Integer) && stop.is_a?(Integer) && start < stop
+        end
+        return false if event["type"] == "switch" && !event["switched"].is_a?(Integer)
 
         memory = event.fetch("memory", {})
         return false unless memory.is_a?(Hash) && (memory["mallinfo2"] || {}).is_a?(Hash)
-        return false unless memory.except("mallinfo2").values.compact.all?(Numeric)
+        return false unless memory.except("mallinfo2").values.compact.all?(Integer)
+        return false unless (memory["mallinfo2"] || {}).values.compact.all?(Integer)
 
         data = event.fetch("generations", [])
-        data.is_a?(Array) && data.all? { |counts| counts.is_a?(Hash) && counts.values.all?(Integer) }
+        return false unless data.is_a?(Array)
+        return false if event.key?("generations") && data.empty?
+
+        data.all? { |counts| counts.is_a?(Hash) && counts.values.all?(Integer) }
       end
 
       def status(failures)
         return "failed or incomplete" if @partial || !failures.empty?
 
-        complete = @events.filter_map { |e| e["lane"] if e["type"] == "complete" }
-        return "incomplete" unless complete == %w[transport async falcon rack] && @events.last["type"] == "passed"
-
+        Replay.new(@events).check
         "passed"
+      rescue RuntimeError, SideFailure, IndexError, TypeError, ArgumentError, NoMethodError
+        "incomplete"
       end
 
       def failure(event)
@@ -92,7 +113,7 @@ module Bench
       def workload(lane, events)
         @out << "## #{lane}"
         measure = events.find { |e| e["type"] == "measure" }
-        boundaries = events.filter_map { |e| e["switched"] }
+        boundaries = events.filter_map { |e| e["switched"] if e["type"] == "switch" }
         if measure
           boundaries.unshift(measure["start"])
           boundaries << measure["end"]
@@ -114,6 +135,7 @@ module Bench
           env = rows.first.fetch("environment", {})
           @out << "### #{role} (#{env['ruby'] || env['go']})"
           @out << "Last #{latest['type']} at #{latest['elapsed']} s."
+          success_intervals(role, rows) if Report::LANES.fetch(lane, []).include?(role)
           data = latest["generations"]
           if measure && latest["type"] == "finish" && data.first&.key?("calls")
             seconds = (boundaries.last - boundaries.first) / 1e9
@@ -136,7 +158,31 @@ module Bench
         end
       end
 
+      # Calls stay with their start epoch even if they complete after a switch.
+      # Only consecutive measurement samples can establish a flat interval.
+      def success_intervals(role, rows)
+        samples = rows.filter_map do |event|
+          next unless event["type"] == "sample" && event["elapsed"]
+
+          data = event["generations"]
+          next unless data&.any? { |counts| counts["calls"] }
+
+          [event["elapsed"].floor, data.sum { |counts| counts.fetch("ok", 0) }]
+        end
+        samples.chunk_while { |(a, x), (b, y)| b == a + 1 && x == y }.each do |chunk|
+          first, successes = chunk.first
+          last = chunk.last.first
+          next unless last - first > 5
+
+          message = "The #{role} had no increase in successes from #{first} s through #{last} s (#{successes})."
+          recovery = samples.assoc(last + 1)
+          message << " Successes increased at #{last + 1} s." if recovery && recovery.last > successes
+          @out << message
+        end
+      end
+
       def generation(lane, role, counts, number, seconds)
+        counts = counts.except(*Report::GAUGES, *Report::RETIRING) if lane == "rack" && role == "server"
         edges = opportunities(lane, role, counts)
         fields = counts.except(*edges.keys, "drain_start", "drain_end")
         @out << "#### Generation #{number}"

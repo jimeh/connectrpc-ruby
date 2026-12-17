@@ -1722,6 +1722,8 @@ under loopback traffic. It also runs a steady HTTP/1.1 Rack echo for memory
 observations. Run it locally on Linux with the core, Async and Falcon bundles
 installed for the selected Ruby. The task builds the pinned Go peer and runs
 real-socket probe controls in separate package processes before any load.
+These processes suppress SimpleCov output so the controls leave the Async
+and Falcon coverage reports intact.
 
 ```sh
 mise run setup ::: async:setup ::: falcon:setup
@@ -1742,10 +1744,22 @@ initial socket pairs.
 Call deadlines are four seconds. Listener retirement has three seconds of
 grace and a separate seven-second supervisor deadline to observe completion.
 A forced drain is recorded. A hung process, failed control, corrupt payload,
-stalled load or missing evidence stops the run with a nonzero exit.
+missing evidence or a caller group that starts no new calls for more than
+five sampled seconds stops the run with a nonzero exit.
+
+Deadlines can free callers to start more calls even when none succeed.
+The summary flags each caller group whose cumulative successes stay flat
+for more than five seconds across consecutive measurement samples. It
+shows the first and last flat sample and the next sample if it shows
+recovery. Counts span generation switches. Warm-up, gaps in the samples
+and post-load completions do not extend an interval. These observations
+do not fail the run.
 
 The task prints its directory under `vendor/bench/load-soak-*/`. It streams
 sanitized events to `events.jsonl` and writes `summary.md` even on failure.
+The summary checks the settings, controls, workload schedule, samples
+and final counts before reporting a pass. A partial run retains the last
+readable observations.
 Private stderr stays in `vendor/bench/.work/<run>/`. For a recorded run,
 copy the events and summary to `bench/results/<date>-load-soak/` and add
 findings, limits and the reproduction commands.
@@ -1774,6 +1788,8 @@ Read the results with these boundaries in mind.
   `_at_drain` and `_at_expiry` counters sum the corresponding observations
   on each connection at drain start and grace expiry, before forced cleanup.
   Preflight holds a read and a close separately through expiry.
+  The HTTP/1.1 Rack workload has no stream or fallback body gauges. The
+  summary omits the placeholder zeros in older Rack records.
 - The seed selects synthetic faults by call ID. Selection, injection, resets
   observed by Ruby and logical outcomes have separate counts. The same seed
   cannot reproduce scheduling. Zero events with no opportunities give no

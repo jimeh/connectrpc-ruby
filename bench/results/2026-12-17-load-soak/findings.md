@@ -10,7 +10,10 @@ The [summary](summary.md) says **passed** because all four workloads ran
 and their evidence passed validation. The [soak](../../../docs/plans/load-soak.md)
 has no error-rate or memory threshold. The [raw events](events.jsonl)
 include 3,600 one-second process samples, separate controls and final
-counters for each of the 16 listeners.
+counters for each of the 16 listeners. The summary was regenerated from
+those unchanged events after adding the check for periods without
+successful calls. The original Rack events contain zero placeholders for
+HTTP/2 stream and body gauges. Those gauges were unavailable on HTTP/1.1.
 
 ## Where the Async Host stalled
 
@@ -35,9 +38,14 @@ more responses and entered 320 more credit waits between 37 and 60 s
 sample. Fallback resets before END_STREAM rose from 4 to 43, then to 45
 on the old listener. There were no resets after body EOF and no active
 fallback closes at retirement. The two pending bodies at drain start both
-closed. The first switch came at 60 s, well after the stall began. The old
-listener drained gracefully in 0.555 s. By 61 s the new connection had
-439 successes. No other generation recorded a deadline.
+closed.
+
+The first switch came at 60 s, well after the stall began. The old
+listener drained in 0.555 s, within its three-second grace period. All
+64 outstanding calls hit their deadlines and the Host received 64 more
+CANCEL frames. No further call succeeded on that connection. By 61 s
+the new connection had 439 successes. No other generation recorded a
+deadline.
 
 The recorded run counted response objects and credit waits. It had no
 frame trace or task dump. Host stderr contained only startup warnings,
@@ -86,6 +94,11 @@ before `write_frame`. The queued writer's backtrace showed
 `defer_cancel` or socket I/O. The peer reset stopped the output through
 async-http's `Stream#closed` and `Output#stop`. The unwritten frame left
 its debit behind. Repeating this can starve every stream on a connection.
+The issue is tracked in [#346](https://github.com/jimeh/connectrpc-ruby/issues/346).
+
+[Falcon HTTP/2](../../../gems/connectrpc-falcon/lib/connectrpc/falcon/server.rb)
+uses the same Async server session and response writer. It is exposed to
+the same ordering, although neither of its clients stalled in this run.
 
 The Async Transport uses `ClientOutput#admit` to take the guard before
 checking credit and sending request DATA. Its existing
@@ -117,9 +130,9 @@ The artifacts here contain only the original four-workload run.
   one. None of the four GOAWAY refusals occurred during a head flush,
   leaving no opportunity for writer registration. The separate controls
   did exercise those paths.
-- Async Host saw 570 CANCEL frames and Falcon saw 196. A frame count
-  cannot be attributed one-for-one to injected cancellations. Falcon
-  served two clients and the probes did not match resets to call IDs.
+- Async Host saw 570 CANCEL frames, matching the 186 injected cancels
+  plus 384 deadlines. Falcon saw 196 CANCEL frames across two clients
+  with 120 injected cancels. The probes did not match resets to call IDs.
   Fallback resets before END_STREAM affected 63/20,335 Async responses
   and 14/11,970 Falcon responses. None of those 77 followed body EOF.
 - All 12 rolling and four final listener drains finished gracefully. One

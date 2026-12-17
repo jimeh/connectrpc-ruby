@@ -8,8 +8,6 @@ module Bench
   module LoadSoak
     class Runner
       SECOND = 1_000_000_000
-      LANES = { "transport" => %w[client], "async" => %w[driver], "falcon" => %w[driver client],
-                "rack" => %w[driver] }.freeze
 
       def initialize(settings, directory)
         @settings = settings
@@ -26,11 +24,10 @@ module Bench
         File.open(file, "wx") do |out|
           @out = out
           @out.sync = true
-          settings = @settings.merge(ruby: RUBY_VERSION, callers: 64, warmup: 1, deadline: 4, grace: 3,
-                                     stream_window: 65_536, connection_window: 262_144, fault_per_thousand: 1)
+          settings = @settings.merge(ruby: RUBY_VERSION).merge(Report::SETTINGS)
           record("environment", Environment.run(machine: "local", settings: settings))
           %i[async falcon].each { |pkg| supervise("controls-#{pkg}") { controls(pkg) } }
-          LANES.each { |lane, clients| supervise(lane) { workload(clients) } }
+          Report::LANES.each { |lane, clients| supervise(lane) { workload(clients) } }
           record("passed")
         end
       ensure
@@ -139,8 +136,7 @@ module Bench
         Bench.sleep_until(@stop)
         @clients.each { |role| request(role, "join", seconds: 8) }
         @sides.each_key do |role|
-          data = sample(role, "warm")
-          Report.check_health(data)
+          sample(role, "warm")
           request(role, "reset") unless role == "relay"
         end
       end
@@ -150,8 +146,12 @@ module Bench
       def sample(role, type = "sample")
         reply = request(role, type == "finish" ? "finish" : "sample", seconds: 8)
         record(type, reply.merge("role" => role, "elapsed" => elapsed))
-        Report.check_memory(reply.fetch("memory"))
-        data = reply.fetch("generations")
+        data = Report.check_snapshot(@lane, role, reply, type == "warm" ? 1 : @switches.size)
+        unless type == "warm"
+          raise "lost counters on #{role}" unless Report.retains?(@previous.fetch(role, []), data)
+
+          @previous[role] = data
+        end
         if role == "server"
           @last_server = data
           @draining.delete_if { |generation, _| data.fetch(generation - 1)["drain_end"] }
@@ -163,6 +163,7 @@ module Bench
         @phase = "measure"
         load_for(@settings[:duration])
         @switches = [@start]
+        @previous = {}
         progress = {}
         @settings[:duration].times do |second|
           Bench.sleep_until(@start + (second * SECOND))
@@ -173,12 +174,7 @@ module Bench
             data = sample(role)
             raise "late sample #{second} for #{role}" if elapsed >= second + 1
 
-            Report.check_health(data)
-            next unless @clients.include?(role)
-
-            calls = data.sum { |c| c.fetch("calls", 0) }
-            progress[role] = [calls, second] unless progress.dig(role, 0) == calls
-            raise "stalled caller group #{role}" if second - progress[role].last > 5
+            Report.check_progress(progress, role, data, second) if @clients.include?(role)
           end
         end
         Bench.sleep_until(@stop)
@@ -195,7 +191,7 @@ module Bench
 
       def drain(final)
         index = @switches.size - (final ? 1 : 2)
-        Report.check_health(sample("server", "before_drain"))
+        sample("server", "before_drain")
         @draining[index + 1] = Bench.now
         record("drain", "generation" => index + 1, "final" => final, "elapsed" => elapsed)
         request("server", "drain", config: final)
@@ -208,7 +204,6 @@ module Bench
         drain(true)
         loop do
           data = sample("server", "retiring")
-          Report.check_health(data)
           break if data.all? { |c| c["drain_end"] }
           raise "missing drain outcome" if @draining.empty?
 

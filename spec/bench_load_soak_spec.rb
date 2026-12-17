@@ -45,6 +45,144 @@ RSpec.describe Bench::LoadSoak::Report do
     )
   end
 
+  let(:lines) { File.readlines(File.expand_path("../bench/results/2026-12-17-load-soak/events.jsonl", __dir__)) }
+
+  def finish(lane)
+    lines.filter_map do |line|
+      next unless line.include?('"type":"finish"')
+
+      event = JSON.parse(line)
+      [event["role"], event["generations"]] if event["lane"] == lane
+    end.to_h
+  end
+
+  it "requires observed gauges even when all their values are zero" do
+    results = finish("async")
+    server = results.fetch("server")
+    original = server.last
+    expect { described_class.check_results("async", results, server.size) }.not_to raise_error
+    %w[active pending closing retiring_active retiring_pending retiring_closing drains
+       active_at_drain pending_at_drain closing_at_drain bodies closed].each do |key|
+      server[-1] = original.except(key)
+      expect { described_class.check_results("async", results, server.size) }.to raise_error(RuntimeError), key
+    end
+    expired = original.merge("expired" => 1, "active_at_expiry" => 0, "pending_at_expiry" => 0,
+                             "closing_at_expiry" => 0)
+    server[-1] = expired
+    expect { described_class.check_results("async", results, server.size) }.not_to raise_error
+    %w[active_at_expiry pending_at_expiry closing_at_expiry].each do |key|
+      server[-1] = expired.except(key)
+      expect { described_class.check_results("async", results, server.size) }.to raise_error(/expiry/), key
+    end
+  end
+
+  it "allows a Go snapshot between publishing a forced drain and recording the expiry gauge" do
+    counts = { "drain_start" => 1, "retiring_active" => 2, "forced" => 1 }
+    expect { described_class.check_gauges("transport", counts) }.not_to raise_error
+    counts["drain_end"] = 2
+    expect { described_class.check_gauges("transport", counts) }.to raise_error(/active_at_expiry/)
+    counts["active_at_expiry"] = 0
+    expect { described_class.check_gauges("transport", counts) }.not_to raise_error
+  end
+
+  it "requires observations in each generation even if the other ones have traffic" do
+    [%w[transport server retiring_active], %w[transport client output.1024],
+     %w[falcon driver acquisitions], %w[falcon server active_at_drain]].each do |lane, role, key|
+      results = finish(lane)
+      results.fetch(role).first.delete(key)
+      expect do
+        described_class.check_results(lane, results, results.fetch(role).size)
+      end.to raise_error(RuntimeError), key
+    end
+  end
+
+  it "accepts the recorded run and reports the Async success plateau across the switch" do
+    summary = described_class.render(lines)
+    expect(summary).to include("**passed**")
+    expect(summary.lines.grep(/no increase in successes/)).to contain_exactly(
+      "The driver had no increase in successes from 37 s through 60 s (27935). Successes increased at 61 s.\n"
+    )
+  end
+
+  it "omits unsupported Rack gauges even in legacy snapshots" do
+    rack = described_class.render(lines).split("## rack").last
+    expect(rack).to include("Drain took", "`requests`")
+    expect(rack).not_to match(/`(?:retiring_)?(?:active|pending|closing)`/)
+  end
+
+  it "requires both controls, scheduled work, every side and final results before calling a run complete" do
+    markers = lines.grep(/"type":"(?:complete|passed)"/)
+    expect(described_class.render(markers)).to include("incomplete")
+    expect(described_class.render(lines.grep_v(/"type":"sample"/))).to include("incomplete")
+    %w[environment controls prepared warmup warm measure switch before_drain drain sample retiring finish complete
+       passed]
+      .each do |type|
+        shortened = lines.dup
+        shortened.delete_at(lines.rindex { |line| line.include?(%("type":"#{type}")) })
+        expect(described_class.render(shortened)).to include("incomplete"), type
+      end
+  end
+
+  it "replays live checks and detects changed timing even at the right record counts" do
+    changes = {
+      "environment" => ->(e) { e.fetch("settings").delete("seed") },
+      "controls" => ->(e) { e["status"] = 1 },
+      "prepared" => ->(e) { e["environment"] = {} },
+      "measure" => ->(e) { e["end"] = nil },
+      "sample" => ->(e) { e["elapsed"] += 1 },
+      "switch" => ->(e) { e["switched"] -= 1_000_000_000 },
+      "drain" => ->(e) { e["final"] = true },
+      "finish" => ->(e) { e["generations"].first.delete("ok") }
+    }
+    changes.each do |type, change|
+      edited = lines.dup
+      index = lines.index { |line| line.include?(%("type":"#{type}")) }
+      edited[index] = JSON.parse(lines[index]).tap(&change).to_json
+      expect(described_class.render(edited)).to include("incomplete"), type
+    end
+  end
+
+  def samples(totals)
+    totals.each_with_index.filter_map do |ok, second|
+      next unless ok
+
+      { type: "sample", lane: "falcon", role: "client", elapsed: second + 0.01,
+        generations: [{ calls: second + 10, ok: ok }] }.to_json
+    end
+  end
+
+  it "keeps the last valid sample if a later snapshot loses its counters" do
+    rows = samples([1, 2])
+    rows << { type: "finish", lane: "falcon", role: "client", elapsed: 3, generations: [{}] }.to_json
+    expect(described_class.render(rows)).to include("incomplete", "Last sample at 1.01 s.", "`ok` 2")
+  end
+
+  it "rejects a stuck caller group independently of successes or another group's progress" do
+    progress = {}
+    6.times do |second|
+      described_class.check_progress(progress, "driver", [{ "calls" => second + 1 }], second)
+      described_class.check_progress(progress, "client", [{ "calls" => 64 }], second)
+    end
+    expect { described_class.check_progress(progress, "client", [{ "calls" => 64 }, {}], 6) }
+      .to raise_error(/stalled caller group client/)
+  end
+
+  it "reports a flat final interval even when calls keep starting and cleanup succeeds" do
+    rows = samples([1, 2, 2, 2, 2, 2, 2, 2])
+    rows << { type: "finish", lane: "falcon", role: "client", elapsed: 10, generations: [{ calls: 18, ok: 9 }] }.to_json
+    summary = described_class.render(rows)
+    expect(summary).to include("client had no increase in successes from 1 s through 7 s (2)")
+    expect(summary).not_to include("Successes increased")
+  end
+
+  it "does not count five seconds, missing samples, warm-up or cleanup as a success plateau" do
+    rows = samples([1, 1, 1, 1, 1, 1, 2, 2, nil, 2, 2, 2, 2, 2])
+    rows.unshift({ type: "warm", lane: "falcon", role: "client", elapsed: -1,
+                   generations: [{ calls: 10, ok: 1 }] }.to_json)
+    rows << { type: "finish", lane: "falcon", role: "client", elapsed: 16, generations: [{ calls: 24, ok: 2 }] }.to_json
+    expect(described_class.render(rows)).not_to include("no increase in successes")
+  end
+
   it "never calls missing or malformed evidence a pass" do
     expect(described_class.render([])).to include("incomplete")
     expect(described_class.render(['{"type":"passed"}'])).to include("incomplete")

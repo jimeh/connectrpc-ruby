@@ -5,6 +5,9 @@
 require_relative "../lib/control"
 control = Bench::Control.attach
 require "rspec/core"
+require "simplecov"
+# The package helpers start coverage. A control subset must never publish a package report.
+SimpleCov.external_at_exit = true
 require_relative "../../gems/connectrpc-async/spec/spec_helper" if ARGV.first == "async"
 require_relative "../../gems/connectrpc-falcon/spec/spec_helper" if ARGV.first == "falcon"
 require_relative "../lib/load_soak/probes"

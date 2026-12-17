@@ -106,6 +106,7 @@ module Bench
 
       def initialize(config, counts)
         @counts = counts
+        @h2 = config.fetch("lane") != "rack"
         binding = ConnectRPC::Bindings::GoogleProtobuf.new
         server = ConnectRPC::Server.new(services: [Peer::SERVICE], binding: binding, handlers: Peer.handlers_for(self))
         if config.fetch("lane") == "async"
@@ -158,7 +159,7 @@ module Bench
       end
 
       def observe
-        return unless @session
+        return unless @session && @h2
 
         @counts["active"] = Probes.active(@session)
         @counts["pending"] = 0 unless @counts.key?("pending")
@@ -168,16 +169,18 @@ module Bench
       def drain
         observe
         @counts["drain_start"] = Bench.now
-        @counts["retiring_active"] = @counts["active"]
-        @counts["retiring_pending"] = @counts["pending"]
-        @counts["retiring_closing"] = @counts["closing"]
+        if @h2
+          @counts["retiring_active"] = @counts["active"]
+          @counts["retiring_pending"] = @counts["pending"]
+          @counts["retiring_closing"] = @counts["closing"]
+        end
         ::Async::Task.current.async do
           result = @host.close(grace: 3)
           @bound&.close
           @counts[{ true => "graceful", false => "forced" }.fetch(result)] += 1
           @counts["drain_end"] = Bench.now
           @session = @host = @bound = nil
-          @counts["active"] = 0
+          @counts["active"] = 0 if @h2
         rescue StandardError
           @counts["broken"] += 1
           raise

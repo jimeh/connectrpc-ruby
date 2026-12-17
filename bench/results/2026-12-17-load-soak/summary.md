@@ -520,6 +520,8 @@ Last finish at 300.3264 s.
 
 Last finish at 300.3174 s.
 
+The driver had no increase in successes from 37 s through 60 s (27935). Successes increased at 61 s.
+
 201233 calls, 670.8 calls/s, 668.9 successful/s.
 
 #### Generation totals
@@ -1059,7 +1061,7 @@ Last finish at 300.4434 s.
 
 Drain took 0.02396 s.
 
-`active` 0, `closing` 0, `graceful` 1, `pending` 0, `requests` 58048, `retiring_active` 0, `retiring_closing` 0, `retiring_pending` 0
+`graceful` 1, `requests` 58048
 
 #### Process memory
 
