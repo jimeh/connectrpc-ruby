@@ -1,5 +1,23 @@
 # Changelog
 
+## [0.5.7](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.6...v0.5.7) (2026-12-19)
+
+
+### Bug Fixes
+
+* **async:** bound HTTP/2 header lists at 64 KiB on Host and Falcon ([#369](https://github.com/jimeh/connectrpc-ruby/issues/369)) ([2f09b26](https://github.com/jimeh/connectrpc-ruby/commit/2f09b267a9342133fd3f3cd299f86e1318931199))
+* **async:** interrupt a deferring fallback body close on retirement ([#340](https://github.com/jimeh/connectrpc-ruby/issues/340)) ([157b8cd](https://github.com/jimeh/connectrpc-ruby/commit/157b8cd4153ae349ce9755f29a009f856231bc2c))
+* **async:** keep a response or GOAWAY during the request head from failing the call ([#331](https://github.com/jimeh/connectrpc-ruby/issues/331)) ([498f0c0](https://github.com/jimeh/connectrpc-ruby/commit/498f0c030dd1a7006ae72971a67f91630f2a031d))
+* **async:** preserve HTTP/2 resets when a peer answers during the request write ([#352](https://github.com/jimeh/connectrpc-ruby/issues/352)) ([e97c34c](https://github.com/jimeh/connectrpc-ruby/commit/e97c34c5ce4d802864ce231076ab917128592262))
+* **async:** prevent cancelled HTTP/2 responses from stalling later writes ([#350](https://github.com/jimeh/connectrpc-ruby/issues/350)) ([e2daea6](https://github.com/jimeh/connectrpc-ruby/commit/e2daea6c3130bb74298783bc552037f21d262c42))
+* **async:** report a refused streaming call's refusal as its cause ([#339](https://github.com/jimeh/connectrpc-ruby/issues/339)) ([b6e9e55](https://github.com/jimeh/connectrpc-ruby/commit/b6e9e55f940d9fafbad1e7a251dbb271a245c345))
+* **async:** report an HTTP/2 fallback reset before END_STREAM as aborted ([#336](https://github.com/jimeh/connectrpc-ruby/issues/336)) ([a3df8ad](https://github.com/jimeh/connectrpc-ruby/commit/a3df8ad08cc9255018a4a646fde59cf346a087e8))
+* **async:** resend a lone stream that a GOAWAY refused during its request head ([#335](https://github.com/jimeh/connectrpc-ruby/issues/335)) ([d2060d9](https://github.com/jimeh/connectrpc-ruby/commit/d2060d9e7eda674522ebee7772dedb0486ff8ebd))
+* **async:** reset malformed HTTP/2 requests before dispatch ([#366](https://github.com/jimeh/connectrpc-ruby/issues/366)) ([1f5eaee](https://github.com/jimeh/connectrpc-ruby/commit/1f5eaee32b7cdd64d94ea1b5101e5ff6e89206e2))
+* **async:** stop one HTTP/2 connection from stalling every other connection ([#368](https://github.com/jimeh/connectrpc-ruby/issues/368)) ([e7b87b2](https://github.com/jimeh/connectrpc-ruby/commit/e7b87b2c9b3aa5a5b7d534c6771397a7b9b872cc))
+* **falcon:** reject HTTP/1.1 request heads over 1 MiB with 431 ([#361](https://github.com/jimeh/connectrpc-ruby/issues/361)) ([8cc2d3b](https://github.com/jimeh/connectrpc-ruby/commit/8cc2d3b06adde66549b86780efe0b27822268182))
+* **sentry:** propagate incoming trace headers from carriers in any encoding ([#332](https://github.com/jimeh/connectrpc-ruby/issues/332)) ([1a0fa7a](https://github.com/jimeh/connectrpc-ruby/commit/1a0fa7afaadb29c4f6085476d4795a3532a5ed07))
+
 ## [0.5.6](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.5...v0.5.6) (2026-12-16)
 
 
