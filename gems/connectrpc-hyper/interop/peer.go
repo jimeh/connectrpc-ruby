@@ -180,12 +180,15 @@ func bidiBehaviour(ctx context.Context, tag string, recv func() (*pb.Message, er
 		}
 		emit("%s bidi-recv %s", tag, message.Value)
 		if name, ok := strings.CutPrefix(message.Value, "pause:"); ok {
-			// Stops reading until "release <name>", so the client's writes block.
+			// Acknowledge the pause, then stop reading until "release <name>".
 			emit("%s bidi-paused %s", tag, name)
+			if err = send(message); err != nil {
+				return err
+			}
 			select {
 			case <-gate(name):
 			case <-ctx.Done():
-				emit("%s bidi-done %v", tag, ctx.Err())
+				emit("%s bidi-done %s %v", tag, name, ctx.Err())
 				return status.FromContextError(ctx.Err()).Err()
 			}
 			continue

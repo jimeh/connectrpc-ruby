@@ -74,7 +74,7 @@ class TinyHTTP
     if @tls
       socket = OpenSSL::SSL::SSLSocket.new(raw, @tls)
       socket.sync_close = true
-      socket.accept
+      accept_tls(socket)
     end
     while (request = read_request(socket, id))
       record(:request, id, request.path)
@@ -85,6 +85,17 @@ class TinyHTTP
   ensure
     record(:closed, id)
     socket&.close
+  end
+
+  def accept_tls(socket)
+    socket.accept
+  rescue OpenSSL::SSL::SSLError
+    # In TLS 1.3 the client can already be writing its request when we
+    # reject a missing certificate. Closing with unread bytes can reset
+    # that write before the client reads our alert. Drain until it closes.
+    socket.to_io.timeout = 5
+    socket.to_io.read
+    raise
   end
 
   def read_request(socket, id)
