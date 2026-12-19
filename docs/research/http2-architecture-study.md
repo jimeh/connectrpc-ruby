@@ -53,10 +53,10 @@ The decision above is kept as it was made. On 2026-12-19 Jim revisited it and
 chose to build (d1), server role first. The reserve conditions had changed:
 
 - **Hardening ownership became a requirement.** The Async `Host` and Falcon
-  must be safe to expose directly, with mTLS terminating in the server and any
-  proxy doing TCP passthrough only. A local hardening investigation found the
-  stack unsafe for that. Its fixes (#353 to #360) are connection and stream
-  policy the project builds itself, today by hooking async-http and
+  must be safe to expose directly, with TLS or mTLS terminating in the server
+  and any proxy doing TCP passthrough only. A local hardening investigation
+  found the stack unsafe for that. Its fixes (#353 to #360) are connection and
+  stream policy the project builds itself, today by hooking async-http and
   protocol-http2 internals, so the cost the third reserve condition guarded
   against is paid either way.
 - **Upstream stayed silent on HTTP/2.** protocol-http2 had no commit after
@@ -93,7 +93,8 @@ Jim's decisions:
    rather than keep two long-term.
 
 The same day Jim added that the engine should be generic and compliant with
-the HTTP/2 specification, not hard-coupled to Connect RPC or gRPC.
+the HTTP/2 specification, not hard-coupled to Connect RPC or gRPC, and should
+ship as its own gem, `connectrpc-http2`.
 
 [The engine plan](../plans/http2-engine.md) carries these out: the seam, the
 state model, the hardening policy set, the phases and the return criteria.
