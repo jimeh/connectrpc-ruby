@@ -1439,6 +1439,9 @@ Run `mise run test -- spec/h2spec_spec.rb`, `mise run check` and both full
 h2spec commands again. The [manual workflow](ci.md#http2-conformance-baseline)
 keeps the reports for comparison.
 
+The [HTTP/2 engine plan](plans/http2-engine.md#h2spec-target) sets the target
+for the owned engine and adds an engine dimension to the inventory.
+
 ## Lifecycle campaign
 
 For event frequencies under sustained load, see the local

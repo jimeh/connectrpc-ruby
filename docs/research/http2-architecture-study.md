@@ -1,9 +1,11 @@
 # HTTP/2 architecture study
 
-Status: decided on 2026-12-17; see [the decision](#decision). This study was
+Status: decided on 2026-12-17 and revisited on 2026-12-19, when Jim chose to
+build (d1); see [the revisit](#revisit-on-2026-12-19) and
+[the engine plan](../plans/http2-engine.md). This study was
 written against `main` at b6e9e55 (after #339) and corrected after an
 independent [second opinion](#second-opinion). It records the evidence behind
-the decision. Nothing here changes code or the
+both decisions. Nothing here changes code or the
 [supported 0.x contract](../support.md).
 
 ## The question
@@ -44,6 +46,54 @@ Decided by Jim on 2026-12-17, after this study and the second opinion:
 The study itself had recommended (d1); [its recommendation](#study-recommendation)
 is kept below for the record, with the reasons the decision went the other
 way.
+
+### Revisit on 2026-12-19
+
+The decision above is kept as it was made. On 2026-12-19 Jim revisited it and
+chose to build (d1), server role first. The reserve conditions had changed:
+
+- **Hardening ownership became a requirement.** The Async `Host` and Falcon
+  must be safe to expose directly, with mTLS terminating in the server and any
+  proxy doing TCP passthrough only. A local hardening investigation found the
+  stack unsafe for that. Its fixes (#353 to #360) are connection and stream
+  policy the project builds itself, today by hooking async-http and
+  protocol-http2 internals, so the cost the third reserve condition guarded
+  against is paid either way.
+- **Upstream stayed silent on HTTP/2.** protocol-http2 had no commit after
+  2026-10-23; socketry/protocol-http2#38 and #43 had no maintainer response,
+  and other contributors' HTTP/2 PRs (protocol-http2#42, async-http#257 and
+  #258) had no review. async-http kept merging HTTP/1 and maintenance changes.
+- **h2spec located the remaining failures.** The #349 baseline has 25 failures
+  common to every target (#351). 14 are header validation, which #356 fixes
+  on the current stack, and 2 are `content-length` checks it leaves out. The
+  other 9 are stream state (`5.1`, `5.1.1`, `5.3.1`, `6.3`) and live in
+  protocol-http2's state machine or our overrides of it.
+- **The consolidation kept finding defects.** Reviews of #352, the (a) work
+  for #343, found a lost gRPC CANCEL on a crossed final DATA, an output-task
+  `ProtocolError` during a local reset flush, and an invalid gRPC response
+  masked during a head write.
+
+Jim's decisions:
+
+1. **Server first.** Build the server role first, behind an internal engine
+   selector in `ServerSession`; Falcon follows because it composes
+   `ServerSession`. The client role must follow before the work counts as
+   done. This reverses this study's later advice to prototype client first:
+   direct exposure is a server requirement, and h2spec and the hardening
+   probes exercise the server.
+2. **Hardening split.** #354 (header list size) and #356 (header validation)
+   ship now on the current stack, in units an owned engine can reuse. #359
+   (reset budget) and #357 (body deadline) wait for the owned engine. #353
+   (reader fairness) and #352 (client consolidation) finish on the current
+   stack.
+3. **Keep the way back open.** A narrow engine seam that today's async-http
+   path also implements; protocol-http2's frames and `Framer` and
+   protocol-hpack used only through their public API; written criteria for
+   returning to upstream. After the default flips, delete the old engine
+   rather than keep two long-term.
+
+[The engine plan](../plans/http2-engine.md) carries these out: the seam, the
+state model, the hardening policy set, the phases and the return criteria.
 
 ## Summary of the findings
 
