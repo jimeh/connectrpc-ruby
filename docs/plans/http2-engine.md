@@ -249,8 +249,9 @@ Each consumer reaches the HTTP/2 layer through these calls (measured with
 
 The Rack fallback and Falcon's middleware receive `Protocol::HTTP::Request`
 objects (async-http's `Request`) and return `Protocol::HTTP::Response`
-objects. Which request methods protocol-rack 0.23.1 and Falcon 0.57 call is
-not inventoried yet; phase 0a does that. Falcon's `upgrade_spec.rb:132-142`
+objects. [D1](#what-middleware-calls-on-our-objects) lists the methods that
+protocol-rack 0.23.1 and Falcon 0.57 call on them. Falcon's
+`upgrade_spec.rb:132-142`
 expects a 501 for `upgrade` fields, `:protocol` and extended CONNECT over
 HTTP/2. PR #366 settled how that fits with header validation, and the owned
 engine keeps its result: a request with a connection-specific field such as
@@ -385,6 +386,38 @@ The seam keeps three properties:
 - **Specs talk to the seam.** A spec that needs engine internals asserts on
   seam state (stream state, outcome, window, queue depth) through a small
   spec-only probe, not on instance variables.
+
+#### What middleware calls on our objects
+
+Read from the installed sources of protocol-rack 0.23.1, Falcon 0.57.0,
+protocol-http 0.72.1's `ContentEncoding` and async-http-cache 0.4.6, then
+checked by recording the calls other gems made on HTTP/2 requests, request
+bodies and Rack responses during the 151 examples of 12 Falcon spec files that
+exercise the fallback, on Ruby 3.4.12.
+The trace found no protocol-rack call that the sources did not show. The
+`Owned` adapter has to support all of them:
+
+| Object | Caller | Methods |
+| --- | --- | --- |
+| Request | protocol-rack, every fallback request | `path`, `authority`, `scheme`, `method`, `version`, `protocol`, `headers`, `body`, `head?`, `peer` (then `ip_address`), and `respond_to?(:hijack?)` with `hijack?` |
+| Request | protocol-rack's `Rewindable` middleware, if an application adds it | `body=` |
+| Request | `ContentEncoding` | `headers` |
+| Request | async-http-cache, with Falcon's `cache: true` | `authority`, `method`, `path`, `headers` (including `set` and `delete`), `body`, `protocol`, `head?` |
+| Request | Falcon's `Verbose`, `Redirect` and `Proxy`, which this package does not install | `method`, `path`, `version`, `headers`, `authority`, `authority=`, `scheme`, `remote_address` |
+| Request | This project | `respond_to?(:stream)`, which is how `ServerSession`, `Application` and `RackGuard` tell HTTP/2 from HTTP/1, `stream.processing_cancellation`, `scheme=` and the readers above |
+| Request body | protocol-rack's `Input` and adapter | `length`, `empty?`, `read`, `close(error)` and, when the application rewinds its input, `rewind`, which may return false |
+| Response | The engine, replacing async-http's `send_response` | `status`, `headers` (`header`, then `trailer!` before the head is sent), `body`, `close` |
+
+Three consequences for the adapter:
+
+- The request itself reaches the application as `env["protocol.http.request"]`,
+  so an application can call any public `Protocol::HTTP::Request` method. The
+  adapter keeps building a subclass of it rather than an object with only the
+  methods above.
+- protocol-rack deletes `content-type` from the request's headers, so the
+  adapter must pass headers that can be modified.
+- `hijack?` must stay false for HTTP/2, and `peer` must answer for TLS and
+  plain sockets.
 
 ### D2. The selector
 
@@ -901,15 +934,20 @@ above stay, because they test the integration.
   engine handled its connection, so a fallback to `upstream` cannot pass as
   owned-engine evidence. `upstream_contract_spec.rb` keeps its examples for
   async `List` and io-stream, which outlive both engines.
-- **An inventory per example, not per file.** Phase 0a lists, for each example
-  in the prototype's and the gate's spec set, which role it tests, its peer,
-  the engine it applies to, and any approved behaviour change. Files mix
-  these: much of `connect_reset_spec.rb` and `grpc_frames_spec.rb` tests the
-  client, which has no owned engine until phase 6. `ingress_spec.rb:154-168`
-  expects a wrong `content-length` to appear as an `EOFError` at the reader
-  and accepts `+3` as a length, while the owned engine resets the stream.
-  Examples carry tags for the sets, because one line can generate several
-  (`server_data_credit_spec.rb:79` generates three).
+- **An inventory per example, not per file.** `spec/engine_inventory.yml` in
+  the Async and Falcon gems says for every example which role it tests, its
+  peer, the engine it applies to, whether it is in the prototype's set, and any
+  approved behaviour change. Files mix these, so a file has one rule and lists
+  the examples that differ from it by description. `engine_inventory_spec.rb`
+  fails when a loaded example has no classification or a rule matches nothing,
+  so a new spec file needs an entry. Phase 0a measured role and peer by tracing
+  both suites, 1,911 Async and 834 Falcon examples at `1f5eaee`.
+- **Ten examples change behaviour.** Seven change with `content-length`: today
+  a wrong length appears as an `EOFError` at the reader, and `+3`, `0xa` or
+  `1_0` count as a length, while the owned engine resets the stream
+  (`ingress_spec.rb`, `backend_headers_spec.rb`). Three change with decision 6:
+  `connect_reset_spec.rb` sends contradictory HEADERS after a peer's reset and
+  expects siblings to continue.
 - **Regression gates.** The request-head, GOAWAY and reset specs from #327 to
   #339 and #352, the credit reproducers from #156 and #350
   (`spec/support/response_credit_examples.rb`), and the fallback delivery
@@ -980,10 +1018,9 @@ run; changing one later needs Jim's approval.
    open-loop groups take their rate from each run's own calibration
    (`bench/lib/runner.rb:282-313`), so two engines would get different loads.
    Open-loop latency may be reported when both engines share one calibration.
-   Runs use `--rounds 5` on one machine with pinned CPUs, in counterbalanced
-   order (upstream, owned, owned, upstream). The budget is fixed: if the two
-   upstream runs differ by more than 5%, the run is inconclusive and is
-   repeated, not widened.
+   Runs follow the [measurement rules](#measurement-rules). The budget is
+   fixed: if the two runs of one engine differ by more than 5%, the result is
+   inconclusive and is repeated, not widened.
 4. No open review finding against the owned engine is classed as a bug.
 
 **Server**
@@ -998,9 +1035,9 @@ run; changing one later needs Jim's approval.
 
 8. The margin holds for `threaded` in `phase1`'s `warm-*` groups and
    `per-call` in its `fresh-*` groups, with client CPU.
-9. Memory within 10% of upstream in a new workload: an Async client holding
-   many idle streams and connections. The fleet's only Ruby client is Hyper
-   (`bench/lib/fleet_matrix.rb:26-42`), so nothing measures this today.
+9. Memory within 10% of upstream for an Async client holding many idle
+   connections (`async-idle` in the `fleet-idle-*` groups) and many idle
+   streams (`async-streams` in `fleet-streams-*`).
 10. The gem's client suite passes against `x/net/http2` and raw-frame servers,
     including a hostile server (header floods, GOAWAY and reset sequences).
 
@@ -1008,6 +1045,80 @@ Phase 0a gives `bench`, `bench:load-soak` and `async:hardening` an `--engine`
 option for both roles. It sets the [selector](#d2-the-selector), and each
 measured side reports the engine it really used, so a run on the wrong engine
 fails.
+
+<a id="measurement-rules"></a>**Measurement rules.** Jim approved the number of
+rounds and the extension on 2026-12-19, before any gate run. `bench:gate` applies
+them, so whoever runs it chooses nothing after seeing a result.
+
+- A cell is one Ruby, benchmark group, variant and TLS mode. Its passes run back
+  to back on one machine with pinned CPUs (the load soak alone is unpinned), in counterbalanced order (upstream,
+  owned, owned, upstream), so that slow drift of the machine hardly separates
+  them. A baseline has two upstream passes.
+- Every pass has 3 rounds, and its figure is their median. One load soak of 20 s
+  is one round of its cells.
+- A cell fails when one of its metrics misses its limit without drift. If two
+  passes of one engine differ by more than 5% in a metric and none failed that
+  way, the cell is inconclusive.
+- **Extension.** A group gets 2 more rounds, in every pass of every engine, if in
+  one of its cells two passes of one engine differ by more than 5%, or a ratio is
+  within 3 percentage points of its limit for calls/s and CPU per call, or 4 for
+  memory, with both ends included. Until then none of its cells has a verdict.
+  All 5 rounds then count together, and the result is final unless it is
+  inconclusive.
+- **Repeat.** A group with a cell that is inconclusive with 5 rounds is measured
+  again from the start, with all 5 rounds in every pass. Limits do not move, and
+  rounds of two measurements never count together. A cell that was decided keeps
+  its pass or fail: the repeat decides only the inconclusive ones. The report
+  shows every measurement and where a later one contradicts a kept verdict.
+- **Failed attempts.** A pass counts only if its tool finished, on the gate's own
+  revision, engine, rounds and CPU sets, with every figure present. If a pass
+  fails that check or is interrupted, all passes of its group are measured again,
+  so that the passes compared always ran back to back. Earlier attempts are kept,
+  and the report lists them with their cause and any limit they missed. If
+  the results of any attempt are lost or changed, the gate starts over.
+- **Probes.** The probe matrix runs once per engine, since its conditions are
+  limits and not comparisons. It runs again only when a probe could not be
+  measured, or for a cause outside the server that is written down when the
+  rerun starts. The earlier results are kept, and a probe's earlier failure
+  counts unless the written cause explains that failure.
+
+Three rounds cost little accuracy. The table resamples the rounds of the
+committed baselines in `bench/results` (144 server, 72 client and 24 memory
+cells). The distances above are the three-round ratio errors, rounded up at the
+limit. Resampling covers the noise within one run, not drift over hours, which
+is why a cell's passes run back to back.
+
+| Measure | Equal passes differ by over 5%: 5 rounds | 3 rounds | Ratio error, 95th percentile: 5 rounds | 3 rounds |
+| --- | --- | --- | --- | --- |
+| Server calls/s | 1.9% | 2.6% | 2.4% | 2.6% |
+| Server CPU per call | 2.4% | 2.8% | 2.6% | 2.9% |
+| Client calls/s | 1.3% | 1.9% | 2.3% | 2.6% |
+| Client CPU per call | 0.8% | 1.4% | 2.2% | 2.3% |
+| Held-stream RSS growth | 4.0% | 5.0% | 2.9% | 3.2% |
+
+The load soak is judged on its two servers, since item 9 covers the client. Its
+RSS is too noisy for a 10% limit. In eight equal soaks on Ruby 3.4.12 the Async
+server's peak was 61 to 62 MB twice and 71 to 75 MB six times, because Ruby's heap
+grows once by about 11 MB at a random time, which can be after the soak's 20 s.
+Two passes of the same engine can land on either side, and rounds do not average
+that out: resampled, two equal engines would fail in about 3% of comparisons, and
+one that uses 20% more memory would pass in about 2%.
+
+What is in use after the final GC is far steadier. The table has the largest
+difference between equal soaks of both servers, in later runs: six of 20 s and four
+of 60 s on 3.4.12, and three of 20 s on 4.0.9.
+
+| After the final GC | 3.4.12, 20 s | 3.4.12, 60 s | 4.0.9, 20 s |
+| --- | --- | --- | --- |
+| RSS | 6.3% | 7.0% | 4.7% |
+| Allocated by glibc (`uordblks + hblkhd`), 21 to 24 MB | 0.7% | 0.3% | 0.1% |
+| Live heap slots, 94,000 to 103,000 | <0.1% | <0.1% | <0.1% |
+| Bytes in live heap slots, 5.0 to 5.6 MB | <0.1% | <0.1% | <0.1% |
+
+Neither kind covers the other: glibc's figures leave out Ruby's heap slots, and
+those leave out what objects keep outside their slot. A count of slots treats one
+of 40 bytes like one of 640. Every soak records all of these, so the figure can be
+chosen without measuring again.
 
 **Probe configurations** (proposed):
 
@@ -1282,13 +1393,14 @@ cover production code and are inferred unless marked measured.
 - **Evidence:** the D9 server sketch runs against an `x/net/http2` client,
   including trailers and plain CONNECT, which the Async host still rejects;
   h2spec meets the [target](#h2spec-target) on the gem's echo server and on
-  Async h2c and TLS; the examples tagged for the prototype pass on the owned
-  engine. They come from `unary_spec.rb`, `streaming_spec.rb`,
+  Async h2c and TLS; the examples the [inventory](#the-existing-suites) marks
+  `prototype: true` pass on the owned engine. They come from
+  `unary_spec.rb`, `streaming_spec.rb`,
   `ingress_spec.rb`, `hosted_ingress_spec.rb` (with the #156 shared-credit
   example), `receive_window_spec.rb` with dynamic windows off,
-  `connection_credit_spec.rb`, the server examples of `connect_reset_spec.rb`
-  and `grpc_frames_spec.rb`, and the peer reset and output stop examples of
-  `server_data_credit_spec.rb`. A non-gating CI lane.
+  `connection_credit_spec.rb`, the server examples of `grpc_frames_spec.rb`,
+  and the peer reset and output stop examples of `server_data_credit_spec.rb`.
+  `connect_reset_spec.rb` has no server examples. A non-gating CI lane.
 - **Size:** 850 to 1,300 lines, of which 150 to 300 are the adapter (about the
   size of phase 0c's). Basis for the rest (inferred): async-http's HTTP/2
   layer is 1,301 measured lines, of which the client-only `client.rb` and

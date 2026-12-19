@@ -15,6 +15,7 @@ require "tmpdir"
 require_relative "../bench/lib/certificates"
 require_relative "../bench/lib/hardening/runner"
 require_relative "../bench/lib/hardening/summary"
+require_relative "../bench/lib/output"
 require_relative "../bench/lib/runner"
 
 matrix = Bench::Hardening::Matrix
@@ -44,6 +45,9 @@ OptionParser.new do |opts|
   end
   opts.on("--machine NAME", "Machine label recorded with the results") { |name| options[:machine] = name }
   opts.on("--label LABEL", /\A[\w.-]+\z/, "Label recorded with the results") { |label| options[:label] = label }
+  opts.on("--out DIR", "Results directory, new or empty (default vendor/bench/hardening-<timestamp>-<engine>)") do |dir|
+    options[:out] = dir
+  end
   opts.on("--list", "Print the selected probes and exit") { options[:list] = true }
   opts.on("--render DIR", "Render DIR/summary.md from its results.jsonl and exit") { |dir| options[:render] = dir }
   opts.on("--strict", "Exit 1 on a failed condition too") { options[:strict] = true }
@@ -69,7 +73,11 @@ if options[:list]
 end
 
 stamp = Time.now.utc.strftime("%Y%m%dT%H%M%SZ")
-out = File.join(Bench::ROOT, "vendor/bench", "hardening-#{stamp}-#{options[:engine]}")
+begin
+  out = Bench::Output.directory(options[:out], "hardening-#{stamp}-#{options[:engine]}")
+rescue ArgumentError => e
+  abort e.message
+end
 Dir.mktmpdir("connectrpc-hardening-") do |tmp|
   certificates = Bench::Certificates.write(tmp)
   begin

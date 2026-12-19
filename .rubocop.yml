@@ -31,6 +31,7 @@ Metrics/BlockLength:
     # measurement, check and report step together.
     - bench/**/*.rb
     - scripts/bench.rb
+    - scripts/bench_gate.rb
     - scripts/hardening.rb
     - "*.gemspec"
     - gems/*/*.gemspec
@@ -78,6 +79,7 @@ Metrics/MethodLength:
   Exclude:
     - bench/**/*.rb
     - scripts/bench.rb
+    - scripts/bench_gate.rb
     - typecheck/source.rb
     - typecheck/capture.rb
     - typecheck/archive.rb
@@ -131,6 +133,7 @@ Metrics/AbcSize:
   Exclude:
     - bench/**/*.rb
     - scripts/bench.rb
+    - scripts/bench_gate.rb
     - examples/gen/**/*_connect.rb
     - gems/connectrpc-health/lib/grpc/**/*_connect.rb
     - typecheck/source.rb
@@ -191,6 +194,7 @@ Metrics/ClassLength:
     - scripts/example_push_verify.rb
     - bench/**/*.rb
     - scripts/bench.rb
+    - scripts/bench_gate.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
     - conformance/ledger.rb
@@ -201,6 +205,7 @@ Metrics/CyclomaticComplexity:
   Exclude:
     - bench/**/*.rb
     - scripts/bench.rb
+    - scripts/bench_gate.rb
     - examples/gen/**/*_connect.rb
     - gems/connectrpc-health/lib/grpc/**/*_connect.rb
     - spec/fixtures/generation/**/*_connect.rb
@@ -231,6 +236,7 @@ Metrics/PerceivedComplexity:
   Exclude:
     - bench/**/*.rb
     - scripts/bench.rb
+    - scripts/bench_gate.rb
     - examples/gen/**/*_connect.rb
     - gems/connectrpc-health/lib/grpc/**/*_connect.rb
     - spec/fixtures/generation/**/*_connect.rb

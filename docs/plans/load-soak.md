@@ -80,8 +80,8 @@ Stream JSONL into `vendor/bench/` and render Markdown including partial
 runs. Show throughput, error rates by code and cause, drain and edge counts
 by workload and generation. Sample each process once a second for RSS and
 heap trends. Include Ruby live slots, old objects, GC counts and a post-load
-full GC sample. On supported glibc systems record `mallinfo2` in-use and
-free arena bytes. Mark unavailable values explicitly. RSS alone cannot
+full GC sample. On supported glibc systems record `mallinfo2` in-use, mapped
+and free bytes. Mark unavailable values explicitly. RSS alone cannot
 establish retention.
 
 Record a deadline overrun before cleanup, including the last known generation

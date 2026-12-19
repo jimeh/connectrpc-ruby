@@ -24,13 +24,15 @@ module BenchFleetSpec
   # The 20th server is the faulty one.
   SERVERS = 20
   CLIENTS = 6
+  # One client's held streams, three to a connection.
+  STREAMS = 6
   SLOT_NS = 100_000_000
 
   module_function
 
-  def side(name, role, script, config)
-    Bench::SideSpec.new(name: name, role: role, command: [RbConfig.ruby, "bench/stubs/#{script}.rb"], env: ENV_CLEAN,
-                        chdir: ROOT, config: config.compact)
+  def side(name, role, script, config, *arguments)
+    Bench::SideSpec.new(name: name, role: role, command: [RbConfig.ruby, "bench/stubs/#{script}.rb", *arguments],
+                        env: ENV_CLEAN, chdir: ROOT, config: config.compact)
   end
 
   def direct_parameters(state: "warm", fault: nil, workload: "call", keepalive: nil)
@@ -38,6 +40,12 @@ module BenchFleetSpec
                                           warmup: 0, window: 0)
     entry = workload == "idle" ? Bench::Matrix.fleet_idle_entry(keepalive) : Bench::Matrix.fleet_entry(state, 4)
     Bench::Fleet.parameters(scenario, entry)
+  end
+
+  def streams_parameters
+    scenario = Bench::Fleet::Scenario.new(design: "direct", workload: "streams", servers: 2, fault: nil,
+                                          warmup: 0, window: 0, streams: STREAMS)
+    Bench::Fleet.parameters(scenario, Bench::Matrix.fleet_async_entry("streams")).merge("streams_per_connection" => 3)
   end
 
   def held_parameters(workload)
@@ -49,17 +57,20 @@ module BenchFleetSpec
     parameters
   end
 
-  def direct_sides(work, parameters, server, client)
+  def direct_sides(work, parameters, server, client, *)
     origins = File.join(work, Bench::Fleet::ORIGINS_FILE)
     faulty = Bench::Fleet.faulty(parameters)
     [side("stub fleet server", :server, "fleet_server",
-          { "servers" => SERVERS, "faulty" => faulty, "fault" => parameters["fault"], "origins_path" => origins,
+          { "servers" => parameters["servers"], "faulty" => faulty, "fault" => parameters["fault"],
+            "origins_path" => origins,
             "ledger_path" => File.join(work, Bench::Reconcile::LEDGER_FILE),
             "connections_path" => File.join(work, Bench::Reconcile::CONNECTIONS_FILE), "stub_plant" => server }),
      side("stub fleet client", :client, "fleet_client",
-          parameters.slice("state", "threads", "fault", "call_timeout_s", "keepalive_s")
+          parameters.slice("state", "threads", "fault", "call_timeout_s", "keepalive_s", "streams",
+                           "streams_per_connection")
                     .merge("payload" => PAYLOAD, "faulty" => faulty, "origins_path" => origins,
-                           "records_path" => File.join(work, "client.calls"), **client))]
+                           "records_path" => File.join(work, "client.calls"),
+                           "streams_path" => File.join(work, Bench::Fleet::STREAMS_FILE), **client), *)]
   end
 
   def held_sides(work, parameters, host, subscriber)
@@ -87,6 +98,13 @@ RSpec.describe "Fleet benchmarks" do
     parameters = BenchFleetSpec.direct_parameters(**)
     BenchFleetSpec.execute(parameters, timing) do |work|
       BenchFleetSpec.direct_sides(work, parameters, server, client)
+    end
+  end
+
+  # Runs one run of the client that lives in a reactor, as direct does.
+  def reactor(parameters = BenchFleetSpec.streams_parameters, server: nil, client: {})
+    BenchFleetSpec.execute(parameters, BenchFleetSpec::TIMING) do |work|
+      BenchFleetSpec.direct_sides(work, parameters, server, client, "reactor")
     end
   end
 
@@ -225,6 +243,56 @@ RSpec.describe "Fleet benchmarks" do
         [server, client.with(config: client.config.except("keepalive_s"))]
       end
       expect(message(result)).to match(/no bytes arrived on the connection of server 0 .* keepalive on/)
+    end
+  end
+
+  describe "one client's held streams stay open and silent" do
+    it "passes an unplanted run with every stream opened, messaged and cancelled once" do
+      result = reactor
+      expect(result["status"]).to eq("passed"), result.inspect
+      expect(result["reconcile"]).to include("accepted" => 2, "streams" => 6, "ledger_entries" => 6, "figures" => {})
+      expect(result.dig("sides", "client", "samples")).to all(include("streams" => 6))
+    end
+
+    {
+      "a missing stream" => [{ client: { "plant" => "miss" } }, "the client opened no stream 0"],
+      "an extra stream" => [{ client: { "stub_plant" => "extra_stream" } },
+                            "the client opened stream 6, which is not in the fleet"],
+      "a stream opened twice" => [{ client: { "stub_plant" => "repeat_stream" } },
+                                  "the client opened stream 0 2 times"],
+      "more streams on a connection than the server allows" => [
+        { client: { "stub_plant" => "crowd" } }, "server 0 got 4 streams on one connection, over its limit of 3"
+      ],
+      "two connections to one server" => [{ client: { "plant" => "extra_connection" } },
+                                          "server 0 accepted 2 connection(s), expected 1"],
+      "a stream the client saw end early" => [{ client: { "stub_plant" => "early_end" } },
+                                              /\Astream 0 ended .* before the window did \(unavailable: planted\)/],
+      "a stream the server saw end early" => [{ server: "end_stream" },
+                                              /\Aserver side: stream 0 on server 0 ended .* before the window did/],
+      "a server whose open streams fall short" => [{ server: "end_stream" }, /\Aserver side: 5 open streams at/],
+      "a stream the cancellation did not end for the client" => [
+        { client: { "stub_plant" => "keep_stream" } }, "stream 0 did not end after the client cancelled it"
+      ],
+      "a stream the cancellation did not end on the server" => [
+        { server: "keep_stream" }, "server side: stream 0 was still open on server 0 after the client cancelled it"
+      ],
+      "bytes in the window" => [{ client: { "stub_plant" => "chatter" } },
+                                /\Abytes arrived on the connection of server 0 .* keepalive off/]
+    }.each do |plant, (options, expected)|
+      it "fails #{plant} and names it" do
+        result = reactor(**options)
+        expect(result["status"]).to eq("failed")
+        expect(result.dig("reconcile", "failures")).to include(expected)
+      end
+    end
+
+    it "holds idle connections from the same reactor, one per server" do
+      parameters = BenchFleetSpec.direct_parameters(workload: "idle")
+      result = reactor(parameters)
+      expect(result["status"]).to eq("passed"), result.inspect
+      expect(result.dig("reconcile", "accepted")).to eq(BenchFleetSpec::SERVERS)
+      expect(message(reactor(parameters, client: { "plant" => "extra_connection" })))
+        .to match(/server 0 accepted 2 connection\(s\) in a idle run/)
     end
   end
 
@@ -376,14 +444,15 @@ RSpec.describe "Fleet benchmarks" do
                                                            %w[hyper-warm-t8 hyper-warm-t64])],
           "fleet-refused-n#{size}" => [refused, 10.0, []],
           "fleet-silent-n#{size}" => [silent, 20.0, pair.call(%w[hyper-warm-t8 hyper-warm-t64])],
-          "fleet-idle-n#{size}" => [%w[hyper-idle hyper-idle-keepalive], 20.0, []],
+          "fleet-idle-n#{size}" => [%w[hyper-idle hyper-idle-keepalive async-idle], 20.0, []],
+          "fleet-streams-n#{size}" => [%w[async-streams], 20.0, []],
           "push-broadcast-n#{size}" => [hosts, 10.0, pair.call(hosts)], "push-one-n#{size}" => [hosts, 10.0, []],
           "push-idle-n#{size}" => [hosts, 20.0, []], "push-reconnect-n#{size}" => [hosts, 20.0, pair.call(hosts)]
         )
       end
     end
 
-    it "lists the exact inventory, its 67 runs a round and its 10 primary comparisons" do
+    it "lists the exact inventory, its 73 runs a round and its 10 primary comparisons" do
       matrix = Bench::Matrix.fleet.to_h do |group|
         [group.id, [group.entries.map(&:id), group.fleet.window, group.pairs]]
       end
@@ -395,7 +464,7 @@ RSpec.describe "Fleet benchmarks" do
       output, status = Open3.capture2e(BenchFleetSpec::ENV_CLEAN, RbConfig.ruby, "scripts/bench.rb", "--list",
                                        chdir: BenchFleetSpec::ROOT)
       expect(status.success?).to be(true), output
-      expect(output[/Fleet matrix.*/m]).to include("67 runs per round", "10 primary comparisons across 2 Rubies",
+      expect(output[/Fleet matrix.*/m]).to include("73 runs per round", "10 primary comparisons across 2 Rubies",
                                                    "5 per Ruby")
     end
 
@@ -411,6 +480,9 @@ RSpec.describe "Fleet benchmarks" do
         .to eq(["per-call", 32, nil, 1.0, "silent"])
       expect(settings.call("fleet-idle-n100", "hyper-idle", *direct)).to eq(["idle", nil, nil, 30.0, nil])
       expect(settings.call("fleet-idle-n100", "hyper-idle-keepalive", *direct)).to eq(["idle", nil, 10.0, 30.0, nil])
+      streams = %w[servers streams streams_per_connection state keepalive_s]
+      expect(settings.call("fleet-streams-n500", "async-streams", *streams)).to eq([5, 500, 100, "streams", nil])
+      expect(settings.call("fleet-idle-n500", "async-idle", *streams)).to eq([500, nil, nil, "idle", nil])
       held = %w[servers slot_ns keepalive_s max_requests max_connections]
       expect(settings.call("push-one-n100", "falcon-h2", *held)).to eq([100, 10_000_000, nil, 4096, 4096])
       expect(settings.call("push-idle-n1000", "async-host", *held)).to eq([1000, nil, 10.0, 4096, 4096])
@@ -462,6 +534,22 @@ RSpec.describe "Fleet benchmarks" do
       end
       expect(commands).to eq([[["2", Bench::Sides::PEER, "fleet"], %w[1 bench fleet_client]],
                               [%w[2 bench fleet_host], ["3", Bench::Sides::PEER, "subscribe"]]])
+    end
+
+    it "runs the Async memory entries under connectrpc-async, held to the requested engine" do
+      engines = %w[fleet-idle-n100 fleet-streams-n100].to_h do |id|
+        group = Bench::Matrix.find(id)
+        [id, group.entries.to_h do |entry|
+          server, client = sides.run(group, entry, work: "/w")
+          [entry.id, [client.command.last(2), client.engine, server.config["max_streams"]]]
+        end]
+      end
+      hyper = [%w[bench fleet_client], nil, nil]
+      expect(engines).to eq(
+        "fleet-idle-n100" => { "hyper-idle" => hyper, "hyper-idle-keepalive" => hyper,
+                               "async-idle" => [%w[bench fleet_async_client], { "client" => "upstream" }, nil] },
+        "fleet-streams-n100" => { "async-streams" => [%w[bench fleet_async_client], { "client" => "upstream" }, 100] }
+      )
     end
 
     it "plants each fault in the side that takes it and reports every run none reaches" do
@@ -576,6 +664,10 @@ RSpec.describe "Fleet benchmarks" do
         group = Bench::Matrix.find("fleet-idle-n#{size}")
         groups[group] = group.entries.flat_map { |entry| recorded(group, entry, growth: growth) }
       end
+      { 100 => 5_000, 500 => 9_000, 1000 => 14_000 }.each do |size, growth|
+        group = Bench::Matrix.find("fleet-streams-n#{size}")
+        groups[group] = recorded(group, group.entries.first, growth: growth)
+      end
       summary = render(groups)
       expect(summary).to include(
         "and the fleet groups 10", "RLIMIT_NOFILE 4096",
@@ -583,6 +675,10 @@ RSpec.describe "Fleet benchmarks" do
         "falcon-h2 100.0 ms [100.0-100.0] (n=5) | ranges do not overlap: falcon-h2 lower by 50.0% (medians) |",
         "| push-reconnect-n1000 | time until every client is back | async-host 200.0 ms",
         "| direct, idle | hyper-idle | 10000 kB | 49000 kB | 100000 kB | 50000 kB | 100.0 kB |",
+        "| direct, idle | async-idle | 10000 kB |", "Memory per held stream",
+        "Line at 500 | Per stream |",
+        "| direct, held streams | async-streams | 5000 kB | 9000 kB | 14000 kB | 9000 kB | 10.0 kB |",
+        "1000 streams held to 10 servers; warm-up 3.0 s",
         "1000 servers; warm-up 3.0 s, window 10.0 s."
       )
     end

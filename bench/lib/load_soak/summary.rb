@@ -16,7 +16,8 @@ module Bench
         "other_close_error" => "closed", "expired" => "drains"
       }.freeze
       DRIVER = { "reacquired" => "acquisitions", "repeat_heads" => "heads" }.freeze
-      MEMORY = %w[rss_kb heap_bytes heap_live_slots old_objects gc major_gc uordblks fordblks].freeze
+      MEMORY = %w[rss_kb heap_bytes heap_live_slots live_slot_bytes old_objects gc major_gc uordblks hblkhd
+                  fordblks].freeze
 
       def initialize(lines)
         previous = {}
@@ -39,8 +40,7 @@ module Bench
 
       def render
         env = @events.find { |e| e["type"] == "environment" } || {}
-        failures = @events.select { |e| e["type"] == "failure" }
-        @out = ["# Sustained load soak", "**#{status(failures)}**", *failures.map { |e| failure(e) }]
+        @out = ["# Sustained load soak", "**#{status}**", *failures.map { |e| failure(e) }]
         @out << "Revision `#{env['revision']}`, dirty `#{env['dirty']}`. Settings `#{env['settings'].to_json}`."
         @out << "#{env['cpu_model']}, #{env['logical_cpus']} CPUs. Kernel `#{env['kernel']}`."
         @out << "The client groups calls by start epoch, stream events by attempt epoch, and GOAWAYs by arrival. " \
@@ -60,6 +60,27 @@ module Bench
           end
         end
         @out.join("\n\n") << "\n"
+      end
+
+      # Whether the soak is complete and replays without a fault.
+      def passed? = status == "passed"
+
+      # For comparing soaks with each other (bench/lib/gate/): each side's
+      # highest RSS under load and its RSS after the final GC, in kB, keyed by
+      # lane and role.
+      def rss
+        sides = @events.group_by { |event| event.values_at("lane", "role") }.select { |key, _| key.all? }
+        sides.to_h do |key, rows|
+          samples, post = memory_samples(rows)
+          [key, { peak: samples.filter_map { |sample| sample["rss_kb"] }.max, post_gc: post["rss_kb"] }]
+        end
+      end
+
+      # The HTTP/2 engine each side reported, keyed by lane and role.
+      def engines
+        @events.select { |event| event["type"] == "prepared" }.to_h do |event|
+          [event.values_at("lane", "role"), event.dig("environment", "h2_engine", event["role"])]
+        end
       end
 
       private
@@ -93,7 +114,9 @@ module Bench
         data.all? { |counts| counts.is_a?(Hash) && counts.values.all?(Integer) }
       end
 
-      def status(failures)
+      def failures = @events.select { |event| event["type"] == "failure" }
+
+      def status
         return "failed or incomplete" if @partial || !failures.empty?
 
         Replay.new(@events).check
@@ -232,13 +255,18 @@ module Bench
         edges
       end
 
-      def memory(rows)
-        samples = rows.select { |e| e["type"] == "sample" && e["memory"] }
-        return if samples.empty?
+      # Every measurement sample's memory fields and the one after the final GC.
+      def memory_samples(rows)
+        samples = rows.filter_map { |e| flat(e["memory"]) if e["type"] == "sample" && e["memory"] }
+        [samples, flat(rows.find { |e| e["type"] == "finish" }&.fetch("memory", nil) || {})]
+      end
 
-        values = samples.map { |e| e["memory"].merge(e["memory"]["mallinfo2"] || {}) }
-        post = rows.find { |e| e["type"] == "finish" }&.fetch("memory", nil) || {}
-        post = post.merge(post["mallinfo2"] || {})
+      def flat(memory) = memory.merge(memory["mallinfo2"] || {})
+
+      def memory(rows)
+        values, post = memory_samples(rows)
+        return if values.empty?
+
         table = MEMORY.map do |key|
           cells = [values.first[key], values.filter_map { |v| v[key] }.max, values.last[key], post[key]]
           "| #{key} | #{cells.map { |v| v || 'n/a' }.join(' | ')} |"

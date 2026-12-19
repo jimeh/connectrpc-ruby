@@ -10,8 +10,9 @@
 # servers with ones that answer or refuse, healthy_fails answers one call
 # with an error, unknown_connection records the first server's calls without
 # their connection, as a failed lookup does, foreign_connection records them
-# on the second server's, and drop_connection closes one connection before
-# the first sample.
+# on the second server's, drop_connection closes one connection before the
+# first sample, end_stream ends the first held stream there, and keep_stream
+# never ends it.
 require "json"
 require "socket"
 require_relative "../lib/control"
@@ -95,10 +96,13 @@ module Bench
           conn.read_in_window = true if @schedule&.in_window?(Bench.now)
           next if line == "ping\n"
 
-          id, size = line.split.map { |value| Integer(value) }
+          command, *held = line.split
+          next cancel(conn, Integer(held.first)) if command == "cancel"
+
+          id, size = (command == "hold" ? held : line.split).map { |value| Integer(value) }
           payload = conn.socket.read(size)
           failed = @plant == "healthy_fails" && planted?(conn)
-          record(conn, id, failed)
+          record(conn, id, failed, held: command == "hold")
           conn.socket.write(failed ? "500 identity - 0\n" : "200 identity 0 1\n#{size}\n#{payload}")
         end
       rescue IOError, SystemCallError
@@ -115,22 +119,39 @@ module Bench
         @planted = true
       end
 
-      def record(conn, id, failed)
+      # A held stream is unfinished until its client cancels it.
+      def record(conn, id, failed, held: false)
         server = @plant == "wrong_server" && planted?(conn) ? conn.server + 1 : conn.server
         @lock.synchronize do
           conn.calls += 1
-          @entries << [id, conn.id, Bench.now, server, 2, failed ? 2 : 1, 0, 0]
+          outcome = failed ? 2 : 1
+          outcome = 6 if held
+          @entries << [id, conn.id, Bench.now, held ? 0 : Bench.now, server, 2, outcome, 0, 0]
         end
+      end
+
+      def cancel(conn, id)
+        end_stream(@entries.find { |entry| entry[0] == id }) unless @plant == "keep_stream" && id == 1
+        conn.socket.write("cancelled\n")
+      end
+
+      def end_stream(entry)
+        @lock.synchronize { entry[3, 4] = [Bench.now, entry[4], entry[5], 3] if entry[6] == 6 }
       end
 
       def schedule(schedule)
         @schedule = schedule
-        @meter = Meter.new(schedule, gauges: -> { { "open_connections" => open_count, "open_files" => 0 } })
+        @meter = Meter.new(schedule, gauges: lambda {
+          { "open_connections" => open_count, "open_files" => 0, "open_streams" => held_count }
+        })
         drop_connection if @plant == "drop_connection"
+        end_stream(@entries.first) if @plant == "end_stream"
         @control.emit("event" => "scheduled", "quiescent_rss_kb" => @meter.quiescent)
       end
 
       def open_count = @lock.synchronize { @conns.count { |conn| conn.closed.zero? } }
+
+      def held_count = @lock.synchronize { @entries.count { |entry| entry[6] == 6 } }
 
       def drop_connection
         dropped = @conns.find { |conn| conn.server == 2 }
@@ -142,7 +163,7 @@ module Bench
       def attribute_to(owner)
         @conns.each { |conn| conn.calls = 0 if conn.server.zero? }
         @entries.each do |entry|
-          next unless entry[3].zero?
+          next unless entry[4].zero?
 
           entry[1] = owner ? owner.id : 0
           owner.calls += 1 if owner

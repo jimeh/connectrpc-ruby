@@ -1570,7 +1570,7 @@ only), `falcon-h1-rack` (Falcon's Rack fallback, Connect only), `falcon-h2`
 (`ConnectRPC::Async::Host`), each under its package launcher's
 `bench host_server` command (`bench/ruby/host_server.rb`) with its documented
 defaults. `--variant` takes host ids too and keeps the Go references and pairs
-the remaining entries need.
+the remaining entries need. `--no-references` leaves the Go reference runs out.
 
 `--cpus` pins each role with `taskset`. The Go server, the Falcon host and
 every phase 2 host take the `server` set; a Ruby client and the Go reference
@@ -1597,6 +1597,8 @@ SIGTERM stop the current run's processes and record the supervisor as
 `interrupted`; any other error reaching the supervisor records it as
 `aborted` with the reason. An error while building or reconciling one run
 fails that run, naming its side or the supervisor, and the next run goes on.
+`--out DIR`, here and on `bench:load-soak` and `async:hardening`, writes to a new
+or empty directory instead.
 
 Connection evidence comes from the scenario entry: a Go reference pairs each
 call's local port with the server's connection (`port-paired`), a Ruby client
@@ -1661,7 +1663,10 @@ The fleet groups measure one Ruby process with 100, 500 or 1,000 peers. In the
 (`connectrpc-bench-peer fleet`), each on its own loopback port; in the `push-*`
 groups a Ruby host pushes to held streams opened by a Go subscriber
 (`connectrpc-bench-peer subscribe`). Completion and reconnect times are per
-broadcast or cycle, and lower is better. Each group has its own warm-up and
+broadcast or cycle, and lower is better. `async-idle` and the
+`fleet-streams-*` groups measure the memory of connectrpc-async's `Transport`
+for the [engine gate](#http2-engine-gate) and are not compared with hyper. Each
+group has its own warm-up and
 window, which `--warmup` and `--window` override; the idle groups need a window
 longer than their 10 s PING interval, and the broadcast and one-client push
 groups one that holds a scheduled push. `--variant` also takes the entry ids
@@ -1679,7 +1684,8 @@ development tooling, not a supported option. Each side reports the engine it
 really uses for its role. The preflight refuses a package that uses another one,
 and a run fails, naming the side, if its measured side does. A run record has
 `engine` when its measured side uses connectrpc-async's HTTP/2: the Async client
-variants, `async-host` and `falcon-h2`. Only `upstream` exists today, so
+variants, including the fleet's `async-idle` and `async-streams`, `async-host`
+and `falcon-h2`. Only `upstream` exists today, so
 `--engine owned` is refused before any run. `bench:load-soak` takes the same
 option.
 
@@ -1802,7 +1808,9 @@ Read the results with these boundaries in mind.
 - Samples include RSS in KiB, Ruby live slots and old objects or Go heap
   bytes, and GC counts. The last sample follows a full GC. On x86-64 glibc
   with Fiddle and `mallinfo2`, `uordblks` and `fordblks` give allocated and
-  free arena bytes. Missing fields are marked unavailable. RSS alone cannot
+  free arena bytes, and `hblkhd` the large blocks that glibc maps one by one.
+  Ruby's heap pages are in none of them; `live_slot_bytes` is the part of those
+  in use. Missing fields are marked unavailable. RSS alone cannot
   establish retention. There are no memory or error-rate thresholds.
 
 CI checks the core accounting and Go peer only. The relay, probes and
@@ -1833,6 +1841,96 @@ meanwhile, because the latency condition compares windows a few seconds apart.
 `spec/bench_hardening_spec.rb` tests the verdicts and the supervisor with stub
 sides, and the Go peer's `bench/peer/hardening_test.go` tests the bounds and
 outcomes. Neither starts a Ruby host.
+
+### HTTP/2 engine gate
+
+`bench:gate` measures what the
+[engine gate](plans/http2-engine.md#gono-go-gate-for-flipping-the-default) asks of
+the benchmarks, and compares the engines. It runs locally and is not gating.
+
+```sh
+mise run bench:gate -- run --list                        # every unit, with estimated times
+mise run bench:gate -- run vendor/bench/gate-baseline \
+  --cpus "client=0-1,server=2-3,driver=4-5" --machine desk
+mise run bench:gate -- run vendor/bench/gate-baseline \
+  --cpus "client=0-1,server=2-3,driver=4-5" --machine desk --settle
+mise run bench:gate -- run vendor/bench/gate-server \
+  --engines upstream,owned,owned,upstream --items server,hardening
+mise run bench:gate:report -- vendor/bench/gate-baseline # writes gate.md, also from a partial run
+```
+
+`--engines` names the engine of each pass. `upstream,upstream`, the default, is
+a baseline, which shows how far two equal passes drift apart.
+`upstream,owned,owned,upstream` is a comparison. The passes of one group run back
+to back, then those of the next. A pass covers these items on each Ruby (both by
+default), and `--items` selects some of them:
+
+| Item | Measures |
+| --- | --- |
+| `server` | `async-host` and `falcon-h2` in the `host-*` and `host-fresh-*` groups |
+| `client` | `threaded` in the `warm-*` groups and `per-call` in the `fresh-*` groups |
+| `memory` | both hosts in `push-idle-*` and `push-broadcast-*`, and the Async client in `fleet-idle-*` and `fleet-streams-*` |
+| `soak` | `bench:load-soak`, for both servers' RSS; each round is one soak of 20 s |
+| `hardening` | the whole `async:hardening` matrix, once per engine |
+
+The whole baseline takes about 9 hours, so a run can be interrupted and
+continued by repeating the command. The passes of a group count only together: if
+one fails or is interrupted, the next run measures all of them again. Every
+attempt has its own directory, `DIR/attempts/<block>/<attempt>/<unit>/`, where a
+block is all passes of a group's first rounds, of its added rounds or of one
+repeat, or one probe run. Nothing in it is overwritten, and a complete block is
+never measured again, except a probe run by name (below). `DIR/gate.json` records
+the settings, the source, the machine, and every attempt with its times, load
+average, outcome and a digest of its results. If results go missing or change,
+also those of a failed or killed unit, neither `run` nor the report continues.
+After a kill in the second before a tool writes its first record there are none to
+keep, and the message says what to do. Leave `DIR` alone while a gate runs: results
+deleted within about half a second of their start are not missed.
+
+A gate runs from one clean checkout. It records the revision, the ignored
+`Gemfile.lock` files and the built Go peer, checks them before and after every
+unit, and refuses a checkout with local changes or another machine. Leave the
+checkout alone until the run is done. A tool's results count only when they show
+a finished run of that unit on that source, engine and CPU set, with every figure
+(`bench/lib/gate/evidence.rb`). The soak's figures include `mallinfo2`, which needs
+glibc on x86-64. Go reference runs are left out, since nothing here depends on
+them.
+
+The report compares a cell only with itself: one Ruby, group, variant and TLS
+mode. The [measurement rules](plans/http2-engine.md#measurement-rules) say when a
+group needs more rounds or has to be repeated. `--settle` applies them to the
+results so far and then measures what they ask for, so nobody chooses the groups.
+Run it once everything is measured, and again for as long as the report prints
+its command.
+
+| Cell | Meaning |
+| --- | --- |
+| `pass`, `fail` | Final; `kept` if the group was then repeated for another cell, and the report says if the repeat contradicts it |
+| `baseline` | Both passes are upstream, so there is nothing to compare |
+| `needs more rounds` | The group drifted or is close to a limit with 3 rounds |
+| `inconclusive` | An engine's passes still differ by over 5% with the added rounds |
+| `not measured` | Evidence is missing or was refused; the report says why |
+
+The limits are in `bench/lib/gate/verdict.rb`. The hardening section lists the
+probes' own verdicts and which conditions differ between the engines, without a
+verdict of its own. A probe run can be repeated only by name and with a written
+cause, for example `--rerun-probes pass1-3.4.12-hardening --cause "the VM paused"`.
+The report then shows the cause beside the probes that had failed before.
+
+`--rounds` other than 3, or no separate CPU sets for client and server, is fine
+for a smoke run. The report says that the result is then no gate evidence, and
+names what `--ruby`, `--items` or `--groups` left out.
+
+Once started, a run needs no network. The task itself checks the Go modules
+first, which needs none either when they are in the module cache.
+
+`--groups` limits the bench items to some groups, for a smoke run or for one
+role. A pass on `owned` is refused before it starts if a selected role has no
+owned engine yet. The `memory` item covers both roles (the `push-*` groups are
+the server's), and so does `soak`. The load soak has no CPU pinning.
+
+`spec/bench_gate_spec.rb` tests the order, resuming, the evidence check and the
+verdicts with stub tools and synthetic results.
 
 ## Official browser development
 

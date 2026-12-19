@@ -22,7 +22,9 @@ module Bench
     # parameters: Fleet.parameters of the run. sides: both sides' records,
     # by "client" and "server".
     def self.for_run(parameters:, schedule:, work:, sides:)
-      design = parameters.fetch("design") == "direct" ? FleetDirectReconcile : FleetHeldReconcile
+      design = if parameters.fetch("design") == "held" then FleetHeldReconcile
+               else parameters["streams"] ? FleetStreamsReconcile : FleetDirectReconcile
+               end
       design.new(parameters, schedule, sides, **design.read(work)).call
     end
 
@@ -55,21 +57,23 @@ module Bench
       fail!("#{last} was the last, #{(early / 1e9).round(1)} s before the window ended") if early > IDLE_SLACK_NS
     end
 
-    # Fails the first sample of each side's gauge that differs from the
-    # fleet's size, outside the given intervals.
+    # gauges: names that must equal the fleet's size, or each with its own
+    # expected value. Fails the first sample of each that differs, outside the
+    # given intervals.
     def check_samples(role, gauges, except: [])
       prefix = role == "server" ? "server side: " : ""
       checked = samples(role).reject do |sample|
         except.any? { |from, to| sample["at"] <= to && sample.fetch("gauged_at", sample["at"]) >= from }
       end
       fail!("#{prefix}no sample was taken in the window") if samples(role).empty?
-      gauges.each do |gauge|
-        sample = checked.find { |entry| entry[gauge] != @servers }
+      gauges = gauges.to_h { |gauge| [gauge, @servers] } if gauges.is_a?(Array)
+      gauges.each do |gauge, expected|
+        sample = checked.find { |entry| entry[gauge] != expected }
         next unless sample
 
         second = ((sample["at"] - @schedule.window_start) / 1e9).round(1)
         fail!("#{prefix}#{sample[gauge].inspect} #{gauge.tr('_', ' ')} at #{second} s into the window, " \
-              "expected #{@servers}")
+              "expected #{expected}")
       end
     end
 
@@ -82,6 +86,14 @@ module Bench
 
       fail!("#{expected ? 'no bytes' : 'bytes'} arrived on the connection of #{subject} #{index} during the idle " \
             "window, with keepalive #{expected ? 'on' : 'off'}")
+    end
+
+    # The same connections to the direct servers stay open through the window,
+    # with no traffic but keepalive.
+    def check_untouched(connections)
+      closed = connections.find { |connection| connection.closed.between?(1, @schedule.window_end - 1) }
+      fail!("server #{closed.server} lost its connection before the window ended") if closed
+      check_idle_traffic(connections.map { |connection| [connection.server, connection.read] })
     end
 
     def stats(values)
@@ -106,13 +118,16 @@ module Bench
     Connection = Data.define(:id, :server, :accepted, :closed, :calls, :read)
 
     def self.read(work)
-      calls = Reconcile.read(:client) { Ledger.read_calls(File.join(work, "client.calls")) }
+      { calls: Reconcile.read(:client) { Ledger.read_calls(File.join(work, "client.calls")) }, **read_server(work) }
+    end
+
+    def self.read_server(work)
       entries = Reconcile.read(:server) { Fleet.read_entries(File.join(work, Reconcile::LEDGER_FILE)) }
       rows = json(:server, work, Reconcile::CONNECTIONS_FILE)
       connections = Reconcile.read(:server) do
         rows.map { |row| Connection.new(*row.fetch_values(*%w[id server accepted closed calls read_in_window])) }
       end
-      { calls: calls, entries: entries, connections: connections }
+      { entries: entries, connections: connections }
     end
 
     def initialize(parameters, schedule, sides, calls:, entries:, connections:)
@@ -310,12 +325,9 @@ module Bench
       end
     end
 
-    # The same connections stay open through every sample and the window.
     def check_idle
       check_samples("server", %w[open_connections])
-      closed = @connections.find { |connection| connection.closed.between?(1, @schedule.window_end - 1) }
-      fail!("server #{closed.server} lost its connection before the window ended") if closed
-      check_idle_traffic(@connections.map { |connection| [connection.server, connection.read] })
+      check_untouched(@connections)
     end
 
     def in_window
@@ -611,3 +623,5 @@ module Bench
     end
   end
 end
+
+require_relative "fleet_streams_reconcile"

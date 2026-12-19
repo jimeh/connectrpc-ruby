@@ -5,8 +5,10 @@ require_relative "fleet"
 module Bench
   # The fleet groups (docs/plans/benchmarks.md, D10): one Ruby process that
   # pushes to 100, 500 or 1,000 servers, by a unary call to each or down a
-  # server stream each one holds. All are Connect over TLS with 1 KiB
-  # messages, with no Go references.
+  # server stream each one holds. Two entries measure the memory of
+  # connectrpc-async's client instead, for the HTTP/2 engine gate
+  # (docs/plans/http2-engine.md, D8), and are compared only between engines.
+  # All are Connect over TLS with 1 KiB messages, with no Go references.
   module Matrix
     FLEET_SIZES = [100, 500, 1000].freeze
     FLEET_HOSTS = %w[async-host falcon-h2].freeze
@@ -17,6 +19,7 @@ module Bench
     FLEET_KIND_LABELS = {
       fleet_call: "direct broadcasts", fleet_refused: "direct, refusing servers",
       fleet_silent: "direct, silent servers", fleet_idle: "direct, idle",
+      fleet_streams: "direct, held streams",
       push_broadcast: "held, broadcasts", push_one: "held, one client", push_idle: "held, idle",
       push_reconnect: "held, mass reconnect"
     }.freeze
@@ -37,16 +40,24 @@ module Bench
                 tls: true, http: "2", connections: :pooled, patched: false, state: "idle", keepalive: keepalive)
     end
 
+    # One Async Transport per server, all in one reactor. state: "idle" or
+    # "streams".
+    def fleet_async_entry(state)
+      Entry.new(id: "async-#{state}", kind: :client, variant: "async-transport", tls: true, http: "2",
+                connections: :pooled, patched: false, state: state)
+    end
+
     def push_entry(host, keepalive = nil)
       Entry.new(id: host, kind: :host, variant: host, tls: true, http: "2", connections: :pooled, patched: false,
                 keepalive: keepalive)
     end
 
-    def fleet_group(id, kind, design, workload, servers, entries, fault: nil, window: FLEET_WINDOW, pairs: [])
+    def fleet_group(id, kind, design, workload, servers, entries, fault: nil, window: FLEET_WINDOW, pairs: [],
+                    streams: nil)
       scenario = Fleet::Scenario.new(design: design, workload: workload, servers: servers, fault: fault,
-                                     warmup: FLEET_WARMUP, window: window)
-      group(id: "#{id}-n#{servers}", kind: kind, protocol: "connect", payload: "1k", concurrency: nil, loop: :fleet,
-            rule: :fleet, entries: entries, primary: !pairs.empty?, pairs: pairs, fleet: scenario)
+                                     warmup: FLEET_WARMUP, window: window, streams: streams)
+      group(id: "#{id}-n#{streams || servers}", kind: kind, protocol: "connect", payload: "1k", concurrency: nil,
+            loop: :fleet, rule: :fleet, entries: entries, primary: !pairs.empty?, pairs: pairs, fleet: scenario)
     end
 
     # Primary comparisons exist only at the largest fleet.
@@ -78,7 +89,15 @@ module Bench
     def fleet_idle_groups
       FLEET_SIZES.map do |servers|
         fleet_group("fleet-idle", :fleet_idle, "direct", "idle", servers,
-                    [fleet_idle_entry(nil), fleet_idle_entry(Fleet::KEEPALIVE_S)], window: FLEET_LONG_WINDOW)
+                    [fleet_idle_entry(nil), fleet_idle_entry(Fleet::KEEPALIVE_S), fleet_async_entry("idle")],
+                    window: FLEET_LONG_WINDOW)
+      end
+    end
+
+    def fleet_streams_groups
+      FLEET_SIZES.map do |streams|
+        fleet_group("fleet-streams", :fleet_streams, "direct", "streams", streams.ceildiv(Fleet::STREAM_LIMIT),
+                    [fleet_async_entry("streams")], window: FLEET_LONG_WINDOW, streams: streams)
       end
     end
 
@@ -92,14 +111,18 @@ module Bench
       end
     end
 
-    def fleet = @fleet ||= [*fleet_direct_groups, *fleet_fault_groups, *fleet_idle_groups, *push_groups].freeze
+    def fleet
+      @fleet ||= [*fleet_direct_groups, *fleet_fault_groups, *fleet_idle_groups, *fleet_streams_groups,
+                  *push_groups].freeze
+    end
 
     def describe_fleet(group)
       scenario = group.fleet
       notes = []
       notes << "every #{Fleet::FAULT_EVERY}th server #{scenario.fault}" if scenario.fault
       notes << "primary, pairs #{group.pairs.map { |pair| pair.join(' vs ') }.join('; ')}" if group.primary
-      ["  #{group.id} (#{group.protocol}, TLS, #{group.payload}, #{scenario.servers} servers, " \
+      streams = "#{scenario.streams} streams on " if scenario.streams
+      ["  #{group.id} (#{group.protocol}, TLS, #{group.payload}, #{streams}#{scenario.servers} servers, " \
        "warm-up #{scenario.warmup.round} s, window #{scenario.window.round} s)" \
        "#{" [#{notes.join('; ')}]" unless notes.empty?}",
        "    Ruby: #{group.entries.map(&:id).join(', ')}"]
