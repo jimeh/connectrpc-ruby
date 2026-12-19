@@ -1,0 +1,162 @@
+# frozen_string_literal: true
+
+require_relative "../engine"
+require_relative "../hardening/matrix"
+require_relative "../matrix"
+require_relative "../sides"
+
+module Bench
+  # The HTTP/2 engine gate's measurements (docs/plans/http2-engine.md, D8;
+  # docs/development.md, "HTTP/2 engine gate").
+  module Gate
+    COMMAND = "mise run bench:gate --"
+
+    # One invocation of a measuring tool: one bench group, or the whole load
+    # soak or probe matrix, on one Ruby in one pass.
+    Unit = Data.define(:pass, :engine, :ruby, :item, :group) do
+      def name = group ? group.id : item
+      def cell = "#{ruby}/#{name}"
+      def id = "pass#{pass}-#{ruby}-#{name}"
+    end
+
+    # What one gate directory measures, from its settings: a Hash with string
+    # keys, as gate.json holds it.
+    class Plan
+      ENGINE_ORDERS = [%w[upstream upstream], %w[upstream owned owned upstream]].freeze
+      BENCH_VARIANTS = { "server" => %w[async-host falcon-h2], "client" => %w[threaded per-call],
+                         "memory" => %w[async-host falcon-h2 async-idle async-streams] }.freeze
+      ITEMS = [*BENCH_VARIANTS.keys, "soak", "hardening"].freeze
+      MEMORY_KINDS = %i[push_idle push_broadcast fleet_idle fleet_streams].freeze
+      DEFAULTS = { "engines" => %w[upstream upstream], "rubies" => Matrix::RUBIES, "cpus" => {}, "rounds" => 5,
+                   "items" => ITEMS, "groups" => nil, "machine" => nil }.freeze
+      # The roles whose engine the non-bench tools measure, per package.
+      TOOL_ROLES = { "soak" => { async: Engine::ROLES, falcon: %w[server] },
+                     "hardening" => { async: %w[server], falcon: %w[server] } }.freeze
+
+      attr_reader :settings
+
+      def initialize(settings)
+        @settings = DEFAULTS.merge(settings.compact)
+        @settings["items"] = ITEMS & @settings["items"]
+        raise ArgumentError, "choose engines #{ENGINE_ORDERS.map { |order| order.join(',') }.join(' or ')}" unless
+          ENGINE_ORDERS.include?(engines)
+        raise ArgumentError, "rounds must be positive" unless @settings["rounds"].positive?
+        raise ArgumentError, "nothing is selected" if units.empty?
+      end
+
+      def engines = @settings["engines"]
+      def rubies = @settings["rubies"]
+      def items = @settings["items"]
+      def compares? = engines.include?("owned")
+
+      # Every pass in turn, so that a comparison's order (upstream, owned,
+      # owned, upstream) counterbalances a drift of the machine.
+      def units
+        @units ||= engines.each_with_index.flat_map do |engine, index|
+          rubies.product(work).map { |ruby, (item, group)| Unit.new(index + 1, engine, ruby, item, group) }
+        end
+      end
+
+      def groups(item) = work.filter_map { |name, group| group if name == item }
+
+      # The same Ruby, group and item in every pass.
+      def passes_of(cells)
+        unknown = cells - units.map(&:cell)
+        raise ArgumentError, "no such unit: #{unknown.join(', ')}" unless unknown.empty?
+
+        units.select { |unit| cells.include?(unit.cell) }
+      end
+
+      # [command, environment] of the tool writing into the directory.
+      def command(unit, directory)
+        bin = sides(unit.ruby, unit.engine).ruby_bin
+        case unit.item
+        when "soak"
+          # The soak has no --ruby and no pinning; it runs on its own Ruby.
+          [[File.join(bin, "ruby"), "scripts/load_soak.rb", "--engine", unit.engine, "--out", directory],
+           { "PATH" => "#{bin}#{File::PATH_SEPARATOR}#{ENV.fetch('PATH', '')}" }]
+        when "hardening" then [tool("hardening", unit, directory, hardening_cpus), {}]
+        else
+          [[*tool("bench", unit, directory, @settings["cpus"]), "--rounds", @settings["rounds"].to_s,
+            "--variant", BENCH_VARIANTS.fetch(unit.item).join(","), "--no-references", unit.group.id], {}]
+        end
+      end
+
+      # Why the selected units cannot run here, checked before anything starts.
+      def problems(units)
+        refusals = Fleet.refusals(units.filter_map(&:group).uniq(&:id), Environment.limits)
+        units.group_by { |unit| [unit.ruby, unit.engine] }.each do |(ruby, engine), selected|
+          checked = sides(ruby, engine)
+          groups = selected.filter_map(&:group)
+          refusals |= checked.missing(groups) if groups.any?
+          TOOL_ROLES.slice(*selected.map(&:item)).each_value { |roles| refusals |= checked.unready(roles) }
+        end
+        refusals
+      end
+
+      # A run command with these settings, quoted for a shell.
+      def run_command(directory, *extra)
+        options = { "engines" => engines, "ruby" => rubies, "cpus" => cpu_list(@settings["cpus"]),
+                    "rounds" => [@settings["rounds"]], "items" => items, "groups" => @settings["groups"],
+                    "machine" => [@settings["machine"]].compact }
+        arguments = options.reject { |_, values| values.to_a.empty? }
+                           .flat_map { |name, values| ["--#{name}", values.join(",")] }
+        "#{COMMAND} run #{[directory, *arguments, *extra].map { |argument| quote(argument) }.join(' ')}"
+      end
+
+      def sides(ruby, engine) = Sides.new(ruby: ruby, engine: engine, cpus: @settings["cpus"])
+
+      private
+
+      def quote(argument)
+        argument.match?(%r{\A[\w.,:=@%/+-]+\z}) ? argument : "'#{argument.gsub("'", "'\\\\''")}'"
+      end
+
+      def tool(name, unit, directory, cpus)
+        command = [RbConfig.ruby, "scripts/#{name}.rb", "--engine", unit.engine, "--ruby", unit.ruby,
+                   "--out", directory, "--label", unit.id]
+        command.push("--cpus", cpu_list(cpus).join(",")) unless cpus.empty?
+        command.push("--machine", @settings["machine"]) if @settings["machine"]
+        command
+      end
+
+      # The tools' own form, where a CPU list inside a pair uses semicolons.
+      def cpu_list(cpus) = cpus.map { |role, list| "#{role}=#{list.tr(',', ';')}" }
+
+      def hardening_cpus
+        cpus = @settings["cpus"]
+        { "server" => cpus["server"], "driver" => cpus["driver"] || cpus["client"] }.compact
+      end
+
+      def work
+        @work ||= begin
+          selected = items.flat_map do |item|
+            BENCH_VARIANTS.key?(item) ? bench_groups(item).map { |group| [item, group] } : [[item, nil]]
+          end
+          unmatched = Array(@settings["groups"]).find do |pattern|
+            selected.none? { |_, group| group && File.fnmatch?(pattern, group.id) }
+          end
+          raise ArgumentError, "no selected group matches #{unmatched.inspect}" if unmatched
+
+          selected
+        end
+      end
+
+      def bench_groups(item)
+        groups = Matrix.without_references(Matrix.filter(gate_groups(item), BENCH_VARIANTS.fetch(item)))
+        patterns = @settings["groups"]
+        return groups unless patterns
+
+        groups.select { |group| patterns.any? { |pattern| File.fnmatch?(pattern, group.id) } }
+      end
+
+      def gate_groups(item)
+        case item
+        when "server" then Matrix.phase2.select { |group| %i[host_warm host_fresh].include?(group.kind) }
+        when "client" then Matrix.phase1.select { |group| %i[warm fresh].include?(group.kind) }
+        when "memory" then Matrix.fleet.select { |group| MEMORY_KINDS.include?(group.kind) }
+        end
+      end
+    end
+  end
+end

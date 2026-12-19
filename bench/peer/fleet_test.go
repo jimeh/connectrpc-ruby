@@ -93,6 +93,78 @@ func TestFleetRecordsTheServerThatHandledEachCall(t *testing.T) {
 	}
 }
 
+// holdStream opens one server stream, checks its message and returns the
+// function that cancels it.
+func holdStream(t *testing.T, client *connect.Client[pb.Message, pb.Message], id uint64) context.CancelFunc {
+	t.Helper()
+	pattern, err := NewPattern(64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	t.Cleanup(cancel)
+	request := connect.NewRequest(&pb.Message{Payload: pattern.Fill(nil, id, 0)})
+	request.Header().Set(callHeader, strconv.FormatUint(id, 10))
+	request.Header().Set(sizeHeader, "64")
+	stream, err := client.CallServerStream(ctx, request)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !stream.Receive() {
+		t.Fatalf("stream %d had no message: %v", id, stream.Err())
+	}
+	if err := pattern.Check(id, 0, stream.Msg().Payload); err != nil {
+		t.Errorf("stream %d: %v", id, err)
+	}
+	return cancel
+}
+
+func TestHeldStreamsStayOpenUntilTheClientLeaves(t *testing.T) {
+	ca, cert, key := certificates(t)
+	fleet, err := StartFleet(FleetConfig{Servers: 1, MaxStreams: 2, CertFile: cert, KeyFile: key})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(fleet.Close)
+	data, err := os.ReadFile(ca)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(data)
+	transport := &http.Transport{ForceAttemptHTTP2: true, TLSClientConfig: &tls.Config{RootCAs: roots}}
+	t.Cleanup(transport.CloseIdleConnections)
+	client := connect.NewClient[pb.Message, pb.Message](&http.Client{Transport: transport},
+		fleet.origins[0]+serverStreamPath, connect.WithAcceptCompression("gzip", nil, nil))
+
+	cancels := []context.CancelFunc{}
+	for id := range uint64(3) {
+		cancels = append(cancels, holdStream(t, client, id+1))
+		if open := fleet.Gauges()["open_streams"]; open != int64(id+1) {
+			t.Errorf("%v open streams after stream %d", open, id+1)
+		}
+	}
+	// net/http dials again once a connection is at the server's stream limit.
+	held, connections, drained := fleet.Finish(0)
+	if drained || len(held) != 3 || held[0].Outcome != ledgerUnfinished || len(connections) != 2 {
+		t.Errorf("drained %v with %d entries on %d connections: %+v", drained, len(held), len(connections), held)
+	}
+	before := monotonic()
+	for _, cancel := range cancels {
+		cancel()
+	}
+	ended, _, drained := fleet.Finish(5 * time.Second)
+	if open := fleet.Gauges()["open_streams"]; !drained || open != int64(0) {
+		t.Errorf("drained %v with %v open streams after the client left", drained, open)
+	}
+	for _, entry := range ended {
+		if entry.Outcome != ledgerCanceled || entry.Done < before || entry.Checked == 0 ||
+			entry.ReqEncoding != encodingNone || entry.Encoding != encodingNone {
+			t.Errorf("stream %d ended as %+v", entry.CallID, entry)
+		}
+	}
+}
+
 func TestFaultyPortsFailByTheirKind(t *testing.T) {
 	refusing, _ := startFleet(t, 2, "refused", 1)
 	_, err := net.DialTimeout("tcp", strings.TrimPrefix(refusing.origins[1], "https://"), time.Second)

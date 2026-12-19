@@ -73,7 +73,32 @@ module Bench
       "#{@lines.join("\n")}\n"
     end
 
+    # For comparing results files with each other (bench/lib/gate/): the
+    # median across rounds of each Ruby entry's figures, keyed by Ruby, group
+    # and entry id. A group that failed or is incomplete has none, and a
+    # figure that a round lacks is nil.
+    def medians
+      @rubies.flat_map do |ruby|
+        scope(ruby)
+        @groups.select { |group| complete?(group["group"]) }.flat_map do |group|
+          ruby_entries(group).map { |entry| [[ruby, group["group"], entry], entry_medians(group["group"], entry)] }
+        end
+      end.to_h
+    end
+
+    # The HTTP/2 engines the measured sides of every run reported.
+    def engines = @records.select { |record| record["type"] == "run" }.map { |run| run["engine"] }.uniq
+
     private
+
+    def entry_medians(group, entry)
+      runs = passed(group, entry)
+      { calls: runs.map { |run| throughput(run) }, cpu: runs.map { |run| cpu_per_thousand(run) },
+        rss_growth: runs.map { |run| rss_growth(run) } }.transform_values do |values|
+        figure = stats(values)
+        figure["median"] if figure && figure["n"] == rounds(group)
+      end
+    end
 
     def line(text = "") = @lines << text
 

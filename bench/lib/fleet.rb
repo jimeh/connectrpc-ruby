@@ -11,13 +11,16 @@ module Bench
   # expectations that follow from them, the side files reconciliation reads
   # and the machine limits a run needs.
   #
-  # A direct run has one Ruby client calling many servers. A held run has
-  # many clients, each holding one server stream to one Ruby host.
+  # A direct run has one Ruby client calling many servers, or holding many
+  # server streams to a few. A held run has many clients, each holding one
+  # server stream to one Ruby host.
   module Fleet
     # A group's fleet: its design and workload, the fleet size, the kind of
-    # faulty server (nil, "refused" or "silent") and its own durations in
-    # seconds.
-    Scenario = Data.define(:design, :workload, :servers, :fault, :warmup, :window)
+    # faulty server (nil, "refused" or "silent"), its own durations in seconds
+    # and, where one client holds streams, how many it holds in all.
+    Scenario = Data.define(:design, :workload, :servers, :fault, :warmup, :window, :streams) do
+      def initialize(streams: nil, **) = super
+    end
 
     # Every 20th server of a fault run is faulty.
     FAULT_EVERY = 20
@@ -26,6 +29,9 @@ module Bench
     # hyper's default connect_timeout, which these runs keep.
     CONNECT_TIMEOUT_S = 10.0
     KEEPALIVE_S = 10.0
+    # The default stream limit of this project's hosts, which the Go servers of
+    # a streams run enforce. A client fills one connection per server to it.
+    STREAM_LIMIT = 100
     # The interval between a held workload's scheduled pushes.
     SLOT_NS = { "broadcast" => 1_000_000_000, "one" => 10_000_000 }.freeze
     # Both must cover twice the largest fleet, since a reconnecting client's
@@ -41,11 +47,12 @@ module Bench
     CYCLES_FILE = "client.cycles.json"
 
     # A request the fleet peer handled: call id, connection id, the time its
-    # message was decoded and checked, the index of the server that handled
-    # it, HTTP major version, outcome, request and response encoding.
-    ENTRY_FORMAT = "Q<Q<Q<L<L<L<L<L<"
-    ENTRY_SIZE = 44
-    Entry = Data.define(:call_id, :conn_id, :checked, :server, :http, :outcome, :request_encoding, :encoding)
+    # message was decoded and checked, the time it ended, the index of the
+    # server that handled it, HTTP major version, outcome, request and response
+    # encoding.
+    ENTRY_FORMAT = "Q<Q<Q<Q<L<L<L<L<L<"
+    ENTRY_SIZE = 52
+    Entry = Data.define(:call_id, :conn_id, :checked, :done, :server, :http, :outcome, :request_encoding, :encoding)
 
     # One message of one push: the push, when the client decoded it (0 in
     # the host's record of what it queued), the client and its generation.
@@ -58,7 +65,8 @@ module Bench
     # A run's parameters as plain values, which its records carry, its sides
     # are configured from and reconciliation derives its expectation from.
     def parameters(scenario, entry)
-      common = scenario.to_h.transform_keys(&:to_s).except("warmup", "window")
+      common = scenario.to_h.transform_keys(&:to_s).except("warmup", "window", "streams")
+      common.merge!("streams" => scenario.streams, "streams_per_connection" => STREAM_LIMIT) if scenario.streams
       if scenario.design == "direct"
         common.merge("state" => entry.state, "threads" => entry.threads, "keepalive_s" => entry.keepalive,
                      "call_timeout_s" => scenario.fault ? FAULT_TIMEOUT_S : CALL_TIMEOUT_S,
@@ -86,6 +94,10 @@ module Bench
     def broadcast_of(call_id) = call_id >> 32
     def server_of(call_id) = (call_id & 0xffff_ffff) - 1
 
+    # The server a streams run's stream goes to, filling one after another.
+    # Streams are numbered from 0 and their call ids from 1.
+    def stream_server(stream, parameters) = stream / parameters.fetch("streams_per_connection")
+
     # The absolute slots of a held run's scheduled pushes, counted from the
     # window's start and repeated through the warm-up. Push n is slot n - 1.
     # They fall half an interval off the whole seconds at which every side
@@ -102,8 +114,9 @@ module Bench
 
     def read_entries(path)
       Ledger.records(File.binread(path), File.basename(path), ENTRY_SIZE,
-                     ENTRY_FORMAT) do |call, conn, checked, server, http, outcome, request, response|
-        Entry.new(call, conn, checked, server, http, Ledger::SERVER_OUTCOMES.fetch(outcome) { :"unknown_#{outcome}" },
+                     ENTRY_FORMAT) do |call, conn, checked, done, server, http, outcome, request, response|
+        Entry.new(call, conn, checked, done, server, http,
+                  Ledger::SERVER_OUTCOMES.fetch(outcome) { :"unknown_#{outcome}" },
                   Ledger::ENCODINGS.fetch(request, "other"), Ledger::ENCODINGS.fetch(response, "other"))
       end
     end

@@ -1188,6 +1188,24 @@ result beside it to show a departure from a line. It is the increment for one
 connected server in the whole Ruby process: connection, TLS state, and for a
 held stream its fiber, queue and registration.
 
+**Async client memory.** Two more workloads were added after the fleet baseline
+for the [HTTP/2 engine gate](http2-engine.md#gono-go-gate-for-flipping-the-default),
+which needs the memory of connectrpc-async's client role. They compare two
+engines of that client with each other, never with hyper, and have no primary
+comparison. Both run `ConnectRPC::Async::Transport` with its defaults, one per
+server, in one reactor on one thread.
+
+- *Idle connections.* `async-idle` in `fleet-idle-nN` holds one pooled
+  connection to each of N servers without keepalive, under the same checks as
+  the hyper entry without keepalive.
+- *Held streams.* `async-streams` in `fleet-streams-nN` holds N open Connect
+  server streams on N / 100 servers, so 100 on each connection. That is the
+  default stream limit of this project's hosts, and the Go server sets the same
+  limit. Each stream receives one checked message before the window and nothing
+  moves until the window ends. Then the client cancels every stream, and a
+  stream that does not end fails the run. Memory per stream is computed as it is
+  per server, with N counting streams.
+
 **Exactly once, and on the intended connections.** Both sides write what they
 did, and the supervisor compares it with an expectation it derives itself from
 the run's parameters: the servers or clients 0 to N - 1, the faulty indexes
@@ -1204,6 +1222,11 @@ and the push slots. Two sides that agree on the same omission still fail.
   no other client receives it. At every sample both sides count exactly the N
   expected clients, one stream each, outside reconnect cycles. Each stream has
   its own connection, so the Go side's dials equal N for each generation.
+- *Held by the Async client.* Streams 0 to N - 1 are each opened once, on the
+  server their number implies, and each carries its one message. Each server has
+  one connection with at most 100 streams. No stream ends before the window
+  does, the server counts N open streams at every sample, and no connection
+  receives a byte in the window.
 - The payload and encoding checks of D2 apply to every message, with
   `connect-content-encoding` read for streams. The records behind these checks
   stay out of `results.jsonl`, which keeps counts.
@@ -1224,18 +1247,21 @@ they are.
 | `fleet-call-nN` | warm, cold and per call, each at 8, 32 and 64 threads | 27 |
 | `fleet-refused-nN` | pooled at 32 threads; at N = 1,000 also per call | 4 |
 | `fleet-silent-nN` | pooled at 32 threads; at N = 1,000 also pooled at 8 and 64, and per call at 32 | 6 |
-| `fleet-idle-nN` | pooled, without and with keepalive | 6 |
+| `fleet-idle-nN` | pooled, without and with keepalive; `async-idle` | 9 |
+| `fleet-streams-nN` | `async-streams` | 3 |
 | `push-broadcast-nN` | `async-host`, `falcon-h2` | 6 |
 | `push-one-nN` | `async-host`, `falcon-h2` | 6 |
 | `push-idle-nN` | `async-host`, `falcon-h2`, keepalive on | 6 |
 | `push-reconnect-nN` | `async-host`, `falcon-h2` | 6 |
 
-That is 67 runs a round. The warm-up is 3 s, since priming or connecting the
+That is 73 runs a round. The warm-up is 3 s, since priming or connecting the
 fleet happens before it. It repeats the run's own work, except in fault and
-idle runs, where nothing runs. The window is 10 s, or 20 s for the silent, idle
-and reconnect groups, whose events are slower. Three rounds on two Rubies, with
-two more for the primary groups, are 470 runs: 2.3 hours of schedule, and about
-2.8 hours with process start, drain and reconciliation by estimate. The smoke
+idle runs, where nothing runs. The window is 10 s, or 20 s for the silent, idle,
+held-stream and reconnect groups, whose events are slower. Three rounds on two
+Rubies, with two more for the primary groups, are 506 runs and 2.5 hours of
+schedule. The fleet baseline ran before the Async client memory entries
+existed: 67 runs a round and 470 in all, 2.3 hours of schedule, and about 2.8
+hours with process start, drain and reconciliation by estimate. The smoke
 runs replace that estimate. If it exceeds three hours, the groups without a
 primary comparison run on Ruby 3.4.12 only, decided before the baseline starts,
 so the scenarios and rounds stay whole.
@@ -1262,7 +1288,8 @@ naming the limiting side still applies.
 **Overlap with rank 7 and phase 5.** This replaces two of rank 7's cells: idle
 pooled hyper connections over HTTP/2, and idle server streams held on the Async
 `Host` and Falcon's HTTP/2 listener. Phase 5 keeps idle connections without a
-stream, Falcon HTTP/1.1 and the Rack and Rails hosts, the Async pooled clients,
+stream, Falcon HTTP/1.1 and the Rack and Rails hosts, the Async pooled clients
+(beyond the memory of `Transport`, above),
 plaintext, and sustained streams that carry steady traffic.
 
 **The guide.** `docs/fleets.md` explains both designs to readers with and
@@ -1378,7 +1405,7 @@ added to a package's `scripts/run.rb` is development tooling.
 | Results reproduce | Two runs with the same seed run variants in the same order; the run and per-process records carry every D6 field and no hostname or path. |
 | The peer builds | The `interop` job runs `bench:peer`; the self-test fails when `bench/peer/go.mod` and the interop modules require different versions. |
 | A fleet push arrives exactly once (D10) | The self-test with stub sides: a skipped server, a server called twice, a call recorded on another server's port, a faulty server that succeeds, a silent server that refuses, and a healthy one that fails each fail the run and name the server; a push one client misses, receives twice, receives out of order or receives though it was not a target fails and names the client, and so do a whole broadcast missing from both sides, a target both sides leave out, and a duplicate after the last push, and either side's messages repeated under a generation that does not exist. The unplanted runs pass. Against the real sides, planted `miss` and `duplicate` faults on the direct client and on both hosts fail the same way. |
-| A fleet has the intended connections and streams (D10) | The self-test: an extra connection to one server, a warm run that dials in its window, a warm connection that never completed a priming call, a cold call on a reused connection, calls in every connection state that name no known connection, calls on another server's connection, N - 1 streams, an extra stream, one client holding two streams while another has none, and an idle fleet that loses a connection each fail. Against the real sides, a planted extra connection and a missing stream fail. The Go tests drive the fleet modes with connect-go: calls land on the right server index, a refusing port refuses, a silent port times out a dial, the per-connection read count sees a PING, a reconnect closes and reopens every stream and releases the old transports, and a stream the host ends unasked fails the run. |
+| A fleet has the intended connections and streams (D10) | The self-test: an extra connection to one server, a warm run that dials in its window, a warm connection that never completed a priming call, a cold call on a reused connection, calls in every connection state that name no known connection, calls on another server's connection, N - 1 streams, an extra stream, one client holding two streams while another has none, and an idle fleet that loses a connection each fail. For the Async client's held streams so do a missing, an extra or a repeated stream, two connections to one server, a stream that ends early or outlives its cancellation, and bytes in the window. Against the real sides, a planted extra connection and a missing stream fail. The Go tests drive the fleet modes with connect-go: calls land on the right server index, a refusing port refuses, a silent port times out a dial, the per-connection read count sees a PING, a reconnect closes and reopens every stream and releases the old transports, and a stream the host ends unasked fails the run. |
 | Fleet timing is right (D10) | The self-test: a broadcast that starts in the window and ends after it is counted, one that overlaps the previous held broadcast fails, a late publisher reports its lateness and skips no slot, a receipt before its publication fails, a late cleanup of an old generation leaves the new one registered, a reconnect cycle without its confirming broadcast fails, and so do a stream without a hello and a cycle that connects before it starts or at another time than its last hello, overlaps the previous cycle, has a dial outside it or after its hello, has its confirming broadcast outside it, or follows a stream that ended before it was dropped. A window that holds no scheduled push is refused before the run. |
 | Fleet results render and select (D10) | The exact fleet inventory, its per-entry settings and its 10 primary comparisons match this plan; a summary renders from a fixture of recorded fleet runs, including idle runs without calls, and a group with a failed run yields no comparison. |
 | The guide's examples run (D10) | `example:verify` runs the held pair with several appliances, drops a connection and checks the replay, and restarts the hub on appliances with and without commands, which must resynchronize, and load their state only after the new hub accepted them; a hyper spec runs `direct_sender.rb` against healthy and refusing TLS servers; a root spec requires the guide's Ruby excerpts to match the example files. |

@@ -167,6 +167,11 @@ description = "Run local sustained socket workloads, rolling drains and probe co
 depends = ["bench:peer"]
 run = "mise exec -- ruby scripts/load_soak.rb"
 
+[tasks."bench:gate"]
+description = "Run or report the HTTP/2 engine gate's measurements, resumable (non-gating); `-- run --list` prints them"
+depends = ["bench:peer"]
+run = "mise exec -- ruby scripts/bench_gate.rb"
+
 [tasks."bench:components"]
 description = "Measure in-process component costs (codec, framing, gzip, core client and server, checkers) under the core bundle"
 depends = ["setup"]

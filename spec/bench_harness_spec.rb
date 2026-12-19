@@ -1515,7 +1515,7 @@ RSpec.describe "Benchmark harness" do
         end
       end
       expect(expected).to match(
-        { "client" => "owned" } => contain_exactly("threaded", "per-call", "threaded-observed"),
+        { "client" => "owned" } => contain_exactly("threaded", "per-call", "threaded-observed", "async-transport"),
         { "server" => "owned" } => contain_exactly("async-host", "falcon-h2"),
         nil => contain_exactly("hyper-pooled", "hyper-per-call", "hyper-pooled-observed", "net-http", "falcon",
                                "falcon-h1", "falcon-h1-rack")

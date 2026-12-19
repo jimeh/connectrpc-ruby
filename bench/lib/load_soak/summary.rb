@@ -62,6 +62,24 @@ module Bench
         @out.join("\n\n") << "\n"
       end
 
+      # For comparing soaks with each other (bench/lib/gate/): each side's
+      # highest RSS under load and its RSS after the final GC, in kB, keyed by
+      # lane and role.
+      def rss
+        sides = @events.group_by { |event| event.values_at("lane", "role") }.select { |key, _| key.all? }
+        sides.to_h do |key, rows|
+          samples, post = memory_samples(rows)
+          [key, { peak: samples.filter_map { |sample| sample["rss_kb"] }.max, post_gc: post["rss_kb"] }]
+        end
+      end
+
+      # The HTTP/2 engine each side reported, keyed by lane and role.
+      def engines
+        @events.select { |event| event["type"] == "prepared" }.to_h do |event|
+          [event.values_at("lane", "role"), event.dig("environment", "h2_engine", event["role"])]
+        end
+      end
+
       private
 
       # The supervisor flushes the raw event before validating the side.
@@ -232,13 +250,18 @@ module Bench
         edges
       end
 
-      def memory(rows)
-        samples = rows.select { |e| e["type"] == "sample" && e["memory"] }
-        return if samples.empty?
+      # Every measurement sample's memory fields and the one after the final GC.
+      def memory_samples(rows)
+        samples = rows.filter_map { |e| flat(e["memory"]) if e["type"] == "sample" && e["memory"] }
+        [samples, flat(rows.find { |e| e["type"] == "finish" }&.fetch("memory", nil) || {})]
+      end
 
-        values = samples.map { |e| e["memory"].merge(e["memory"]["mallinfo2"] || {}) }
-        post = rows.find { |e| e["type"] == "finish" }&.fetch("memory", nil) || {}
-        post = post.merge(post["mallinfo2"] || {})
+      def flat(memory) = memory.merge(memory["mallinfo2"] || {})
+
+      def memory(rows)
+        values, post = memory_samples(rows)
+        return if values.empty?
+
         table = MEMORY.map do |key|
           cells = [values.first[key], values.filter_map { |v| v[key] }.max, values.last[key], post[key]]
           "| #{key} | #{cells.map { |v| v || 'n/a' }.join(' | ')} |"
