@@ -88,10 +88,10 @@ These are fixed inputs to this plan.
    [D10](#d10-gem-versions)'s option B.
 6. **Frames on streams the peer closed** (2026-12-19). They end the
    connection, as the [closed-stream table](#frames-on-closed-streams) sets
-   out, instead of being dropped. Amended the same day: DATA after the peer's
-   own reset resets only that stream, once, and the connection stays open.
-   HEADERS there still end it on the server; for the client, decision 7 leads to
-   another rule.
+   out, instead of being dropped. Amended the same day: on the server, DATA
+   after the client's own reset resets only that stream, once, and the connection
+   stays open. HEADERS there still end it. For the client, decision 7 leads to
+   other rules.
 7. **Specifications first, with Go's concessions** (2026-12-19). Follow the
    RFCs. Where the Go implementations (net/http and grpc-go) make a concession,
    make a similar one and document it here, so that the engine stays compatible
@@ -729,14 +729,15 @@ answers in both, and neither Go implementation gives them:
   refused. grpc-go's client ignores both on a stream it no longer has, and so
   does x/net's. The engine decodes the HEADERS, so that HPACK stays in sync, and
   drops them, so one faulty response does not cost the connection's other calls.
-  Two limits stay, as in x/net's client: DATA on an id the client never opened
-  is a connection `PROTOCOL_ERROR`, and DATA past the connection window is a
-  connection `FLOW_CONTROL_ERROR`. While the stream's outcome record is held,
-  the HEADERS still count there as evidence against a replay ([rule
-  3](#d3-the-state-model)), as in today's client: a call the server refused and
-  then answered is not sent again. h2spec `5.1/9,12` test servers only. A stream
-  that is still half-closed (remote) is not closed, so HEADERS and DATA there
-  stay a stream error.
+  Two limits stay: DATA on an id the client never opened is a connection
+  `PROTOCOL_ERROR`, and DATA past the connection window is a connection
+  `FLOW_CONTROL_ERROR`. x/net's client does both, but checks only that an id is
+  below its next one, so it drops DATA on a lower even id. While the stream's
+  outcome record is held, the HEADERS still count there as evidence against a
+  replay ([rule 3](#d3-the-state-model)), as in today's client: a call the
+  server refused and then answered is not sent again. h2spec `5.1/9,12` test
+  servers only. A stream that is still half-closed (remote) is not closed, so
+  HEADERS and DATA there stay a stream error.
 - **The server keeps the connection on skipped ids.** x/net resets the stream for
   DATA and ignores WINDOW_UPDATE and RST_STREAM; grpc-go ignores all three. Both
   end the connection for HEADERS, as the engine does.
@@ -1777,8 +1778,8 @@ C-core figures beyond the issues and the report.
 9. **Upstream.** Offer the owned engine's findings (validation, budgets) to
    socketry as issues under #92 once phase 3 lands, with your go-ahead per
    ask?
-10. **DATA after the peer's own reset.** Answered on 2026-12-19: one stream
-    `STREAM_CLOSED` reset per stream, and the connection stays open
+10. **DATA after the peer's own reset.** Answered on 2026-12-19: the server
+    sends one stream `STREAM_CLOSED` reset per stream, and the connection stays open
     ([decision 6](#jims-decisions), [closed-stream table](#frames-on-closed-streams)).
 11. **Sibling latency limit of the hardening probes.** Answered on 2026-12-19:
     the larger of 2× the sibling's own unloaded p99 and a fixed floor, 25 ms
@@ -1790,6 +1791,13 @@ C-core figures beyond the issues and the report.
     sockets could reach the limit in normal use, since each cancelled upload can
     cause one. If they do not, only the control queue
     limits a client that sends such DATA on purpose.
+13. **Two rules stricter than both Go implementations.** Keep them
+    (recommended: RFC 9113 asks for or allows each, today's engine has the first,
+    and we know of no client or server that breaks them), or follow Go?
+    - On the server, DATA past the connection window ends the connection. x/net's
+      server resets only the stream, and grpc-go's does not check.
+    - In the client, HEADERS, WINDOW_UPDATE and RST_STREAM on an id that was never
+      opened end the connection, as §5.1 requires. Both Go clients ignore them.
 
 ## Sources
 
