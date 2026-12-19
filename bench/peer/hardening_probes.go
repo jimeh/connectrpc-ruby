@@ -64,8 +64,9 @@ type attack struct {
 	dialErrors  []string
 
 	// Set by stalled-bodies: while every slot was held, and after the last
-	// stalled stream was released.
-	held, released interval
+	// stalled stream was released. lastRelease is 0 unless all of them were.
+	held        interval
+	lastRelease uint64
 }
 
 var hardeningProbes = map[string]func(*attack) (map[string]any, error){
@@ -529,7 +530,7 @@ func stalledBodies(a *attack) (map[string]any, error) {
 		a.held = interval{full, firstRelease}
 	}
 	if held == 0 {
-		a.released = interval{lastRelease, attackEnd + uint64(seconds(a.run.config.TailS))}
+		a.lastRelease = lastRelease
 	}
 	return facts, nil
 }

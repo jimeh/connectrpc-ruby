@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -620,6 +621,72 @@ func TestHardeningReportsWhetherStalledBodiesHeldEverySlot(t *testing.T) {
 	}
 }
 
+// Here a server's body deadline is a timer that starts once every slot is held.
+func TestHardeningJudgesEveryProcessAfterTheLastRelease(t *testing.T) {
+	second := exec.Command("sleep", "60")
+	if err := second.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = second.Process.Kill(); _ = second.Wait() }()
+	listener, config := hardeningListener(t, "stalled-bodies")
+	other, otherConfig := hardeningListener(t, "stalled-bodies")
+	config.AttackS, config.MaxRequests, config.MaxStreams = 2, 6, 4
+	config.CAFile = bothCAs(t, config.CAFile, otherConfig.CAFile)
+	config.Targets = append(config.Targets, hardeningTarget{Address: otherConfig.Targets[0].Address, PIDs: []int{second.Process.Pid}})
+	var stalled sync.WaitGroup
+	stalled.Add(config.MaxRequests)
+	for served, pid := range map[net.Listener]int{listener: os.Getpid(), other: second.Process.Pid} {
+		body := messageFrom(t, pid)
+		server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("Connect-Timeout-Ms") == "" { // only the stalled requests
+				stalled.Done()
+				stalled.Wait()
+				time.Sleep(400 * time.Millisecond)
+				w.WriteHeader(http.StatusRequestTimeout)
+				return
+			}
+			_, _ = w.Write(body)
+		})}
+		if err := http2.ConfigureServer(server, &http2.Server{}); err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = server.Serve(served) }()
+		defer server.Close()
+	}
+	report, err := runHardening(t, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attack := report["attack"].(map[string]any)
+	if attack["full_ms"] == nil || attack["held_at_end"] != 0 {
+		t.Fatalf("full at %v ms with %v streams held at the end", attack["full_ms"], attack["held_at_end"])
+	}
+	for _, process := range report["processes"].([]map[string]any) {
+		windows := process["sibling"].(map[string]any)["windows"].(map[string]any)
+		released, measured := windows["after_release"].(map[string]any)
+		if !measured || released["calls"].(int) <= windows["tail"].(map[string]any)["calls"].(int) || released["ok"] != released["calls"] {
+			t.Errorf("the %s process after the last release: %v", process["role"], windows)
+		}
+	}
+}
+
+func bothCAs(t *testing.T, files ...string) string {
+	t.Helper()
+	var all []byte
+	for _, file := range files {
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		all = append(all, data...)
+	}
+	joined := filepath.Join(t.TempDir(), "ca.pem")
+	if err := os.WriteFile(joined, all, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return joined
+}
+
 // The server's limits sit between the two heads the probe sends.
 func TestHardeningSendsHTTP1HeadsOnBothSidesOfTheLimit(t *testing.T) {
 	listener, config := hardeningListener(t, "http1-head-flood")
@@ -717,12 +784,13 @@ func TestHardeningBombsTakeTurnsAsEveryKindOfRequest(t *testing.T) {
 		kindGRPC:     "POST " + unaryPath + " application/grpc trailers",
 	}
 	sent := report["attack"].(map[string]any)["bombs"].([]map[string]any)
-	if len(sent) < len(bombKinds) || len(served) != len(sent) {
+	turns := []string{kindUnary, kindFallback, kindGRPC}
+	if len(sent) < len(turns) || len(served) != len(sent) {
 		t.Fatalf("sent %d bombs, served %d", len(sent), len(served))
 	}
 	for index, bomb := range sent {
 		kind := bomb["kind"].(string)
-		if kind != bombKinds[index%len(bombKinds)] {
+		if kind != turns[index%len(turns)] {
 			t.Errorf("bomb %d was %s", index, kind)
 		}
 		if request := <-served; request != requests[kind] {
