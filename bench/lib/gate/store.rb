@@ -52,17 +52,10 @@ module Bench
 
       def self.path(directory) = File.join(directory, "gate.json")
 
-      # live: whether a gate run, or a tool it started, still uses the directory.
-      def self.load(directory, live: live?(directory))
-        new(directory, JSON.parse(File.read(path(directory)))).tap { |store| store.check_results(live: live) }
+      def self.load(directory)
+        new(directory, JSON.parse(File.read(path(directory)))).tap(&:check_results)
       rescue Errno::ENOENT, Errno::ENOTDIR
         raise ArgumentError, "#{directory} has no gate.json; start one with `#{COMMAND} run`"
-      end
-
-      def self.live?(directory)
-        File.open(File.join(directory, "gate.lock")) { |lock| !lock.flock(File::LOCK_SH | File::LOCK_NB) }
-      rescue Errno::ENOENT, Errno::ENOTDIR
-        false
       end
 
       # The revision and files that the tools run from.
@@ -88,7 +81,7 @@ module Bench
           raise ArgumentError, "another gate run, or a tool it started, still uses #{directory}" unless
             lock.flock(File::LOCK_EX | File::LOCK_NB)
 
-          store = File.exist?(path(directory)) ? load(directory, live: false) : create(directory, settings, source)
+          store = File.exist?(path(directory)) ? load(directory) : create(directory, settings, source)
           store.hold(lock)
           store.check(settings, source)
           store.seal_interrupted
@@ -114,7 +107,7 @@ module Bench
         raise ArgumentError, "#{directory} is in the repository and not ignored; use vendor/bench/<name>" if
           status.exitstatus == 1
       end
-      private_class_method :create, :live?, :refuse_tracked
+      private_class_method :create, :refuse_tracked
 
       def initialize(directory, data)
         @directory = directory
@@ -136,12 +129,13 @@ module Bench
         check_source(source)
       end
 
-      def check_results(live: false)
+      def check_results
         plan.blocks.flat_map { |block| attempts(block) }.each do |attempt|
-          lost = attempt.block.units.find { |unit| !intact?(attempt, unit, live) } or next
-          raise ArgumentError, "#{evidence(attempt, lost)} is missing or changed since it was measured; restore it, " \
-                               "or start a new directory. Only if the gate was killed before the tool wrote " \
-                               "anything, create it empty"
+          lost = attempt.block.units.find { |unit| !intact?(attempt, unit) } or next
+          raise ArgumentError, "#{evidence(attempt, lost)} is missing or changed since it was measured. If a gate " \
+                               "is running, its tool may not have begun it yet: try again in a moment. Otherwise " \
+                               "restore it, or start a new directory. Only if the gate was killed before the tool " \
+                               "wrote anything, create it empty"
         end
       end
 
@@ -239,12 +233,11 @@ module Bench
       private
 
       # A unit owes its results once they are sealed, or the runner saw them
-      # begin. One that never ended owes them too, once nothing uses the directory
-      # any more: its tool can outlive a killed gate run and still record a
-      # failure. Until then the tool may not have begun.
-      def intact?(attempt, unit, live)
+      # begin. One that never ended owes them too: its tool can outlive a killed
+      # gate run and still record a failure.
+      def intact?(attempt, unit)
         state = attempt.state(unit)
-        return true unless state["sha256"] || state["results"] || (state["status"] == "running" && !live)
+        return true unless state["sha256"] || state["results"] || state["status"] == "running"
 
         file = evidence(attempt, unit)
         File.exist?(file) && [nil, self.class.digest(file)].include?(state["sha256"])

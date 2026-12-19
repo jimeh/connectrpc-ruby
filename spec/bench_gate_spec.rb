@@ -485,19 +485,15 @@ RSpec.describe Bench::Gate do
       expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
     end
 
-    it "reports a running gate whose tool has not begun its results, but not one that lost them" do
+    it "refuses a report until a running tool has begun its results, and says that it may be too early" do
       with_store(selected) do |store|
         attempt = store.start(store.plan.blocks.first)
         unit = attempt.block.units.first
         store.update(attempt, unit, status: "running")
+        expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /try again in a moment/)
+        BenchGateSpec.write(store.evidence(attempt, unit), [])
         expect(Bench::Gate::Report.new(Bench::Gate::Store.load(gate)).render).to include("#{unit.id}: running")
-        store.update(attempt, unit, results: true)
-        expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
-        attempt.units[unit.id].delete("results")
-        store.save
       end
-      expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /create it empty/)
-      expect { run_gate }.to raise_error(ArgumentError, /create it empty/)
     end
 
     it "neither continues nor reports a gate whose results are gone or changed, also those of a failed unit" do
