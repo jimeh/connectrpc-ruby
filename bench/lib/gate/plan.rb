@@ -13,17 +13,19 @@ module Bench
 
     # One invocation of a measuring tool: some rounds of one bench group, one
     # load soak, which is one round, or the whole probe matrix, which has none;
-    # on one Ruby in one pass. An added unit measures more rounds of a cell.
-    Unit = Data.define(:pass, :engine, :ruby, :item, :group, :rounds, :added) do
+    # on one Ruby in one pass. stage: nil for a cell's first rounds, "added" for
+    # its extension, and "repeat1" and so on for all rounds measured again.
+    Unit = Data.define(:pass, :engine, :ruby, :item, :group, :rounds, :stage) do
       def name = group ? group.id : item
       def cell = "#{ruby}/#{name}"
       def count = rounds&.size
-      def id = "pass#{pass}-#{ruby}-#{name}#{"-round#{rounds.first}" if item == 'soak'}#{'-added' if added}"
+      def id = "pass#{pass}-#{ruby}-#{name}#{"-round#{rounds.first}" if item == 'soak'}#{"-#{stage}" if stage}"
     end
 
     # The units that count only together: the passes of one cell, back to back,
-    # with its first or its added rounds. Each probe run is one of its own.
+    # in one stage. Each probe run is one of its own.
     Block = Data.define(:id, :units) do
+      def stage = units.first.stage
       def cell = units.first.cell
       def item = units.first.item
     end
@@ -60,10 +62,12 @@ module Bench
 
       attr_reader :settings
 
-      # extended: the cells measured with ADDED_ROUNDS more rounds.
-      def initialize(settings, extended: [])
+      # extended: the cells measured with ADDED_ROUNDS more rounds. repeats: how
+      # often a cell is measured again from the start, with all of its rounds.
+      def initialize(settings, extended: [], repeats: {})
         @settings = DEFAULTS.merge(settings.compact)
         @extended = extended
+        @repeats = repeats
         @settings["items"] = ITEMS & @settings["items"]
         raise ArgumentError, "choose engines #{ENGINE_ORDERS.map { |order| order.join(',') }.join(' or ')}" unless
           ENGINE_ORDERS.include?(engines)
@@ -79,17 +83,29 @@ module Bench
       # One cell after the other, each with its passes back to back, so that a
       # slow drift of the machine hardly moves them apart. Within a cell, a
       # comparison's order (upstream, owned, owned, upstream) counterbalances
-      # the rest. Added rounds follow every cell's first ones.
+      # the rest. Added rounds follow every cell's first ones, and repeats those.
       def units
         @units ||= begin
           first = @settings["rounds"]
-          rounds(1..first) + rounds((first + 1)..(first + ADDED_ROUNDS), added: true)
-                             .select { |unit| @extended.include?(unit.cell) }
+          all = first + ADDED_ROUNDS
+          stages = [rounds(1..first), rounds((first + 1)..all, "added") { |cell| @extended.include?(cell) }]
+          (1..@repeats.values.max.to_i).each do |number|
+            stages << rounds(1..all, "repeat#{number}") { |cell| @repeats.fetch(cell, 0) >= number }
+          end
+          stages.flatten
         end
       end
 
       def blocks
         @blocks ||= units.group_by { |unit| block_id(unit) }.map { |id, members| Block.new(id, members) }
+      end
+
+      # The blocks of each complete measurement of a cell: the first one with its
+      # extension, if any, then every repeat.
+      def measurements(cell)
+        repeats, first = blocks.select { |block| block.cell == cell }
+                               .partition { |block| block.stage.to_s.start_with?("repeat") }
+        [first, *repeats.map { |block| [block] }]
       end
 
       def groups(item) = work.filter_map { |name, group| group if name == item }
@@ -157,25 +173,27 @@ module Bench
 
       private
 
-      def rounds(range, added: false)
-        rubies.product(work).flat_map { |ruby, (item, group)| passes(ruby, item, group, range, added) }
+      # The units of a stage, of the cells that the block selects.
+      def rounds(range, stage = nil)
+        rubies.product(work).flat_map { |ruby, (item, group)| passes(ruby, item, group, range, stage) }
+              .select { |unit| !block_given? || yield(unit.cell) }
       end
 
       # The probe matrix runs once per engine: its conditions are absolute
       # limits, not comparisons of two passes.
-      def passes(ruby, item, group, range, added)
+      def passes(ruby, item, group, range, stage)
         engines.each_with_index.flat_map do |engine, index|
           parts = case item
                   when "hardening" then engines.index(engine) == index ? [nil] : []
                   when "soak" then range.map { |round| round..round }
                   else [range]
                   end
-          parts.map { |rounds| Unit.new(index + 1, engine, ruby, item, group, rounds, added) }
+          parts.map { |rounds| Unit.new(index + 1, engine, ruby, item, group, rounds, stage) }
         end
       end
 
       def block_id(unit)
-        unit.item == "hardening" ? unit.id : "#{unit.ruby}-#{unit.name}#{'-added' if unit.added}"
+        unit.item == "hardening" ? unit.id : "#{unit.ruby}-#{unit.name}#{"-#{unit.stage}" if unit.stage}"
       end
 
       def quote(argument)

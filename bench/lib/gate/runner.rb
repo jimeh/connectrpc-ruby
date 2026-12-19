@@ -61,7 +61,10 @@ module Bench
         outcome[:status] == "passed"
       ensure
         Thread.handle_interrupt(Object => :never) do
-          @store.update(attempt, unit, **outcome, ended_at: now, load_end: Environment.load_average) if outcome
+          if outcome
+            @store.seal(attempt, unit)
+            @store.update(attempt, unit, **outcome, ended_at: now, load_end: Environment.load_average)
+          end
         end
       end
 
@@ -69,9 +72,7 @@ module Bench
         status = execute(unit, *@command.call(unit, @store.results(attempt, unit)))
         file = @store.evidence(attempt, unit)
         problem = rejected(unit, status, file)
-        return { status: "failed", problem: problem } if problem
-
-        { status: "passed", sha256: Store.digest(file) }
+        problem ? { status: "failed", problem: problem } : { status: "passed" }
       end
 
       # Why the unit does not count, or nil.

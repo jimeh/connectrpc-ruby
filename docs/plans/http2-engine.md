@@ -1051,7 +1051,7 @@ rounds and the extension on 2026-12-19, before any gate run. `bench:gate` applie
 them, so whoever runs it chooses nothing after seeing a result.
 
 - A cell is one Ruby, benchmark group, variant and TLS mode. Its passes run back
-  to back on one machine with pinned CPUs, in counterbalanced order (upstream,
+  to back on one machine with pinned CPUs (the load soak alone is unpinned), in counterbalanced order (upstream,
   owned, owned, upstream), so that slow drift of the machine hardly separates
   them. A baseline has two upstream passes.
 - Every pass has 3 rounds, and its figure is their median. One load soak of 20 s
@@ -1066,9 +1066,10 @@ them, so whoever runs it chooses nothing after seeing a result.
   All 5 rounds then count together, and the result is final unless it is
   inconclusive.
 - **Repeat.** A group with a cell that is inconclusive with 5 rounds is measured
-  again from the start, with all 5 rounds in every pass. Limits do not move. A
-  cell that was decided keeps its pass or fail: the repeat decides only the
-  inconclusive ones, and the report shows where it disagrees.
+  again from the start, with all 5 rounds in every pass. Limits do not move, and
+  rounds of two measurements never count together. A cell that was decided keeps
+  its pass or fail: the repeat decides only the inconclusive ones. The report
+  shows every measurement and where a later one contradicts a kept verdict.
 - **Failed attempts.** A pass counts only if its tool finished, on the gate's own
   revision, engine, rounds and CPU sets, with every figure present. If a pass
   fails that check or is interrupted, all passes of its group are measured again,
@@ -1095,12 +1096,16 @@ is why a cell's passes run back to back.
 | Client CPU per call | 0.8% | 1.4% | 2.2% | 2.3% |
 | Held-stream RSS growth | 4.0% | 5.0% | 2.9% | 3.2% |
 
-The load soak's RSS is judged on its two servers, since item 9 covers the
-client. It is noisier than the rest. In five equal soaks on Ruby 3.4.12 (machine
-load about 2 to 3), Falcon's server stayed within 5%, but the Async server's peak
-was near 62 MB once and 71 to 75 MB otherwise. Resampled, two equal passes of the
-Async server differ by over 5% in about 24% of cases with 3 rounds and 14% with
-5, so expect a repeat now and then.
+The load soak is judged on its two servers, since item 9 covers the client. Its
+RSS is too noisy for a 10% limit. In eight equal soaks on Ruby 3.4.12 the Async
+server's peak was 61 to 62 MB twice and 71 to 75 MB six times, because Ruby's heap
+grows once by about 11 MB at a random time, which can be after the soak's 20 s.
+Two passes of the same engine can land on either side, and rounds do not average
+that out: resampled, two equal engines would fail in about 3% of comparisons, and
+one that uses 20% more memory would pass in about 2%. The memory in use after the
+final GC (glibc's `uordblks`) stayed within 0.8% on both servers, and the live heap
+slots within 0.1%. Every soak records all of these, so the figure can be chosen
+without measuring again.
 
 **Probe configurations** (proposed):
 

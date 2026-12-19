@@ -12,14 +12,16 @@ require_relative "plan"
 module Bench
   module Gate
     # A gate directory: gate.json, and each tool's results in
-    # attempts/<block>/<number>/<unit>/. gate.json holds the settings and source
-    # of the first start, the cells with added rounds, and every attempt to
-    # measure a block. Only a block's last attempt counts, and only when all of
-    # its units passed. An attempt is recorded before it measures anything, and
-    # its results are never moved, deleted or written again, so a killed gate
-    # run leaves at most an attempt that does not count. Results that were
-    # accepted have to stay as they are: without them, nobody could tell what a
-    # later attempt replaced.
+    # attempts/<block>/<number>/<unit>/. gate.json holds the settings, source
+    # and machine of the first start, the cells with added rounds and repeats,
+    # and every attempt to measure a block. Only a block's last attempt counts,
+    # and only when all of its units passed. Once it does, the block is done: a
+    # repeat is another block. Only a probe run can be set aside, with a cause.
+    #
+    # An attempt is recorded before it measures anything, and its results are
+    # never moved, deleted or written again, so a killed gate run leaves at most
+    # an attempt that does not count. Results have to stay as they are: without
+    # them, nobody could tell what a later attempt replaced.
     class Store
       MACHINE = %w[machine cpu_model logical_cpus kernel].freeze
       # What a measurement runs on and git does not cover: the bundles' ignored
@@ -27,10 +29,8 @@ module Bench
       FILES = ["Gemfile.lock", "gems/connectrpc-async/Gemfile.lock", "gems/connectrpc-falcon/Gemfile.lock",
                Sides::PEER.delete_prefix("#{ROOT}/")].freeze
 
-      # The cause of the attempts that the measurement rules repeat.
-      INCONCLUSIVE = "inconclusive"
-
-      # cause: why a later attempt replaced it, when no unit of it failed.
+      # cause: why a probe run was set aside, or what kept the attempt from
+      # passing.
       Attempt = Data.define(:block, :number, :data) do
         def units = data["units"]
         def state(unit) = units.fetch(unit.id, {})
@@ -92,7 +92,7 @@ module Bench
         raise ArgumentError, "#{directory} holds something else" unless Dir.children(directory) == ["gate.lock"]
 
         new(directory, { "settings" => settings, "source" => source, "environment" => machine(settings),
-                         "extended" => [], "attempts" => {} }).tap(&:save)
+                         "extended" => [], "repeats" => {}, "attempts" => {} }).tap(&:save)
       end
 
       def self.machine(settings) = Environment.run(machine: settings["machine"], settings: {}).slice(*MACHINE)
@@ -130,8 +130,8 @@ module Bench
 
       def check_results
         plan.blocks.flat_map { |block| attempts(block) }.each do |attempt|
-          lost = attempt.accepted.find { |unit| !intact?(attempt, unit) } or next
-          raise ArgumentError, "#{evidence(attempt, lost)} is missing or changed since it was accepted; restore it, " \
+          lost = attempt.block.units.find { |unit| !intact?(attempt, unit) } or next
+          raise ArgumentError, "#{evidence(attempt, lost)} is missing or changed since it was measured; restore it, " \
                                "or start a new directory"
         end
       end
@@ -154,7 +154,7 @@ module Bench
         files.join(", ") if files.any?
       end
 
-      def plan = @plan ||= Plan.new(data["settings"], extended: data["extended"])
+      def plan = @plan ||= Plan.new(data["settings"], extended: data["extended"], repeats: data["repeats"])
 
       def attempts(block)
         data["attempts"].fetch(block.id, []).each_with_index.map { |one, index| Attempt.new(block, index + 1, one) }
@@ -162,12 +162,6 @@ module Bench
 
       # The block's last attempt if it counts, or nil.
       def current(block) = attempts(block).last&.then { |last| last if last.current? }
-
-      # The block's attempts that the rules had repeated, and then the current
-      # one or nil. A cell that was decided in one of them stays so.
-      def measurements(block)
-        attempts(block).select { |one| one.complete? && one.cause == INCONCLUSIVE } + [current(block)]
-      end
 
       # Every attempt that does not count, with the cause.
       def earlier(block) = attempts(block).reject(&:current?)
@@ -181,6 +175,7 @@ module Bench
 
       # Records a new attempt, which replaces the earlier ones as a whole.
       def start(block)
+        attempts(block).last&.then { |last| block.units.each { |unit| seal(last, unit) } }
         (data["attempts"][block.id] ||= []) << { "units" => {} }
         save
         attempts(block).last
@@ -191,11 +186,20 @@ module Bench
         save
       end
 
-      # Applies the measurement rules' outcome: the cells to extend get their
-      # added rounds, and all rounds of those to repeat count no longer.
+      # Records what the unit's results are, also for a unit that did not pass,
+      # since they may hold a probe's failure.
+      def seal(attempt, unit)
+        file = evidence(attempt, unit)
+        attempt.units[unit.id] = attempt.state(unit).merge("sha256" => self.class.digest(file)) if File.exist?(file)
+      end
+
+      # Applies the measurement rules' outcome: more rounds for the cells to
+      # extend, and all rounds again for those to repeat.
       def settle(extend:, repeat:)
         data["extended"] |= extend
-        replace(plan.blocks.select { |block| repeat.include?(block.cell) }, INCONCLUSIVE)
+        repeat.each { |cell| data["repeats"][cell] = data["repeats"].fetch(cell, 0) + 1 }
+        @plan = nil
+        save
       end
 
       # Has probe runs measured again, for a cause outside the server.
@@ -204,7 +208,8 @@ module Bench
         unknown = (ids - blocks.map(&:id)).join(", ")
         raise ArgumentError, "no complete probe run #{unknown}; gate.md names them" unless unknown.empty?
 
-        replace(blocks.select { |block| ids.include?(block.id) }, cause)
+        blocks.each { |block| current(block).data["cause"] = cause if ids.include?(block.id) }
+        save
       end
 
       def save
@@ -217,15 +222,10 @@ module Bench
 
       private
 
-      def replace(blocks, cause)
-        blocks.filter_map { |block| current(block) }.each { |attempt| attempt.data["cause"] = cause }
-        @plan = nil
-        save
-      end
-
       def intact?(attempt, unit)
+        recorded = attempt.state(unit)["sha256"] or return true
         file = evidence(attempt, unit)
-        File.exist?(file) && self.class.digest(file) == attempt.state(unit)["sha256"]
+        File.exist?(file) && self.class.digest(file) == recorded
       end
     end
   end

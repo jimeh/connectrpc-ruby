@@ -32,6 +32,9 @@ RSpec.describe EngineInventory do
     "an exception that matches nothing" =>
       [{ "a_spec.rb" => { **rule, "except" => [{ "match" => "gone", "role" => "client" }] } },
        ['a_spec.rb: no example matches "gone"']],
+    "an exception repeated" =>
+      [{ "a_spec.rb" => { **rule, "except" => [{ "match" => "resets", "role" => "client" }] * 2 } },
+       ['a_spec.rb: no example matches "resets"']],
     "a file without a role" =>
       [{ "a_spec.rb" => rule.except("role") }, ['a_spec.rb: unknown role nil for "resets"']],
     "a misspelled field" =>

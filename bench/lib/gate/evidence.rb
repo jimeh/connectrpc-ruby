@@ -3,7 +3,7 @@
 require "json"
 require_relative "../hardening/matrix"
 require_relative "../hardening/summary"
-require_relative "../load_soak/summary"
+require_relative "../load_soak/report"
 require_relative "../summary"
 require_relative "plan"
 require_relative "verdict"
@@ -82,25 +82,36 @@ module Bench
 
       def bench
         run_environment("passed", groups: [@unit.group.id], rounds: @unit.count)
-        sides = @records.select { |record| record["type"] == "process_environment" }.group_by do |record|
-          record.values_at("ruby", "group", "entry", "round", "role")
+        rounds = @unit.group.entries.product((1..@unit.count).to_a)
+                      .to_h { |entry, round| [[@unit.ruby, @unit.group.id, entry.id, round], role(entry)] }
+        each_once("run", rounds) { |run| expect("the engine of a run", @unit.engine, run["engine"]) }
+        each_once("side", rounds)
+        each_once("process_environment", rounds) do |record|
+          process(record, record.values_at("entry", "round").join(" round "))
         end
-        @unit.group.entries.product((1..@unit.count).to_a).each do |entry, round|
-          role = %i[server host].include?(entry.kind) ? "server" : "client"
-          process(sides[[@unit.ruby, @unit.group.id, entry.id, round, role]], "#{entry.id} round #{round}", role)
-        end
-        measured(Summary.new(@path).figures,
-                 @unit.group.entries.map { |entry| [@unit.ruby, @unit.name, entry.id] }, @unit.count)
-          .transform_keys { |_ruby, group, entry| [group, entry] }
+        measured(Summary.new(@path).figures, @unit.group.entries.map { |entry| [@unit.ruby, @unit.name, entry.id] },
+                 @unit.count).transform_keys { |_ruby, group, entry| [group, entry] }
       end
 
-      # One measured process says itself which Ruby and engine it ran.
-      def process(records, name, role)
-        raise Refused, "#{name} has #{records.to_a.size} #{role} processes, not 1" unless records&.size == 1
+      def role(entry) = %i[server host].include?(entry.kind) ? "server" : "client"
 
-        environment = records.first["environment"]
+      # Yields the records of one type, of which each round has one and nothing
+      # else has any. Records of a side count for the measured one.
+      def each_once(type, rounds, &)
+        found = @records.select do |record|
+          record["type"] == type && [nil, rounds.fetch(identity(record), record["role"])].include?(record["role"])
+        end
+        expect("the rounds with a #{type}", rounds.keys.tally, found.map { |record| identity(record) }.tally)
+        found.each(&)
+      end
+
+      def identity(record) = record.values_at("ruby", "group", "entry", "round")
+
+      # A measured process says itself which Ruby and engine it ran.
+      def process(record, name)
+        environment = record["environment"]
         expect("the Ruby of #{name}", @unit.ruby, environment["ruby"].to_s.split[1])
-        expect("the engine of #{name}", @unit.engine, environment.dig("h2_engine", role))
+        expect("the engine of #{name}", @unit.engine, environment.dig("h2_engine", record["role"]))
       end
 
       def soak
@@ -110,7 +121,7 @@ module Bench
 
         SOAK_SIDES.each do |side|
           own = @records.select { |record| record.values_at("lane", "role") == side }
-          process(own.select { |record| record["type"] == "prepared" }, side.first, side.last)
+          process(own.find { |record| record["type"] == "prepared" }, side.join(" "))
           raise Refused, "a sample of the #{side.join(' ')} has no RSS" unless
             own.all? { |record| !%w[sample finish].include?(record["type"]) || record.dig("memory", "rss_kb") }
         end
@@ -127,7 +138,7 @@ module Bench
               values.size == rounds
           end
         end
-        figures
+        figures.slice(*keys)
       end
 
       # A probe may fail, but each of them was measured, once.
@@ -145,10 +156,11 @@ module Bench
         # A server that died before its last report has no engine here, and its
         # probe failed for that.
         found.each do |probe|
+          name = probe.values_at("probe", "host", "configuration").join(" ")
+          expect("the Ruby of #{name}", @unit.ruby, probe.dig("environment", "ruby").to_s.split[1])
           engines = probe.fetch("h2_engine", {}).values.compact.map { |roles| roles["server"] }.uniq
           next if engines.empty? && probe["verdict"] == "fail"
 
-          name = probe.values_at("probe", "host", "configuration").join(" ")
           expect("the engine of #{name}", [@unit.engine], engines)
         end
         self.class.probes(@lines)

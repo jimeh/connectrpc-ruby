@@ -12,13 +12,20 @@ module Bench
     # expect comes from the plan, and only evidence that its check accepts
     # counts, so everything else shows as "not measured".
     class Report
-      # settled: the measurement rules ask for no more rounds of its group.
-      # later: the verdict of a repeat that came after this cell was decided.
-      Cell = Data.define(:unit, :name, :entry, :results, :settled, :later) do
+      # tries: the results of each measurement of the cell. decided: the first one
+      # with a final verdict, or the last. settled: the measurement rules ask for
+      # no more rounds of its group.
+      Cell = Data.define(:unit, :name, :entry, :tries, :settled) do
+        def decided = tries.index { |results| Verdict::FINAL.include?(Verdict.cell(results)) } || (tries.size - 1)
+        def results = tries[decided]
         def outcome = Verdict.cell(results)
         def verdict = settled || outcome == Verdict::NOT_MEASURED ? outcome : Verdict::MORE_ROUNDS
         def close? = outcome != Verdict::NOT_MEASURED && results.any?(&:close?)
-        def label = later ? "#{verdict}, kept (repeat: #{later})" : verdict
+        def kept? = decided < tries.size - 1
+        # Final verdicts of later measurements that are not the decided one.
+        def contradicted? = tries.drop(decided + 1).any? { |later| contradicts?(later) }
+        def contradicts?(later) = (Verdict::FINAL - [outcome]).include?(Verdict.cell(later))
+        def label = "#{verdict}#{', kept' if kept?}#{', contradicted by a repeat' if contradicted?}"
       end
 
       def initialize(store)
@@ -42,6 +49,7 @@ module Bench
       def render
         header
         overview
+        repeated
         unsettled
         replacements
         unfinished
@@ -94,27 +102,17 @@ module Bench
         unit.group ? unit.group.entries.map { |entry| [unit.name, entry.id] } : Evidence::SOAK_SERVERS
       end
 
-      # A cell that an earlier measurement decided keeps that verdict when
-      # another cell has its group repeated.
       def cells(unit)
-        blocks = blocks(unit)
-        measurements = blocks.map { |block| @store.measurements(block) }
-        times = measurements.map(&:size).max
-        entries(unit).map do |name, entry|
-          tries = Array.new(times) do |index|
-            judge(unit, [name, entry], blocks.zip(measurements.map { |attempts| attempts[index] }))
-          end
-          decided = tries.index { |results| Verdict::FINAL.include?(Verdict.cell(results)) } || (times - 1)
-          Cell.new(unit, name, entry, tries[decided], true, (Verdict.cell(tries.last) if decided < times - 1))
+        entries(unit).map do |key|
+          tries = @plan.measurements(unit.cell).map { |blocks| judge(unit, key, blocks.flat_map(&:units)) }
+          Cell.new(unit, *key, tries, true)
         end
       end
 
-      # attempts: the attempt of each of the cell's blocks, or nil.
-      def judge(unit, key, attempts)
-        rounds = attempts.flat_map do |block, attempt|
-          block.units.map { |one| [one.pass, (figures(attempt, one)[key] if attempt) || {}] }
+      def judge(unit, key, units)
+        passes = units.group_by(&:pass).sort.map do |_, rounds|
+          rounds.map { |one| @evidence[one]&.fetch(key, nil) || {} }
         end
-        passes = rounds.group_by(&:first).sort.map { |_, rows| rows.map(&:last) }
         Verdict::METRICS.fetch(unit.item).map do |metric|
           Verdict.judge(metric, passes.map { |parts| pooled(parts.map { |part| part[metric.id] }) }, @plan.engines)
         end
@@ -124,8 +122,7 @@ module Bench
       # missing.
       def pooled(parts) = (Verdict.median(parts.flatten) if parts.all?)
 
-      def blocks(unit) = @plan.blocks.select { |block| block.cell == unit.cell }
-      def extended?(unit) = blocks(unit).any? { |block| block.units.first.added }
+      def extended?(unit) = @plan.measurements(unit.cell).first.size > 1
 
       # ---- header ----------------------------------------------------------
 
@@ -190,8 +187,9 @@ module Bench
         table(["Item", "Cells", *outcomes], rows)
         line("A cell is one Ruby, group and variant with its TLS mode; nothing is pooled across cells. Values are " \
              "medians over a pass's rounds. Drift is the difference of an engine's two passes relative to the " \
-             "smaller one, the larger of both engines. Above #{percent(Verdict::DRIFT_MOST)} in any metric the cell " \
-             "is inconclusive. #{Verdict::MORE_ROUNDS.capitalize} means that the rules add rounds before they judge " \
+             "smaller one, the larger of both engines. A metric that misses its limit without a drift of more than " \
+             "#{percent(Verdict::DRIFT_MOST)} fails its cell. Otherwise a metric with more drift makes the cell " \
+             "inconclusive. #{Verdict::MORE_ROUNDS.capitalize} means that the rules add rounds before they judge " \
              "the cell. A cell that was decided keeps its verdict when its group is repeated for another cell.")
         limits = @plan.items.flat_map { |item| Verdict::METRICS.fetch(item, []) }.uniq
         return unless @plan.compares?
@@ -206,6 +204,33 @@ module Bench
       end
 
       def percent(share) = share.infinite? ? "no base" : format("%.1f%%", share * 100)
+
+      # What every measurement of a repeated group showed, since only the first
+      # final one counts.
+      def repeated
+        cells = @cells.select { |cell| cell.tries.size > 1 }
+        return if cells.empty?
+
+        line("## Repeated groups")
+        line("Every measurement of each cell whose group was repeated. The first final verdict counts. Verdicts that " \
+             "a later measurement contradicts: #{cells.count(&:contradicted?)}.")
+        metrics = cells.flat_map { |cell| cell.results.map(&:metric) }.uniq
+        table(["Group", "Cell", "Measurement", *metrics.map { |metric| "#{metric.label}: ratio, drift" }, "Verdict"],
+              cells.flat_map { |cell| cell.tries.each_index.map { |index| measurement(cell, index, metrics) } })
+      end
+
+      def measurement(cell, index, metrics)
+        results = cell.tries[index]
+        figures = metrics.map do |metric|
+          found = results.find { |result| result.metric == metric }
+          [found&.ratio, found&.drift].map { |share| share ? percent(share) : "-" }.join(", ")
+        end
+        note = if index == cell.decided then " (counts)"
+               elsif index > cell.decided && cell.contradicts?(results) then " (contradicts)"
+               end
+        [cell.unit.cell, cell.entry, index.zero? ? "first" : "repeat #{index}", *figures,
+         "#{Verdict.cell(results)}#{note}"]
+      end
 
       def unsettled
         return if extendable.empty? && repeatable.empty?
@@ -230,37 +255,45 @@ module Bench
         return if rows.empty?
 
         line("## Earlier attempts")
-        line("Their results stay in `attempts/<block>/<attempt>/`. They count above only where a cell was decided " \
-             "before its group was repeated. The last column has what they showed that a reader should know: the " \
-             "ratios that missed a limit, over the passes that were measured, and the probes that did not pass and " \
-             "have another verdict now. A probe's earlier failure counts unless the cause explains it.")
+        line("Their results stay in `attempts/<block>/<attempt>/` and count nowhere above. The last column has what " \
+             "they showed all the same: the ratios that missed a limit, over the passes that had finished, and the " \
+             "probes that did not pass and have another verdict now. A probe's earlier failure counts unless the " \
+             "cause explains it.")
         table(["Block", "Attempt", "Cause", "Missed then"], rows)
       end
 
       def shortcomings(block, attempt)
-        missed = block.item == "hardening" ? failures(block.units.first, attempt) : misses(block, attempt)
+        return failures(block.units.first, attempt) if block.item == "hardening"
+
+        ratios = ratios(block, attempt)
+        return "not compared" if ratios.empty?
+
+        missed = ratios.reject { |_, metric, ratio| metric.meets?(ratio) }
+                       .map { |key, metric, ratio| "#{key.last} #{metric.label} #{percent(ratio)}" }
         missed.empty? ? "none" : missed.join(", ")
       end
 
-      def misses(block, attempt)
+      # Each metric's ratio over the passes that an attempt had finished.
+      def ratios(block, attempt)
         rounds = attempt.accepted.group_by(&:pass)
         entries(block.units.first).product(Verdict::METRICS.fetch(block.item)).filter_map do |key, metric|
           values = (1..@plan.engines.size).map do |pass|
             pooled(rounds.fetch(pass, []).map { |unit| figures(attempt, unit).dig(key, metric.id) }) if rounds[pass]
           end
           ratio = Verdict.ratio(values, @plan.engines)
-          "#{key.last} #{metric.label} #{percent(ratio)}" if ratio && !metric.meets?(ratio)
+          [key, metric, ratio] if ratio
         end
       end
 
       def failures(unit, attempt)
         path = @store.evidence(attempt, unit)
-        return [] unless File.exist?(path)
+        return "no results" unless File.exist?(path)
 
         now = @evidence[unit] || {}
-        Evidence.probes(File.readlines(path)).filter_map do |key, probe|
+        failed = Evidence.probes(File.readlines(path)).filter_map do |key, probe|
           "#{key.join(' ')} (#{probe['verdict']})" unless ["pass", now.dig(key, "verdict")].include?(probe["verdict"])
         end
+        failed.empty? ? "none" : failed.join(", ")
       end
 
       def unfinished

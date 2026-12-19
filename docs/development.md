@@ -1875,10 +1875,11 @@ The whole baseline takes about 9 hours, so a run can be interrupted and
 continued by repeating the command. The passes of a group count only together: if
 one fails or is interrupted, the next run measures all of them again. Every
 attempt has its own directory, `DIR/attempts/<block>/<attempt>/<unit>/`, where a
-block is a group's passes, a soak's passes or one probe run. Nothing in it is
-overwritten. `DIR/gate.json` records the settings, the source, the machine, and
+block is all passes of a group's first rounds, of its added rounds or of one
+repeat, or one probe run. Nothing in it is overwritten, and a complete block is
+never measured again. `DIR/gate.json` records the settings, the source, the machine, and
 every attempt with its times, load average, outcome and a digest of its results.
-If accepted results go missing or change, neither `run` nor the report continues.
+If results go missing or change, neither `run` nor the report continues.
 
 A gate runs from one clean checkout. It records the revision, the ignored
 `Gemfile.lock` files and the built Go peer, checks them before and after every
@@ -1897,7 +1898,7 @@ its command.
 
 | Cell | Meaning |
 | --- | --- |
-| `pass`, `fail` | Final; `kept` if the group was then repeated for another cell |
+| `pass`, `fail` | Final; `kept` if the group was then repeated for another cell, and the report says if the repeat contradicts it |
 | `baseline` | Both passes are upstream, so there is nothing to compare |
 | `needs more rounds` | The group drifted or is close to a limit with 3 rounds |
 | `inconclusive` | An engine's passes still differ by over 5% with the added rounds |
