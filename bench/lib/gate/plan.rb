@@ -12,11 +12,12 @@ module Bench
     COMMAND = "mise run bench:gate --"
 
     # One invocation of a measuring tool: one bench group, or the whole load
-    # soak or probe matrix, on one Ruby in one pass.
-    Unit = Data.define(:pass, :engine, :ruby, :item, :group) do
+    # soak or probe matrix, on one Ruby in one pass. An added unit measures
+    # more rounds of a cell. rounds is nil for a tool without rounds.
+    Unit = Data.define(:pass, :engine, :ruby, :item, :group, :rounds, :added) do
       def name = group ? group.id : item
       def cell = "#{ruby}/#{name}"
-      def id = "pass#{pass}-#{ruby}-#{name}"
+      def id = "pass#{pass}-#{ruby}-#{name}#{'-added' if added}"
     end
 
     # What one gate directory measures, from its settings: a Hash with string
@@ -25,9 +26,12 @@ module Bench
       ENGINE_ORDERS = [%w[upstream upstream], %w[upstream owned owned upstream]].freeze
       BENCH_VARIANTS = { "server" => %w[async-host falcon-h2], "client" => %w[threaded per-call],
                          "memory" => %w[async-host falcon-h2 async-idle async-streams] }.freeze
+      # Rounds of a bench group in each pass, and what Report#extendable adds.
+      ROUNDS = 3
+      ADDED_ROUNDS = 2
       ITEMS = [*BENCH_VARIANTS.keys, "soak", "hardening"].freeze
       MEMORY_KINDS = %i[push_idle push_broadcast fleet_idle fleet_streams].freeze
-      DEFAULTS = { "engines" => %w[upstream upstream], "rubies" => Matrix::RUBIES, "cpus" => {}, "rounds" => 5,
+      DEFAULTS = { "engines" => %w[upstream upstream], "rubies" => Matrix::RUBIES, "cpus" => {}, "rounds" => ROUNDS,
                    "items" => ITEMS, "groups" => nil, "machine" => nil }.freeze
       # The roles whose engine the non-bench tools measure, per package.
       TOOL_ROLES = { "soak" => { async: Engine::ROLES, falcon: %w[server] },
@@ -35,8 +39,10 @@ module Bench
 
       attr_reader :settings
 
-      def initialize(settings)
+      # extended: the cells measured with ADDED_ROUNDS more rounds.
+      def initialize(settings, extended: [])
         @settings = DEFAULTS.merge(settings.compact)
+        @extended = extended
         @settings["items"] = ITEMS & @settings["items"]
         raise ArgumentError, "choose engines #{ENGINE_ORDERS.map { |order| order.join(',') }.join(' or ')}" unless
           ENGINE_ORDERS.include?(engines)
@@ -49,17 +55,21 @@ module Bench
       def items = @settings["items"]
       def compares? = engines.include?("owned")
 
-      # Every pass in turn, so that a comparison's order (upstream, owned,
-      # owned, upstream) counterbalances a drift of the machine.
+      # One cell after the other, each with its passes back to back, so that a
+      # slow drift of the machine hardly moves them apart. Within a cell, a
+      # comparison's order (upstream, owned, owned, upstream) counterbalances
+      # the rest. Added rounds follow every cell's first ones.
       def units
-        @units ||= engines.each_with_index.flat_map do |engine, index|
-          rubies.product(work).map { |ruby, (item, group)| Unit.new(index + 1, engine, ruby, item, group) }
+        @units ||= begin
+          first = rubies.product(work).flat_map { |ruby, (item, group)| passes(ruby, item, group) }
+          first + first.select { |unit| @extended.include?(unit.cell) }
+                       .map { |unit| unit.with(rounds: ADDED_ROUNDS, added: true) }
         end
       end
 
       def groups(item) = work.filter_map { |name, group| group if name == item }
 
-      # The same Ruby, group and item in every pass.
+      # The same Ruby, group and item in every pass, added rounds included.
       def passes_of(cells)
         unknown = cells - units.map(&:cell)
         raise ArgumentError, "no such unit: #{unknown.join(', ')}" unless unknown.empty?
@@ -77,7 +87,7 @@ module Bench
            { "PATH" => "#{bin}#{File::PATH_SEPARATOR}#{ENV.fetch('PATH', '')}" }]
         when "hardening" then [tool("hardening", unit, directory, hardening_cpus), {}]
         else
-          [[*tool("bench", unit, directory, @settings["cpus"]), "--rounds", @settings["rounds"].to_s,
+          [[*tool("bench", unit, directory, @settings["cpus"]), "--rounds", unit.rounds.to_s,
             "--variant", BENCH_VARIANTS.fetch(unit.item).join(","), "--no-references", unit.group.id], {}]
         end
       end
@@ -107,6 +117,16 @@ module Bench
       def sides(ruby, engine) = Sides.new(ruby: ruby, engine: engine, cpus: @settings["cpus"])
 
       private
+
+      # The probe matrix runs once per engine: its conditions are absolute
+      # limits, not comparisons of two passes.
+      def passes(ruby, item, group)
+        engines.each_with_index.filter_map do |engine, index|
+          next if item == "hardening" && engines.index(engine) != index
+
+          Unit.new(index + 1, engine, ruby, item, group, (@settings["rounds"] if group), false)
+        end
+      end
 
       def quote(argument)
         argument.match?(%r{\A[\w.,:=@%/+-]+\z}) ? argument : "'#{argument.gsub("'", "'\\\\''")}'"

@@ -1850,6 +1850,8 @@ the benchmarks, and compares the engines. It runs locally and is not gating.
 mise run bench:gate -- run --list                        # every unit, with estimated times
 mise run bench:gate -- run vendor/bench/gate-baseline \
   --cpus "client=0-1,server=2-3,driver=4-5" --machine desk
+mise run bench:gate -- run vendor/bench/gate-baseline \
+  --cpus "client=0-1,server=2-3,driver=4-5" --machine desk --extend
 mise run bench:gate -- run vendor/bench/gate-server \
   --engines upstream,owned,owned,upstream --items server,hardening
 mise run bench:gate -- report vendor/bench/gate-baseline # writes gate.md, also from a partial run
@@ -1857,8 +1859,9 @@ mise run bench:gate -- report vendor/bench/gate-baseline # writes gate.md, also 
 
 `--engines` names the engine of each pass. `upstream,upstream`, the default, is
 a baseline, which shows how far two equal passes drift apart.
-`upstream,owned,owned,upstream` is a comparison. A pass covers these items on
-each Ruby (both by default), and `--items` selects some of them:
+`upstream,owned,owned,upstream` is a comparison. The passes of one group run back
+to back, then those of the next. A pass covers these items on each Ruby (both by
+default), and `--items` selects some of them:
 
 | Item | Measures |
 | --- | --- |
@@ -1866,24 +1869,34 @@ each Ruby (both by default), and `--items` selects some of them:
 | `client` | `threaded` in the `warm-*` groups and `per-call` in the `fresh-*` groups |
 | `memory` | both hosts in `push-idle-*` and `push-broadcast-*`, and the Async client in `fleet-idle-*` and `fleet-streams-*` |
 | `soak` | `bench:load-soak`, for its RSS |
-| `hardening` | the whole `async:hardening` matrix |
+| `hardening` | the whole `async:hardening` matrix, once per engine |
 
-The whole baseline takes about 15 hours, so a run can be interrupted and
+The whole baseline takes about 9 hours, so a run can be interrupted and
 continued. Each bench group, soak and probe matrix is one unit, run by the
 existing tool into `DIR/units/<unit>/`. `DIR/gate.json` records the settings, the
 revision, and each unit's times, load average and exit status. Repeating the
 command skips the complete units and measures an interrupted or failed one
-again from the start. It refuses other settings, another revision or changed
+again from the start. Results that a new attempt replaces move to
+`DIR/replaced/`, and the report lists them with their cause. It refuses other settings, another revision or changed
 local files, so leave the checkout alone until the run is done. Go reference
 runs are left out, since nothing here depends on them.
 
 The report compares a cell only with itself: one Ruby, group, variant and TLS
-mode. If a cell's two upstream passes differ by more than 5% in any metric, it is
-`inconclusive`, and the report prints the `--repeat` command that measures those
-units again in every pass. The new results replace the old ones, and the header
-counts them. Missing or failed evidence is `not measured`. The limits are in
-`bench/lib/gate/verdict.rb`. The hardening section lists the probes' own verdicts
-and which conditions differ between passes, without a verdict of its own.
+mode. The [measurement rules](plans/http2-engine.md#measurement-rules) say when a
+group needs more than its 3 rounds. `--extend` applies them to the results so
+far: it adds 2 rounds to every pass of each group that needs them, and you cannot
+choose the groups. Run it once everything else is complete.
+
+If an engine's two passes differ by more than 5% in any metric, the cell is
+`inconclusive`. Once more rounds are not an option, the report prints the
+`--repeat` command that measures those units again in every pass. `--repeat` needs
+a `--cause`, which stays on record. Missing or failed evidence is `not measured`.
+The limits are in `bench/lib/gate/verdict.rb`. The hardening section lists the
+probes' own verdicts and which conditions differ between the engines, without a
+verdict of its own.
+
+Once started, a run needs no network. The task itself checks the Go modules
+first, which needs none either when they are in the module cache.
 
 `--groups` limits the bench items to some groups, for a smoke run or for one
 role. A pass on `owned` is refused before it starts if a selected role has no

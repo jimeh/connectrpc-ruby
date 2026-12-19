@@ -43,7 +43,7 @@ module BenchGateSpec
   # of RSS; an entry without its own has STEADY's.
   STEADY = { calls: 1000, cpu: 0.2, growth: 0 }.freeze
 
-  def bench_records(unit, figures, rounds: 1, engine: unit.engine)
+  def bench_records(unit, figures, rounds: unit.rounds, engine: unit.engine)
     common = { "ruby" => unit.ruby, "group" => unit.group.id }
     runs = unit.group.entries.product((1..rounds).to_a).flat_map do |entry, round|
       key = common.merge("entry" => entry.id, "round" => round, "kind" => entry.kind.to_s, "engine" => engine)
@@ -74,7 +74,8 @@ module BenchGateSpec
 
   def probe(engine, condition)
     { "type" => "probe", "ruby" => "3.4.12", "host" => "async", "configuration" => "default", "probe" => "ping-flood",
-      "h2_engine" => [{ "server" => engine }], "verdict" => condition["result"], "conditions" => [condition] }
+      "h2_engine" => { "11" => { "client" => engine, "server" => engine }, "12" => nil },
+      "verdict" => condition["result"], "conditions" => [condition] }
   end
 end
 
@@ -89,13 +90,16 @@ RSpec.describe Bench::Gate do
   def start(plan, source: BenchGateSpec::SOURCE) = Bench::Gate::Store.start(gate, plan.settings, source: source)
 
   describe Bench::Gate::Plan do
-    it "measures the gate's items in a fixed order, each pass whole before the next" do
-      baseline = plan
-      expect(baseline.units.map(&:pass)).to eq(([1] * 132) + ([2] * 132))
-      expect(baseline.units.first(132).map(&:ruby).chunk_while { |a, b| a == b }.map(&:first)).to eq(%w[3.4.12 4.0.9])
-      expect(baseline.units.map(&:cell).first(132)).to eq(baseline.units.map(&:cell).last(132))
+    it "measures every item of the gate, each cell's passes back to back and the probes once per engine" do
+      units = plan.units
+      expect(units.map(&:ruby).chunk_while { |a, b| a == b }.map(&:first)).to eq(%w[3.4.12 4.0.9])
+      cells = units.chunk_while { |a, b| a.cell == b.cell }.to_a
+      expect(cells.map { |cell| cell.first.cell }).to match_array(units.map(&:cell).uniq)
+      expect(cells.map { |cell| [cell.first.item == "hardening", cell.map(&:pass)] }.uniq)
+        .to contain_exactly([false, [1, 2]], [true, [1]])
+      expect(units.filter_map(&:rounds).uniq).to eq([3])
 
-      one = baseline.units.first(66)
+      one = units.select { |unit| unit.pass == 1 && unit.ruby == "3.4.12" }
       expect(one.map(&:item).tally).to eq("server" => 26, "client" => 26, "memory" => 12, "soak" => 1, "hardening" => 1)
       entries = one.filter_map(&:group).flat_map(&:entries)
       expect(entries.map(&:id).uniq).to contain_exactly(
@@ -107,16 +111,18 @@ RSpec.describe Bench::Gate do
     end
 
     it "puts a comparison's passes in counterbalanced order and accepts no other" do
-      compared = plan(engines: BenchGateSpec::COMPARISON, rubies: %w[3.4.12], items: %w[soak])
-      expect(compared.units.map(&:id)).to eq((1..4).map { |pass| "pass#{pass}-3.4.12-soak" })
-      expect(compared.units.map(&:engine)).to eq(BenchGateSpec::COMPARISON)
+      compared = plan(engines: BenchGateSpec::COMPARISON, rubies: %w[3.4.12], items: %w[soak hardening])
+      expect(compared.units.map(&:id)).to eq([*(1..4).map { |pass| "pass#{pass}-3.4.12-soak" },
+                                              "pass1-3.4.12-hardening", "pass2-3.4.12-hardening"])
+      expect(compared.units.map(&:engine)).to eq([*BenchGateSpec::COMPARISON, "upstream", "owned"])
       expect { plan(engines: %w[upstream owned]) }.to raise_error(ArgumentError, /choose engines/)
     end
 
     it "runs each unit through its existing tool, with the results in the gate directory" do
       selected = plan(rubies: [RUBY_VERSION], items: %w[server soak hardening], groups: %w[host-grpc-16b-c8],
                       cpus: { "client" => "0,1", "server" => "2-3" }, rounds: 2)
-      commands = selected.units.first(3).map { |unit| selected.command(unit, "/out").first.drop(1).join(" ") }
+      commands = selected.units.select { |unit| unit.pass == 1 }
+                         .map { |unit| selected.command(unit, "/out").first.drop(1).join(" ") }
       expect(selected.run_command("vendor/bench/gate")).to eq(
         "mise run bench:gate -- run vendor/bench/gate --engines upstream,upstream --ruby #{RUBY_VERSION} " \
         "--cpus 'client=0;1,server=2-3' --rounds 2 --items server,soak,hardening --groups host-grpc-16b-c8"
@@ -135,7 +141,7 @@ RSpec.describe Bench::Gate do
   describe Bench::Gate::Runner do
     let(:behavior) { File.join(dir, "behavior").tap { |path| FileUtils.mkdir_p(path) } }
     let(:selected) { plan(rubies: [RUBY_VERSION], items: %w[server], groups: ["host-connect-16b-c?"]) }
-    let(:ids) { [1, 2].product([1, 8]).map { |pass, c| "pass#{pass}-#{RUBY_VERSION}-host-connect-16b-c#{c}" } }
+    let(:ids) { [1, 8].product([1, 2]).map { |c, pass| "pass#{pass}-#{RUBY_VERSION}-host-connect-16b-c#{c}" } }
 
     def stub(name) = File.join(BenchGateSpec::ROOT, "bench/stubs", name)
     def started = File.readlines(File.join(behavior, "started"), chomp: true)
@@ -198,6 +204,7 @@ RSpec.describe Bench::Gate do
         expect(run_gate(start(selected, source: source), source: source)).to be(true)
         expect(started).to eq(ids.drop(1))
         expect(Dir.children(File.join(gate, "units", ids[1]))).to eq(["results.jsonl"])
+        expect(Dir.children(File.join(gate, "replaced", "#{ids[1]}-1"))).to contain_exactly("partial", "results.jsonl")
       end
     end
 
@@ -211,19 +218,22 @@ RSpec.describe Bench::Gate do
       expect(started).to eq(ids.values_at(0, 2))
     end
 
-    it "measures the named cells again in every pass and counts the repeat" do
+    it "measures the named cells again in every pass and keeps what it replaced with the cause" do
       run_gate
       forget
       store = start(selected)
-      store.repeat(selected.passes_of(["#{RUBY_VERSION}/host-connect-16b-c8"]))
+      store.repeat(selected.passes_of(["#{RUBY_VERSION}/host-connect-16b-c8"]), "a backup ran")
       expect(run_gate(store)).to be(true)
-      expect(started).to eq(ids.values_at(1, 3))
-      expect(Bench::Gate::Report.new(gate).render).to include("Units complete: 4 of 4; 2 repeated after a first result")
+      expect(started).to eq(ids.last(2))
+      kept = File.join(gate, "replaced", "#{ids[2]}-1")
+      expect(Dir.children(kept)).to eq(["results.jsonl"])
+      expect(Bench::Gate::Report.new(gate).render)
+        .to include("Units complete: 4 of 4; 2 with replaced results", "| #{ids[2]} | a backup ran | #{kept} | - |")
     end
 
     it "refuses other settings, another revision and a second run at once" do
       store = start(selected)
-      expect { start(plan(rubies: [RUBY_VERSION], items: %w[server], groups: ["host-connect-16b-c?"], rounds: 3)) }
+      expect { start(plan(rubies: [RUBY_VERSION], items: %w[server], groups: ["host-connect-16b-c?"], rounds: 2)) }
         .to raise_error(ArgumentError, /started with other settings \(rounds\)/)
       other = BenchGateSpec::SOURCE.merge("revision" => "b" * 40)
       dirty = BenchGateSpec::SOURCE.merge("dirty" => true, "diff_sha256" => "1")
@@ -281,7 +291,7 @@ RSpec.describe Bench::Gate do
                       { "async-host" => figures(980, 0.209), "falcon-h2+tls" => figures(950, 0.2) },
                       { "async-host" => figures(1010, 0.2) })
       expect(row(report, "async-host", "calls/s"))
-        .to eq("| host-connect-1k-c8 | async-host | calls/s | 1000 | 940 | 980 | 1010 | 1.0% | 95.5% | pass |")
+        .to eq("| host-connect-1k-c8 | async-host | calls/s | 1000 | 940 | 980 | 1010 | 4.3% | 95.5% | pass |")
       expect(row(report, "async-host", "CPU"))
         .to end_with("| 0.2000 | 0.2090 | 0.2090 | 0.2000 | 0.0% | 104.5% | pass |")
       expect(row(report, "falcon-h2+tls", "calls/s")).to end_with("| 94.0% | fail |")
@@ -297,12 +307,15 @@ RSpec.describe Bench::Gate do
       expect(row(report, "async-host", "CPU")).to end_with("| 105.5% | fail |")
     end
 
-    it "calls a variant inconclusive when the upstream passes drift, and prints the command that repeats it" do
-      report = server({}, { "async-host+tls" => figures(100, 9) }, {}, { "async-host+tls" => figures(1051, 0.2) })
-      expect(row(report, "async-host+tls", "calls/s")).to end_with("| 5.1% | 53.6% | inconclusive |")
-      expect(report).to include("mise run bench:gate -- run #{gate} --engines upstream,owned,owned,upstream " \
-                                "--ruby 3.4.12 --rounds 1 --items server --groups host-connect-1k-c8 " \
-                                "--repeat 3.4.12/host-connect-1k-c8\n")
+    it "calls a variant inconclusive when the upstream passes drift" do
+      report = server({}, { "async-host+tls" => figures(100, 9) }, { "async-host+tls" => figures(100, 9) },
+                      { "async-host+tls" => figures(1051, 0.2) })
+      expect(row(report, "async-host+tls", "calls/s")).to end_with("| 5.1% | 9.8% | inconclusive |")
+    end
+
+    it "calls a variant inconclusive when the owned passes drift as well" do
+      report = server({}, { "async-host" => figures(1060, 0.2) }, {}, {})
+      expect(row(report, "async-host", "calls/s")).to end_with("| 6.0% | 103.0% | inconclusive |")
     end
 
     it "never passes a variant whose evidence is missing, failed or from another engine" do
@@ -326,10 +339,10 @@ RSpec.describe Bench::Gate do
     end
 
     it "shows a baseline's medians and drift without a verdict" do
-      report = render(plan(rubies: %w[3.4.12], rounds: 3, items: %w[memory], groups: %w[fleet-*-n100])) do |unit|
+      report = render(plan(rubies: %w[3.4.12], items: %w[memory], groups: %w[fleet-*-n100])) do |unit|
         growth = { "async-idle" => [80_000, 82_000], "async-streams" => [9_000, 10_000] }
                  .transform_values { |passes| { growth: passes.fetch(unit.pass - 1) } }
-        records = BenchGateSpec.bench_records(unit, growth, rounds: 3)
+        records = BenchGateSpec.bench_records(unit, growth)
         outlier = records.find { |record| record["type"] == "side" && record["round"] == 2 }
         outlier["samples"] = [{ "rss_kb" => 900_000 }]
         records
@@ -337,7 +350,6 @@ RSpec.describe Bench::Gate do
       expect(row(report, "async-idle", "RSS growth")).to end_with("| 80000 | 82000 | 2.5% | baseline |")
       expect(row(report, "async-streams", "RSS growth")).to end_with("| 9000 | 10000 | 11.1% | inconclusive |")
       expect(report).to include("is an upstream baseline", "| memory | 2 | 1 | 1 | 0 |",
-                                "Not gate evidence: The gate needs 5 rounds.",
                                 "Not gate evidence: The gate needs pinned CPUs.")
     end
 
@@ -357,7 +369,81 @@ RSpec.describe Bench::Gate do
       expect(row(report, "server", "RSS after GC")).to end_with("| 111.2% | fail |")
     end
 
-    it "lists the probes' verdicts and the conditions that differ between passes, without judging them" do
+    # One group's units, its added ones included, with the calls/s of each pass.
+    def extend_by_rule(first, added = nil)
+      selected = compared(items: %w[server], groups: groups, rounds: 3)
+      write = lambda do |store, units, calls|
+        units.each do |unit|
+          FileUtils.mkdir_p(store.results(unit))
+          records = BenchGateSpec.bench_records(unit, { "async-host" => figures(calls.fetch(unit.pass - 1), 0.2) })
+          File.write(store.evidence(unit), records.map { |record| "#{JSON.generate(record)}\n" }.join)
+          store.update(unit, status: "passed", exit_status: 0)
+        end
+      end
+      store = start(selected)
+      write.call(store, selected.units, first)
+      needed = described_class.new(gate).extendable
+      store.extend_cells(needed)
+      write.call(store, store.plan.units.select(&:added), added) if added
+      [needed, store]
+    end
+
+    it "gives a group more rounds only when an engine's passes drift or a ratio is close to its limit" do
+      cell = ["3.4.12/host-connect-1k-c8"]
+      { [1000, 1000, 1000, 1000] => [], [1000, 981, 981, 1000] => [], [1000, 900, 900, 1000] => [],
+        [1000, 979, 979, 1000] => cell, [1000, 921, 921, 1000] => cell, [1000, 1000, 1000, 1051] => cell,
+        [1000, 1000, 1051, 1000] => cell }.each do |calls, expected|
+        expect(extend_by_rule(calls).first).to eq(expected), calls.inspect
+        FileUtils.rm_rf(gate)
+      end
+    end
+
+    it "adds the rounds to every pass, judges all of them together and never adds more" do
+      needed, store = extend_by_rule([1000, 940, 940, 1000], [2000, 1000, 1000, 2000])
+      added = store.plan.units.select(&:added)
+      expect(added.map(&:id)).to eq((1..4).map { |pass| "pass#{pass}-3.4.12-host-connect-1k-c8-added" })
+      expect(added.map(&:rounds)).to eq([2] * 4)
+      report = described_class.new(gate)
+      # Medians of 1000, 1000, 1000, 2000, 2000 and of 940, 940, 940, 1000, 1000.
+      expect(row(report.render, "async-host", "calls/s"))
+        .to end_with("| 1000 | 940 | 940 | 1000 | 0.0% | 94.0% | fail |")
+      expect([needed.size, report.extendable]).to eq([1, []])
+      expect(report.render).to include("rounds 3, groups extended to 5: 1")
+
+      store.update(added.last, status: "failed")
+      expect(row(described_class.new(gate).render, "async-host", "calls/s")).to end_with("| not measured |")
+    end
+
+    it "names the command for groups that need more rounds, and repeats only what still drifts with them" do
+      _, store = extend_by_rule([1000, 1000, 1000, 1100])
+      options = "run #{gate} --engines upstream,owned,owned,upstream --ruby 3.4.12 --rounds 3 --items server " \
+                "--groups host-connect-1k-c8"
+      store.data["extended"].clear
+      store.save
+      report = described_class.new(gate).render
+      expect(report).to include("mise run bench:gate -- #{options} --extend\n")
+      expect(report).not_to include("--repeat")
+      FileUtils.rm_rf(gate)
+
+      extend_by_rule([1000, 1000, 1000, 1100], [1000, 1000, 1000, 1100])
+      report = described_class.new(gate).render
+      expect(report).to include("#{options} --repeat 3.4.12/host-connect-1k-c8 --cause inconclusive\n")
+      expect(report).not_to include("--extend")
+    end
+
+    it "shows a probe whose earlier failure a later attempt replaced" do
+      selected = plan(rubies: %w[3.4.12], items: %w[hardening])
+      failed = { "condition" => "control queue", "limit" => "1", "observed" => "2", "result" => "fail" }
+      render(selected) { |unit| [BenchGateSpec.probe(unit.engine, failed)] }
+      store = start(selected)
+      store.repeat(selected.units, "the VM paused")
+      store.clear(selected.units.first)
+      report = render(selected) { |unit| [BenchGateSpec.probe(unit.engine, failed.merge("result" => "pass"))] }
+      expect(report).to include("| the VM paused |", "| ping-flood async default (fail) |",
+                                "| ping-flood | async | default | pass |")
+    end
+
+    it "lists the probes' verdicts and the conditions that differ between the engines, without judging them" do
       report = render(compared(items: %w[hardening])) do |unit|
         held = unit.engine == "owned" ? { "observed" => "900 frames", "result" => "pass" } : nil
         condition = { "condition" => "control queue", "limit" => "1024 frames", "observed" => "4000 frames",
@@ -365,10 +451,9 @@ RSpec.describe Bench::Gate do
         [BenchGateSpec.probe(unit.engine, condition.merge(held.to_h))]
       end
       expect(report).to include(
-        "| ping-flood | async | default | fail | pass | pass | fail |",
-        "| ping-flood | async | default | control queue | 1024 frames | fail (4000 frames) | pass (900 frames) " \
-        "| pass (900 frames) | fail (4000 frames) |",
-        "| rapid-reset | async | default | not measured | not measured | not measured | not measured |"
+        "| ping-flood | async | default | fail | pass |",
+        "| ping-flood | async | default | control queue | 1024 frames | fail (4000 frames) | pass (900 frames) |",
+        "| rapid-reset | async | default | not measured | not measured |"
       )
     end
   end

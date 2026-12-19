@@ -6,6 +6,7 @@
 #   mise run bench:gate -- run --list
 #   mise run bench:gate -- run vendor/bench/gate-baseline --cpus "client=0-1,server=2-3,driver=4-5"
 #   mise run bench:gate -- run vendor/bench/gate --engines upstream,owned,owned,upstream --items server
+#   mise run bench:gate -- run vendor/bench/gate-baseline --cpus "client=0-1,server=2-3,driver=4-5" --extend
 #   mise run bench:gate -- report vendor/bench/gate-baseline
 #
 # Running a `run` command again continues it. `run` exits 0 when every unit is
@@ -37,7 +38,7 @@ parser = OptionParser.new do |opts|
       [role, cpus.tr(";", ",")]
     end
   end
-  opts.on("--rounds N", Integer, "Rounds of every bench group (default 5)") { |n| settings["rounds"] = n }
+  opts.on("--rounds N", Integer, "Rounds of every bench group (default #{Bench::Gate::Plan::ROUNDS})") { |n| settings["rounds"] = n }
   opts.on("--items LIST", Array, "Only these: #{Bench::Gate::Plan::ITEMS.join(', ')}") do |list|
     unknown = list - Bench::Gate::Plan::ITEMS
     raise OptionParser::InvalidArgument, unknown.join(",") unless unknown.empty?
@@ -48,12 +49,19 @@ parser = OptionParser.new do |opts|
     settings["groups"] = list
   end
   opts.on("--machine NAME", "Machine label recorded with the results") { |name| settings["machine"] = name }
+  opts.on("--extend", "Also add #{Bench::Gate::Plan::ADDED_ROUNDS} rounds to the groups that the report says need " \
+                      "them") { options[:extend] = true }
   opts.on("--repeat LIST", Array, "Measure only these complete units again, in every pass: RUBY/GROUP, RUBY/soak " \
-                                  "or RUBY/hardening") { |list| options[:repeat] = list }
+                                  "or RUBY/hardening; needs --cause") { |list| options[:repeat] = list }
+  opts.on("--cause TEXT", "Why --repeat is needed, recorded with the results it replaces") do |cause|
+    options[:cause] = cause
+  end
   opts.on("--list", "Print every unit with its estimated time and exit") { options[:list] = true }
 end
 command, directory, *rest = parser.parse!(ARGV)
 abort parser.help unless %w[run report].include?(command) && rest.empty? && (directory || options[:list])
+abort "--repeat and --cause go together" unless options.key?(:repeat) == options.key?(:cause)
+abort "--cause needs a reason" if options[:cause]&.strip&.empty?
 
 begin
   if command == "report"
@@ -70,12 +78,14 @@ begin
     exit
   end
 
-  units = options[:repeat] ? plan.passes_of(options[:repeat]) : plan.units
-  problems = plan.problems(units)
+  problems = plan.problems(options[:repeat] ? plan.passes_of(options[:repeat]) : plan.units)
   abort "Cannot start:\n  #{problems.join("\n  ")}" unless problems.empty?
 
   store = Bench::Gate::Store.start(directory, plan.settings)
-  store.repeat(units) if options[:repeat]
+  store.extend_cells(Bench::Gate::Report.new(directory).extendable) if options[:extend]
+  plan = store.plan
+  units = options[:repeat] ? plan.passes_of(options[:repeat]) : plan.units
+  store.repeat(units, options[:cause]) if options[:repeat]
   Bench::Runner.trap_term
   complete = Bench::Gate::Runner.new(store, units, command: plan.method(:command)).run
   warn "Report: #{Bench::Gate::COMMAND} report #{directory}"

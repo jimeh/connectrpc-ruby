@@ -13,6 +13,7 @@ module Bench
     # start and the state of every unit, and units/<unit id>/, each with one
     # tool's results. Only "passed" counts as complete. "running" is what a
     # killed gate run leaves behind, and a unit without a state has not run.
+    # Results that another attempt replaces move to replaced/ with their cause.
     class Store
       SOURCE = %w[revision dirty diff_sha256].freeze
       MACHINE = %w[machine cpu_model logical_cpus kernel].freeze
@@ -39,14 +40,14 @@ module Bench
           FileUtils.mkdir_p(directory)
           environment = Environment.run(machine: settings["machine"], settings: {}).slice(*MACHINE)
           return new(directory, { "settings" => settings, **source.slice(*SOURCE), "environment" => environment,
-                                  "units" => {} }).tap(&:save)
+                                  "extended" => [], "units" => {} }).tap(&:save)
         end
 
         load(directory).tap do |store|
           changed = settings.keys.reject { |key| store.data["settings"][key] == settings[key] }
           if changed.any?
             raise ArgumentError, "#{directory} was started with other settings (#{changed.join(', ')}); it resumes " \
-                                 "with: #{Plan.new(store.data['settings']).run_command(directory)}"
+                                 "with: #{store.plan.run_command(directory)}"
           end
           store.check_source(source)
         end
@@ -86,16 +87,41 @@ module Bench
         end
       end
 
+      def plan = Plan.new(data["settings"], extended: data["extended"])
+
+      # Gives these cells more rounds, in every pass.
+      def extend_cells(cells)
+        data["extended"] |= cells
+        save
+      end
+
       # Absolute, since the tools run in the repository's root.
       def results(unit) = File.expand_path(File.join(@directory, "units", unit.id))
       def evidence(unit) = File.join(results(unit), EVIDENCE.fetch(unit.item, "results.jsonl"))
       def state(unit) = data["units"].fetch(unit.id, {})
       def complete?(unit) = state(unit)["status"] == "passed" && File.exist?(evidence(unit))
 
-      # Removes what an earlier attempt left, so attempts never mix.
+      # Makes room for an attempt, so attempts never mix. What an earlier one
+      # left moves to replaced/, since it may hold failures that a reader has
+      # to know about.
       def clear(unit)
+        if File.exist?(evidence(unit))
+          replaced = state(unit).fetch("replaced", [])
+          kept = File.join("replaced", "#{unit.id}-#{replaced.size + 1}")
+          FileUtils.mkdir_p(File.join(@directory, "replaced"))
+          File.rename(results(unit), File.join(@directory, kept))
+          cause = state(unit)["cause"] || "#{state(unit)['status']} (exit #{state(unit)['exit_status'] || 'unknown'})"
+          update(unit, cause: nil, replaced: [*replaced, { "results" => kept, "cause" => cause }])
+        end
         FileUtils.rm_rf([results(unit), File.join(@directory, "units", ".work", unit.id)])
         FileUtils.mkdir_p(File.dirname(results(unit)))
+      end
+
+      # The evidence files that later attempts replaced, with their causes.
+      def replaced(unit)
+        state(unit).fetch("replaced", []).map do |one|
+          [File.join(@directory, one["results"], File.basename(evidence(unit))), one["cause"]]
+        end
       end
 
       def update(unit, **fields)
@@ -103,12 +129,9 @@ module Bench
         save
       end
 
-      # Sets complete units aside to be measured again. The count stays, since
-      # a reader needs to know that a result replaced another.
-      def repeat(units)
-        units.select { |unit| complete?(unit) }.each do |unit|
-          update(unit, status: "pending", repeats: state(unit).fetch("repeats", 0) + 1)
-        end
+      # Has complete units measured again for a reason that stays on record.
+      def repeat(units, cause)
+        units.select { |unit| complete?(unit) }.each { |unit| update(unit, status: "pending", cause: cause) }
       end
 
       def save

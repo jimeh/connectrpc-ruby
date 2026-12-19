@@ -22,11 +22,11 @@ module Bench
 
       module_function
 
-      def seconds(unit, rounds)
+      def seconds(unit)
         case unit.item
         when "soak" then START_S + (LoadSoak::Report::LANES.size * (SOAK_DURATION_S + SOAK_LANE_S))
         when "hardening" then START_S + Hardening::Matrix.runs.sum { |run| run.windows_s + PROBE_S }
-        else START_S + (rounds * unit.group.entries.sum { |entry| run_seconds(unit.group, entry) })
+        else START_S + (unit.rounds * unit.group.entries.sum { |entry| run_seconds(unit.group, entry) })
         end
       end
 
@@ -47,7 +47,7 @@ module Bench
 
       # Every unit in order, then the total of each item and of the whole run.
       def list(plan)
-        estimates = plan.units.to_h { |unit| [unit, seconds(unit, plan.settings["rounds"])] }
+        estimates = plan.units.to_h { |unit| [unit, seconds(unit)] }
         lines = estimates.map do |unit, time|
           format("%-48<id>s %-9<engine>s %5<time>d s", id: unit.id, engine: unit.engine, time: time)
         end

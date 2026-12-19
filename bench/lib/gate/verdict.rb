@@ -13,17 +13,22 @@ module Bench
       MEMORY_MOST = 1.10
       DRIFT_MOST = 0.05
 
-      Metric = Data.define(:id, :label, :digits, :least, :most) do
+      # margin: how close to its limit a ratio needs the added rounds. It is
+      # the 95th-percentile error of a ratio over three rounds, resampled from
+      # the rounds in bench/results: 2.6% for calls/s, 2.9% for CPU per call
+      # and 3.2% for RSS growth, rounded up at the limit.
+      Metric = Data.define(:id, :label, :digits, :margin, :least, :most) do
         def initialize(least: nil, most: nil, **) = super
         def meets?(ratio) = least ? ratio >= least : ratio <= most
+        def near?(ratio) = (ratio - (least || most)).abs <= margin
         def limit = least ? "at least #{percent(least)}" : "at most #{percent(most)}"
         def percent(share) = "#{(share * 100).round}%"
       end
-      CALLS = Metric.new(id: :calls, label: "calls/s", digits: 0, least: CALLS_LEAST)
-      CPU = Metric.new(id: :cpu, label: "CPU s per 1,000 calls", digits: 4, most: CPU_MOST)
-      RSS_GROWTH = Metric.new(id: :rss_growth, label: "RSS growth, kB", digits: 0, most: MEMORY_MOST)
-      RSS_PEAK = Metric.new(id: :peak, label: "peak RSS, kB", digits: 0, most: MEMORY_MOST)
-      RSS_POST_GC = Metric.new(id: :post_gc, label: "RSS after GC, kB", digits: 0, most: MEMORY_MOST)
+      CALLS = Metric.new(id: :calls, label: "calls/s", digits: 0, margin: 0.03, least: CALLS_LEAST)
+      CPU = Metric.new(id: :cpu, label: "CPU s per 1,000 calls", digits: 4, margin: 0.03, most: CPU_MOST)
+      RSS_GROWTH = Metric.new(id: :rss_growth, label: "RSS growth, kB", digits: 0, margin: 0.04, most: MEMORY_MOST)
+      RSS_PEAK = Metric.new(id: :peak, label: "peak RSS, kB", digits: 0, margin: 0.04, most: MEMORY_MOST)
+      RSS_POST_GC = Metric.new(id: :post_gc, label: "RSS after GC, kB", digits: 0, margin: 0.04, most: MEMORY_MOST)
       METRICS = { "server" => [CALLS, CPU], "client" => [CALLS, CPU], "memory" => [RSS_GROWTH],
                   "soak" => [RSS_PEAK, RSS_POST_GC] }.freeze
 
@@ -35,7 +40,10 @@ module Bench
       # What a cell of several metrics reports: the first of these any has.
       ORDER = [NOT_MEASURED, INCONCLUSIVE, FAIL, PASS, BASELINE].freeze
 
-      Result = Data.define(:metric, :values, :drift, :ratio, :verdict)
+      Result = Data.define(:metric, :values, :drift, :ratio, :verdict) do
+        # Whether the added rounds could change what this result says.
+        def close? = verdict == INCONCLUSIVE || (!ratio.nil? && metric.near?(ratio))
+      end
 
       module_function
 
@@ -46,14 +54,14 @@ module Bench
         end
         return Result.new(metric, values, nil, nil, NOT_MEASURED) if values.any?(&:nil?)
 
-        drift = drift(upstream)
+        drift = [upstream, owned].reject(&:empty?).map { |passes| drift(passes) }.max
         ratio = owned.sum.fdiv(owned.size) / upstream.sum.fdiv(upstream.size) if owned.any? && upstream.sum.positive?
         Result.new(metric, values, drift, ratio, verdict(metric, drift, ratio))
       end
 
-      # The difference of the two upstream passes, relative to the smaller.
-      def drift(upstream)
-        low, high = upstream.minmax
+      # The difference of one engine's two passes, relative to the smaller.
+      def drift(passes)
+        low, high = passes.minmax
         return 0.0 if low == high
 
         low.positive? ? (high - low).fdiv(low) : Float::INFINITY
@@ -64,6 +72,13 @@ module Bench
         return BASELINE unless ratio
 
         metric.meets?(ratio) ? PASS : FAIL
+      end
+
+      # The median of every round of one pass.
+      def median(values)
+        sorted = values.sort
+        middle = sorted.size / 2
+        sorted.size.odd? ? sorted[middle] : (sorted[middle - 1] + sorted[middle]) / 2.0
       end
 
       def cell(results) = ORDER.find { |verdict| results.any? { |result| result.verdict == verdict } }
