@@ -11,9 +11,11 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 - The Async `Host` and Falcon now reset malformed HTTP/2 requests with
   `PROTOCOL_ERROR` before calling an RPC handler or fallback. Some requests
-  previously reached the application or got `STREAM_CLOSED`. Remove
-  connection-specific headers and send only `trailers` in `te`. Plain
-  CONNECT remains unsupported. A client that sends an empty `:scheme` on
+  previously reached the application or got `STREAM_CLOSED`. Falcon also
+  resets requests that used to get 501 for an `upgrade` field or for
+  `:protocol` on a method other than CONNECT. Remove connection-specific
+  headers and send only `trailers` in `te`. Plain CONNECT remains
+  unsupported. A client that sends an empty `:scheme` on
   CONNECT now gets `PROTOCOL_ERROR` instead of `INTERNAL_ERROR`.
   Opening a request on a skipped lower stream ID now ends the connection.
   See [HTTP/2 request fields](support.md#http2-request-fields).
