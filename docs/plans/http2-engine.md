@@ -5,9 +5,11 @@ architecture
 study](../research/http2-architecture-study.md#revisit-on-2026-12-19): an
 HTTP/2 connection and stream layer owned by this project, on protocol-http2's
 frames and `Framer` and on protocol-hpack, server role first. Base: `8cc2d3b`.
-Branch: `docs/http2-engine-plan`. This PR adds no code; each phase below ships
-as its own PR. File and line references are to `8cc2d3b` unless they name
-another revision. The plan was checked by an independent reviewer; see [Second
+The plan merged as #367. Each phase below ships as its own PR or PRs. File and
+line references are to `8cc2d3b` unless they name another revision, so "today"
+in the tables below predates #352 (`e97c34c`), #356's fix in PR #366
+(`1f5eaee`) and #354's fix in PR #369 (`2f09b26`) except where a row names
+them. The plan was checked by an independent reviewer; see [Second
 opinion](#second-opinion).
 
 Throughout, **measured** means read from the repository, the installed gems or
@@ -42,10 +44,10 @@ revisited it on 2026-12-19:
   soon move off the io-stream this package pins.
 - **h2spec.** The [baseline](../development.md#reading-the-failures) from #349
   lists 25 failures common to every target (tracked in #351). 14 are header
-  validation (`8.1.2/1`, `8.1.2.1/1–4`, `8.1.2.2/1–2`, `8.1.2.3/1–7`), which
-  #356 fixes on the current stack. Two are `content-length` checks
-  (`8.1.2.6/1–2`), which #356 leaves out. The other nine are stream state
-  (`5.1/8,11`, `5.1.1/2`, `6.3/1–2`, and the RFC 7540 expectations `5.1/9,12`
+  validation (`8.1.2/1`, `8.1.2.1/1–4`, `8.1.2.2/1–2`, `8.1.2.3/1–7`). PR #366
+  fixed those and `5.1.1/2` on the current stack, which leaves 10. Two are
+  `content-length` checks (`8.1.2.6/1–2`). The other nine of the 25 are stream
+  state (`5.1/8,11`, `5.1.1/2`, `6.3/1–2`, and the RFC 7540 expectations `5.1/9,12`
   and `5.3.1/1–2`) and live in protocol-http2's `Stream` and `Connection`
   state machine or in our overrides of it.
 - **The consolidation keeps finding defects.** PR #352 (tracked in #343)
@@ -67,7 +69,8 @@ These are fixed inputs to this plan.
    ship now on the current stack, in units an owned engine can reuse. #359
    (reset budget) and #357 (body deadline) wait for the owned engine. #353
    (reader fairness) and #352 (client consolidation) finish on the current
-   stack.
+   stack. Merged so far: #352 (`e97c34c`), #356's fix (PR #366, `1f5eaee`)
+   and #354's fix (PR #369, `2f09b26`).
 3. **Keep the way back open.** A narrow engine seam that today's async-http
    path also implements; protocol-http2's frames and `Framer` and
    protocol-hpack used only through their public API; written criteria for
@@ -79,6 +82,12 @@ These are fixed inputs to this plan.
    gRPC. It ships as its own independently usable gem, `connectrpc-http2`.
    [D9](#d9-a-standalone-engine-gem) turns this into a boundary, and
    [D10](#d10-gem-versions) covers how the gems are versioned.
+5. **Gem versions** (2026-12-19). The twelve existing gems stay on one
+   version, and only `connectrpc-http2` is versioned separately. This is
+   [D10](#d10-gem-versions)'s option B.
+6. **Frames on streams the peer closed** (2026-12-19). They end the
+   connection, as the [closed-stream table](#frames-on-closed-streams) sets
+   out, instead of being dropped.
 
 ## Goals
 
@@ -213,10 +222,9 @@ Observed in the installed protocol-http2 0.29.2 and protocol-hpack 1.5.1
   `#decode(list = [])` appends each field with `list << pair` and enforces the
   dynamic table size limit; it has no field list limit. (`Context.new` takes
   `table_size:`; the compressor and decompressor take `table_size_limit:`.)
-  #354 builds its bounded collector on that `<<` call, which is behaviour
-  rather than documented API, so it needs a contract row and a pin.
-  protocol-hpack is a transitive dependency (`~> 1.4` from protocol-http2),
-  not patch-pinned.
+  #354's collector is built on that `<<` call, which is behaviour rather than
+  documented API. PR #369 therefore made protocol-hpack a direct dependency
+  (`>= 1.5.1, < 2`) with contract rows and specs, but no patch pin.
 
 ### The seam today
 
@@ -243,9 +251,10 @@ objects (async-http's `Request`) and return `Protocol::HTTP::Response`
 objects. Which request methods protocol-rack 0.23.1 and Falcon 0.57 call is
 not inventoried yet; phase 0a does that. Falcon's `upgrade_spec.rb:132-142`
 expects a 501 for `upgrade` fields, `:protocol` and extended CONNECT over
-HTTP/2, while #356 makes connection-specific fields such as `upgrade` a
-stream `PROTOCOL_ERROR`. #356 reconciles the two on the current stack, and
-the owned engine keeps whatever it settles.
+HTTP/2. PR #366 settled how that fits with header validation, and the owned
+engine keeps its result: a request with a connection-specific field such as
+`upgrade`, or a GET with `:protocol`, is reset with `PROTOCOL_ERROR` before
+dispatch, and extended CONNECT still reaches Falcon's 501.
 
 ### Specs that reach below the seam
 
@@ -615,9 +624,9 @@ message, so each direction of a stream also has a message state (§8.1):
 | §5.1 half-closed (local): send only WINDOW_UPDATE, PRIORITY, RST_STREAM | Writer check under the guard; a refused frame raises to its producer | protocol-http2 state check before the guard; #352 rechecks under it |
 | §5.1 half-closed (remote): DATA or HEADERS received is a stream `STREAM_CLOSED` error | Reader | protocol-http2 |
 | §5.1 closed: send nothing but PRIORITY | Writer check under the guard | `closed_during_write` and `#352` compensations (`connection.rb:1174-1180`) |
-| §5.1, §5.1.1, §5.4.2, §6.1, §6.4: frames on closed streams | One table, [below](#frames-on-closed-streams) | protocol-http2 ignores DATA on closed ids, charging the window (`connection.rb:431-445`); `ServerConnection#receive_headers` decodes and drops every lower id (`connection.rb:1677-1695`), so h2spec `5.1/8,9,11,12` and `5.1.1/2` fail |
+| §5.1, §5.1.1, §5.4.2, §6.1, §6.4: frames on closed streams | One table, [below](#frames-on-closed-streams) | protocol-http2 ignores DATA on closed ids, charging the window (`connection.rb:431-445`); `ServerConnection#receive_headers` decodes and drops every lower id (`connection.rb:1677-1695`), so h2spec `5.1/8,9,11,12` fail, as did `5.1.1/2` before PR #366 |
 | §5.1 "other signals" may upgrade closed-stream frames to `PROTOCOL_ERROR`; timers SHOULD NOT be used | Not used. The memory is count-bounded; [open question 5](#open-questions-for-jim) covers h2's time bound | n/a |
-| §5.1.1 a new stream id must exceed every id the peer opened; otherwise connection `PROTOCOL_ERROR`; skipped ids close implicitly | Reader, by the same table | Our override bypasses the check (h2spec `5.1.1/2`); #356 fixes it on the current stack |
+| §5.1.1 a new stream id must exceed every id the peer opened; otherwise connection `PROTOCOL_ERROR`; skipped ids close implicitly | Reader, by the same table | Our override bypassed the check (h2spec `5.1.1/2`). Since PR #366, HEADERS with request pseudo-header fields on an absent lower id are a connection `PROTOCOL_ERROR`; other HEADERS there are still decoded and dropped |
 | §5.1.1 id exhaustion: an endpoint that runs out of ids opens a new connection | Client: the connection stops being reusable once the next id would pass 2^31-1; `ConnectionManager` opens a replacement and calls in flight finish. Server: nothing to do, because frame parsing masks the reserved bit, so no id past 2^31-1 arrives | `next_stream_id` increments without a check (`connection.rb:174-180`); frame encoding raises later |
 | §5.1.2 HEADERS over the advertised `MAX_CONCURRENT_STREAMS` is a stream `REFUSED_STREAM` | Reader, counting open streams plus refused streams whose reset is unwritten, enforced before the client's ACK | `ServerConnection#receive_headers` and `streams_toward_limit` (`connection.rb:1677-1919`) |
 | §5.4 at most one stream error per stream; the first wins | Outcome owner: the first `commit_reset` wins; later ones are no-ops | Scattered `closed?` checks |
@@ -647,7 +656,21 @@ RST_STREAM or END_STREAM are therefore a peer error, never a frame that was in
 flight. net/http also fails the connection for HEADERS on an old id. Only our
 own reset can cross a legitimate frame, and a forgotten id might be one of
 those, so it gets minimal processing. The cost of the connection errors is
-that one faulty client loses its other streams (open question 10).
+that one faulty client loses its other streams. Jim accepted that cost
+([decision 6](#jims-decisions)): dropping the frames would have spared those
+streams but failed h2spec `5.1/9,12`.
+
+Phase 0a found that DATA after the peer's own reset is not only a faulty
+client's behaviour. protocol-http2 0.29.2's `Stream#send_reset_stream` writes
+the frame before it closes the stream, so an output task keeps sending while
+that write waits on a full socket. Measured with an upload reset while the
+server had stopped reading: a stock async-http 0.105.0 client sent 18 DATA
+frames after its RST_STREAM, and connectrpc-async 0.5.6, the latest release,
+sent one. The current client, with #352, sent none. x/net v0.60.0 answers such
+DATA with a stream `STREAM_CLOSED` error (`processData`) and grpc-go drops it
+(`handleData`); neither ends the connection.
+[Open question 10](#open-questions-for-jim) asks whether the DATA row should
+follow them.
 
 #### Frame rules the engine adds
 
@@ -744,10 +767,11 @@ supplies it.
 | Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused | #359 |
 | Running handlers | `max_requests: 128` host-wide (unchanged) | No cap in Go; the grpc gem uses a 30-thread pool | `ServerSession` | existing |
 | Concurrent streams | `max_concurrent_streams: 100`, at most `max_requests`, enforced before the ACK, `REFUSED_STREAM` | net/http 250; grpc-go `MaxUint32`; C-core unlimited | Reader at HEADERS | existing |
-| Field list size | 64 KiB, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as name + value + 32 while decoding; over the limit, keep decoding to stay in sync and refuse the stream | net/http about 1 MiB; grpc-go 1.85 16 MiB (an 8 KiB switch exists, off by default); C-core 8 KiB soft, 16 KiB hard; h2 16 MiB | #354's bounded collector inside the decode step | #354 (current stack now) |
+| Field list size | 64 KiB, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as name + value + 32 while decoding; over the limit, keep decoding to stay in sync and refuse the stream: 431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC, trailers and an incomplete request. A fragment larger than twice (the unused budget plus the limit), or any further fragment once the list is over, ends the connection with `PROTOCOL_ERROR` | net/http about 1 MiB; grpc-go 1.85 16 MiB (an 8 KiB switch exists, off by default); C-core 8 KiB soft, 16 KiB hard; h2 16 MiB | #354's bounded collector inside the decode step | #354 (merged, current stack) |
 | Encoded field block | At most 8 CONTINUATIONs, so 147,456 bytes at our frame size | Go fails the connection when a fragment exceeds twice the remaining field budget | protocol-http2 frame layer (`Continued::LIMIT`) | report F9 |
 | HPACK dynamic table | 4,096 bytes, the default; table size updates above it are a `COMPRESSION_ERROR` | RFC 7541 default | protocol-hpack `table_size_limit:` | existing |
-| Request field validation | RFC 9113 §8.2 and §8.3 rules, stream `PROTOCOL_ERROR` before dispatch, after a 400 response where Go answers with one | net/http `checkValidHTTP2RequestHeaders` and httpguts; grpc-go `operateHeaders` | #356's validator, after decode and before admission | #356 (current stack now) |
+| HPACK input | Connection `COMPRESSION_ERROR` for an integer over nine continuation bytes or above 2^32-1, a truncated integer or string, a string literal over the field list limit, and more than two table size updates or one after a field | x/net `readVarInt` and `maxStrLen`; RFC 7541 §4.2 | `HeaderList::Decompressor` in the decode step | #354 (merged, current stack) |
+| Request field validation | RFC 9113 §8.2 and §8.3 rules, stream `PROTOCOL_ERROR` before dispatch. PR #366 sends no response first, even where Go answers 400, and the owned engine keeps that | net/http `checkValidHTTP2RequestHeaders` and httpguts; grpc-go `operateHeaders` | #356's validator, after decode and before admission | #356 (merged, current stack) |
 | `content-length` against DATA | Stream `PROTOCOL_ERROR` as soon as DATA exceeds it, or at the end of content if short, whether or not the application reads; exceptions in [the message model](#the-http-message-on-a-stream) | RFC 9113 §8.1.1; h2spec `8.1.2.6/1–2` | Stream, on receive | #351 |
 | Control frame queue | 1,024 queued frames, then the connection fails | x/net `maxQueuedControlFrames = 10000`; grpc-go throttles reads at 10,000 | `ControlWriter::MAX_PENDING` (unchanged) | existing |
 | PING enforcement | `ServerKeepalive` defaults (`min_time: 5`, third strike sends `too_many_pings`) | grpc-go `MinTime` 5 min, 2 strikes; the grpc gem 5 min, 2 strikes | `ServerUpkeep` (unchanged) | existing |
@@ -808,8 +832,8 @@ trade-off, recorded under [risks](#risks).
 | Unit | Used through | Needs |
 | --- | --- | --- |
 | protocol-http2 frame classes and `Framer` | `Framer.new(io_stream)`, `read_connection_preface`, `write_connection_preface`, `read_frame(max)`, `write_frame`, `flush`; each frame's `pack`, `unpack`, flags and `stream_id` | Stays pinned to the 0.29 patch series (`~> 0.29.2` in `connectrpc-async.gemspec:42-45`); new contract rows for these methods replace today's 20; the reader dispatches on the frame class, not `apply`; PRIORITY is parsed by the engine because `FRAMES` has no class for it |
-| protocol-hpack | `Compressor#encode`, `Decompressor#decode(collector)` with `table_size_limit:`, `Context` with `table_size:` | A patch pin of its own in the async gemspec (today transitive `~> 1.4`); a contract row and a spec pinning that `decode` appends with `<<` (#354's collector depends on it) |
-| #354's bounded collector | The decode step | Moves into the engine gem. Engine-independent from the start: takes a byte budget and returns fields or an over-limit result; no `ServerConnection` state |
+| protocol-hpack | `Compressor#encode`, `Decompressor#decode(collector)` with `table_size_limit:`, `Context` with `table_size:` | PR #369 made it a direct dependency (`>= 1.5.1, < 2`), with contract rows for the methods `HeaderList::Decompressor` overrides or calls, and specs for the call order it relies on, including that `decode` appends with `<<`. The methods are public, but that order is not a documented API, so the engine gem needs the same rows and specs |
+| #354's `HeaderList` (collector and bounded decompressor) | The decode step | Moves into the engine gem. Engine-independent: takes the block, its fragment sizes, the HPACK context and the limit, and returns the fields or an over-limit result; no `ServerConnection` state |
 | #356's validator | After decode, before admission | Moves into the engine gem. Engine-independent: takes decoded fields and returns the stream error; the stream-id ordering check it adds to `ServerConnection#receive_headers` is rebuilt in the owned reader |
 | #353's scheduling checkpoint | Reader loop | The batch constant and its spec carry over; the spec waits on a seam observation instead of `frame_read` |
 | `IngressQueue`, `BDPEstimator`, `ReceiveWindows`' credit policy | Input buffer, stream and connection credit | Generic versions in the engine gem; `ReceiveWindows` is rebased from protocol-http2's `Window` and `PendingSettings` onto owned window and settings records |
@@ -846,9 +870,10 @@ h2c. `5.1/8,9,11,12` and `5.1.1/2` pass through the
 [closed-stream table](#frames-on-closed-streams); phase 1a confirms that
 h2spec accepts a connection error where the table sends one. The
 inventory gains an engine dimension, so the upstream engine's result and the
-owned engine's are both pinned while both run. The upstream baseline itself
-changes when #356 lands (its 14 header validation cases pass), so the owned
-engine is compared with the baseline of its own base revision.
+owned engine's are both pinned while both run. The upstream baseline changed
+with PR #366 (the 14 header validation cases and `5.1.1/2` pass: 137 of 147 on
+three targets, 136 on Falcon h2c), and can change again before the flip, so the
+owned engine is compared with the baseline of its own base revision.
 
 #### The engine's own suite
 
@@ -905,9 +930,10 @@ above stay, because they test the integration.
   control-frame floods, HPACK bomb, stalled bodies, idle sockets, the HTTP/1
   head flood) become a non-gating `async:hardening` task with the measurement
   rules #360 lists, run per engine. It is a flip gate (D8), not a CI gate.
-  Phase 0a builds it and defines the probe contract (what each probe reports),
-  so the upstream engine's results exist before the owned engine is compared
-  with them.
+  Phase 0a builds it and defines the probe contract, so the upstream engine's
+  results exist before the owned engine is compared with them. The contract is
+  [hardening probes](hardening-probes.md): what each probe sends and reports,
+  its windows, bounds and pass conditions.
 
 ### D8. Migration
 
@@ -977,7 +1003,10 @@ run; changing one later needs Jim's approval.
 10. The gem's client suite passes against `x/net/http2` and raw-frame servers,
     including a hostile server (header floods, GOAWAY and reset sequences).
 
-The benchmark needs a variant per engine for both roles.
+Phase 0a gives `bench`, `bench:load-soak` and `async:hardening` an `--engine`
+option for both roles. It sets the [selector](#d2-the-selector), and each
+measured side reports the engine it really used, so a run on the wrong engine
+fails.
 
 **Probe configurations** (proposed):
 
@@ -991,7 +1020,9 @@ The benchmark needs a variant per engine for both roles.
 | All | A sibling connection's calls all succeed, with p99 latency, read after the body, within 2× its unloaded p99. Peak RSS stays within 100 MB of the idle process. The stalled-body probe replaces the first condition |
 | Rapid reset | The connection ends with GOAWAY `ENHANCE_YOUR_CALM` from the early-reset or induced-error budget |
 | Control-frame floods (PING, SETTINGS, PRIORITY, WINDOW_UPDATE, empty DATA) | PING floods end with `too_many_pings` or the full-queue failure. The control queue never exceeds 1,024 frames. Empty DATA ends by the budget if phase 3 adopts one |
-| HPACK bomb | The stream is refused over the field list limit, and a later request on the same connection succeeds |
+| HPACK bomb in one frame | Only the stream is refused over the field list limit (431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC), and a later request on the same connection succeeds |
+| HPACK bomb across CONTINUATION frames | The connection ends with GOAWAY `PROTOCOL_ERROR`, because a fragment exceeds the remaining budget or follows an exceeded list. A new connection is then served |
+| Malformed HPACK input (an integer that runs on for 140 KB) | The connection ends with GOAWAY `COMPRESSION_ERROR`. A new connection is then served |
 | Stalled bodies | Recommended: every stalled slot is released within `request_body_deadline` plus 1 s, and sibling calls then succeed. Default: slots stay held, and siblings are refused within their own deadline instead of hanging. This is a documented exposure, not a pass for direct exposure |
 | Idle sockets | A silent handshake closes within `handshake_timeout` plus 1 s. An idle HTTP/2 connection closes within `idle_timeout` plus the drain's 5 s PING wait and 1 s EOF grace (`server_upkeep.rb:389-390`). Occupancy up to `max_connections` meanwhile stays a documented limit |
 | HTTP/1 head flood (Falcon) | 431 and close at 1 MiB (#355) |
@@ -1105,8 +1136,9 @@ Today all twelve gems share one version: one root Release Please component,
 one `v0.x.y` tag and one changelog
 ([releasing](../releasing.md#one-version-train)), and
 [support](../support.md#match-the-connectrpc-package-versions) requires the
-same version of every gem. Jim has raised `connectrpc-http2` as the point to
-start allowing different versions. Release Please supports that: a package
+same version of every gem. Jim raised `connectrpc-http2` as the point to
+start allowing different versions, and chose option B below on 2026-12-19
+([decision 5](#jims-decisions)). Release Please supports that: a package
 entry per gem, component tags, `exclude-paths`, and the `linked-versions`
 plugin for groups that stay in step ([manifest docs,
 17.6.0](https://github.com/googleapis/release-please/blob/v17.6.0/docs/manifest-releaser.md)).
@@ -1115,11 +1147,11 @@ This repository's own release tooling does not yet.
 | Option | For | Against |
 | --- | --- | --- |
 | **A. One train**, with the engine in it | Least tooling work: one more name in the train's inventories, archive counts and checks | The engine gets a release for every RPC change, and its 0.x minor bumps carry RPC breaking changes. Users outside ConnectRPC cannot read its version |
-| **B. One train plus an independent engine** (recommended) | The engine's version describes the engine. The twelve existing gems keep the same-version rule, which they need: "native packages also use private core implementation" (support.md) | Release tooling must handle two release units |
+| **B. One train plus an independent engine** (chosen) | The engine's version describes the engine. The twelve existing gems keep the same-version rule, which they need: "native packages also use private core implementation" (support.md) | Release tooling must handle two release units |
 | **C. A synced core group**, with integrations (OTel, Prometheus, Yabeda, Health, Sentry, Hyper) independent | Integrations release only when they change | Each integration must first stop using private core code, or state and test a range of core versions |
 | **D. Every gem independent** | Versions always reflect changes | C's cost for the Async, Falcon, Rack and Rails packages too, plus a compatibility matrix to support and test |
 
-B is recommended because the engine is the only gem with no dependency on
+B fits because the engine is the only gem with no dependency on
 core. It also builds the multi-unit tooling that C and D need, so moving an
 integration out of the train later becomes a decision per gem, made once its
 use of core is public API only. That decision is not part of this plan.
@@ -1168,9 +1200,9 @@ cover production code and are inferred unless marked measured.
 | Phase | Needs |
 | --- | --- |
 | 0a harness and baselines | nothing |
-| 0b specs on the seam | 0a; #353, #354 and #356 merged, because they edit `connection.rb` (#352 already is) |
+| 0b specs on the seam | 0a; #353 merged, because it edits `connection.rb` (#352, #354 and #356 already are) |
 | 0c seam and adapter | 0b |
-| 1a engine gem, pure model | #354 and #356, whose units move in. Independent of 0b and 0c |
+| 1a engine gem, pure model | #354 and #356 (both merged), whose units move in. Independent of 0b and 0c |
 | 1b server prototype | 0c, 1a |
 | 2a, 2b server parity | 1b |
 | 3 hardening | 2b |
@@ -1188,6 +1220,11 @@ cover production code and are inferred unless marked measured.
   methods protocol-rack and Falcon call. No library changes.
 - **Evidence:** upstream-engine results for every gate item, from which the
   gate's thresholds and configurations are fixed.
+- **Delivery:** two PRs. The first has the probes, their
+  [contract](hardening-probes.md) and the engine field, the second the client
+  memory workload, the inventory, the method list, the baselines and the
+  fixed gate values. Until then the thresholds in [D8](#d8-migration) are
+  proposals.
 
 ### Phase 0b: specs on the seam
 
@@ -1557,14 +1594,23 @@ C-core figures beyond the issues and the report.
 9. **Upstream.** Offer the owned engine's findings (validation, budgets) to
    socketry as issues under #92 once phase 3 lands, with your go-ahead per
    ask?
-10. **Frames on streams the peer closed.** End the connection, as the
-    [closed-stream table](#frames-on-closed-streams) does (recommended: it
-    passes h2spec `5.1/9,12` and matches net/http for HEADERS), or drop them,
-    which spares a faulty client's other streams?
-11. **Gem versions.** Keep the twelve existing gems on one version and
-    version only `connectrpc-http2` independently (D10's option B,
-    recommended), or also release the integrations, or every gem,
-    independently?
+10. **DATA after the peer's own reset.** Keep ending the connection, as
+    decision 6 and the [closed-stream table](#frames-on-closed-streams) say,
+    or answer with one stream `STREAM_CLOSED` reset per stream, as net/http
+    does (recommended: async-http clients and connectrpc-async up to 0.5.6
+    send such DATA when they cancel an upload on a full socket, and would lose
+    every other call on the connection; h2spec `5.1/8` accepts either)? The
+    stream reset departs from §6.4, which forbids frames on a stream after the
+    peer reset it. HEADERS, which `5.1/9,12` test, would still end the
+    connection.
+11. **Sibling latency limit of the hardening probes.** Keep 2× the sibling's
+    own unloaded p99, or use the larger of that and a fixed floor
+    (recommended, set from the final baselines; the pilots suggest 25 ms)? In
+    one pilot the unloaded p99 ranged from 3 to 12 ms, so the limit moved
+    between 6 and 24 ms. With every sibling call served, header blocks refused
+    once a second gave 7 to 25 ms, and a process that was not attacked missed
+    its limit by 0.2 ms. The PING flood, which does hurt siblings, gave 40 ms
+    or more.
 
 ## Sources
 
