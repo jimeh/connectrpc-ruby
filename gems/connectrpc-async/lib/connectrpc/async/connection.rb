@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require_relative "request_fields"
+
 module ConnectRPC
   module Async
     module Internal
@@ -1016,13 +1018,40 @@ module ConnectRPC
 
         def processing_cancellation = @cancellation_source&.token
 
+        class InvalidFields < StandardError; end
+
+        # Unwind past protocol-http2's post-processing of END_STREAM before
+        # closing. Otherwise it can reopen the reset stream as half-closed.
+        # Upkeep closes with the error code so a blocked read fails too.
+        def receive_headers(frame)
+          super
+        rescue InvalidFields
+          connection.upkeep.reset(self, ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
+        end
+
         # Upstream enqueues a valid request for dispatch at the end of this
         # call, right after it assigns the request's headers. A rejected
         # header block leaves them unset, or raises.
         def receive_initial_headers(headers, end_stream)
-          result = super
+          # async-http also sends nonfinal second HEADERS here. Plain
+          # CONNECT has no routing path and remains unsupported.
+          raise InvalidFields if enqueued? || RequestFields.validate(headers) != :valid
+
+          result = super(request_values(headers), end_stream)
           @request_enqueued = true if @request&.headers
           result
+        end
+
+        def receive_trailing_headers(headers, end_stream)
+          raise InvalidFields unless end_stream && RequestFields.validate(headers, trailers: true) == :valid
+
+          # Headers#add checks trailer policy one field at a time. Check
+          # the whole block before exposing even the first field.
+          headers.each do |field|
+            raise InvalidFields unless (rule = self.headers.policy[field.first]) && rule.trailer?
+          end
+
+          super(request_values(headers), end_stream)
         end
 
         def enqueued? = !!@request_enqueued
@@ -1163,6 +1192,12 @@ module ConnectRPC
         end
 
         private
+
+        # HPACK labels literals UTF-8. Preserve opaque bytes for the gRPC
+        # content-type check and HTTP parsers without mutating table entries.
+        def request_values(headers)
+          headers.map! { |field| field.last.valid_encoding? ? field : [field.first, field.last.b] }
+        end
 
         def output_class = ResponseOutput
 
@@ -1666,8 +1701,8 @@ module ConnectRPC
         # A new stream above a drain's cutoff, or over the stream limit, is
         # refused before upstream would accept it or fail the connection. Its
         # header block is decoded to keep HPACK in sync, and it is never
-        # dispatched. Later HEADERS for a client stream that is no longer
-        # open, such as a refused stream's trailers, are decoded and dropped;
+        # dispatched. Late trailers for a stream that is no longer open,
+        # such as a refused stream's trailers, are decoded and dropped;
         # its DATA keeps upstream's connection flow control and is ignored.
         # An accepted stream that host admission cannot take is refused the
         # same way once upstream has enqueued its request. Such a stream
@@ -1679,7 +1714,13 @@ module ConnectRPC
           return super if streams.key?(stream_id) || !valid_remote_stream_id?(stream_id)
 
           if stream_id <= remote_stream_id
-            decode_headers(frame.unpack)
+            # A request pseudo-field distinguishes a new opening from late
+            # trailers without retaining a history of skipped stream IDs.
+            fields = decode_headers(frame.unpack)
+            if stream_id < remote_stream_id && fields.any? { |name, _| RequestFields::PSEUDOS.include?(name) }
+              raise ::Protocol::HTTP2::ProtocolError, "Invalid request stream ID: #{stream_id}"
+            end
+
             return
           end
 

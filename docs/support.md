@@ -521,6 +521,30 @@ wrote the streaming response first and discarded input for at most 100 ms
 afterwards, so a client that paused its upload past the 500 ms close could fail
 its late write and lose the response.
 
+### HTTP/2 request fields
+
+Since 0.5.7, the Async `Host` and Falcon validate decoded HTTP/2 request
+fields before RPC or fallback dispatch. Invalid fields reset the stream with
+`PROTOCOL_ERROR`. Names must be lowercase HTTP tokens. Values cannot contain
+control bytes other than horizontal tab. As in Go's `httpguts`, ordinary
+values may still start or end with a space or tab. This differs from
+[RFC 9113 §8.2.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.1).
+The hosts reject `connection`, `keep-alive`, `proxy-connection`,
+`transfer-encoding` and `upgrade`. Only one `te` field is allowed, with
+the value `trailers` (case-insensitive).
+
+Request pseudo-headers must precede ordinary fields and occur at most once.
+Requests need a method, scheme and nonempty path, except for plain CONNECT,
+which needs an authority and omits scheme and path. The hosts reset plain
+CONNECT and return 501 for extended CONNECT. Neither reaches the fallback.
+Trailers must end the stream and contain no pseudo-headers. Invalid trailers
+reset the stream and fail a pending body read. The handler may already have
+started by then.
+
+Opening a request on a skipped lower stream ID fails the connection with
+`PROTOCOL_ERROR`. Trailers for a stream the server already refused are
+decoded and discarded to keep the HPACK table in sync.
+
 ### HTTP/2 keepalive and connection age
 
 The Async `Host` and the Falcon native HTTP/2 listener own their HTTP/2

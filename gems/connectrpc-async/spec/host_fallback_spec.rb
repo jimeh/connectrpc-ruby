@@ -77,15 +77,17 @@ RSpec.describe "Host native fallback" do
     end
   end
 
-  # Plain CONNECT (RFC 9113 8.5) carries no :path, so core routing fails its
-  # stream before the fallback, with or without one, as before fallbacks existed.
-  it "never passes plain CONNECT to the fallback and keeps serving siblings" do
+  # The pinned client sends an empty :scheme. RFC 9113 section 8.5
+  # requires plain CONNECT to omit that field entirely.
+  it "resets CONNECT with an empty scheme before fallback and keeps serving siblings" do
     reactor do
       seen = []
       host = ConnectRPC::Async::Host.new(server: server, fallback: recording_fallback(seen)).start
       raw, connection = h2c(host)
       connect = Protocol::HTTP::Request["CONNECT", nil, authority: "example.test:443"]
-      expect { connection.call(connect) }.to raise_error(Protocol::HTTP::RemoteError)
+      expect { connection.call(connect) }.to raise_error(Protocol::HTTP2::StreamError) do |error|
+        expect(error.code).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+      end
       expect(get(connection, host, "/after")).to eq([200, "fallback /after"])
       expect(seen).to eq([%w[GET /after]])
     ensure

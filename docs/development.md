@@ -1354,8 +1354,8 @@ added and removed IDs and either direction of a pass/fail change.
 
 [The inventory](../scripts/h2spec/baseline.json) combines common IDs with one
 target-specific result. Both Rubies must match the same 147 cases. Async in
-both modes and Falcon TLS pass 122 and fail 25. Falcon h2c passes 121 and
-fails 26. All failures below belong to the
+both modes and Falcon TLS pass 137 and fail 10. Falcon h2c passes 136 and
+fails 11. All failures below belong to the
 [`http2` group](https://github.com/summerwind/h2spec/tree/70ac2294010887f48b18e2d64f5cccd48421fad1/http2).
 Numbers after the last slash are case ordinals. Classifications use the
 observed async-http 0.105.0 and protocol-http2 0.29.2 sources, our
@@ -1363,15 +1363,19 @@ observed async-http 0.105.0 and protocol-http2 0.29.2 sources, our
 and [ingress](../gems/connectrpc-async/lib/connectrpc/async/ingress.rb).
 The last frame h2spec prints need not be the frame that caused the failure.
 
+Since 0.5.7, `5.1.1/2` and the 14 request-field cases (`8.1.2/1`,
+`8.1.2.1/1–4`, `8.1.2.2/1–2` and `8.1.2.3/1–7`) pass. For an absent
+stream below the highest ID seen, the server treats a request pseudo-header
+as an attempt to open a new request. That fails the connection with
+`PROTOCOL_ERROR`. Late trailers carry no pseudo-headers, so the server can
+decode and discard them without keeping a history of stream IDs.
+[Request field validation](support.md#http2-request-fields) resets malformed
+requests with a stream `PROTOCOL_ERROR`. In `8.1.2.1/3` the second HEADERS
+lacks END_STREAM. The [raw-frame specs](../gems/connectrpc-async/spec/server_request_fields_spec.rb)
+also cover malformed trailers with END_STREAM.
+
 **Our bugs**
 
-- `5.1.1/2` opens stream 5 then tries to open 3. Our
-  `ServerConnection#receive_headers` decodes and discards all older absent
-  streams, bypassing the upstream check for a decreasing new stream ID.
-  [RFC 9113 §5.1.1](https://www.rfc-editor.org/rfc/rfc9113#section-5.1.1)
-  requires a connection `PROTOCOL_ERROR` for unexpected IDs. It also closes
-  skipped IDs implicitly. We classify this first use of stream 3 as an
-  unexpected ID, though §5.1 allows minimal processing of closed streams.
 - `8.1.2.6/1–2` declare one byte and send four or eight. Our
   `Stream#process_data` and `Ingress` defer the length check until the
   consumer reads EOF. The fallback can finish without reading the body,
@@ -1392,20 +1396,6 @@ The last frame h2spec prints need not be the frame that caused the failure.
   protocol-http2's `FRAMES` table ignores type 2. Despite deprecation,
   [§6.3](https://www.rfc-editor.org/rfc/rfc9113#section-6.3) still requires
   a connection `PROTOCOL_ERROR` and a stream `FRAME_SIZE_ERROR`, respectively.
-- `8.1.2/1`, `8.1.2.1/1–3`, `8.1.2.2/1` and `8.1.2.3/1–7` cover uppercase
-  names, invalid pseudo-fields, Connection, empty paths and missing or
-  repeated method, scheme or path. In `8.1.2.1/3`, the second HEADERS
-  lacks END_STREAM. async-http handles it as initial headers and rejects
-  the repeated `:method`, so the case does not isolate trailer validation.
-  The request checks raise protocol-http2's `HeaderError`, which
-  inherits `StreamClosed`. async-http's `Stream#process_headers` resets
-  with that code. [§§8.1.1–8.3.1](https://www.rfc-editor.org/rfc/rfc9113#section-8.1.1)
-  require `PROTOCOL_ERROR` for these malformed requests.
-- `8.1.2.1/4` and `8.1.2.2/2` reach the fallback. async-http's
-  `Request::Stream#receive_initial_headers` accepts pseudo-fields after a
-  regular field and `te: trailers, deflate`. [§8.3](https://www.rfc-editor.org/rfc/rfc9113#section-8.3)
-  requires pseudo-fields first and [§8.2.2](https://www.rfc-editor.org/rfc/rfc9113#section-8.2.2)
-  permits only `trailers` for TE.
 
 **h2spec expectations that differ from RFC 9113**
 
