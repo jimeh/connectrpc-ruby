@@ -63,7 +63,7 @@ module BenchHardeningSpec
 
   # What each probe reports about its attack when every condition holds.
   ATTACKS = {
-    "rapid-reset" => { "connections" => [calm], "streams" => 400 },
+    "rapid-reset" => { "connections" => [connection("goaway", goaway: "ENHANCE_YOUR_CALM")], "streams" => 400 },
     "ping-flood" => { "connections" => [calm] },
     "settings-flood" => { "connections" => [connection("open")] },
     "hpack-bomb" => bombs(fatal_bomb("PROTOCOL_ERROR"), size: 140_000),
@@ -111,7 +111,11 @@ module BenchHardeningSpec
     if probe == "stalled-bodies"
       windows = processes.first["sibling"]["windows"]
       windows["held"] = tally(50, refused: { "REFUSED_STREAM" => 50 })
-      configuration == "default" ? attack.merge!(stalled(*[stream("held")] * 2)) : windows["after_release"] = tally(10)
+      if configuration == "default"
+        attack.merge!(stalled(*[stream("held")] * 2))
+      else
+        processes.each { |process| process["sibling"]["windows"]["after_release"] = tally(10) }
+      end
     end
     servers = { "11" => stats(queue: 1024), "12" => stats }
     copy("type" => "probe", "ruby" => "3.4.12", "host" => "falcon", "configuration" => configuration, "probe" => probe,
@@ -245,9 +249,11 @@ RSpec.describe "bench hardening probes" do
     end
 
     it "needs ENHANCE_YOUR_CALM on every rapid-reset connection" do
-      name = "every attack connection ends with GOAWAY ENHANCE_YOUR_CALM"
+      name = "every attack connection ends with GOAWAY ENHANCE_YOUR_CALM, not for its pings"
       expect(unmet("rapid-reset") { |record| attack(record)["connections"] << connection("open") })
-        .to eq([[name, "1 GOAWAY ENHANCE_YOUR_CALM too_many_pings, 1 open", "fail"]])
+        .to eq([[name, "1 GOAWAY ENHANCE_YOUR_CALM, 1 open", "fail"]])
+      expect(unmet("rapid-reset") { |record| attack(record)["connections"] << BenchHardeningSpec.calm })
+        .to eq([[name, "1 GOAWAY ENHANCE_YOUR_CALM, 1 GOAWAY ENHANCE_YOUR_CALM too_many_pings", "fail"]])
       expect(unmet("rapid-reset") { |record| attack(record)["connections"] = [] })
         .to eq([[name, "no attack connection", "not measured"]])
     end
@@ -261,9 +267,12 @@ RSpec.describe "bench hardening probes" do
       closed["stats"]["11"]["control_queue_full_ports"] = [40_001, 40_002]
       expect(verdict.verdict(verdict.conditions(closed))).to eq("pass")
 
+      # A port's second connection cannot borrow the first one's full queue.
+      reused = [connection("eof", port: 40_000)]
       # The connection with the GOAWAY has port 40,000, and its queue can be
       # full as well.
       { [silent, [40_000, 40_001]] => ["#{calm}, 1 eof, 1 connection_reset; 1 silent without a full queue", "fail"],
+        [reused, [40_000]] => ["#{calm}, 1 eof; 1 silent without a full queue", "fail"],
         [silent, nil] => ["#{calm}, 1 eof, 1 connection_reset; 2 silent with an unobserved full queue",
                           "not measured"],
         [[connection("error: tls: bad record MAC")], [40_000]] => ["#{calm}, 1 error: tls: bad record MAC", "fail"],
@@ -332,8 +341,12 @@ RSpec.describe "bench hardening probes" do
       [->(windows) { windows["after_release"] = tally(0) }, ->(windows) { windows.delete("after_release") }]
         .each do |change|
         expect(unmet("stalled-bodies") { |record| change.call(windows(record)) })
-          .to eq([["sibling calls succeed after the last release", "no call after a last release", "not measured"]])
+          .to eq([["attacked process: sibling calls succeed after the last release", "no call after a last release",
+                   "not measured"]])
       end
+      expect(unmet("stalled-bodies") { |record| windows(record, 1)["after_release"] = tally(10, timeout: 10) })
+        .to eq([["other process: sibling calls succeed after the last release", "0 of 10 succeeded, 10 timeout",
+                 "fail"]])
     end
 
     it "needs held slots and refusals, not timeouts, in the default configuration" do
@@ -351,10 +364,11 @@ RSpec.describe "bench hardening probes" do
     end
 
     it "measures nothing about stalled bodies that never held every slot" do
-      %w[default recommended-tls].each do |configuration|
+      { "default" => 2, "recommended-tls" => 3 }.each do |configuration, conditions|
         unheld = unmet("stalled-bodies", configuration: configuration) { |record| attack(record)["full_ms"] = nil }
         expect(unheld.map { |one| one.drop(1) })
-          .to eq([["the slots were never all held: 3 streams opened, 1 refused REFUSED_STREAM", "not measured"]] * 2)
+          .to eq([["the slots were never all held: 3 streams opened, 1 refused REFUSED_STREAM",
+                   "not measured"]] * conditions)
       end
     end
 

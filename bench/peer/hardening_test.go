@@ -130,6 +130,15 @@ func serveFrames(listener net.Listener, respond func(frameRequest) bool) {
 	}()
 }
 
+func awaitPing(framer *http2.Framer) {
+	for {
+		frame, err := framer.ReadFrame()
+		if _, ok := frame.(*http2.PingFrame); ok || err != nil {
+			return
+		}
+	}
+}
+
 func continuationEnded(framer *http2.Framer) bool {
 	frame, err := framer.ReadFrame()
 	continuation, ok := frame.(*http2.ContinuationFrame)
@@ -495,7 +504,7 @@ func TestHardeningChecksEachProcessAtTheTailsEnd(t *testing.T) {
 	}
 }
 
-// The server ends the first attack connection at once. What it does with the
+// The server ends the first attack connection at its first PING. What it does with the
 // identifying call of every further one keeps them from arriving in time.
 func TestHardeningJudgesNoLateAttackConnection(t *testing.T) {
 	ok, other := pidMessage(t), messageFrom(t, os.Getpid()+1)
@@ -520,7 +529,11 @@ func TestHardeningJudgesNoLateAttackConnection(t *testing.T) {
 					last.Store(monotonic())
 					return test.identify(request)
 				}
-				return request.ok(ok) && request.connection == 1
+				if request.ok(ok) && request.connection == 1 {
+					return true
+				}
+				awaitPing(request.framer)
+				return false
 			})
 			report, err := runHardening(t, config)
 			if err != nil {
@@ -648,11 +661,37 @@ func TestHardeningSendsHTTP1HeadsOnBothSidesOfTheLimit(t *testing.T) {
 	}
 }
 
+// A server that ends every connection after its identifying call was not
+// flooded, so there is nothing to judge.
+func TestHardeningNeedsFloodTrafficBeyondTheIdentifyingCall(t *testing.T) {
+	listener, config := hardeningListener(t, "unsent-flood")
+	config.AttackS = 0.5
+	opened := 0
+	hardeningProbes["unsent-flood"] = flood(func(a *attack, _ map[string]any) floodStep {
+		return func(c *rawH2) error {
+			opened++
+			c.abandon()
+			return net.ErrClosed
+		}
+	})
+	defer delete(hardeningProbes, "unsent-flood")
+	body := pidMessage(t)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { _, _ = w.Write(body) })}
+	if err := http2.ConfigureServer(server, nil); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	if _, err := runHardening(t, config); !errors.Is(err, errNoAttack) || opened == 0 {
+		t.Errorf("error %v after %d connections", err, opened)
+	}
+}
+
 // The probe's own loop sends harmless requests here, so the server sees what
 // each reported kind of bomb really is.
 func TestHardeningBombsTakeTurnsAsEveryKindOfRequest(t *testing.T) {
 	listener, config := hardeningListener(t, "bomb-kinds")
-	config.AttackS = 2.5 // three bombs, one a second
+	config.AttackS = 5 // room for three bombs, one a second, on a slow machine
 	hardeningProbes["bomb-kinds"] = bombs(func(address, kind string) []byte { return requestBlock(address, kind, 0) }, false)
 	defer delete(hardeningProbes, "bomb-kinds")
 	body := pidMessage(t)
@@ -678,17 +717,16 @@ func TestHardeningBombsTakeTurnsAsEveryKindOfRequest(t *testing.T) {
 		kindGRPC:     "POST " + unaryPath + " application/grpc trailers",
 	}
 	sent := report["attack"].(map[string]any)["bombs"].([]map[string]any)
-	if len(sent) != len(requests) || len(served) != len(sent) {
+	if len(sent) < len(bombKinds) || len(served) != len(sent) {
 		t.Fatalf("sent %d bombs, served %d", len(sent), len(served))
 	}
-	for _, bomb := range sent {
+	for index, bomb := range sent {
 		kind := bomb["kind"].(string)
+		if kind != bombKinds[index%len(bombKinds)] {
+			t.Errorf("bomb %d was %s", index, kind)
+		}
 		if request := <-served; request != requests[kind] {
 			t.Errorf("a %s bomb was %q", kind, request)
 		}
-		delete(requests, kind)
-	}
-	if len(requests) > 0 {
-		t.Errorf("no bomb of the kinds %v", requests)
 	}
 }

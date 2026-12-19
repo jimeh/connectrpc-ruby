@@ -173,18 +173,20 @@ func (a *attack) connect(ctx context.Context) *rawH2 {
 	return conn
 }
 
-var errNoAttack = errors.New("no attack connection reached the attacked process")
+var errNoAttack = errors.New("no attack traffic reached the attacked process")
 
 // floodStep writes one batch of frames. The caller holds the write lock and
 // flushes.
 type floodStep func(c *rawH2) error
 
 // flood keeps the attack window full: when the server ends the connection it
-// records how, opens the next one and goes on.
+// records how, opens the next one and goes on. Connections that all ended
+// before they took one batch are no attack.
 func flood(start func(a *attack, facts map[string]any) floodStep) func(*attack) (map[string]any, error) {
 	return func(a *attack) (map[string]any, error) {
 		facts := map[string]any{}
 		step := start(a, facts)
+		attacked := false
 		for a.window.Err() == nil {
 			conn := a.connect(a.reopening())
 			if conn == nil {
@@ -201,11 +203,12 @@ func flood(start func(a *attack, facts map[string]any) floodStep) func(*attack) 
 					}
 					break
 				}
+				attacked = true
 			}
 			release()
 			a.connections = append(a.connections, conn.describe(a.run))
 		}
-		if len(a.connections) == 0 {
+		if !attacked {
 			return nil, errNoAttack
 		}
 		return facts, nil

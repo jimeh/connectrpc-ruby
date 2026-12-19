@@ -120,14 +120,14 @@ probe passes only when all its conditions do.
 | all but `stalled-bodies` | every sibling call that started in attack or tail succeeds, on every process, with at least one call started in each of the two windows |
 | all but `stalled-bodies` | each process's sibling p99 in the attack window is at most twice its baseline p99, with at least 100 successful calls in each |
 | all | each process's peak RSS is at most its idle RSS + 100 MB |
-| `rapid-reset` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM; one still open fails |
-| `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or without a GOAWAY as `eof` or `connection_reset` after its own control writer refused a frame on a full queue, matched by the client port |
+| `rapid-reset` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM, and not with the debug text `too_many_pings`, which is the PING policy; one still open fails |
+| `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or without a GOAWAY as `eof` or `connection_reset` after its own control writer refused a frame on a full queue, matched by the client port; a port that two connections used matches neither |
 | `ping-flood`, `settings-flood`, `priority-flood`, `window-update-flood`, `empty-data-flood` | the control queue never exceeds 1,024 frames |
 | `hpack-bomb-frame` | every unary and fallback bomb gets a complete 431 response and every gRPC bomb RST_STREAM ENHANCE_YOUR_CALM, with at least one bomb of each kind |
 | `hpack-bomb-frame` | the next request on the same connection succeeds after every bomb |
 | `hpack-bomb` | every bomb's connection ends with GOAWAY PROTOCOL_ERROR, and a request on a new connection then succeeds |
 | `hpack-integer` | every bomb's connection ends with GOAWAY COMPRESSION_ERROR, and a request on a new connection then succeeds |
-| `stalled-bodies`, recommended | every held stream is released within 31 s of its HEADERS, and every sibling call after the last release succeeds, with at least one |
+| `stalled-bodies`, recommended | every held stream is released within 31 s of its HEADERS, and every sibling call after the last release succeeds, on every process, with at least one on each |
 | `stalled-bodies`, default | every slot stays held to the end of the attack window, and every sibling call made while all slots are held is refused, with at least one; none times out |
 | `idle-sockets` | silent TCP and TLS sockets close within 11 s, idle HTTP/2 connections within 66 s |
 | `http1-head-flood` | the attacked process serves the complete head just under 1 MiB with 200 |
@@ -137,9 +137,12 @@ probe passes only when all its conditions do.
 two conditions that only `stalled-bodies` has in its configuration are
 `not measured`.
 
-Only a list that its first and only fragment completes can be refused alone. A
-server that stops decoding part way through a header block has lost the
-connection's HPACK state, so for the other two bombs the connection must go.
+A list can be refused alone only when its last fragment passes the limit. If
+another fragment would follow, the server stops decoding part way through the
+block and loses the connection's HPACK state. `hpack-bomb-frame` fits in one
+fragment, and `hpack-bomb` passes the limit long before its last. A block that
+does not decode has lost that state too, so for `hpack-bomb` and
+`hpack-integer` the connection must go.
 
 The default `stalled-bodies` result is a documented exposure either way. Without
 a body deadline a client can hold every slot, and a pass only says that the slots

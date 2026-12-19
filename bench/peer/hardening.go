@@ -324,14 +324,13 @@ func (r *hardeningRun) mark(index int) {
 func (r *hardeningRun) processFacts(baselineStart uint64, attack *attack) []map[string]any {
 	facts := make([]map[string]any, len(r.processes))
 	for index, process := range r.processes {
-		role, held, released := "other", interval{}, interval{}
+		role, held := "other", interval{}
 		if index == 0 {
-			role = "attacked"
-			held, released = attack.held, attack.released
+			role, held = "attacked", attack.held
 		}
 		windows := map[string]interval{
 			"baseline": {baselineStart, r.attackStart}, "attack": {r.attackStart, r.attackEnd},
-			"tail": {r.attackEnd, r.tailEnd}, "held": held, "after_release": released,
+			"tail": {r.attackEnd, r.tailEnd}, "held": held, "after_release": attack.released,
 		}
 		tallies := map[string]any{}
 		for name, window := range windows {

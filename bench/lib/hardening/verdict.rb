@@ -25,6 +25,7 @@ module Bench
       REFUSALS = { "unary" => "status 431", "fallback" => "status 431", "grpc" => "reset #{CALM}" }.freeze
       # The ends of a stream whose whole response arrived.
       COMPLETE = %w[ok status invalid].freeze
+      PINGS = "too_many_pings"
       # How a connection looks that failed on its full control queue. The
       # server closes it without a GOAWAY.
       SILENT_ENDS = %w[eof connection_reset].freeze
@@ -140,10 +141,12 @@ module Bench
 
       # ---- floods ----------------------------------------------------------
 
+      # The PING policy uses the same code, and says nothing about resets.
       def calmed(attack)
         ends = attack.fetch("connections")
-        condition("every attack connection ends with GOAWAY #{CALM}", "all", tally_ends(ends),
-                  ends.empty? ? NOT_MEASURED : ends.all? { |connection| calm?(connection) })
+        held = ends.all? { |one| calm?(one) && one.fetch("goaway").fetch("debug") != PINGS }
+        condition("every attack connection ends with GOAWAY #{CALM}, not for its pings", "all", tally_ends(ends),
+                  ends.empty? ? NOT_MEASURED : held)
       end
 
       def calm?(connection)
@@ -163,13 +166,14 @@ module Bench
       # A full control queue ends a connection without a GOAWAY, and so do
       # other faults. A silent end counts only for a connection whose own
       # control writer, matched by the prober's port, refused a frame for that
-      # reason.
+      # reason. A port that two connections used names neither of them.
       def pings(attack, record)
         ends = attack.fetch("connections")
         full = process_stats(record, attacked(record)).fetch("control_queue_full_ports")
-        others = ends.reject { |one| calm?(one) && one.fetch("goaway").fetch("debug") == "too_many_pings" }
+        others = ends.reject { |one| calm?(one) && one.fetch("goaway").fetch("debug") == PINGS }
         silent, wrong = others.partition { |one| SILENT_ENDS.include?(one.fetch("end")) }
-        unexplained = silent.reject { |one| full.to_a.include?(one.fetch("port")) }
+        ports = ends.map { |one| one.fetch("port") }.tally
+        unexplained = silent.reject { |one| full.to_a.include?(one.fetch("port")) && ports[one.fetch("port")] == 1 }
         observed = tally_ends(ends)
         observed += "; #{unexplained.size} silent #{full ? 'without a' : 'with an unobserved'} full queue" if
           unexplained.any?
@@ -253,7 +257,7 @@ module Bench
         conditions = if record.fetch("configuration") == "default"
                        [held_to_the_end(attack), refused_while_held(windows["held"])]
                      else
-                       [released(attack), after_release(windows["after_release"])]
+                       [released(attack), *record.fetch("report").fetch("processes").map { |one| after_release(one) }]
                      end
         return conditions if attack.fetch("full_ms")
 
@@ -282,9 +286,10 @@ module Bench
                   "#{observed}: #{stream_ends(attack)}", times.empty? ? NOT_MEASURED : late.zero?)
       end
 
-      # tally is nil when its window never began.
-      def after_release(tally)
-        name = "sibling calls succeed after the last release"
+      # The process has no such window when it never began.
+      def after_release(process)
+        tally = windows(process)["after_release"]
+        name = "#{process.fetch('role')} process: sibling calls succeed after the last release"
         return condition(name, "all, at least 1", "no call after a last release", NOT_MEASURED) if
           tally.nil? || tally.fetch("calls").zero?
 
