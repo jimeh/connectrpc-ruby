@@ -170,7 +170,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     stream = @streams[id]
     case kind(id)
     when :idle then return fail!(PROTOCOL)
-    when :complete, :peer, :skipped then return answer_once(id)
+    when :complete, :peer, :skipped then return server? && answer_once(id)
     when :local then return
     end
 
@@ -336,7 +336,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   private
 
   # DATA after the peer ended the stream, or never opened it: one
-  # STREAM_CLOSED for each id, as net/http sends.
+  # STREAM_CLOSED for each id, as net/http sends. Go's clients drop it instead.
   def answer_once(id)
     return if @answered.include?(id)
 
