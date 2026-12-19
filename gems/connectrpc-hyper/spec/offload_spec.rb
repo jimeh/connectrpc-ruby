@@ -50,9 +50,10 @@ RSpec.describe "Inside an Async reactor" do
       # its own clock, and that timer can fire before the client's deadline
       # (on Windows Go reads the coarse interrupt time, so it can fire up to a
       # clock tick early), ending the call canceled. The raw peer never resets
-      # at a deadline, so only the client's own deadline ends this call.
-      def stall(client, timeout:)
-        client.call(RAW_UNARY, MSG.new, metadata: { "x-scenario" => "stall" }, timeout: timeout)
+      # at a deadline, so only the client's own deadline or cancellation ends
+      # this call.
+      def stall(client, timeout:, **)
+        client.call(RAW_UNARY, MSG.new, metadata: { "x-scenario" => "stall" }, timeout: timeout, **)
       end
       def ticks_during(task)
         ticks = 0
@@ -154,7 +155,10 @@ RSpec.describe "Inside an Async reactor" do
 
   # Ruby 3.4 gives a scheduler's hook a plain proc, and a cancelled scheduler
   # could unwind the waiting frame while the body still runs, so waits offer
-  # the hook only on Ruby 4.0. The pool records each hand-off and runs it.
+  # the hook only on Ruby 4.0. The pool records each hand-off and runs it. An
+  # answered call may never wait, as a result ready at its first poll is taken
+  # without one, so this call is never answered and is canceled only once a
+  # wait body runs.
   it "#{offload ? 'hands' : 'never hands'} a native wait to a scheduler's blocking_operation_wait hook" do
     output, status = reactor_child(<<~RUBY, pool: false)
       handed = 0
@@ -164,14 +168,24 @@ RSpec.describe "Inside an Async reactor" do
         Thread.new { work.call }.join
       end
       pool.define_singleton_method(:close) { nil }
-      peer_client = client(#{peer['grpc_h2c'].dump}, ConnectRPC::Hyper::Transport.new)
+      stalled = raw_client
+      source = ConnectRPC::CancellationSource.new
+      canceler = Thread.new do
+        running
+        source.cancel
+      end
       Fiber.set_scheduler(Async::Scheduler.new(worker_pool: pool))
-      task = Async { peer_client.unary(MSG.new(value: "hook"), timeout: 5).message.value }
+      task = Async do
+        stall(stalled, timeout: 20, cancellation: source.token)
+      rescue ConnectRPC::Error => e
+        e.code
+      end
       Fiber.set_scheduler(nil)
+      canceler.join
       p [task.result, handed.positive?]
     RUBY
     expect(status).to be_success
-    expect(eval(output.lines.last)).to eq(["hook", offload]) # rubocop:disable Security/Eval
+    expect(eval(output.lines.last)).to eq(["canceled", offload]) # rubocop:disable Security/Eval
   end
 
   it "blocks the reactor without the worker pool" do
