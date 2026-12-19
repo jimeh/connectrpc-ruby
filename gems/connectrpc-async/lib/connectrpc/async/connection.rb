@@ -362,17 +362,26 @@ module ConnectRPC
 
         # Mirror async-http 0.105.0 and Async 2.46's eager Task#async, publishing
         # the actual transient reader before EOF/error can reenter retirement.
+        # With a `read_batch`, the reader yields to the reactor after that many
+        # frames, each read and applied in full, so buffered input cannot keep
+        # every other fiber waiting. It never yields once the connection closed.
         def read_in_background(parent: ::Async::Task.current)
           raise "Connection is closed!" if closed?
           raise ::Async::Task::FinishedError if parent.finished?
 
+          batch = read_batch
           reader = @reader_task = ::Async::Task.new(parent, transient: true) do |task|
             @reader = task
             task.annotate("#{version} reading data for #{self.class}.")
+            read = 0
             begin
               until closed?
                 consume_window
                 read_frame
+                next unless batch && (read += 1) >= batch
+
+                read = 0
+                task.yield unless closed?
               end
             rescue StandardError => e
               # Upstream forwards the original reader failure through close.
@@ -440,6 +449,9 @@ module ConnectRPC
         def retirement_started? = !!@resource&.finished? || !!@resource&.send(:raw_failed?)
 
         private
+
+        # Frames the reader applies between yields; nil never yields.
+        def read_batch = nil
 
         # Only server connections have a request queue.
         def close_requests = nil
@@ -1789,6 +1801,9 @@ module ConnectRPC
         # stream is reset with REFUSED_STREAM, which a client may retry.
         REFUSAL = Object.new.freeze
 
+        # Frames the server reader applies before it yields to the reactor.
+        READ_BATCH = 32
+
         # The advertised SETTINGS_MAX_CONCURRENT_STREAMS, enforced whether or
         # not the client has acknowledged it.
         attr_accessor :stream_limit
@@ -1938,6 +1953,11 @@ module ConnectRPC
         end
 
         private
+
+        # One reactor serves every connection, and buffered input never makes
+        # the reader wait, so a client flooding frames would otherwise starve
+        # every other connection and handler in the process.
+        def read_batch = READ_BATCH
 
         # A HEADERS or DATA write forgives the next client PING. As in
         # grpc-go's loopy writer, that happens before the frame is encoded,

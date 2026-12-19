@@ -963,6 +963,21 @@ Connect and fallback clients that send larger headers. gRPC and gRPC-Web
 requests stay bound by core's 64 KiB gRPC field limit, so a larger setting
 does not admit larger gRPC headers or trailers.
 
+### Reader fairness
+
+One reactor thread serves every connection of a Host, or of a Falcon worker.
+Since 0.5.7, each HTTP/2 connection's reader yields to the reactor after every
+32 frames it reads and applies, so a client that keeps its socket buffer full,
+for example with PRIORITY frames or a rapid reset (CVE-2023-44487), shares the
+reactor with other connections and handlers instead of stalling them. Before,
+the reader yielded only when the socket had nothing buffered. The yield falls
+between complete frames, never inside one, and the batch size is not an option.
+Go servers need no such rule, since each connection has its own goroutine.
+
+The yield keeps other connections served; it does not limit how much CPU a
+flooding connection takes, or how many reset requests reach dispatch. The
+reader of a client `Transport` connection does not yield.
+
 ### Accept errors
 
 Since 0.3.0, accept errors that come from exhausted resources never stop a
