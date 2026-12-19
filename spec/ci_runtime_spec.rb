@@ -148,14 +148,14 @@ RSpec.describe "CI check mapping" do
   let(:control_jobs) { %w[scope ci_result] }
   let(:jobs) { all_jobs.except(*hyper_jobs, *control_jobs) }
 
-  it "preserves all 27 existing checks and adds browser, metrics, health, Sentry and lowest-allowed leaves" do
+  it "preserves all 27 existing checks and adds browser, metrics, health, Sentry, HTTP/2 and lowest-allowed leaves" do
     expect(all_jobs.keys).to include(*hyper_jobs)
     core = %w[static specs package interop conformance]
     backend = %w[async_specs async_interop]
     falcon = %w[falcon_specs falcon_interop]
     metrics = %w[prometheus yabeda]
     expect(jobs.keys).to match_array([*core, "rails", "floors", *backend, "rack", "testing", "rbs", *falcon, "otel",
-                                      *metrics, "health", "sentry", "browser_grpc_web", "examples"])
+                                      *metrics, "health", "sentry", "http2", "browser_grpc_web", "examples"])
     count = lambda do |names|
       jobs.slice(*names).values.sum do |job|
         matrix = job.dig("strategy", "matrix") || {}
@@ -169,14 +169,16 @@ RSpec.describe "CI check mapping" do
     expect(count.call(["rack"])).to eq(2)
     expect(count.call(["testing"])).to eq(2)
     expect(count.call(["rbs"])).to eq(2)
-    expect(count.call(jobs.keys - [*metrics, "health", "sentry", "browser_grpc_web", "examples", "floors"])).to eq(27)
+    added = [*metrics, "health", "sentry", "http2", "browser_grpc_web", "examples", "floors"]
+    expect(count.call(jobs.keys - added)).to eq(27)
     expect(count.call(["otel"])).to eq(2)
     expect(count.call(["browser_grpc_web"])).to eq(2)
     expect(count.call(metrics)).to eq(4)
     expect(count.call(["health"])).to eq(2)
     expect(count.call(["sentry"])).to eq(2)
+    expect(count.call(["http2"])).to eq(2)
     expect(count.call(["floors"])).to eq(10)
-    expect(count.call(jobs.keys - ["examples"])).to eq(47)
+    expect(count.call(jobs.keys - ["examples"])).to eq(49)
     expect(all_jobs.keys).to include(*control_jobs)
     jobs.each do |name, job|
       expect(job.fetch("needs")).to eq("scope")
@@ -197,6 +199,7 @@ RSpec.describe "CI check mapping" do
     metrics.each { |name| expect(commands.fetch(name).first).to eq("mise run #{name}:verify") }
     expect(commands.fetch("health").first).to eq("mise run health:verify")
     expect(commands.fetch("sentry").first).to eq("mise run sentry:verify")
+    expect(commands.fetch("http2").first).to eq("mise run http2:verify")
     expect(commands.fetch("browser_grpc_web").first).to eq("mise run browser:verify")
     expect(commands.fetch("browser_grpc_web")[1]).to include("mise run async:conformance:web",
                                                              "mise run falcon:conformance:web",
@@ -882,8 +885,8 @@ RSpec.describe "Optional Rack CI boundary" do
   end
 end
 
-RSpec.describe "Optional OpenTelemetry, metrics, health and Sentry CI boundaries" do
-  %w[otel prometheus yabeda health sentry].each do |name|
+RSpec.describe "Optional OpenTelemetry, metrics, health, Sentry and HTTP/2 engine CI boundaries" do
+  %w[otel prometheus yabeda health sentry http2].each do |name|
     it "keeps the independent #{name} context and CI override aligned" do
       root = File.expand_path("..", __dir__)
       local, ci = [nil, "ci"].map do |mode|

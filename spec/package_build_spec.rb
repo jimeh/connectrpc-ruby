@@ -160,6 +160,7 @@ RSpec.describe SignatureArchive::Links do
       expect { described_class.check_markdown(specification.name, markdown, specification.files) }.not_to raise_error
       specification.name
     end
-    expect(names).to match_array(ReleaseTrain::NAMES)
+    # The HTTP/2 engine is not released, so the train must not contain it.
+    expect(names).to match_array([*ReleaseTrain::NAMES, "connectrpc-http2"])
   end
 end

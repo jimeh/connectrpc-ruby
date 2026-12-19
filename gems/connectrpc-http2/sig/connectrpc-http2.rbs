@@ -1,0 +1,92 @@
+module ConnectRPC
+  # An unreleased HTTP/2 engine. Its API is unstable for 0.x.
+  module HTTP2
+    VERSION: String
+
+    type result = :complete | :peer_reset | :local_reset | :refused | :unsent | :connection_lost
+
+    class Error < StandardError
+    end
+
+    class ConnectionError < Error
+      attr_reader code: Integer
+      def initialize: (?String? message, ?code: Integer, ?remote: bool) -> void
+      def remote?: () -> bool
+    end
+
+    class StreamError < Error
+      attr_reader code: Integer
+      def initialize: (?String? message, ?code: Integer, ?remote: bool) -> void
+      def remote?: () -> bool
+    end
+
+    class UnavailableError < Error
+    end
+
+    class StateError < Error
+    end
+
+    class TimeoutError < Error
+    end
+
+    module ErrorCode
+      NO_ERROR: Integer
+      PROTOCOL_ERROR: Integer
+      INTERNAL_ERROR: Integer
+      FLOW_CONTROL_ERROR: Integer
+      SETTINGS_TIMEOUT: Integer
+      STREAM_CLOSED: Integer
+      FRAME_SIZE_ERROR: Integer
+      REFUSED_STREAM: Integer
+      CANCEL: Integer
+      COMPRESSION_ERROR: Integer
+      CONNECT_ERROR: Integer
+      ENHANCE_YOUR_CALM: Integer
+      INADEQUATE_SECURITY: Integer
+      HTTP_1_1_REQUIRED: Integer
+    end
+
+    # SETTINGS values. `Settings.new` is RFC 9113's initial values.
+    class Settings < Data
+      DEFAULT: Settings
+
+      attr_reader header_table_size: Integer
+      attr_reader enable_push: bool
+      attr_reader max_concurrent_streams: Integer?
+      attr_reader initial_window_size: Integer
+      attr_reader max_frame_size: Integer
+      attr_reader max_header_list_size: Integer?
+
+      def self.new: (?header_table_size: Integer, ?enable_push: bool, ?max_concurrent_streams: Integer?,
+                     ?initial_window_size: Integer, ?max_frame_size: Integer,
+                     ?max_header_list_size: Integer?) -> instance
+      def with: (?header_table_size: Integer, ?enable_push: bool, ?max_concurrent_streams: Integer?,
+                 ?initial_window_size: Integer, ?max_frame_size: Integer,
+                 ?max_header_list_size: Integer?) -> self
+    end
+
+    # Local limits that are not SETTINGS.
+    class Limits < Data
+      attr_reader connection_window: Integer
+      attr_reader control_frames: Integer
+
+      def self.new: (?connection_window: Integer, ?control_frames: Integer) -> instance
+      def with: (?connection_window: Integer, ?control_frames: Integer) -> self
+    end
+
+    # How a stream ended, or nil results while it is open.
+    class Outcome < Data
+      attr_reader result: result?
+      attr_reader code: Integer?
+      attr_reader error: StandardError?
+
+      def self.new: (?result: result?, ?code: Integer?, ?error: StandardError?, ?early: bool, ?headers_received: bool,
+                     ?end_written: bool, ?reset_written: bool) -> instance
+      def early?: () -> bool
+      def headers_received?: () -> bool
+      def end_written?: () -> bool
+      def reset_written?: () -> bool
+      def unprocessed?: () -> bool
+    end
+  end
+end

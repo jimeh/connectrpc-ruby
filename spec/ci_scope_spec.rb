@@ -255,7 +255,7 @@ RSpec.describe CIScope do
           path = File.join(directory, file)
           next [] unless File.file?(path)
 
-          File.binread(path).scan(%r{(?:\.\./|gems/)(connectrpc-[a-z-]+)}).flatten
+          File.binread(path).scan(%r{(?:\.\./|gems/)(connectrpc-[a-z0-9-]+)}).flatten
               .select { |target| graph.node?(target) && target != name }.map { |target| [file, target] }
         end
         outside = references.reject { |_file, target| graph.closure(name).include?(target) }
@@ -360,7 +360,7 @@ RSpec.describe CIScope do
       end
       packages = lambda do |task|
         text = [*task.fetch("run"), task.fetch("dir").to_s, *task.fetch("env")].join("\n")
-        text.scan(%r{gems/(connectrpc-[a-z-]+)}).flatten.uniq
+        text.scan(%r{gems/(connectrpc-[a-z0-9-]+)}).flatten.uniq
       end
       references = legs.flat_map do |leg, commands, consumed|
         reach = consumed == CIScope::ANY ? nil : consumed.flat_map { |package| [package, *graph.closure(package)] }

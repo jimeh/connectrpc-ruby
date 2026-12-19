@@ -84,6 +84,33 @@ module APICheck
     puts "Public API consumers: #{count} positive files, #{cases.size} exact negative diagnostics " \
          "(Ruby #{RUBY_VERSION})"
     falcon_only(root: root, working: working, installed: installed, tools: tools)
+    http2_only(root: root, working: working, tools: tools) unless installed
+  end
+
+  # The HTTP/2 engine is unreleased and independent of core, so its signatures
+  # are checked from source and alone.
+  def self.http2_only(root:, working:, tools:)
+    FileUtils.cp_r(File.join(root, "typecheck/http2"), working)
+    signatures = File.join(root, "gems/connectrpc-http2/sig")
+    RBSHarness.capture!([*tools, "rbs", "-I", signatures, "validate"], working: working)
+    File.write(File.join(working, "Steepfile.http2"), <<~STEEP)
+      target :http2 do
+        signature #{Pathname(signatures).relative_path_from(Pathname(working)).to_s.dump}
+        check 'http2'
+        configure_code_diagnostics(Steep::Diagnostic::Ruby.strict)
+      end
+    STEEP
+    command = [*tools, "steep", "check", "--jobs=1", "--no-daemon", "--steepfile=Steepfile.http2"]
+    positive = RBSHarness.capture!([*command, "http2/positive.rb"], working: working)
+    File.write(File.join(working, "http2-only-positive.log"), positive)
+    output, status = Open3.capture2e(*command, "http2/negative.rb", chdir: working)
+    File.write(File.join(working, "http2-only-negative.log"), output)
+    actual = output.scan(/Diagnostic ID: (\S+)/).flatten
+    unless status.exitstatus == 1 && actual == ["Ruby::ArgumentTypeMismatch"]
+      raise "Wrong HTTP/2 engine diagnostic: #{status.exitstatus}, #{actual.inspect}\n#{output}"
+    end
+
+    puts "HTTP/2 engine value types passed alone; a mistyped setting rejected exactly once"
   end
 
   def self.falcon_only(root:, working:, installed:, tools:)

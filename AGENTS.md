@@ -143,6 +143,15 @@ platform gem with rb-sys-dock in a disposable copy (digest-pinned images,
 `.github/workflows/hyper-gems.yml` builds and smokes all nine archives for CI
 and the release; `ReleaseTrain::PLATFORMS` makes the candidate check them.
 
+Unreleased HTTP/2 engine: `gems/connectrpc-http2/` holds the standalone engine
+of [the plan](docs/plans/http2-engine.md); read its D3 and D9 first. No other gem
+may depend on it or load it until the plan's phase that says so, and it stays out
+of `ReleaseTrain`, Release Please and `APICheck::PACKAGES` until phase 3b. Its
+`lib/` names no RPC, gRPC, Rack or `Protocol::HTTP` concept; `boundary_spec.rb`
+enforces that. The `http2:` bundle uses `vendor/http2` and `coverage/http2`. The
+property test's `reference_model.rb` is written from RFC 9113, never from the
+model.
+
 Public API changes must update the owning gem's signatures, the supported/SPI
 inventory and focused caller evidence. Read [RBS guidance](docs/rbs.md) before
 changing those surfaces; run `rbs:check` for consumers, inventory and strict core

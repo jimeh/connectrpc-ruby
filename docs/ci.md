@@ -35,6 +35,7 @@ Windows job wait for other jobs, because they need the cross-built gems:
 | Yabeda metrics | 3.4.12, 4.0.9 | `mise run yabeda:verify` |
 | Health service | 3.4.12, 4.0.9 | `mise run health:verify` |
 | Sentry tracing | 3.4.12, 4.0.9 | `mise run sentry:verify` |
+| HTTP/2 engine | 3.4.12, 4.0.9 | `mise run http2:verify` |
 | Browser gRPC-Web | 3.4.12, 4.0.9 | `mise run browser:verify`, then `async:conformance:web`, `falcon:conformance:web` and `rack:conformance:web` |
 | Runnable examples | 4.0.9 | `mise run example:verify` |
 | Hyper specs, interop and package | 3.4.12, 4.0.9 | `mise run hyper:verify` |
@@ -627,6 +628,14 @@ The Prometheus lane includes real Rack, Async and Falcon hosts and a forked
 `DirectFileStore` check; the Yabeda lane records through `yabeda/testing`. Both
 install their archives offline into a fresh external GEM_HOME and check
 workspace cleanliness.
+
+## HTTP/2 engine lane
+
+The `http2` job runs `http2:verify` once per pinned Ruby with its own
+`gems/connectrpc-http2/Gemfile`, `vendor/http2/bundle` and
+`vendor/http2/bundler`, validated through `http2:tools` like the metrics lanes.
+The gem is unreleased, so it has no `floors` leaf, and neither the release
+train nor the installed RBS checks include it.
 
 ## Optional Sentry lane
 
