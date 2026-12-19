@@ -13,8 +13,8 @@ module ConnectRPC
       private_constant :MAX_RECEIVE_WINDOW
 
       # The Host owns no tunnels or socket handoff, so its fallback receives no
-      # CONNECT request and cannot switch protocols. Plain CONNECT has no path
-      # and fails in core routing before reaching this guard.
+      # CONNECT request and cannot switch protocols. The HTTP/2 stream resets
+      # plain CONNECT before dispatch.
       class FallbackGuard
         def initialize(fallback)
           @fallback = fallback

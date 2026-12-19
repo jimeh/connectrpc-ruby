@@ -119,7 +119,8 @@ RSpec.describe "Falcon HTTP wire lifecycle" do
           raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
           implementation = protocol == :h2 ? Async::HTTP::Protocol::HTTP2 : Async::HTTP::Protocol::HTTP1
           connection = implementation.client(raw)
-          response = connection.call(Protocol::HTTP::Request["GET", "/callback", {}, nil, authority: "localhost"])
+          request = Protocol::HTTP::Request["GET", "/callback", {}, nil, scheme: "http", authority: "localhost"]
+          response = connection.call(request)
           expect(response.status).to eq(200)
           if protocol == :http1
             expect(response.read.to_s).to eq(payload)

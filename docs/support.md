@@ -535,8 +535,10 @@ the value `trailers` (case-insensitive).
 
 Request pseudo-headers must precede ordinary fields and occur at most once.
 Requests need a method, scheme and nonempty path, except for plain CONNECT,
-which needs an authority and omits scheme and path. The hosts reset plain
-CONNECT and return 501 for extended CONNECT. Neither reaches the fallback.
+which needs an authority and omits scheme and path. Both hosts reset plain
+CONNECT. Falcon rejects extended CONNECT with 501. The Async `Host` keeps
+its usual routing and returns 501 for extended CONNECT routed to a configured
+fallback, before calling it.
 Trailers must end the stream and contain no pseudo-headers. Invalid trailers
 reset the stream and fail a pending body read. The handler may already have
 started by then.

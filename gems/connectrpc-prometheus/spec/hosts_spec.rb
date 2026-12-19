@@ -101,10 +101,10 @@ RSpec.describe "Host completion classification" do
     end
   end
 
-  it "records a Falcon HTTP/1 listener rejection by decision" do
+  it "records a Falcon HTTP/2 listener rejection by decision" do
     reactor do |task|
       falcon(server: server(instrumentation: bus)) do |_host, origin|
-        status, = h2(origin, echo.path, protocol: "websocket")
+        status, = h2(origin, echo.path, method: "CONNECT", protocol: "websocket")
         expect(status).to eq(501)
         wait_until(task, "host rejection completion") { total(:grpc_server_rejected_total).positive? }
         expect(value(:grpc_server_rejected_total, MetricsHelpers::ECHO_LABELS.merge(reason: "host_rejected")))

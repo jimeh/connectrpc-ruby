@@ -6,7 +6,8 @@ RSpec.describe "Falcon native gRPC-Web" do
   def web_request(connection, origin, bytes, text: false, route: AsyncHelpers::ECHO::ECHO.path)
     media = text ? "application/grpc-web-text+proto" : "application/grpc-web+proto"
     connection.call(Protocol::HTTP::Request["POST", route, { "content-type" => media },
-                                            [text ? [bytes].pack("m0") : bytes], authority: URI(origin).authority])
+                                            [text ? [bytes].pack("m0") : bytes],
+                                            scheme: "http", authority: URI(origin).authority])
   end
 
   %w[CANCEL INTERNAL_ERROR].each do |label|

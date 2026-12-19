@@ -5,7 +5,8 @@ RSpec.describe "Falcon Rack body cleanup" do
     raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
     implementation = protocol == :h2 ? Async::HTTP::Protocol::HTTP2 : Async::HTTP::Protocol::HTTP1
     connection = implementation.client(raw)
-    response = connection.call(Protocol::HTTP::Request["GET", "/fallback", {}, nil, authority: "localhost"])
+    request = Protocol::HTTP::Request["GET", "/fallback", {}, nil, scheme: "http", authority: "localhost"]
+    response = connection.call(request)
     [response.status, response.read.to_s]
   ensure
     AsyncHelpers::INTERNAL.raw_close(raw)

@@ -49,7 +49,7 @@ RSpec.describe "Real Falcon process-worker lifecycle" do
           frame = [0, bytes.bytesize].pack("CN") + bytes
           response = connection.call(Protocol::HTTP::Request["POST", declaration.path,
                                                              { "content-type" => "application/grpc-web" }, [frame],
-                                                             authority: URI(origin).authority])
+                                                             scheme: "http", authority: URI(origin).authority])
           first = +"".b
           first << response.body.read while first.bytesize < frame.bytesize
           expect(first).to eq(frame)

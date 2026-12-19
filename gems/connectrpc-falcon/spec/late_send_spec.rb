@@ -42,7 +42,7 @@ RSpec.describe "Falcon gRPC-Web sends after a successful terminal" do
           response = connection.call(Protocol::HTTP::Request["POST", rpc.path,
                                                              { "content-type" => "application/grpc-web+proto" },
                                                              [frame(message("request"))],
-                                                             authority: URI(origin).authority])
+                                                             scheme: "http", authority: URI(origin).authority])
           expect(response.status).to eq(200)
           expect(response.read).to eq(frame(message("reply")) + frame("grpc-status: 0\r\n", 128))
           wait_until(task, "processing_finished send attempt") { rejected.size == 1 }
