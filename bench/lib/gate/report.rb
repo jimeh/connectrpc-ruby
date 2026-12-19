@@ -19,6 +19,7 @@ module Bench
         def decided = tries.index { |results| Verdict::FINAL.include?(Verdict.cell(results)) } || (tries.size - 1)
         def results = tries[decided]
         def outcome = Verdict.cell(results)
+        def title = Report.title(unit.item, [name, entry])
         def verdict = settled || outcome == Verdict::NOT_MEASURED ? outcome : Verdict::MORE_ROUNDS
         def close? = outcome != Verdict::NOT_MEASURED && results.any?(&:close?)
         def kept? = decided < tries.size - 1
@@ -27,6 +28,9 @@ module Bench
         def contradicts?(later) = (Verdict::FINAL - [outcome]).include?(Verdict.cell(later))
         def label = "#{verdict}#{', kept' if kept?}#{', contradicted by a repeat' if contradicted?}"
       end
+
+      # What names a cell within its group. The soak's cells are its servers.
+      def self.title(item, key) = item == "soak" ? key.join(" ") : key.last
 
       def initialize(store)
         @store = store
@@ -228,7 +232,7 @@ module Bench
         note = if index == cell.decided then " (counts)"
                elsif index > cell.decided && cell.contradicts?(results) then " (contradicts)"
                end
-        [cell.unit.cell, cell.entry, index.zero? ? "first" : "repeat #{index}", *figures,
+        [cell.unit.cell, cell.title, index.zero? ? "first" : "repeat #{index}", *figures,
          "#{Verdict.cell(results)}#{note}"]
       end
 
@@ -268,14 +272,17 @@ module Bench
         ratios = ratios(block, attempt)
         return "not compared" if ratios.empty?
 
-        missed = ratios.reject { |_, metric, ratio| metric.meets?(ratio) }
-                       .map { |key, metric, ratio| "#{key.last} #{metric.label} #{percent(ratio)}" }
+        missed = ratios.reject { |_, metric, ratio| metric.meets?(ratio) }.map do |key, metric, ratio|
+          "#{self.class.title(block.item, key)} #{metric.label} #{percent(ratio)}"
+        end
         missed.empty? ? "none" : missed.join(", ")
       end
 
-      # Each metric's ratio over the passes that an attempt had finished.
+      # Each metric's ratio over the passes that an attempt had finished, with
+      # every round of the block.
       def ratios(block, attempt)
-        rounds = attempt.accepted.group_by(&:pass)
+        planned = block.units.group_by(&:pass)
+        rounds = attempt.accepted.group_by(&:pass).select { |pass, units| units == planned[pass] }
         entries(block.units.first).product(Verdict::METRICS.fetch(block.item)).filter_map do |key, metric|
           values = (1..@plan.engines.size).map do |pass|
             pooled(rounds.fetch(pass, []).map { |unit| figures(attempt, unit).dig(key, metric.id) }) if rounds[pass]

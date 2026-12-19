@@ -84,6 +84,7 @@ module Bench
           store = File.exist?(path(directory)) ? load(directory) : create(directory, settings, source)
           store.hold(lock)
           store.check(settings, source)
+          store.seal_interrupted
           yield store
         end
       end
@@ -175,7 +176,6 @@ module Bench
 
       # Records a new attempt, which replaces the earlier ones as a whole.
       def start(block)
-        attempts(block).last&.then { |last| block.units.each { |unit| seal(last, unit) } }
         (data["attempts"][block.id] ||= []) << { "units" => {} }
         save
         attempts(block).last
@@ -191,6 +191,14 @@ module Bench
       def seal(attempt, unit)
         file = evidence(attempt, unit)
         attempt.units[unit.id] = attempt.state(unit).merge("sha256" => self.class.digest(file)) if File.exist?(file)
+      end
+
+      # A killed gate run could not seal the results of its last unit.
+      def seal_interrupted
+        plan.blocks.flat_map { |block| attempts(block) }.each do |attempt|
+          attempt.block.units.each { |unit| seal(attempt, unit) unless attempt.state(unit)["sha256"] }
+        end
+        save
       end
 
       # Applies the measurement rules' outcome: more rounds for the cells to
@@ -223,9 +231,11 @@ module Bench
       private
 
       def intact?(attempt, unit)
-        recorded = attempt.state(unit)["sha256"] or return true
+        state = attempt.state(unit)
+        return true unless state["results"] || state["sha256"]
+
         file = evidence(attempt, unit)
-        File.exist?(file) && self.class.digest(file) == recorded
+        File.exist?(file) && [nil, self.class.digest(file)].include?(state["sha256"])
       end
     end
   end

@@ -16,7 +16,8 @@ module Bench
         "other_close_error" => "closed", "expired" => "drains"
       }.freeze
       DRIVER = { "reacquired" => "acquisitions", "repeat_heads" => "heads" }.freeze
-      MEMORY = %w[rss_kb heap_bytes heap_live_slots old_objects gc major_gc uordblks fordblks].freeze
+      MEMORY = %w[rss_kb heap_bytes heap_live_slots live_slot_bytes old_objects gc major_gc uordblks hblkhd
+                  fordblks].freeze
 
       def initialize(lines)
         previous = {}

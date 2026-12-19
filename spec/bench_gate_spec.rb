@@ -13,7 +13,7 @@ require_relative "../bench/lib/output"
 
 # The HTTP/2 engine gate's run and report (docs/development.md, "HTTP/2 engine
 # gate"), over stub tools and synthetic results.
-module BenchGateSpec
+module BenchGateSpec # rubocop:disable Metrics/ModuleLength
   ROOT = File.expand_path("..", __dir__)
   ENV_CLEAN = { "RUBYOPT" => nil, "BUNDLE_GEMFILE" => nil, "BUNDLER_SETUP" => nil, "RUBYLIB" => nil }.freeze
   SOURCE = { "revision" => "a" * 40, "dirty" => false, "files" => { "Gemfile.lock" => "1" } }.freeze
@@ -68,13 +68,15 @@ module BenchGateSpec
     measured = { "cpu" => { "per_1000_calls_s" => cpu }, "quiescent_rss_kb" => 1_000,
                  "samples" => [{ "rss_kb" => 1_000 + growth }] }
     client = { "completed" => calls * 10 }
-    sides = { "client" => client.merge(measured) }
+    sides = { "client" => client.merge(measured), "server" => {} }
     sides = { "server" => measured, "client" => client } if key["kind"] == "host"
+    environments = [process(key["ruby"], key["engine"]), { "go" => "go1.27.3" }]
     [key.merge("type" => "run", "status" => "passed",
                "schedule" => { "window_start" => 0, "window_end" => 10 * SECOND }),
      *sides.map { |role, side| key.merge("type" => "side", "role" => role, **side) },
-     key.merge("type" => "process_environment", "role" => sides.keys.first,
-               "environment" => process(key["ruby"], key["engine"]))]
+     *sides.keys.zip(environments).map do |role, environment|
+       key.merge("type" => "process_environment", "role" => role, "environment" => environment)
+     end]
   end
 
   def process(ruby, engine)
@@ -82,7 +84,8 @@ module BenchGateSpec
   end
 
   # The committed soak as if the unit had measured it, with the RSS of the
-  # engine's sides under load and after the last GC.
+  # engine's sides under load and after the last GC, and what it did not record
+  # yet.
   def soak_events(unit, peak = 100_000, post = 80_000)
     events = File.readlines(SOAK).map { |line| JSON.parse(line) }
     events.first.merge!(SOURCE.slice("revision", "dirty"))
@@ -93,7 +96,8 @@ module BenchGateSpec
       event["environment"] = process(unit.ruby, unit.engine) if event["type"] == "prepared"
       next unless event["memory"]
 
-      event["memory"]["rss_kb"] = event["type"] == "finish" ? post : peak
+      event["memory"].merge!("rss_kb" => event["type"] == "finish" ? post : peak, "live_slot_bytes" => 10_000_000)
+      event["memory"]["mallinfo2"]["hblkhd"] = 2_000_000
     end
   end
 
@@ -281,6 +285,12 @@ RSpec.describe Bench::Gate do
       end
       expect(problem(server, rows.call({ "ruby" => "4.0.9" }))).to start_with("the rounds with a run is ")
       expect(problem(server, rows.call({}))).to start_with("the rounds with a run is ")
+      [%w[server client], %w[client server]].each do |kept, doubled|
+        records = BenchGateSpec.records(server)
+        row = records.find { |record| record["type"] == "side" && record["role"] == doubled }
+        records.insert(1, row.merge("round" => 2, "completed" => 90_000))
+        expect(problem(server, records)).to start_with("the rounds with a side is "), "with one #{kept} row a round"
+      end
       twice = changed(server, "side") { |side| side["round"] = 2 }
       expect(problem(server, twice)).to start_with("the rounds with a side is ")
       expect(problem(server, changed(server, "run") { |run| run["engine"] = "owned" }))
@@ -300,6 +310,15 @@ RSpec.describe Bench::Gate do
       path = File.join(dir, "cut")
       File.write(path, "{}\n{")
       expect(described_class.new(server, path, source: BenchGateSpec::SOURCE).problem).to start_with("unreadable")
+    end
+
+    it "refuses a soak without a server's memory figures after its last GC" do
+      soak = unit("soak")
+      { "mallinfo2" => "uordblks, hblkhd", "live_slot_bytes" => "live_slot_bytes" }.each do |key, missing|
+        events = BenchGateSpec.records(soak)
+        events.find { |one| one.values_at("type", "lane", "role") == %w[finish falcon server] }["memory"][key] = nil
+        expect(problem(soak, events)).to eq("the falcon server has no #{missing} after its last GC")
+      end
     end
 
     it "refuses a soak that failed, stopped early or lacks an RSS sample" do
@@ -363,12 +382,13 @@ RSpec.describe Bench::Gate do
     # Signals a gate process once the tool of the unit that holds runs. Returns
     # the gate's exit status, nil if it does not exit, and whether the tool is
     # still alive by then.
-    def interrupt(signal)
+    def interrupt(signal, after: -> { true })
       gate_run = Process.detach(Process.spawn(BenchGateSpec::ENV_CLEAN, RbConfig.ruby, stub("gate.rb"), gate, behavior,
                                               chdir: BenchGateSpec::ROOT, out: File::NULL))
       holding = File.join(behavior, "holding")
       expect(BenchGateSpec.poll(20) { File.exist?(holding) }).to be_truthy, "the unit to hold never started"
       tool = Integer(File.read(holding))
+      expect(BenchGateSpec.poll(20, &after)).to be_truthy, "the unit to hold was never recorded"
       Process.kill(signal, gate_run.pid)
       gate_run.join(20)
       [gate_run.alive? ? nil : gate_run.value, BenchGateSpec.alive?(tool)]
@@ -425,6 +445,25 @@ RSpec.describe Bench::Gate do
         store.update(store.current(block), block.units[0], status: "running")
       end
       expect([complete, started]).to eq([true, ids.last(2)])
+    end
+
+    it "does not continue without the partial results of a killed gate run's unit, and records what they are" do
+      behave("hold-#{ids[0]}")
+      begun = -> { attempts(blocks[0]).to_a.dig(0, "units", ids[0], "results") }
+      interrupt("KILL", after: begun)
+      tool = Integer(File.read(File.join(behavior, "holding")))
+      expect(BenchGateSpec.poll(20) { !BenchGateSpec.alive?(tool) }).to be(true)
+      stop_behaving("hold-#{ids[0]}")
+      source = { "revision" => "stub", "dirty" => false, "files" => {} }
+      file = File.join(gate, "attempts", blocks[0], "1", ids[0], "results.jsonl")
+      partial = File.read(file)
+      File.delete(file)
+      expect { run_gate(source: source) }.to raise_error(ArgumentError, /#{ids[0]}.results.jsonl is missing or changed/)
+      File.write(file, partial)
+      expect(run_gate(source: source)).to be(true)
+      expect(states(blocks[0])).to eq([%w[running], %w[passed passed]])
+      File.write(file, "{}\n")
+      expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
     end
 
     it "neither continues nor reports a gate whose results are gone or changed, also those of a failed unit" do
@@ -738,6 +777,38 @@ RSpec.describe Bench::Gate do
       expect(report.render).to include(
         "| 1 | interrupted before pass4-3.4.12-host-connect-1k-c8 | async-host calls/s 80.0% |"
       )
+    end
+
+    it "names the server in a repeated soak and in what finished passes of an earlier attempt missed" do
+      # The results are the figures themselves, since a real soak takes long to
+      # read and the evidence check has its own specs.
+      allow(Bench::Gate::Evidence).to receive(:new) do |_, path, **|
+        figures = JSON.parse(File.read(path)).to_h { |lane, post| [[lane, "server"], { peak: [1], post_gc: [post] }] }
+        instance_double(Bench::Gate::Evidence, problem: nil, figures: figures)
+      end
+      # Each pass's RSS after GC in its rounds, for Async and Falcon.
+      attempt = lambda do |*passes|
+        with_store(compared(items: %w[soak], rounds: 1)) do |store|
+          now = described_class.new(store)
+          store.settle(extend: now.extendable, repeat: now.repeatable)
+          BenchGateSpec.measure(store) do |unit|
+            async, falcon = passes.fetch(unit.pass - 1)[unit.rounds.first - 1]
+            async && [{ "async" => async, "falcon" => falcon }]
+          end
+        end
+        report.render
+      end
+      steady = [[80, 80]] * 3
+      slow = [[80, 100]] * 3
+      drifting = [steady, steady, steady, [[90, 80]] * 3]
+      2.times { attempt.call(*drifting) }
+      expect(attempt.call(steady, slow.first(1) + [nil]))
+        .to include("| 3.4.12-soak-repeat1 | 1 | interrupted before pass2-3.4.12-soak-round2-repeat1 | not compared |")
+      expect(attempt.call(steady, slow, slow, steady.first(2) + [nil]))
+        .to include("before pass4-3.4.12-soak-round3-repeat1 | falcon server RSS after GC, kB 125.0% |")
+      expect(attempt.call(*([steady] * 4)))
+        .to include("| 3.4.12/soak | async server | repeat 1 |", "| 3.4.12/soak | falcon server | first |")
+      expect(store.plan.blocks.map { |block| block.units.size }).to eq([4, 8, 12])
     end
 
     it "reruns a probe matrix only by name and with a cause, and shows what failed before" do

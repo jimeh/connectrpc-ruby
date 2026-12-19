@@ -9,8 +9,17 @@ module Bench
 
       def sample
         gc = GC.stat
-        { rss_kb: Procfs.status_kb("VmRSS"), heap_live_slots: gc[:heap_live_slots], old_objects: gc[:old_objects],
-          gc: gc[:count], major_gc: gc[:major_gc_count], mallinfo2: allocator }
+        { rss_kb: Procfs.status_kb("VmRSS"), heap_live_slots: gc[:heap_live_slots], live_slot_bytes:,
+          old_objects: gc[:old_objects], gc: gc[:count], major_gc: gc[:major_gc_count], mallinfo2: allocator }
+      end
+
+      # Slots come in several sizes, so their count alone can hide growth.
+      # Ruby 3.4 has no live count for each size.
+      def live_slot_bytes
+        GC.stat_heap.each_value.sum do |heap|
+          live = heap[:heap_live_slots] || (heap[:total_allocated_objects] - heap[:total_freed_objects])
+          live * heap[:slot_size]
+        end
       end
 
       def allocator
@@ -33,8 +42,8 @@ module Bench
         buffer = Fiddle::Pointer.malloc(80, Fiddle::RUBY_FREE)
         lambda do
           read.call(buffer)
-          used, free = buffer.to_str.unpack("Q10").values_at(7, 8)
-          { uordblks: used, fordblks: free }
+          mapped, used, free = buffer.to_str.unpack("Q10").values_at(4, 7, 8)
+          { uordblks: used, fordblks: free, hblkhd: mapped }
         end
       rescue LoadError, StandardError
         nil

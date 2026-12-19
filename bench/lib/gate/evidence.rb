@@ -19,6 +19,8 @@ module Bench
       SOAK_SIDES = [%w[transport client], %w[async server], %w[falcon server], %w[falcon client]].freeze
       # Those whose RSS the gate judges. The client's memory has its own groups.
       SOAK_SERVERS = SOAK_SIDES.select { |_, role| role == "server" }.freeze
+      # What the last sample of a soak's side has to hold, after its final GC.
+      SOAK_MEMORY = %w[rss_kb heap_live_slots live_slot_bytes uordblks hblkhd].freeze
       # The file that holds an item's results.
       FILES = Hash.new("results.jsonl").merge("soak" => "events.jsonl").freeze
       class Refused < StandardError
@@ -82,11 +84,12 @@ module Bench
 
       def bench
         run_environment("passed", groups: [@unit.group.id], rounds: @unit.count)
-        rounds = @unit.group.entries.product((1..@unit.count).to_a)
-                      .to_h { |entry, round| [[@unit.ruby, @unit.group.id, entry.id, round], role(entry)] }
-        each_once("run", rounds) { |run| expect("the engine of a run", @unit.engine, run["engine"]) }
-        each_once("side", rounds)
-        each_once("process_environment", rounds) do |record|
+        each_once("run", [nil]) { |run| expect("the engine of a run", @unit.engine, run["engine"]) }
+        each_once("side", %w[client server])
+        measured = @unit.group.entries.to_h { |entry| [entry.id, role(entry)] }
+        each_once("process_environment", %w[client server]) do |record|
+          next unless record["role"] == measured[record["entry"]]
+
           process(record, record.values_at("entry", "round").join(" round "))
         end
         measured(Summary.new(@path).figures, @unit.group.entries.map { |entry| [@unit.ruby, @unit.name, entry.id] },
@@ -95,17 +98,16 @@ module Bench
 
       def role(entry) = %i[server host].include?(entry.kind) ? "server" : "client"
 
-      # Yields the records of one type, of which each round has one and nothing
-      # else has any. Records of a side count for the measured one.
-      def each_once(type, rounds, &)
-        found = @records.select do |record|
-          record["type"] == type && [nil, rounds.fetch(identity(record), record["role"])].include?(record["role"])
-        end
-        expect("the rounds with a #{type}", rounds.keys.tally, found.map { |record| identity(record) }.tally)
+      # Yields the records of one type, of which each round has one for each role
+      # and nothing else has any. The Go side's count too: its calls are a host's
+      # throughput.
+      def each_once(type, roles, &)
+        expected = [@unit.ruby].product([@unit.group.id], @unit.group.entries.map(&:id), (1..@unit.count).to_a, roles)
+        found = @records.select { |record| record["type"] == type }
+        expect("the rounds with a #{type}", expected.tally,
+               found.map { |record| record.values_at("ruby", "group", "entry", "round", "role") }.tally)
         found.each(&)
       end
-
-      def identity(record) = record.values_at("ruby", "group", "entry", "round")
 
       # A measured process says itself which Ruby and engine it ran.
       def process(record, name)
@@ -120,13 +122,20 @@ module Bench
         raise Refused, "the soak failed or is incomplete" unless summary.passed?
 
         SOAK_SIDES.each do |side|
-          own = @records.select { |record| record.values_at("lane", "role") == side }
-          process(own.find { |record| record["type"] == "prepared" }, side.join(" "))
-          raise Refused, "a sample of the #{side.join(' ')} has no RSS" unless
-            own.all? { |record| !%w[sample finish].include?(record["type"]) || record.dig("memory", "rss_kb") }
+          soak_side(side.join(" "), @records.select { |record| record.values_at("lane", "role") == side })
         end
         rss = summary.rss.transform_values { |figures| figures.transform_values { |value| [value] } }
         measured(rss, SOAK_SERVERS, 1)
+      end
+
+      def soak_side(name, records)
+        process(records.find { |record| record["type"] == "prepared" }, name)
+        raise Refused, "a sample of the #{name} has no RSS" unless
+          records.all? { |record| record["type"] != "sample" || record.dig("memory", "rss_kb") }
+
+        memory = records.find { |record| record["type"] == "finish" }["memory"].to_h
+        missing = SOAK_MEMORY.reject { |key| memory[key] || memory["mallinfo2"].to_h[key] }
+        raise Refused, "the #{name} has no #{missing.join(', ')} after its last GC" if missing.any?
       end
 
       # Every entry has each of its metrics in every round.

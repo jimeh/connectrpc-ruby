@@ -1075,7 +1075,7 @@ them, so whoever runs it chooses nothing after seeing a result.
   fails that check or is interrupted, all passes of its group are measured again,
   so that the passes compared always ran back to back. Earlier attempts are kept,
   and the report lists them with their cause and any limit they missed. If
-  accepted results are lost or changed, the gate starts over.
+  the results of any attempt are lost or changed, the gate starts over.
 - **Probes.** The probe matrix runs once per engine, since its conditions are
   limits and not comparisons. It runs again only when a probe could not be
   measured, or for a cause outside the server that is written down when the

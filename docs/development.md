@@ -1808,7 +1808,9 @@ Read the results with these boundaries in mind.
 - Samples include RSS in KiB, Ruby live slots and old objects or Go heap
   bytes, and GC counts. The last sample follows a full GC. On x86-64 glibc
   with Fiddle and `mallinfo2`, `uordblks` and `fordblks` give allocated and
-  free arena bytes. Missing fields are marked unavailable. RSS alone cannot
+  free arena bytes, and `hblkhd` the large blocks that glibc maps one by one.
+  Ruby's heap pages are in none of them; `live_slot_bytes` is the part of those
+  in use. Missing fields are marked unavailable. RSS alone cannot
   establish retention. There are no memory or error-rate thresholds.
 
 CI checks the core accounting and Go peer only. The relay, probes and
@@ -1877,17 +1879,19 @@ one fails or is interrupted, the next run measures all of them again. Every
 attempt has its own directory, `DIR/attempts/<block>/<attempt>/<unit>/`, where a
 block is all passes of a group's first rounds, of its added rounds or of one
 repeat, or one probe run. Nothing in it is overwritten, and a complete block is
-never measured again. `DIR/gate.json` records the settings, the source, the machine, and
-every attempt with its times, load average, outcome and a digest of its results.
-If results go missing or change, neither `run` nor the report continues.
+never measured again, except a probe run by name (below). `DIR/gate.json` records
+the settings, the source, the machine, and every attempt with its times, load
+average, outcome and a digest of its results. If results go missing or change,
+also those of a failed or killed unit, neither `run` nor the report continues.
 
 A gate runs from one clean checkout. It records the revision, the ignored
 `Gemfile.lock` files and the built Go peer, checks them before and after every
 unit, and refuses a checkout with local changes or another machine. Leave the
-checkout alone until the run is done. A tool's results count only when they show a finished run of
-that unit on that source, engine and CPU set, with every figure
-(`bench/lib/gate/evidence.rb`). Go reference runs are left out, since nothing here
-depends on them.
+checkout alone until the run is done. A tool's results count only when they show
+a finished run of that unit on that source, engine and CPU set, with every figure
+(`bench/lib/gate/evidence.rb`). The soak's figures include `mallinfo2`, which needs
+glibc on x86-64. Go reference runs are left out, since nothing here depends on
+them.
 
 The report compares a cell only with itself: one Ruby, group, variant and TLS
 mode. The [measurement rules](plans/http2-engine.md#measurement-rules) say when a
