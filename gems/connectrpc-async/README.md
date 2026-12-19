@@ -1235,6 +1235,10 @@ nil or finite positive seconds, `keepalive` is nil or a `Keepalive`, and
   reuse a healthy connection or wait for capacity. A second refusal, or a
   refused output frame that stays stuck, fails the call with `unavailable`. Any
   other reset of the resent call raises [its own code](#connect-stream-resets).
+- While the client is still writing the request head, response HEADERS on
+  the same stream after `RST_STREAM(REFUSED_STREAM)` or a GOAWAY with a
+  lower last stream ID contradict the refusal. The client discards those
+  HEADERS and returns `unavailable` without resending the POST or GET.
 - A GOAWAY can refuse a stream while its request head is still being written,
   as when the socket is full. When that leaves the connection with no stream,
   the connection retires only once the head write returns, within the

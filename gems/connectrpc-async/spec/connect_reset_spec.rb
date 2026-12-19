@@ -932,6 +932,67 @@ RSpec.describe "Connect calls reset by the peer" do
     end
   end
 
+  %i[goaway reset].each do |refusal|
+    it "never replays a POST after #{refusal} and contradictory HEADERS during the request head" do
+      attempts = []
+      steps = lambda do |stream, _, incoming|
+        next answer_sibling(incoming) if incoming.path == "/half/sibling"
+
+        attempts << incoming.method
+        next answer(incoming) if attempts.size > 1
+
+        in_one_write(stream) do
+          refusal == :goaway ? goaway_below(stream) : stream.send_reset_stream(7)
+          # The sibling's response reuses this block's dynamic HPACK entry.
+          frame = Protocol::HTTP2::HeadersFrame.new(stream.id, Protocol::HTTP2::END_STREAM)
+          fields = [[":status", "200"], ["content-type", HalfOpenPeer::CONTENT_TYPES.fetch(:connect)]]
+          frame.pack(stream.connection.encode_headers(fields))
+          stream.connection.write_frame(frame)
+        end
+      end
+      with_reset_peer(steps, wait_data: false) do |origin, peer|
+        call = early_calls(origin).fetch("Connect unary")
+        policy = ConnectRPC::Async::ConnectionPolicy.new(retry_refused: true)
+        answered_during_head(origin, peer, :receive_headers, call, connection_policy: policy) do |result, transport, id|
+          expect(attempts).to eq(["POST"])
+          expect(result).to be_a(ConnectRPC::Error)
+          expect(result.code).to eq("unavailable")
+          expect(causes(result)).to eq(ConnectResetPeer::REFUSALS.fetch(refusal))
+          expect(peer.headers_frames.size).to eq(2)
+          expect(client_resets(peer, id)).to be_empty
+          expect(lease_usage(transport)).to eq(0)
+        end
+      end
+    end
+  end
+
+  it "keeps invalid informational gRPC END_STREAM and closes once when the request head fails" do
+    steps = lambda do |stream, _, incoming|
+      next answer(incoming) if stream.id == 1
+
+      head(incoming, status: 103, flags: Protocol::HTTP2::END_STREAM)
+    end
+    with_reset_peer(steps, wait_data: false) do |origin, _|
+      refused_alone(origin, early_calls(origin).fetch("gRPC unary")) do |run|
+        stream = run.resource.connection.streams.values.first
+        closes = []
+        stream.define_singleton_method(:closed) do |error|
+          closes << error
+          super(error)
+        end
+        wait_until(run.task, "gRPC header rejection") { stream.grpc_error }
+        run.gate.release.enqueue(Errno::EPIPE.new)
+        result = settled(run)
+        aggregate_failures do
+          expect(outcome(result)).to eq(["internal", "Informational gRPC HEADERS ended the stream"])
+          expect(closes).to eq([nil])
+          expect(stream).to be_closed
+          expect(lease_usage(run.transport)).to eq(0)
+        end
+      end
+    end
+  end
+
   ["Connect unary", "Connect GET", "Connect server stream", "gRPC unary"].each do |name|
     it "keeps an unproven head write failure after a reset on #{name}" do
       attempts = 0

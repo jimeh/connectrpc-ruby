@@ -540,6 +540,7 @@ module ConnectRPC
         return if operation[:cleaned]
 
         operation[:cleaned] = true
+        operation[:response]&.stream&.finish_grpc_call if operation[:grpc]
         expires = Internal.now + Internal::CLEANUP_SECONDS
         cleanup_task = ::Async::Task.current.async(finished: false) do
           # The manager owns connection setup; a call owns only its own tasks.

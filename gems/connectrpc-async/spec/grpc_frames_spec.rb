@@ -88,6 +88,76 @@ RSpec.describe "gRPC HTTP/2 frame evidence" do
     end
   end
 
+  # Hold the final DATA after its first five bytes reach the socket.
+  def crossed_status(duplex, transport, release, timing)
+    resource = transport.instance_variable_get(:@resources).first
+    connection = resource.connection
+    stream = transport.instance_variable_get(:@calls).keys.first.fetch(:response).stream
+    handled = Async::Queue.new
+    %i[receive_headers receive_reset_stream].each do |hook|
+      connection.define_singleton_method(hook) do |frame|
+        super(frame).tap { handled.enqueue(hook) if frame.stream_id == stream.id }
+      end
+    end
+    gate = FrameGate.new(resource.socket, frame_type: Protocol::HTTP2::DataFrame::TYPE,
+                                          flags: Protocol::HTTP2::END_STREAM)
+    connection.stream.instance_variable_set(:@io, gate)
+    gate.armed = true
+    duplex.close_send
+    gate.started.dequeue
+    release.enqueue(true)
+    expect(handled.dequeue).to eq(:receive_headers)
+    expect(connection.streams).not_to have_key(stream.id)
+    expect(handled.dequeue).to eq(:receive_reset_stream) if timing == :during
+    gate.release.enqueue(true)
+    stream.output_task.wait
+    expect(gate).to be_written
+    if timing == :after
+      release.enqueue(true)
+      expect(handled.dequeue).to eq(:receive_reset_stream)
+    end
+    connection
+  ensure
+    gate&.release&.enqueue(true)
+  end
+
+  [%i[during cancel], %i[after cancel], %i[during no_error], %i[after no_error],
+   %i[none success], %i[none interrupt]].each do |timing, ending|
+    it "preserves gRPC status and reset precedence across final DATA (#{timing}, #{ending})" do
+      release = Async::Queue.new
+      responder = lambda do |incoming|
+        release.dequeue
+        incoming.stream.send_headers(head + [%w[grpc-status 0]], Protocol::HTTP2::END_STREAM)
+        next if timing == :none
+
+        release.dequeue if timing == :after
+        frame = Protocol::HTTP2::ResetStreamFrame.new(incoming.stream.id)
+        frame.pack(ending == :cancel ? 8 : 0)
+        incoming.stream.connection.write_frame(frame)
+      end
+      with_grpc_peer(responder) do |core, declaration, transport|
+        connection = nil
+        result = begin
+          core.bidi_stream(declaration, timeout: nil) do |duplex|
+            connection = crossed_status(duplex, transport, release, timing)
+            expect(connection.instance_variable_get(:@crossed_grpc).size).to eq(1) if timing == :none
+            raise Async::TimeoutError if ending == :interrupt
+
+            expect(duplex.receive).to be_nil
+          end
+          "ok"
+        rescue ConnectRPC::Error => e
+          e.code
+        rescue Async::TimeoutError
+          "interrupted"
+        end
+        expect(result).to eq({ cancel: "canceled", interrupt: "interrupted" }.fetch(ending, "ok"))
+        expect(connection.instance_variable_get(:@crossed_grpc)).to be_empty
+        expect(transport.instance_variable_get(:@calls)).to be_empty
+      end
+    end
+  end
+
   %i[data_end empty_trailers second_nonfinal].each do |scenario|
     it "rejects #{scenario} as successful terminal evidence" do
       responder = lambda do |incoming|

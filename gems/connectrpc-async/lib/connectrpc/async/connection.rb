@@ -1195,7 +1195,6 @@ module ConnectRPC
         def complete? = @result == :complete || early?
         def early? = @result == :early
         def write_failed? = @result == :write_failed
-        def failed? = @result == :failed
         def reset_committed? = !!@reset_committed
         def commit_reset! = @reset_committed = true
 
@@ -1310,7 +1309,12 @@ module ConnectRPC
           end
           close! if closing
         rescue StandardError => e
-          @outcome.write_failed(e) if initial
+          if initial
+            # Only the provisional reset loses to a failed request head.
+            # A gRPC header validation error is independent of that write.
+            @grpc_error = @grpc_reset = nil if @outcome.reset_before_headers?
+            @outcome.write_failed(e)
+          end
           raise
         end
 
@@ -1365,13 +1369,19 @@ module ConnectRPC
 
         # The content type can set grpc? even on a Connect call.
         def grpc_mark!
-          @grpc_call = true
+          @grpc_call = :active
           super
         end
 
-        def grpc_error = (super unless @outcome.write_failed?)
+        def finish_grpc_call
+          @grpc_call = :finished
+          connection.forget_grpc_reset(id)
+        end
 
         def finish_output(error = nil)
+          # async-http has already dropped the body. Detach the finished
+          # output before the reset writer closes the stream.
+          return @output = nil if @outcome.reset_committed?
           return if connection.retiring?
 
           if response_ended?
@@ -1416,7 +1426,7 @@ module ConnectRPC
           super
           # protocol-http2 still marks the remote half closed after
           # process_headers rejected the block and reset the stream.
-          @state = :closed if @outcome.failed?
+          @state = :closed unless connection.streams[id].equal?(self)
         end
 
         def receive_initial_headers(headers, end_stream)
@@ -1456,6 +1466,7 @@ module ConnectRPC
         def data_ended
           early = @output ? !@output.committed? : !@output_task && state != :half_closed_local
           @outcome.complete(early)
+          connection.watch_grpc_reset(self) { |code| record_grpc_reset(code) } if @grpc_call == :active
           @output&.response_ended if response_ended?
         end
 
@@ -1510,6 +1521,24 @@ module ConnectRPC
               @head = @final_data = nil
             end
           end
+        end
+
+        # When the two END_STREAMs cross, protocol-http2 removes the stream
+        # before the final DATA write returns. Keep only the call's reset
+        # handler until the first reset or the end of the gRPC call.
+        def watch_grpc_reset(stream, &record)
+          return unless @final_data.equal?(stream)
+
+          (@crossed_grpc ||= {})[stream.id] = record
+        end
+
+        def forget_grpc_reset(id)
+          @crossed_grpc&.delete(id)
+        end
+
+        def receive_reset_stream(frame)
+          forget_grpc_reset(frame.stream_id)&.call(frame.unpack)
+          super
         end
 
         # An illegal answer after a reset still vetoes replay. Upstream

@@ -254,6 +254,28 @@ RSpec.describe "HTTP/2 client stream sends" do
     end
   end
 
+  it "finishes a normal body during a committed local reset without another frame" do
+    reactor do |task|
+      stream.send_headers(fields)
+      observed = closes
+      body = AsyncHelpers::INTERNAL::OutputBody.new
+      stream.send_body(body)
+      gate.armed = true
+      sending = task.async(finished: false) { stream.send_reset_stream(8) }
+      gate.started.dequeue
+      body.close_write
+      wait_until(task, "output finished during reset") { stream.output_task.finished? }
+      gate.release.enqueue(true)
+      sending.wait
+      expect { stream.output_task.wait }.not_to raise_error
+      expect(frames.map(&:class)).to eq([Protocol::HTTP2::HeadersFrame, Protocol::HTTP2::ResetStreamFrame])
+      expect(frames.last.unpack).to eq(8)
+      expect(observed).to eq([[nil, false]])
+    ensure
+      gate.release.enqueue(true)
+    end
+  end
+
   it "excludes queued admission, cleanup and response.close once a local reset commits" do
     reactor do |task|
       stream.send_headers(fields)
