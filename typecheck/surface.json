@@ -93,6 +93,7 @@
     "ConnectRPC::Async::Internal::Connection#encoding_frames": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Connection#finish_close": {"kind":"method","visibility":"public","parameters":"error = nil","classification":"internal"},
     "ConnectRPC::Async::Internal::Connection#initialize": {"kind":"method","visibility":"public","parameters":"...","classification":"internal"},
+    "ConnectRPC::Async::Internal::Connection#read_budget": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Connection#read_in_background": {"kind":"method","visibility":"public","parameters":"parent: ::Async::Task.current","classification":"internal"},
     "ConnectRPC::Async::Internal::Connection#reader_task": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Connection#resource": {"kind":"attribute","visibility":"public","classification":"internal"},
@@ -119,6 +120,9 @@
     "ConnectRPC::Async::Internal::Output#credit_timer": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Output#start": {"kind":"method","visibility":"public","parameters":"parent: ::Async::Task.current","classification":"internal"},
     "ConnectRPC::Async::Internal::Output#write": {"kind":"method","visibility":"public","parameters":"chunk","classification":"internal"},
+    "ConnectRPC::Async::Internal::ReadBudget#initialize": {"kind":"method","visibility":"public","parameters":"frames:, seconds:","classification":"internal"},
+    "ConnectRPC::Async::Internal::ReadBudget#restart": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ReadBudget#spent?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ReceiveWindows#bandwidth_acknowledged": {"kind":"method","visibility":"public","parameters":"payload","classification":"internal"},
     "ConnectRPC::Async::Internal::ReceiveWindows#bandwidth_frames": {"kind":"method","visibility":"private","parameters":"probe, window","classification":"internal"},
     "ConnectRPC::Async::Internal::ReceiveWindows#clear_pending_credit": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
@@ -293,6 +297,7 @@
     "ConnectRPC::Async::Internal::ServerConnection#max_header_list_size": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#max_header_list_size=": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#queue_credit": {"kind":"method","visibility":"private","parameters":"amount","classification":"internal"},
+    "ConnectRPC::Async::Internal::ServerConnection#read_budget": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#receive_headers": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#receive_ping": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
     "ConnectRPC::Async::Internal::ServerConnection#receive_window_writer?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
@@ -333,7 +338,9 @@
     "ConnectRPC::Async::Internal::Stream#record_grpc_reset": {"kind":"method","visibility":"private","parameters":"code","classification":"internal"},
     "ConnectRPC::Async::Internal::Stream#request_window_update": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Stream#send_body": {"kind":"method","visibility":"public","parameters":"body, trailer = nil, &","classification":"internal"},
-    "ConnectRPC::Async::Internal::Stream#send_headers": {"kind":"method","visibility":"public","parameters":"headers, flags = 0","classification":"internal"}
+    "ConnectRPC::Async::Internal::Stream#send_headers": {"kind":"method","visibility":"public","parameters":"headers, flags = 0","classification":"internal"},
+    "ConnectRPC::Async::Internal::UnflushedRefill#fill_read_buffer": {"kind":"method","visibility":"private","parameters":"...","classification":"internal"},
+    "ConnectRPC::Async::Internal::UnflushedRefill#flush": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
   },
   "gems/connectrpc-async/lib/connectrpc/async/connection_manager.rb": {
     "ConnectRPC::Async::Internal::ConnectionManager#abandon": {"kind":"method","visibility":"private","parameters":"attempt","classification":"internal"},

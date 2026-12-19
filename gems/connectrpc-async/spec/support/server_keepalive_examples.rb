@@ -132,9 +132,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
   end
 
   # Holds one control frame's write once the control writer holds the frame
-  # guard, before the frame reaches the buffered stream. A frame held inside
-  # the stream would also hold the reader at its next buffer refill, which
-  # flushes pending output first, so the reader could not see the peer leave.
+  # guard, before the frame reaches the buffered stream, so the hold depends
+  # only on the guard and not on the stream's write lock.
   def hold_control_frame(resource, frame_type, stream_id:)
     gate = Data.define(:started, :release).new(Async::Queue.new, Async::Queue.new)
     armed = true
@@ -206,6 +205,9 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     # The four PINGs arrive in one write, so the reader queues every ACK and
     # the GOAWAY before the writer runs, and one resume writes them all.
     it "writes the ACKs and too_many_pings GOAWAY of one read in a single control writer resume" do
+      # Pins that precondition: the reader applies the whole write before it yields.
+      stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_BATCH", 1_000)
+      stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_SLICE", 60)
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
           client = fixture.client
@@ -334,7 +336,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
 
     # The reader never writes the ACK itself. The PING and the later request
     # reach the socket before the server reads, so one buffer refill delivers
-    # both; a further refill would flush, and stall, behind the held write.
+    # both.
     it "applies frames already read while an outbound frame is held and ACKs once it finishes" do
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|

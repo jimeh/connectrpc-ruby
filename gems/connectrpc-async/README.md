@@ -963,6 +963,34 @@ Connect and fallback clients that send larger headers. gRPC and gRPC-Web
 requests stay bound by core's 64 KiB gRPC field limit, so a larger setting
 does not admit larger gRPC headers or trailers.
 
+### Reader fairness
+
+One reactor thread serves every connection of a Host, or of a Falcon worker.
+Since 0.5.7, each HTTP/2 connection's reader yields to the reactor after it has
+read and applied 32 frames, or about 1 ms after its last yield, whichever comes
+first. A header block counts as one frame with its CONTINUATION frames, and the
+time includes every socket read, so a frame split into many small TLS records
+still counts in full. Before, a reader whose input stayed ready never yielded
+between frames, so a client that kept it full, for example with PRIORITY
+frames, a rapid reset (CVE-2023-44487) or large header blocks, stalled every
+other connection and handler. The yield falls between complete frames, never
+inside one, and neither bound is an option. A draining connection that discards
+unread input yields on the same budget, counting each socket read. Go servers
+need no such rule, since each connection has its own goroutine.
+
+io-stream flushes buffered output before every socket read, and that flush
+waits for a response write blocked on a full socket. A reader that yields lets
+such a write start before its next read, so the server reader skips that flush
+and does not wait behind the write: it still reads the peer's resets and window
+updates. Every HTTP/2 frame write flushes its own output.
+
+The yield keeps other connections served, but one frame still runs to
+completion, so a single expensive header block delays the reactor for as long
+as it takes to apply. The yield does not limit how much CPU a flooding
+connection takes or how many reset requests reach dispatch. A client
+`Transport` connection's reader has no such periodic yield, and its reads still
+flush first.
+
 ### Accept errors
 
 Since 0.3.0, accept errors that come from exhausted resources never stop a
@@ -1112,9 +1140,13 @@ nonnegative or nil and requires `max_connection_age`.
 - **Control frames.** Every HTTP/2 connection writes its GOAWAYs, drain PINGs,
   stream resets and, since 0.3.0, its BDP PINGs and receive window growth
   frames, and with keepalive its PING ACKs too, through a per-connection
-  control writer, so the reader never blocks writing its own
-  replies. The reader can still stall at its next buffer refill, which flushes
-  pending output, behind an outbound write that does not finish. Each control
+  control writer, so the reader never blocks writing those replies. A GOAWAY
+  that answers a connection error the reader finds, such as an oversized header
+  fragment, is the exception: the reader writes it itself, and the connection
+  then closes. A client connection's reader can still stall at its next buffer
+  refill, which flushes pending output, behind an outbound write that does not
+  finish; since 0.5.7 a server reader refills without flushing (see
+  [Reader fairness](#reader-fairness)). Each control
   frame must be written within `timeout` seconds of being queued, including any
   wait behind another stream's stuck frame, and its own write within 100 ms;
   otherwise the connection is aborted. Since 0.3.0, a stuck

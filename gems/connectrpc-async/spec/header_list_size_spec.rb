@@ -608,6 +608,9 @@ RSpec.describe "HTTP/2 server header list size" do
   # The block arrives with its HEADERS and DATA in one write, so the
   # reader resets the stream before dispatch dequeues its request.
   it "resets a queued request whose trailers exceed the limit, never dispatching it" do
+    # Pins that precondition: the reader applies the whole write before it yields.
+    stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_BATCH", 1_000)
+    stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_SLICE", 60)
     reactor do |task|
       with_host(task, max_header_list_size: 8_192) do |_host, client|
         connection = client.connection

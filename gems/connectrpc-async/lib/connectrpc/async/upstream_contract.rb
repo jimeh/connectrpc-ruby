@@ -183,6 +183,9 @@ module ConnectRPC
           ["async-http", "#{H2}::Response::Stream", :close_if_finished, :private, "()", "#{H2}::Stream"],
           # ReadAhead reads the wrapped socket.
           ["io-stream", "IO::Stream::Buffered", :io, :public, "()", "IO::Stream::Buffered"],
+          # UnflushedRefill skips the flush a refill starts with.
+          ["io-stream", "IO::Stream::Buffered", :fill_read_buffer, :private, "(_ = ?)", "IO::Stream::Readable"],
+          ["io-stream", "IO::Stream::Buffered", :flush, :public, "()", "IO::Stream::Writable"],
           *ListContract::HOOKS
         ].freeze
 
