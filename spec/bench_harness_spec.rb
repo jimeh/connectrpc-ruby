@@ -31,7 +31,9 @@ module BenchHarnessSpec
   ROOT = File.expand_path("..", __dir__)
   # Stub sides need no bundle; this keeps the child from loading Bundler.
   ENV_CLEAN = { "RUBYOPT" => nil, "BUNDLE_GEMFILE" => nil, "BUNDLER_SETUP" => nil, "RUBYLIB" => nil }.freeze
-  TIMING = Bench::Timing.new(warmup: 0.3, window: 0.6, drain: 3.0, lead: 0.5, prepare: 20.0, cleanup: 2.0)
+  # A side that works ends well within these budgets, so only a broken one or a
+  # stalled CI runner spends them. An example about a deadline shortens its own.
+  TIMING = Bench::Timing.new(warmup: 0.3, window: 0.6, drain: 30.0, lead: 0.5, prepare: 20.0, cleanup: 10.0)
 
   module_function
 
@@ -221,6 +223,9 @@ RSpec.describe "Benchmark harness" do
 
   def failure_of(result) = result.fetch("failure", {})
 
+  # A run's result without the sides' records, which grow with the calls.
+  def explain(result) = result.except("sides").inspect
+
   describe "a broken side fails the run" do
     it "passes the unplanted stubs, with reconciled port-paired connection evidence" do
       result, calls, = stub(client: { "concurrency" => 2 })
@@ -242,7 +247,7 @@ RSpec.describe "Benchmark harness" do
         server = { "plant" => plant }
         server["messages"] = client["messages"] if client["messages"]
         result, = stub(server: server, client: client)
-        expect(result["status"]).to eq("failed")
+        expect(result["status"]).to eq("failed"), explain(result)
         expect(failure_of(result)).to include("side" => "stub client")
         expect(failure_of(result)["message"]).to include(message)
       end
@@ -292,7 +297,7 @@ RSpec.describe "Benchmark harness" do
       allow(Process).to receive(:spawn).and_wrap_original do |original, *args, **options|
         original.call(*args, **options).tap { |pid| pids << pid }
       end
-      result, = stub(client: { "fault" => "hang" })
+      result, = stub(client: { "fault" => "hang" }, timing: BenchHarnessSpec::TIMING.with(drain: 3.0))
       expect(result["status"]).to eq("hung")
       expect(failure_of(result)).to include("side" => "stub client")
       expect(failure_of(result)["message"]).to include("did not send record by its deadline")
@@ -782,7 +787,7 @@ RSpec.describe "Benchmark harness" do
         per_call, = stub(client: portless.merge("connections" => "per_call", "concurrency" => 3),
                          evidence: "server-side")
         [pooled, per_call].each do |result|
-          expect(result["status"]).to eq("passed"), result.inspect
+          expect(result["status"]).to eq("passed"), explain(result)
           expect(result.dig("reconcile", "evidence")).to eq("server-side")
         end
       end
