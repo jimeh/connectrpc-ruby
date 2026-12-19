@@ -119,7 +119,7 @@ RSpec.describe "Falcon Rack fallback completion" do
           if protocol == :h2
             raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
             connection = Async::HTTP::Protocol::HTTP2.client(raw)
-            request = ->(path) { Protocol::HTTP::Request["GET", path, {}, nil, authority: "localhost"] }
+            request = ->(path) { Protocol::HTTP::Request["GET", path, {}, nil, scheme: "http", authority: "localhost"] }
             pending = task.async do
               connection.call(request.call("/stop")).read
             rescue EOFError => e

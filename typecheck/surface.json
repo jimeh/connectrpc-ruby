@@ -156,8 +156,11 @@
     "ConnectRPC::Async::Internal::RequestStream#output_class": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::RequestStream#output_stalled": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::RequestStream#processing_cancellation": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::RequestStream#receive_headers": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
     "ConnectRPC::Async::Internal::RequestStream#receive_initial_headers": {"kind":"method","visibility":"public","parameters":"headers, end_stream","classification":"internal"},
     "ConnectRPC::Async::Internal::RequestStream#receive_reset_stream": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
+    "ConnectRPC::Async::Internal::RequestStream#receive_trailing_headers": {"kind":"method","visibility":"public","parameters":"headers, end_stream","classification":"internal"},
+    "ConnectRPC::Async::Internal::RequestStream#request_values": {"kind":"method","visibility":"private","parameters":"headers","classification":"internal"},
     "ConnectRPC::Async::Internal::RequestStream#response_body_taken!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::RequestStream#response_body_taken?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::RequestStream#response_output": {"kind":"attribute","visibility":"public","classification":"internal"},
@@ -667,6 +670,10 @@
   "gems/connectrpc-async/lib/connectrpc/async/read_ahead.rb": {
     "ConnectRPC::Async::Internal::ReadAhead.read": {"kind":"method","visibility":"public","parameters":"stream, size = SIZE","classification":"internal"},
     "ConnectRPC::Async::Internal::ReadAhead.wait": {"kind":"method","visibility":"public","parameters":"stream, event","classification":"internal"}
+  },
+  "gems/connectrpc-async/lib/connectrpc/async/request_fields.rb": {
+    "ConnectRPC::Async::Internal::RequestFields.request": {"kind":"method","visibility":"public","parameters":"pseudo","classification":"internal"},
+    "ConnectRPC::Async::Internal::RequestFields.validate": {"kind":"method","visibility":"public","parameters":"fields, trailers: false","classification":"internal"}
   },
   "gems/connectrpc-async/lib/connectrpc/async/server_keepalive.rb": {
     "ConnectRPC::Async::ServerKeepalive#==": {"kind":"method","visibility":"public","parameters":"other","classification":"supported"},

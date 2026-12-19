@@ -129,7 +129,7 @@ RSpec.describe "Falcon HTTP/1.1 Upgrade offers" do
     end
   end
 
-  it "still rejects HTTP/2 upgrade fields, :protocol and extended CONNECT before fallback" do
+  it "resets malformed HTTP/2 requests and answers extended CONNECT with 501 before fallback" do
     reactor do
       seen = []
       rack = lambda do |env|
@@ -137,8 +137,11 @@ RSpec.describe "Falcon HTTP/1.1 Upgrade offers" do
         [200, { "content-type" => "text/plain" }, ["h2"]]
       end
       falcon(rack_app: rack) do |_host, origin|
-        expect(h2(origin, "/upgrade", headers: { "upgrade" => "websocket" }).first).to eq(501)
-        expect(h2(origin, "/protocol", protocol: "websocket").first).to eq(501)
+        protocol_error = Protocol::HTTP2::Error::PROTOCOL_ERROR
+        expect { h2(origin, "/upgrade", headers: { "upgrade" => "websocket" }) }
+          .to raise_error(Protocol::HTTP2::StreamError) { |error| expect(error.code).to eq(protocol_error) }
+        expect { h2(origin, "/protocol", protocol: "websocket") }
+          .to raise_error(Protocol::HTTP2::StreamError) { |error| expect(error.code).to eq(protocol_error) }
         expect(h2(origin, "/chat", method: "CONNECT", protocol: "websocket").first).to eq(501)
         expect(h2(origin, "/plain", headers: { "accept-encoding" => "identity" }).values_at(0, 2)).to eq([200, "h2"])
         expect(seen).to eq(["/plain"])

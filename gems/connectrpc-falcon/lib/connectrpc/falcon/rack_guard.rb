@@ -552,8 +552,9 @@ module ConnectRPC
       private
 
       # An HTTP/1 Upgrade header (async-http moves it to request.protocol) is
-      # only an offer, which this listener ignores. CONNECT, HTTP/2 extended
-      # CONNECT's :protocol and an HTTP/2 upgrade field demand a tunnel.
+      # only an offer, which this listener ignores. On HTTP/2, field
+      # validation rejects upgrade and misplaced :protocol before dispatch.
+      # Extended CONNECT still reaches this guard.
       def switch_requested?(request)
         return true if request.method == ::Protocol::HTTP::Methods::CONNECT
         return false if request.version&.start_with?("HTTP/1")
