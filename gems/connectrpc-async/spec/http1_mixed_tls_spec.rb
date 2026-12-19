@@ -31,14 +31,22 @@ RSpec.describe "HTTP/1 canceled TLS setup beside active HTTP/2 TLS" do
       h2_origin = "https://localhost:#{host.port}"
       raised = []
       h1_setup = nil
+      h1_caller = nil
+      h1_socket = nil
       # Observe original SSL exceptions without reading/clearing OpenSSL.errors.
-      # The canceled H1 setup's own handshake fails with EOF at its raw
-      # shutdown, which its waiting caller sees too; no other SSL error may
-      # be raised anywhere.
-      trace = TracePoint.new(:raise) do |event|
+      # The canceled handshake's EOF also reaches tasks waiting for setup.
+      # openssl 4.1 can additionally raise inside ssl_shutdown. Discount only
+      # the raise rescued by sysclose on this H1 socket. A re-raise still counts.
+      trace = TracePoint.new(:raise, :rescue) do |event|
         error = event.raised_exception
-        if error.is_a?(OpenSSL::SSL::SSLError)
-          raised << [error, Async::Task.current?, [error.class.name, error.message, event.path, event.lineno]]
+        next unless error.is_a?(OpenSSL::SSL::SSLError)
+
+        if event.event == :raise
+          details = [error.class.name, error.message, event.path, event.lineno]
+          raised << [error, Async::Task.current?, event.method_id, details]
+        elsif event.method_id == :sysclose && event.self.equal?(h1_socket) && Async::Task.current?.equal?(h1_caller)
+          original, owner, method = raised.last
+          raised.pop if original.equal?(error) && owner.equal?(h1_caller) && method == :ssl_shutdown
         end
       end
       with_ca do |ca_file|
@@ -50,7 +58,7 @@ RSpec.describe "HTTP/1 canceled TLS setup beside active HTTP/2 TLS" do
           h2_resource = h2.instance_variable_get(:@resources).first
           expect(h2_resource.socket.alpn_protocol).to eq("h2")
           source = ConnectRPC::CancellationSource.new
-          setup = task.async do
+          h1_caller = task.async do
             expect do
               h1.open_stream(stream_request(h1_origin, cancellation: source.token)) { raise "H1 setup escaped" }
             end.to raise_error(ConnectRPC::Error) { |error| expect(error.code).to eq("canceled") }
@@ -58,10 +66,11 @@ RSpec.describe "HTTP/1 canceled TLS setup beside active HTTP/2 TLS" do
           stalled.wait
           h1_resource = h1.instance_variable_get(:@resources).first
           h1_setup = h1_resource.setup
-          expect(h1_resource.socket).to be_a(OpenSSL::SSL::SSLSocket)
+          h1_socket = h1_resource.socket
+          expect(h1_socket).to be_a(OpenSSL::SSL::SSLSocket)
           expect(active).not_to be_finished
           source.cancel
-          setup.wait
+          h1_caller.wait
           expect(h1_resource.raw).to be_closed
           expect(h1_resource.setup).to be_finished
           expect(h1.instance_variable_get(:@calls)).to be_empty
