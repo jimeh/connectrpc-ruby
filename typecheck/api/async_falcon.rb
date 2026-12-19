@@ -17,7 +17,7 @@ host = ConnectRPC::Async::Host.new(server: server, tls_provider: provider, on_tl
                                    response_body_timeout: 45, frame_write_timeout: 90,
                                    stream_receive_window: 1_048_576,
                                    connection_receive_window: 33_554_432, dynamic_receive_windows: true,
-                                   max_receive_window: 4_194_304)
+                                   max_receive_window: 4_194_304, max_header_list_size: 131_072)
 host.start.port&.succ
 host.addresses.each(&:ip_port)
 host.refresh_tls&.succ
@@ -59,7 +59,8 @@ session = ConnectRPC::Async::ServerSession.new(
   application: application, lifecycle_factory: ->(incoming) { application.start_call(incoming) },
   stop_accepting: -> {}, keepalive: nil, max_concurrent_streams: 100, request_body_timeout: nil,
   response_body_timeout: nil, frame_write_timeout: nil, stream_receive_window: 65_536,
-  connection_receive_window: 16_777_216, dynamic_receive_windows: false, max_receive_window: 16_777_216
+  connection_receive_window: 16_777_216, dynamic_receive_windows: false, max_receive_window: 16_777_216,
+  max_header_list_size: 65_536
 )
 session.start.schedule { application.call(request) }.wait
 session.tls_status[:generation]&.succ
@@ -93,7 +94,7 @@ falcon = ConnectRPC::Falcon::Server.new(
   on_tls_error: ->(event) { event[:status][:category]&.to_s },
   keepalive: ConnectRPC::Async::ServerKeepalive.new(time: nil, max_connection_age: 3600),
   max_concurrent_streams: 32, request_body_timeout: 15.5, response_body_timeout: 30.5,
-  frame_write_timeout: 45.5, http1_max_request_head_bytes: 65_536,
+  frame_write_timeout: 45.5, http1_max_request_head_bytes: 65_536, max_header_list_size: 32_768,
   stream_receive_window: 1_048_576,
   connection_receive_window: 16_777_216, dynamic_receive_windows: true, max_receive_window: 1_048_576
 )

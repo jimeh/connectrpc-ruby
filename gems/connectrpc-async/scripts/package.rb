@@ -48,6 +48,7 @@ expected = %w[LICENSE README.md lib/connectrpc/async.rb lib/connectrpc/async/ver
               lib/connectrpc/async/internal.rb lib/connectrpc/async/read_ahead.rb
               lib/connectrpc/async/ingress.rb lib/connectrpc/async/tls.rb
               lib/connectrpc/async/bdp_estimator.rb lib/connectrpc/async/request_fields.rb
+              lib/connectrpc/async/header_list.rb
               lib/connectrpc/async/connection.rb lib/connectrpc/async/application.rb
               lib/connectrpc/async/connection_manager.rb lib/connectrpc/async/connection_policy.rb
               lib/connectrpc/async/keepalive_monitor.rb lib/connectrpc/async/server_keepalive.rb
@@ -65,7 +66,8 @@ abort "Backend manifest changed" unless backend.contents.sort == expected
 expected_dependencies = {
   "connectrpc" => local_requirement, "async-http" => "~> 0.105.0", "async" => ">= 2.46.0, < 3",
   "protocol-http2" => "~> 0.29.2", "protocol-http1" => ">= 0.41.1, < 1", "protocol-http" => ">= 0.72.1, < 1",
-  "io-endpoint" => ">= 0.19.0, < 1", "io-stream" => "~> 0.14.0", "openssl" => ">= 3.3"
+  "io-endpoint" => ">= 0.19.0, < 1", "protocol-hpack" => ">= 1.5.1, < 2", "io-stream" => "~> 0.14.0",
+  "openssl" => ">= 3.3"
 }
 actual = backend.spec.runtime_dependencies.to_h { |dependency| [dependency.name, dependency.requirement.to_s] }
 abort "Runtime dependencies changed" unless actual == expected_dependencies

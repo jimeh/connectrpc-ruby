@@ -19,7 +19,8 @@ module ConnectRPC
                      stream_receive_window: 65_536,
                      connection_receive_window: 16_777_216, dynamic_receive_windows: true,
                      max_receive_window: MAX_RECEIVE_WINDOW,
-                     http1_max_request_head_bytes: HTTP1Resource::DEFAULT_MAX_REQUEST_HEAD_BYTES)
+                     http1_max_request_head_bytes: HTTP1Resource::DEFAULT_MAX_REQUEST_HEAD_BYTES,
+                     max_header_list_size: 65_536)
         raise ArgumentError, "cache must be true or false" unless [true, false].include?(cache)
         unless http1_max_request_head_bytes.is_a?(Integer) && http1_max_request_head_bytes.positive?
           raise ArgumentError, "http1_max_request_head_bytes must be a positive Integer"
@@ -66,7 +67,8 @@ module ConnectRPC
           frame_write_timeout: frame_write_timeout,
           stream_receive_window: stream_receive_window,
           connection_receive_window: connection_receive_window,
-          dynamic_receive_windows: dynamic_receive_windows, max_receive_window: max_receive_window
+          dynamic_receive_windows: dynamic_receive_windows, max_receive_window: max_receive_window,
+          max_header_list_size: max_header_list_size
         )
         # Preserve parent-bound descriptors while installing a worker-local
         # accept wrapper through IO::Endpoint's supported wrapper option.

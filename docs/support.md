@@ -460,6 +460,31 @@ applies. On aggregate overflow Falcon writes an empty HTTP 431 and closes
 without processing later requests. A peer still sending may see a reset.
 See the [Falcon guide](../gems/connectrpc-falcon/README.md#http1-request-head-limit).
 
+### HTTP/2 header list limit
+
+Since 0.5.7, the Async `Host` and Falcon advertise
+`SETTINGS_MAX_HEADER_LIST_SIZE`, 64 KiB by default, on every HTTP/2
+connection and enforce it while decoding each header block, whether or not
+the client acknowledged it. `max_header_list_size:` sets it. Each field counts
+name and value bytes plus 32. The size check runs before request field
+validation. A request over the limit gets an empty HTTP 431 before RPC or
+fallback dispatch. A gRPC or gRPC-Web request, a request whose kept
+pseudo-header fields are incomplete or invalid, and request trailers over it
+get `RST_STREAM(ENHANCE_YOUR_CALM)`. A header block fragment larger than
+twice the unused part of the limit plus the whole limit fails the connection
+with `GOAWAY(PROTOCOL_ERROR)`, following the CVE-2023-45288 guard in Go's
+`golang.org/x/net/http2`, which adds a trailer budget; once a list is over
+the limit, any later fragment does. HPACK integers over nine continuation
+bytes or above 2^32-1, string literals longer than the limit before or after
+Huffman decoding, blocks that end inside an integer or before a literal, and
+misplaced or excess dynamic table size updates fail it with
+`GOAWAY(COMPRESSION_ERROR)`. Go's `net/http`
+allows about 1 MiB and grpc-go 16 MiB; the lower default bounds per-field
+decoding work on the shared Ruby reactor. Raising the limit helps Connect and
+fallback requests only: gRPC and gRPC-Web field blocks stay bound by core's
+64 KiB gRPC field limit. See the
+[Async guide](../gems/connectrpc-async/README.md#header-list-limit).
+
 ### Falcon Connect H1 retirement
 
 Since 0.3.0, Falcon reads the remainder of incomplete original Connect H1

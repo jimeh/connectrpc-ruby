@@ -6,14 +6,18 @@ module ConnectRPC
   module Async
     module Internal
       # A server advertises its per-connection stream limit, which can be
-      # lower than its host-wide request admission.
-      def self.settings(max_requests, max_concurrent_streams: max_requests, stream_window: 65_536)
-        {
+      # lower than its host-wide request admission, and its header list
+      # limit. A client advertises no header list limit.
+      def self.settings(max_requests, max_concurrent_streams: max_requests, stream_window: 65_536,
+                        max_header_list_size: nil)
+        settings = {
           ::Protocol::HTTP2::Settings::ENABLE_PUSH => 0,
           ::Protocol::HTTP2::Settings::MAXIMUM_CONCURRENT_STREAMS => max_concurrent_streams,
           ::Protocol::HTTP2::Settings::MAXIMUM_FRAME_SIZE => 16_384,
           ::Protocol::HTTP2::Settings::INITIAL_WINDOW_SIZE => stream_window
         }
+        settings[::Protocol::HTTP2::Settings::MAXIMUM_HEADER_LIST_SIZE] = max_header_list_size if max_header_list_size
+        settings
       end
 
       # From the RFC 9113 initial window, 65,535, to the largest it allows.
@@ -1018,43 +1022,70 @@ module ConnectRPC
 
         def processing_cancellation = @cancellation_source&.token
 
-        class InvalidFields < StandardError; end
+        # A header block this stream rejects before upstream applies it, and
+        # the code of the reset that answers it.
+        class RejectedFields < StandardError
+          attr_reader :code
 
-        # Unwind past protocol-http2's post-processing of END_STREAM before
-        # closing. Otherwise it can reopen the reset stream as half-closed.
-        # Upkeep closes with the error code so a blocked read fails too.
+          def initialize(message = "Malformed request header block", code = ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
+            super(message)
+            @code = code
+          end
+        end
+
+        # A rejected block unwinds past protocol-http2's post-processing of
+        # END_STREAM before closing. Otherwise it can reopen the reset stream
+        # as half-closed. Upkeep closes with the error's code so a blocked
+        # read fails too. async-http's own resets, for a HeaderError or an
+        # InvalidTrailerError, return normally, so a stream the connection no
+        # longer maps is closed again after that post-processing, as
+        # ResponseStream does. protocol-http2 resets HEADERS on a half-closed
+        # (remote) stream with STREAM_CLOSED without decoding them; the block
+        # is decoded and dropped first to keep HPACK in sync.
         def receive_headers(frame)
+          connection.decode_headers(frame.unpack) if state == :half_closed_remote
           super
-        rescue InvalidFields
-          connection.upkeep.reset(self, ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
+          @state = :closed unless connection.streams[id].equal?(self)
+        rescue RejectedFields => e
+          connection.upkeep.reset(self, e.code)
         end
 
         # Upstream enqueues a valid request for dispatch at the end of this
         # call, right after it assigns the request's headers. A rejected
         # header block leaves them unset, or raises.
         def receive_initial_headers(headers, end_stream)
-          # async-http also sends nonfinal second HEADERS here. Plain
-          # CONNECT has no routing path and remains unsupported.
-          raise InvalidFields if enqueued? || RequestFields.validate(headers) != :valid
+          if header_list_exceeds?(headers)
+            headers = exceeded_request(headers)
+          elsif enqueued? || RequestFields.validate(headers) != :valid
+            # async-http also sends nonfinal second HEADERS here. Plain
+            # CONNECT has no routing path and remains unsupported.
+            raise RejectedFields
+          end
 
           result = super(request_values(headers), end_stream)
           @request_enqueued = true if @request&.headers
           result
         end
 
+        # Trailers over the connection's header list limit reset the stream
+        # with ENHANCE_YOUR_CALM, before field validation.
         def receive_trailing_headers(headers, end_stream)
-          raise InvalidFields unless end_stream && RequestFields.validate(headers, trailers: true) == :valid
+          header_list_exceeded! if header_list_exceeds?(headers)
+          raise RejectedFields unless end_stream && RequestFields.validate(headers, trailers: true) == :valid
 
           # Headers#add checks trailer policy one field at a time. Check
           # the whole block before exposing even the first field.
           headers.each do |field|
-            raise InvalidFields unless (rule = self.headers.policy[field.first]) && rule.trailer?
+            raise RejectedFields unless (rule = self.headers.policy[field.first]) && rule.trailer?
           end
 
           super(request_values(headers), end_stream)
         end
 
         def enqueued? = !!@request_enqueued
+
+        # Answered with 431 without dispatch or host admission.
+        def header_list_exceeded? = !!@header_list_exceeded
 
         # Called as the stream's dispatch worker ends. The worker waits for the
         # response's output, whose body closes after END_STREAM, unless it was
@@ -1192,6 +1223,35 @@ module ConnectRPC
         end
 
         private
+
+        def header_list_exceeds?(headers) = headers.is_a?(HeaderList::Fields) && headers.exceeded?
+
+        def header_list_exceeded!
+          raise RejectedFields.new("Header list exceeds SETTINGS_MAX_HEADER_LIST_SIZE",
+                                   ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
+        end
+
+        # A header list over the connection's limit is rejected before field
+        # validation, so a block that is also malformed is still reported as
+        # too large. A gRPC or gRPC-Web request, by the block's first
+        # content-type whether kept or dropped, is reset with
+        # ENHANCE_YOUR_CALM, as an oversized gRPC field block is, and so is a
+        # request whose kept pseudo-header fields are incomplete or invalid.
+        # Any other request keeps only those fields, so upstream still builds
+        # and enqueues it, and is answered with 431.
+        def exceeded_request(fields)
+          pseudo = fields.select { |name, _value| name.start_with?(":") }
+          if enqueued? || grpc_content_type?(fields.content_type) || RequestFields.validate(pseudo) != :valid
+            header_list_exceeded!
+          end
+
+          @header_list_exceeded = true
+          pseudo
+        end
+
+        # gRPC and gRPC-Web content types, as `Stream` detects them, over
+        # opaque bytes.
+        def grpc_content_type?(value) = !value.nil? && value.b.downcase.start_with?("application/grpc")
 
         # HPACK labels literals UTF-8. Preserve opaque bytes for the gRPC
         # content-type check and HTTP parsers without mutating table entries.
@@ -1733,6 +1793,11 @@ module ConnectRPC
         # not the client has acknowledged it.
         attr_accessor :stream_limit
 
+        # The advertised SETTINGS_MAX_HEADER_LIST_SIZE, enforced on every
+        # decoded header block whether or not the client has acknowledged it.
+        # Nil decodes without a header list limit.
+        attr_accessor :max_header_list_size
+
         # The session that reserves host admission for each new stream while
         # its HEADERS are read. Nil skips HEADERS-time admission.
         attr_accessor :admission
@@ -1763,14 +1828,17 @@ module ConnectRPC
         # until its reset is written, as a client that honours the limit
         # counts it until the reset arrives.
         def receive_headers(frame)
+          @header_frame = frame
           stream_id = frame.stream_id
           return super if streams.key?(stream_id) || !valid_remote_stream_id?(stream_id)
 
           if stream_id <= remote_stream_id
-            # A request pseudo-field distinguishes a new opening from late
-            # trailers without retaining a history of skipped stream IDs.
+            # A pseudo-header field, which trailers never carry, distinguishes
+            # a new opening from late trailers without retaining a history of
+            # skipped stream IDs. It counts even when dropped past the header
+            # list limit.
             fields = decode_headers(frame.unpack)
-            if stream_id < remote_stream_id && fields.any? { |name, _| RequestFields::PSEUDOS.include?(name) }
+            if stream_id < remote_stream_id && fields.pseudo_header?
               raise ::Protocol::HTTP2::ProtocolError, "Invalid request stream ID: #{stream_id}"
             end
 
@@ -1786,6 +1854,17 @@ module ConnectRPC
           decode_headers(frame.unpack)
           @remote_stream_id = stream_id
           upkeep.refuse(stream_id)
+        ensure
+          @header_frame = nil
+        end
+
+        # Every block, including those of refused and closed streams, is
+        # decoded within the header list limit, using the fragments of the
+        # HEADERS frame being received.
+        def decode_headers(data)
+          fragments = @header_frame ? HeaderList.fragments(data.bytesize, @header_frame) : [data.bytesize]
+          HeaderList.decode(data, @decoder, limit: max_header_list_size || Float::INFINITY,
+                                            table_size_limit: @local_settings.header_table_size, fragments: fragments)
         end
 
         # With server keepalive, the reader only decides; the control writer
@@ -1828,7 +1907,11 @@ module ConnectRPC
             worker = ::Async::Task.new(task, finished: false) do |_worker, incoming|
               response = error = written = refused = nil
               begin
-                response = yield(incoming)
+                response = if incoming.stream.header_list_exceeded?
+                             header_list_refusal(incoming.stream)
+                           else
+                             yield(incoming)
+                           end
                 if (refused = response.equal?(REFUSAL))
                   response = nil
                   next written = refuse(incoming.stream)
@@ -1981,6 +2064,7 @@ module ConnectRPC
               !@resource.finished?, error)
           ensure
             stream.dispatched!
+            @header_list_refusals&.delete(stream)
             admission&.send(:complete_admission, stream)
             @resource.changed
           end
@@ -1999,6 +2083,7 @@ module ConnectRPC
           admission = self.admission
           return if !admission || !upkeep || retiring?
           return unless stream.is_a?(RequestStream) && stream.enqueued? && !stream.closed?
+          return if stream.header_list_exceeded?
           return if admission.send(:reserve_admission, stream)
 
           request = stream.request
@@ -2007,10 +2092,21 @@ module ConnectRPC
           admission.send(:refuse_admission, request, written)
         end
 
-        # Open streams plus streams refused at HEADERS whose reset is unwritten.
+        # A request over the header list limit is answered with 431 without
+        # host admission. Its worker can outlive its stream, as when the peer
+        # resets it while the worker waits for the frame guard, so the stream
+        # counts toward the stream limit until its worker finishes.
+        def header_list_refusal(stream)
+          (@header_list_refusals ||= {}.compare_by_identity)[stream] = true
+          ::Protocol::HTTP::Response[431, {}, nil]
+        end
+
+        # Open streams, streams refused at HEADERS whose reset is unwritten,
+        # and closed streams whose 431 worker has not finished.
         def streams_toward_limit
           @refusals&.reject!(&:resolved?)
-          streams.size + (@refusals&.size || 0)
+          held = @header_list_refusals&.count { |stream, _| !streams.key?(stream.id) } || 0
+          streams.size + (@refusals&.size || 0) + held
         end
 
         # A refusal is delivered once its reset is written; returns true

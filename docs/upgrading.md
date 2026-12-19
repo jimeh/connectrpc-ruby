@@ -19,6 +19,25 @@ The [changelog](../CHANGELOG.md) lists every change.
   CONNECT now gets `PROTOCOL_ERROR` instead of `INTERNAL_ERROR`.
   Opening a request on a skipped lower stream ID now ends the connection.
   See [HTTP/2 request fields](support.md#http2-request-fields).
+- The Async `Host`, `ServerSession` and the Falcon server now advertise and
+  enforce an HTTP/2 `SETTINGS_MAX_HEADER_LIST_SIZE` of 64 KiB by default,
+  counting each header field's name and value bytes plus 32. Previously
+  header lists were unbounded. A request over the limit now gets an empty
+  HTTP 431 without reaching RPC routing or the fallback; a gRPC or gRPC-Web
+  request, a request whose kept pseudo-header fields are incomplete, or
+  request trailers over it get `RST_STREAM(ENHANCE_YOUR_CALM)`, which gRPC
+  clients report as `resource_exhausted`. A client loses its connection with
+  `GOAWAY(PROTOCOL_ERROR)` for a header block fragment larger than twice the
+  unused part of the limit plus the whole limit, or any later fragment once
+  the list is over it, and with `GOAWAY(COMPRESSION_ERROR)` for an HPACK
+  string literal longer than the limit, encoded or Huffman-decoded, or for
+  malformed HPACK input. If legitimate Connect or fallback
+  requests carry larger headers, set `max_header_list_size:` to a larger
+  integer, up to 4,294,967,295, on `ConnectRPC::Async::Host.new`,
+  `ServerSession.new`, `ConnectRPC::Falcon::Server.new` or in Falcon's
+  `server_options`, for example
+  `server_options { { max_header_list_size: 262_144 } }`. gRPC and gRPC-Web
+  requests stay bound by core's 64 KiB gRPC field limit whatever the setting.
 - Falcon now limits each HTTP/1 request head to 1 MiB by default, including
   the request line, header whitespace and all CRLFs through the blank line.
   Previously only individual lines had a parser limit. Over the new limit,

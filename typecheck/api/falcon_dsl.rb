@@ -15,7 +15,7 @@ class ::APIFalconConfiguration
       tls_provider { APIProvider.new }
       server_options do
         { idle_timeout: nil, max_connections: 8, cache: true, keepalive: nil, stream_receive_window: 1_048_576,
-          dynamic_receive_windows: true, max_receive_window: 4_194_304 }
+          dynamic_receive_windows: true, max_receive_window: 4_194_304, max_header_list_size: 65_536 }
       end
       connectrpc_close_grace 2
     end
