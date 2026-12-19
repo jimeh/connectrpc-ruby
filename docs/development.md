@@ -1883,6 +1883,8 @@ never measured again, except a probe run by name (below). `DIR/gate.json` record
 the settings, the source, the machine, and every attempt with its times, load
 average, outcome and a digest of its results. If results go missing or change,
 also those of a failed or killed unit, neither `run` nor the report continues.
+After a kill in the second before a tool writes its first record there are none to
+keep, and the message says what to do.
 
 A gate runs from one clean checkout. It records the revision, the ignored
 `Gemfile.lock` files and the built Go peer, checks them before and after every

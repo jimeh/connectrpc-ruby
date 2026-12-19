@@ -294,7 +294,7 @@ module Bench
 
       def failures(unit, attempt)
         path = @store.evidence(attempt, unit)
-        return "no results" unless File.exist?(path)
+        return "no results" unless File.size?(path)
 
         now = @evidence[unit] || {}
         failed = Evidence.probes(File.readlines(path)).filter_map do |key, probe|

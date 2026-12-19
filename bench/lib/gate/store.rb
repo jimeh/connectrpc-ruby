@@ -133,7 +133,8 @@ module Bench
         plan.blocks.flat_map { |block| attempts(block) }.each do |attempt|
           lost = attempt.block.units.find { |unit| !intact?(attempt, unit) } or next
           raise ArgumentError, "#{evidence(attempt, lost)} is missing or changed since it was measured; restore it, " \
-                               "or start a new directory"
+                               "or start a new directory. Only if the gate was killed before the tool wrote " \
+                               "anything, create it empty"
         end
       end
 
@@ -230,9 +231,11 @@ module Bench
 
       private
 
+      # A tool can outlive a killed gate run and still record a failure, so a
+      # unit that never ended owes its results too.
       def intact?(attempt, unit)
         state = attempt.state(unit)
-        return true unless state["results"] || state["sha256"]
+        return true unless state["sha256"] || state["status"] == "running"
 
         file = evidence(attempt, unit)
         File.exist?(file) && [nil, self.class.digest(file)].include?(state["sha256"])

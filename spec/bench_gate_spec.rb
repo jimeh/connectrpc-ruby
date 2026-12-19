@@ -379,18 +379,18 @@ RSpec.describe Bench::Gate do
       end
     end
 
-    # Signals a gate process once the tool of the unit that holds runs. Returns
-    # the gate's exit status, nil if it does not exit, and whether the tool is
-    # still alive by then.
-    def interrupt(signal, after: -> { true })
+    # Signals a gate process once the tool of the unit that holds runs, and
+    # yields the tool's pid when the gate has exited. Returns the gate's exit
+    # status, nil if it does not exit, and whether the tool is still alive.
+    def interrupt(signal)
       gate_run = Process.detach(Process.spawn(BenchGateSpec::ENV_CLEAN, RbConfig.ruby, stub("gate.rb"), gate, behavior,
                                               chdir: BenchGateSpec::ROOT, out: File::NULL))
       holding = File.join(behavior, "holding")
       expect(BenchGateSpec.poll(20) { File.exist?(holding) }).to be_truthy, "the unit to hold never started"
       tool = Integer(File.read(holding))
-      expect(BenchGateSpec.poll(20, &after)).to be_truthy, "the unit to hold was never recorded"
       Process.kill(signal, gate_run.pid)
       gate_run.join(20)
+      yield tool if block_given?
       [gate_run.alive? ? nil : gate_run.value, BenchGateSpec.alive?(tool)]
     ensure
       [tool, gate_run&.pid].compact.each { |pid| Process.kill("KILL", pid) if BenchGateSpec.alive?(pid) }
@@ -447,22 +447,23 @@ RSpec.describe Bench::Gate do
       expect([complete, started]).to eq([true, ids.last(2)])
     end
 
-    it "does not continue without the partial results of a killed gate run's unit, and records what they are" do
-      behave("hold-#{ids[0]}")
-      begun = -> { attempts(blocks[0]).to_a.dig(0, "units", ids[0], "results") }
-      interrupt("KILL", after: begun)
-      tool = Integer(File.read(File.join(behavior, "holding")))
-      expect(BenchGateSpec.poll(20) { !BenchGateSpec.alive?(tool) }).to be(true)
-      stop_behaving("hold-#{ids[0]}")
+    it "needs the results that a tool wrote alone after its gate run was killed" do
+      behave("wait-#{ids[0]}")
+      interrupt("KILL") do |tool|
+        behave("release")
+        expect(BenchGateSpec.poll(20) { !BenchGateSpec.alive?(tool) }).to be(true)
+      end
       source = { "revision" => "stub", "dirty" => false, "files" => {} }
       file = File.join(gate, "attempts", blocks[0], "1", ids[0], "results.jsonl")
-      partial = File.read(file)
+      results = File.read(file)
       File.delete(file)
       expect { run_gate(source: source) }.to raise_error(ArgumentError, /#{ids[0]}.results.jsonl is missing or changed/)
-      File.write(file, partial)
+      expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /create it empty/)
+
+      File.write(file, results)
       expect(run_gate(source: source)).to be(true)
       expect(states(blocks[0])).to eq([%w[running], %w[passed passed]])
-      File.write(file, "{}\n")
+      File.write(file, "{\n")
       expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
     end
 
