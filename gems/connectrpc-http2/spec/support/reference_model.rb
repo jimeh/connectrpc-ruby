@@ -20,7 +20,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   FRAME = 16_384
 
   Stream = Struct.new(:id, :verb, :state, :sent, :received, :result, :code, :early, :peer_headers, :remote_ended,
-                      :send_window, :receive_window, :expected, :got, :bodiless, :handed, :by, :peer_reset, :answered,
+                      :send_window, :receive_window, :expected, :got, :bodiless, :handed, :by,
                       :silent, :refusal_unwritten, keyword_init: true) do
     def live? = %i[open half_closed_local half_closed_remote].include?(state)
 
@@ -43,6 +43,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     @next_id = 1
     @connection_receive = @connection_send = @peer_window = 65_535
     @events = []
+    @answered = []
   end
 
   def server? = @role == :server
@@ -130,7 +131,6 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     end
     case kind(id)
     when :idle then return fail!(PROTOCOL)
-    when :skipped then return fail!(STREAM_CLOSED)
     when :live then nil
     else return
     end
@@ -149,7 +149,6 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     stream = @streams[id]
     case kind(id)
     when :idle then fail!(PROTOCOL)
-    when :skipped then fail!(STREAM_CLOSED)
     when :live
       stream.code = code unless stream.result
       notify_reset(stream)
@@ -158,7 +157,6 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
       notify_reset(stream)
       stream.by = :peer
     when :local
-      stream.peer_reset = true
       drop_reset(id)
     end
   end
@@ -172,12 +170,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     stream = @streams[id]
     case kind(id)
     when :idle then return fail!(PROTOCOL)
-    when :skipped then return fail!(STREAM_CLOSED)
-    when :complete, :peer
-      return if stream.answered
-
-      stream.answered = true
-      return @queue << [:reset, id, STREAM_CLOSED]
+    when :complete, :peer, :skipped then return answer_once(id)
     when :local then return
     end
 
@@ -204,7 +197,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     case kind(id)
     when :idle then server? && id.odd? ? open_remotely(id, shape, end_stream, details) : fail!(PROTOCOL)
     when :skipped then fail!(PROTOCOL)
-    when :complete, :peer then fail!(STREAM_CLOSED)
+    # Go's client drops these, so ours does too.
+    when :complete, :peer then fail!(STREAM_CLOSED) if server?
     when :live then next_block(stream, shape, end_stream, details)
     end
   end
@@ -310,7 +304,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     when :settings then @pending_settings += 1
     when :goaway then entry = [:goaway, entry[1], @final || @cutoff]
     when :reset
-      @streams.fetch(entry[1]).refusal_unwritten = false
+      @streams[entry[1]]&.refusal_unwritten = false
     end
     entry
   end
@@ -340,6 +334,15 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   end
 
   private
+
+  # DATA after the peer ended the stream, or never opened it: one
+  # STREAM_CLOSED for each id, as net/http sends.
+  def answer_once(id)
+    return if @answered.include?(id)
+
+    @answered << id
+    @queue << [:reset, id, STREAM_CLOSED]
+  end
 
   def open_remotely(id, shape, end_stream, details)
     @highest = id
@@ -453,7 +456,6 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   end
 
   def notify_reset(stream)
-    stream.peer_reset = true
     drop_reset(stream.id)
     @events << [:stream_reset, stream.id] if stream.handed
   end

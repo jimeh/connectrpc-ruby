@@ -792,7 +792,8 @@ Cases the closed-stream table does not name:
 - A completed stream that then gets the peer's RST_STREAM moves to the "peer
   reset it" row.
 - Our `STREAM_CLOSED` reset does not move a stream to the "we reset it" row.
-  The peer ended its side first, so later HEADERS are still a peer error.
+  The peer ended its side first, so a server still treats later HEADERS as a
+  peer error.
 - A client stream id that was never opened, and any even id, is idle.
 
 ### D4. Flow control and write scheduling
