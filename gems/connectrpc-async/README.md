@@ -2410,6 +2410,9 @@ Each gem's `spec/upstream_contract_spec.rb` pins the behaviors these checks
 depend on. Its "worked around" examples fail when upstream fixes a behavior
 this package works around, and each one names the workaround to delete. See
 [issue #68](https://github.com/jimeh/connectrpc-ruby/issues/68).
+The [HTTP/2 engine plan](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/plans/http2-engine.md)
+replaces the async-http and protocol-http2 hooks with an owned connection and
+stream layer, leaving frame and HPACK rows as its only HTTP/2 rows.
 
 ### Verification evidence
 

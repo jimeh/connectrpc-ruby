@@ -437,6 +437,9 @@ accessor is the optional authorization seam; peer-presented chains are not
 claimed to be verified chains. See the package guide for session isolation,
 cleanup's 1-second allowance and deliberate whole-connection failure for a stuck
 frame. Native streaming uses the same ingress and cleanup boundaries. No production daemon claim is made.
+An owned HTTP/2 connection and stream layer, on protocol-http2's frames and
+protocol-hpack, is planned to replace these wrappers, server role first
+([plan](plans/http2-engine.md)).
 The H2 client's private, reactor-owned connection manager runs shared connection
 attempts outside every RPC lifecycle and owns stream accounting, capped jittered
 backoff, opt-in wait-for-ready, count/request-byte admission and GOAWAY
