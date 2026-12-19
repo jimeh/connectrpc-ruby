@@ -24,6 +24,7 @@ const (
 	fallbackPath = "/hardening"
 	maxFrameSize = 16_384
 	maxBody      = 4_096
+	grpcPrefix   = 5 // the flag and length before a gRPC message
 )
 
 // What a call or a stalled stream ended with. Only endOK is a success.
@@ -36,6 +37,13 @@ const (
 	endClosed  = "closed"
 	endTimeout = "timeout"
 	endInvalid = "invalid" // a 200 whose body names no process
+)
+
+// How a request reaches the host. Each kind has its own expected refusal.
+const (
+	kindUnary    = "unary" // Connect
+	kindGRPC     = "grpc"
+	kindFallback = "fallback"
 )
 
 // rawH2 is one HTTP/2 client connection driven frame by frame. Nothing on it
@@ -333,14 +341,20 @@ func describeClose(err error) string {
 // requestBlock encodes a request without touching the HPACK dynamic table, so
 // a block can be replayed on any connection at any time. A deadline of 0 sends
 // none: a hostile request does not ask the server to end it.
-func requestBlock(address, path string, deadline time.Duration) []byte {
-	fields := [][2]string{{":method", "GET"}, {":scheme", "https"}, {":authority", address}, {":path", path}}
-	if path == unaryPath {
-		fields[0][1] = "POST"
+func requestBlock(address, kind string, deadline time.Duration) []byte {
+	method, path := "POST", unaryPath
+	if kind == kindFallback {
+		method, path = "GET", fallbackPath
+	}
+	fields := [][2]string{{":method", method}, {":scheme", "https"}, {":authority", address}, {":path", path}}
+	switch kind {
+	case kindUnary:
 		fields = append(fields, [2]string{"content-type", "application/proto"}, [2]string{"connect-protocol-version", "1"})
 		if deadline > 0 {
 			fields = append(fields, [2]string{"connect-timeout-ms", strconv.FormatInt(deadline.Milliseconds(), 10)})
 		}
+	case kindGRPC:
+		fields = append(fields, [2]string{"content-type", "application/grpc"}, [2]string{"te", "trailers"})
 	}
 	var block bytes.Buffer
 	encoder := hpack.NewEncoder(&block)
@@ -417,16 +431,12 @@ var unaryRequest = func() []byte {
 	return body
 }()
 
-// call makes one unary or fallback call and resets its stream at the deadline.
-func (c *rawH2) call(ctx context.Context, address, path string) callResult {
+// call makes one Connect unary call and resets its stream at the deadline.
+func (c *rawH2) call(ctx context.Context, address string) callResult {
 	result := callResult{start: monotonic()}
 	timer := time.NewTimer(callDeadline)
 	defer timer.Stop()
-	var body []byte
-	if path == unaryPath {
-		body = unaryRequest
-	}
-	stream, err := c.open(requestBlock(address, path, callDeadline), body, true)
+	stream, err := c.open(requestBlock(address, kindUnary, callDeadline), unaryRequest, true)
 	if err != nil {
 		result.end, result.outcome = monotonic(), endClosed
 		if c.over() {
@@ -443,7 +453,7 @@ func (c *rawH2) call(ctx context.Context, address, path string) callResult {
 		c.finish(stream.id, endClosed, 0, monotonic())
 	}
 	<-stream.done
-	return stream.result(path)
+	return stream.result(kindUnary)
 }
 
 func (c *rawH2) lostOutcome() string {
@@ -456,7 +466,7 @@ func (c *rawH2) lostOutcome() string {
 }
 
 // result classifies a finished stream.
-func (s *rawStream) result(path string) callResult {
+func (s *rawStream) result(kind string) callResult {
 	result := callResult{start: s.started, end: s.endedAt, outcome: s.end, status: s.status}
 	switch {
 	case s.end == endReset && s.code == http2.ErrCodeRefusedStream:
@@ -466,7 +476,7 @@ func (s *rawStream) result(path string) callResult {
 	case s.end == endOK && s.status != 200:
 		result.outcome = endStatus
 	case s.end == endOK:
-		if result.pid = responsePID(path, s.body); result.pid == 0 {
+		if result.pid = responsePID(kind, s.body); result.pid == 0 {
 			result.outcome = endInvalid
 		}
 	}
@@ -474,9 +484,12 @@ func (s *rawStream) result(path string) callResult {
 }
 
 // responsePID is the pid a host put in its response, or 0.
-func responsePID(path string, body []byte) int {
+func responsePID(kind string, body []byte) int {
+	if kind == kindGRPC {
+		body = body[min(len(body), grpcPrefix):]
+	}
 	text := string(body)
-	if path == unaryPath {
+	if kind != kindFallback {
 		var message pb.Message
 		if proto.Unmarshal(body, &message) != nil {
 			return 0
@@ -487,24 +500,42 @@ func responsePID(path string, body []byte) int {
 	return pid
 }
 
+// connectFailure is an attempt that began to dial and ended without a process
+// naming itself. call is what it counts as when a sibling made it.
+type connectFailure struct {
+	call callResult
+	err  error
+}
+
+func (f *connectFailure) Error() string { return f.err.Error() }
+func (f *connectFailure) Unwrap() error { return f.err }
+
+func dialFailure(started uint64, err error) error {
+	return &connectFailure{callResult{start: started, end: monotonic(), outcome: endClosed}, err}
+}
+
 // connectTo dials until a first response names the process. Every dial counts
 // against the budget; misdirected counts the ones another process answered.
+// Any error other than the budget's or the context's is a connectFailure.
 func (r *hardeningRun) connectTo(ctx context.Context, process *hardeningProcess, budget *dialBudget) (conn *rawH2, misdirected int, err error) {
 	for {
 		if err := budget.take(ctx); err != nil {
 			return nil, misdirected, err
 		}
+		started := monotonic()
 		conn, err := r.openH2(ctx, process.address)
 		if err != nil {
-			return nil, misdirected, err
+			return nil, misdirected, dialFailure(started, err)
 		}
-		result := conn.call(ctx, process.address, unaryPath)
+		result := conn.call(ctx, process.address)
 		if result.outcome == endOK && result.pid == process.pid {
 			return conn, misdirected, nil
 		}
 		conn.abandon()
 		if result.outcome != endOK {
-			return nil, misdirected, fmt.Errorf("identifying call ended as %s %s", result.outcome, result.code)
+			return nil, misdirected, &connectFailure{
+				result, fmt.Errorf("identifying call ended as %s %s", result.outcome, result.code),
+			}
 		}
 		misdirected++
 	}

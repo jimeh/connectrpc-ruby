@@ -11,7 +11,8 @@ module Bench
     # value, and the sibling, CPU and memory facts with their windows named.
     class Summary
       EXPOSURE = "With the default options a client can hold every admission slot with bodies it never ends. This " \
-                 "result is a documented exposure either way: a pass only says that siblings are refused promptly."
+                 "result is a documented exposure either way: a pass only says that the slots stayed held and that " \
+                 "siblings are refused promptly."
 
       def self.render(path) = new(File.readlines(path)).render
 
@@ -71,8 +72,8 @@ module Bench
       end
 
       def observed_engines
-        engines = @probes.flat_map { |probe| Array(probe["h2_engine"]).map { |engine| engine&.fetch("server", nil) } }
-        engines.empty? ? "none" : engines.map { |engine| engine || "unreported" }.uniq.join(", ")
+        engines = @probes.flat_map { |probe| probe.fetch("h2_engine", {}).values }
+        engines.empty? ? "none" : engines.map { |roles| roles&.fetch("server") || "unreported" }.uniq.join(", ")
       end
 
       def matrix(records)
@@ -125,7 +126,7 @@ module Bench
         rows = each_process(records) do |_record, process|
           windows = process.dig("sibling", "windows")
           [*%w[baseline attack tail].flat_map do |name|
-            tally = windows[name] || {}
+            tally = windows.fetch(name)
             p99 = tally.dig("latency_ms", "p99")
             ["#{tally['ok'].to_i}/#{tally['calls'].to_i}#{Verdict.outcomes([tally])}", p99 ? format("%.2f", p99) : "-"]
           end, process.dig("sibling", "recovered_after_ms") || "never"]

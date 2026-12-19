@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"slices"
@@ -55,13 +56,15 @@ func (s *sibling) loop(ctx context.Context) {
 		if s.conn.retired() && !s.reconnect(ctx) {
 			return
 		}
-		s.calls = append(s.calls, s.conn.call(ctx, s.process.address, unaryPath))
+		s.calls = append(s.calls, s.conn.call(ctx, s.process.address))
 		pause(ctx, siblingPause)
 	}
 }
 
-// reconnect replaces an ended connection with one to the same process,
-// within the dial budget; false when there is none.
+// reconnect replaces an ended connection with one to the same process, within
+// the dial budget; false when there is none. Until then no call can start, so
+// each failed dial and each failed identifying call counts as a failed call. A
+// dial that another process answered does not.
 func (s *sibling) reconnect(ctx context.Context) bool {
 	record := s.conn.describe(s.run)
 	s.reconnects = append(s.reconnects, record)
@@ -77,9 +80,11 @@ func (s *sibling) reconnect(ctx context.Context) bool {
 			return true
 		}
 		record["error"] = err.Error()
-		if err == errDialLimit || ctx.Err() != nil {
+		var failure *connectFailure
+		if ctx.Err() != nil || !errors.As(err, &failure) {
 			return false
 		}
+		s.calls = append(s.calls, failure.call)
 	}
 }
 

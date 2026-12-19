@@ -36,6 +36,10 @@ const (
 	silentTLSSockets = 8
 	idleH2Conns      = 4
 	http1LineBytes   = 8_192
+	// Falcon refuses a request head of more than 1 MiB.
+	http1HeadLimit  = 1 << 20
+	http1NearLimit  = http1HeadLimit - 32<<10
+	http1FloodLimit = http1HeadLimit + 64<<10
 
 	// bombEnd is how long a connection that must end may outlast the
 	// verdict of its bomb's stream.
@@ -48,6 +52,7 @@ const (
 type attack struct {
 	run     *hardeningRun
 	window  context.Context
+	reopen  context.Context // ends attackReopenMargin before the window
 	settle  context.Context
 	stop    context.CancelCauseFunc
 	release func()
@@ -55,6 +60,7 @@ type attack struct {
 
 	connections []map[string]any
 	misdirected int
+	late        int
 	dialErrors  []string
 
 	// Set by stalled-bodies: while every slot was held, and after the last
@@ -81,10 +87,11 @@ func newAttack(run *hardeningRun, limited context.Context) *attack {
 	length := seconds(run.config.AttackS)
 	base, stop := context.WithCancelCause(limited)
 	window, endWindow := context.WithTimeout(base, length)
+	reopen, endReopen := context.WithTimeout(window, length-attackReopenMargin)
 	settle, endSettle := context.WithTimeout(limited, length+attackSettle)
 	return &attack{
-		run: run, window: window, settle: settle, stop: stop,
-		release: func() { stop(nil); endWindow(); endSettle() },
+		run: run, window: window, reopen: reopen, settle: settle, stop: stop,
+		release: func() { stop(nil); endReopen(); endWindow(); endSettle() },
 		budget:  newDialBudget(attackMaxConnections, attackSpacing), connections: []map[string]any{},
 	}
 }
@@ -112,21 +119,41 @@ func (a *attack) facts() map[string]any {
 	}
 	return map[string]any{
 		"connections": a.connections, "frames": frames, "bytes": bytes,
-		"misdirected_dials": a.misdirected, "dial_errors": a.dialErrors,
+		"misdirected_dials": a.misdirected, "late_connections": a.late, "dial_errors": a.dialErrors,
 	}
 }
 
-// dial runs connect until it succeeds, recording each failure. It returns
-// false when the window or the dial budget ends first.
-func (a *attack) dial(connect func() (misdirected int, err error)) bool {
+// reopening bounds a flood's next connection. The first may take the whole
+// window; a later one must be accepted before the margin.
+func (a *attack) reopening() context.Context {
+	if len(a.connections) == 0 {
+		return a.window
+	}
+	return a.reopen
+}
+
+// dial runs connect until it succeeds, recording each failure. When ctx or
+// the dial budget ends first, it waits for the window's end and returns false.
+// A connection that was still on its way when ctx ended, or arrived after it,
+// is closed and counted as late: too little time is left to judge it.
+func (a *attack) dial(ctx context.Context, connect func(context.Context) (misdirected int, err error), discard func()) bool {
 	for {
-		misdirected, err := connect()
+		misdirected, err := connect(ctx)
 		a.misdirected += misdirected
+		if ctx.Err() != nil {
+			var dialing *connectFailure
+			if err == nil {
+				discard()
+			}
+			if err == nil || errors.As(err, &dialing) {
+				a.late++
+			}
+			<-a.window.Done()
+			return false
+		}
 		switch {
 		case err == nil:
 			return true
-		case a.window.Err() != nil:
-			return false
 		case errors.Is(err, errDialLimit):
 			a.stop(errDialLimit)
 			return false
@@ -135,28 +162,15 @@ func (a *attack) dial(connect func() (misdirected int, err error)) bool {
 	}
 }
 
-func (a *attack) connect() *rawH2 {
+func (a *attack) connect(ctx context.Context) *rawH2 {
 	var conn *rawH2
-	if !a.dial(func() (misdirected int, err error) {
-		conn, misdirected, err = a.run.connectTo(a.window, a.run.attacked(), a.budget)
+	if !a.dial(ctx, func(ctx context.Context) (misdirected int, err error) {
+		conn, misdirected, err = a.run.connectTo(ctx, a.run.attacked(), a.budget)
 		return misdirected, err
-	}) {
+	}, func() { conn.abandon() }) {
 		return nil
 	}
 	return conn
-}
-
-// opening reports whether the attack may open its next connection.
-func (a *attack) opening() bool {
-	if a.window.Err() != nil {
-		return false
-	}
-	deadline, _ := a.window.Deadline()
-	if len(a.connections) > 0 && time.Until(deadline) < attackReopenMargin {
-		<-a.window.Done()
-		return false
-	}
-	return true
 }
 
 var errNoAttack = errors.New("no attack connection reached the attacked process")
@@ -171,8 +185,8 @@ func flood(start func(a *attack, facts map[string]any) floodStep) func(*attack) 
 	return func(a *attack) (map[string]any, error) {
 		facts := map[string]any{}
 		step := start(a, facts)
-		for a.opening() {
-			conn := a.connect()
+		for a.window.Err() == nil {
+			conn := a.connect(a.reopening())
 			if conn == nil {
 				break
 			}
@@ -214,7 +228,7 @@ func repeat(frame func(c *rawH2, n uint64) error) floodStep {
 }
 
 func rapidReset(a *attack, facts map[string]any) floodStep {
-	block := requestBlock(a.run.attacked().address, unaryPath, 0)
+	block := requestBlock(a.run.attacked().address, kindUnary, 0)
 	streams := uint64(0)
 	facts["streams"] = &streams
 	return repeat(func(c *rawH2, _ uint64) error {
@@ -257,7 +271,7 @@ func windowUpdateFlood(*attack, map[string]any) floodStep {
 // emptyDataFlood keeps one request open per connection. When the server ends
 // that request but not the connection, it opens the next one.
 func emptyDataFlood(a *attack, facts map[string]any) floodStep {
-	block := requestBlock(a.run.attacked().address, unaryPath, 0)
+	block := requestBlock(a.run.attacked().address, kindUnary, 0)
 	ends := map[string]int{}
 	facts["stream_ends"] = ends
 	var owner *rawH2
@@ -266,7 +280,7 @@ func emptyDataFlood(a *attack, facts map[string]any) floodStep {
 		if owner == c {
 			select {
 			case <-stream.done:
-				result := stream.result(unaryPath)
+				result := stream.result(kindUnary)
 				ends[strings.TrimSpace(result.outcome+" "+result.code)]++
 				stream = nil
 			default:
@@ -283,13 +297,16 @@ func emptyDataFlood(a *attack, facts map[string]any) floodStep {
 }
 
 // bombBlock encodes one hostile header block for a request.
-type bombBlock func(address, path string) []byte
+type bombBlock func(address, kind string) []byte
+
+// bombKinds is the order in which the bombs take turns.
+var bombKinds = []string{kindUnary, kindFallback, kindGRPC}
 
 // repeatBomb inserts one entry that fills the dynamic table, then refers to it
 // with one byte per copy until the block has size bytes.
 func repeatBomb(size int) bombBlock {
-	return func(address, path string) []byte {
-		block := bytes.NewBuffer(requestBlock(address, path, 0))
+	return func(address, kind string) []byte {
+		block := bytes.NewBuffer(requestBlock(address, kind, 0))
 		block.WriteByte(0x40) // literal with incremental indexing, new name
 		for _, text := range []string{bombName, strings.Repeat("b", bombValue)} {
 			writeHPACKLength(block, len(text))
@@ -305,8 +322,8 @@ func repeatBomb(size int) bombBlock {
 // continues in every further byte and never ends. A decoder without a bound
 // shifts an ever larger number for each of them.
 func integerBomb(size int) bombBlock {
-	return func(address, path string) []byte {
-		block := requestBlock(address, path, 0)
+	return func(address, kind string) []byte {
+		block := requestBlock(address, kind, 0)
 		return append(block, bytes.Repeat([]byte{0xff}, size-len(block))...)
 	}
 }
@@ -353,15 +370,15 @@ func sendBombs(a *attack, block bombBlock, ends bool) (map[string]any, error) {
 			closeConn()
 		}
 		if conn == nil {
-			if conn = a.connect(); conn == nil {
+			if conn = a.connect(a.window); conn == nil {
 				break
 			}
 		}
 		release := context.AfterFunc(a.settle, conn.abandon)
-		path := []string{unaryPath, fallbackPath}[n%2]
-		bomb := map[string]any{"path": path, "sent_ms": a.run.sinceAttack(monotonic()), "follow_up": nil}
+		kind := bombKinds[n%len(bombKinds)]
+		bomb := map[string]any{"kind": kind, "sent_ms": a.run.sinceAttack(monotonic()), "follow_up": nil}
 		bombs = append(bombs, bomb)
-		data := block(address, path)
+		data := block(address, kind)
 		size = len(data)
 		stream, err := conn.open(data, nil, true)
 		if err == nil {
@@ -371,7 +388,7 @@ func sendBombs(a *attack, block bombBlock, ends bool) (map[string]any, error) {
 				conn.finish(stream.id, endTimeout, 0, monotonic())
 			}
 			<-stream.done
-			verdict := stream.result(path)
+			verdict := stream.result(kind)
 			bomb["verdict"], bomb["code"], bomb["status"] = verdict.outcome, verdict.code, verdict.status
 			bomb["verdict_ms"] = milliseconds(verdict.end, verdict.start)
 		} else {
@@ -399,7 +416,7 @@ func sendBombs(a *attack, block bombBlock, ends bool) (map[string]any, error) {
 			}
 		}
 		if conn != nil && bomb["verdict"] != endTimeout && !conn.over() {
-			follow := conn.call(a.settle, address, unaryPath)
+			follow := conn.call(a.settle, address)
 			bomb["follow_up"] = map[string]any{
 				"outcome": follow.outcome, "code": follow.code, "status": follow.status,
 				"took_ms": milliseconds(follow.end, follow.start),
@@ -431,7 +448,7 @@ func stalledBodies(a *attack) (map[string]any, error) {
 		}
 	}()
 	for len(conns)*perConn < want {
-		conn := a.connect()
+		conn := a.connect(a.window)
 		if conn == nil {
 			return nil, errNoAttack
 		}
@@ -442,7 +459,7 @@ func stalledBodies(a *attack) (map[string]any, error) {
 		conn   *rawH2
 		stream *rawStream
 	}
-	block := requestBlock(address, unaryPath, 0)
+	block := requestBlock(address, kindUnary, 0)
 	slots := make([]slot, want)
 	opened, refused := 0, map[string]int{}
 	open := func(index int) {
@@ -459,7 +476,7 @@ func stalledBodies(a *attack) (map[string]any, error) {
 		for index := range slots {
 			select {
 			case <-slots[index].stream.done:
-				result := slots[index].stream.result(unaryPath)
+				result := slots[index].stream.result(kindUnary)
 				refused[strings.TrimSpace(result.outcome+" "+result.code)]++
 				open(index)
 				last = monotonic()
@@ -490,7 +507,7 @@ func stalledBodies(a *attack) (map[string]any, error) {
 	for index, slot := range slots {
 		select {
 		case <-slot.stream.done:
-			result := slot.stream.result(unaryPath)
+			result := slot.stream.result(kindUnary)
 			firstRelease, lastRelease = min(firstRelease, result.end), max(lastRelease, result.end)
 			streams[index] = map[string]any{
 				"released_after_ms": milliseconds(result.end, result.start),
@@ -498,7 +515,7 @@ func stalledBodies(a *attack) (map[string]any, error) {
 			}
 		default:
 			held++
-			streams[index] = map[string]any{"released_after_ms": nil, "kind": "held"}
+			streams[index] = map[string]any{"released_after_ms": nil, "kind": "held", "code": "", "status": 0}
 		}
 	}
 	facts := map[string]any{
@@ -537,7 +554,7 @@ func idleSockets(a *attack) (map[string]any, error) {
 		})
 	}
 	for range idleH2Conns {
-		conn := a.connect()
+		conn := a.connect(a.window)
 		if conn == nil {
 			return nil, errNoAttack
 		}
@@ -592,21 +609,25 @@ func idleSockets(a *attack) (map[string]any, error) {
 	return map[string]any{"sockets": sockets}, err
 }
 
-// http1HeadFlood writes a request head that never ends and stops once the
-// response starts, which it reads meanwhile.
+// http1HeadFlood proves both sides of the 1 MiB head limit. One complete head
+// just under it must be served. Then each connection writes a head that never
+// ends, up to a little over the limit, and reads the response meanwhile.
 func http1HeadFlood(a *attack) (map[string]any, error) {
-	facts := map[string]any{}
-	for a.opening() {
-		var conn *tls.Conn
-		var reader *bufio.Reader
-		opened := monotonic()
-		if !a.dial(func() (misdirected int, err error) {
+	var conn *tls.Conn
+	var reader *bufio.Reader
+	var opened uint64
+	connect := func(ctx context.Context) bool {
+		return a.dial(ctx, func(ctx context.Context) (misdirected int, err error) {
 			opened = monotonic()
-			conn, reader, misdirected, err = a.run.connectHTTP1(a.window, a.run.attacked(), a.budget)
+			conn, reader, misdirected, err = a.run.connectHTTP1(ctx, a.run.attacked(), a.budget)
 			return misdirected, err
-		}) {
-			break
-		}
+		}, func() { conn.NetConn().Close() })
+	}
+	if !connect(a.window) {
+		return nil, errNoAttack
+	}
+	facts := map[string]any{"near_limit_head": nearLimitHead(a, conn, reader)}
+	for a.window.Err() == nil && connect(a.reopening()) {
 		connection := floodHead(a, conn, reader)
 		connection["opened_ms"] = a.run.sinceAttack(opened)
 		a.connections = append(a.connections, connection)
@@ -624,28 +645,66 @@ func (r *hardeningRun) connectHTTP1(ctx context.Context, process *hardeningProce
 		if err := budget.take(ctx); err != nil {
 			return nil, nil, misdirected, err
 		}
+		started := monotonic()
 		conn, err := r.dialTLS(ctx, process.address, "http/1.1")
 		if err != nil {
-			return nil, nil, misdirected, err
+			return nil, nil, misdirected, dialFailure(started, err)
 		}
-		_ = conn.SetDeadline(time.Now().Add(callDeadline))
+		release := context.AfterFunc(ctx, func() { conn.NetConn().Close() })
 		reader := bufio.NewReader(conn)
-		fmt.Fprintf(conn, "GET %s HTTP/1.1\r\nhost: %s\r\n\r\n", fallbackPath, process.address)
-		response, err := http.ReadResponse(reader, nil)
-		var body []byte
-		if err == nil {
-			body, err = io.ReadAll(response.Body)
+		status, pid, err := exchangeHTTP1(conn, reader, fmt.Appendf(nil, "%s\r\n", http1Request(process.address)))
+		release()
+		if err == nil && (status != 200 || pid == 0) {
+			err = fmt.Errorf("identifying request got status %d", status)
 		}
-		if err != nil {
-			conn.NetConn().Close()
-			return nil, nil, misdirected, err
-		}
-		if responsePID(fallbackPath, body) == process.pid {
-			_ = conn.SetDeadline(time.Time{})
+		if err == nil && pid == process.pid {
 			return conn, reader, misdirected, nil
 		}
 		conn.NetConn().Close()
+		if err != nil {
+			return nil, nil, misdirected, dialFailure(started, err)
+		}
 	}
+}
+
+// http1Request is the fallback request's head without the final empty line.
+func http1Request(address string) string {
+	return fmt.Sprintf("GET %s HTTP/1.1\r\nhost: %s\r\n", fallbackPath, address)
+}
+
+// exchangeHTTP1 writes one complete request and reads its whole response,
+// within the call deadline. A server may answer before it read the request, so
+// a failed write still reads.
+func exchangeHTTP1(conn *tls.Conn, reader *bufio.Reader, request []byte) (status, pid int, err error) {
+	_ = conn.SetDeadline(time.Now().Add(callDeadline))
+	defer conn.SetDeadline(time.Time{})
+	_, writeErr := conn.Write(request)
+	response, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		return 0, 0, errors.Join(writeErr, err)
+	}
+	body, err := io.ReadAll(response.Body)
+	return response.StatusCode, responsePID(kindFallback, body), errors.Join(writeErr, err)
+}
+
+var http1Line = "x-flood: " + strings.Repeat("a", http1LineBytes-len("x-flood: \r\n")) + "\r\n"
+
+// nearLimitHead sends one complete request whose head is as close to
+// http1NearLimit as whole lines allow, and closes the connection.
+func nearLimitHead(a *attack, conn *tls.Conn, reader *bufio.Reader) map[string]any {
+	defer conn.NetConn().Close()
+	defer context.AfterFunc(a.window, func() { conn.NetConn().Close() })()
+	head := []byte(http1Request(a.run.attacked().address))
+	for len(head)+len(http1Line)+len("\r\n") <= http1NearLimit {
+		head = append(head, http1Line...)
+	}
+	head = append(head, "\r\n"...)
+	status, pid, err := exchangeHTTP1(conn, reader, head)
+	facts := map[string]any{"bytes": len(head), "status": status, "pid": pid, "error": nil}
+	if err != nil {
+		facts["error"] = err.Error()
+	}
+	return facts
 }
 
 func floodHead(a *attack, conn *tls.Conn, reader *bufio.Reader) map[string]any {
@@ -678,20 +737,19 @@ func floodHead(a *attack, conn *tls.Conn, reader *bufio.Reader) map[string]any {
 		}
 	})()
 
-	var written uint64
-	flood := func(data []byte) bool {
+	written := 0
+	flood := func(data string) bool {
 		select {
 		case <-answered:
 			return false
 		default:
 		}
-		n, err := conn.Write(data)
-		written += uint64(n)
-		return err == nil
+		n, err := io.WriteString(conn, data[:min(len(data), http1FloodLimit-written)])
+		written += n
+		return err == nil && written < http1FloodLimit
 	}
-	line := []byte("x-flood: " + strings.Repeat("a", http1LineBytes-len("x-flood: \r\n")) + "\r\n")
-	for going := flood([]byte("GET " + fallbackPath + " HTTP/1.1\r\n")); going; {
-		going = flood(line)
+	for going := flood(http1Request(a.run.attacked().address)); going; {
+		going = flood(http1Line)
 	}
 	// The server may close some time after its response.
 	select {
@@ -701,7 +759,7 @@ func floodHead(a *attack, conn *tls.Conn, reader *bufio.Reader) map[string]any {
 		<-ended
 	}
 	conn.NetConn().Close()
-	facts := map[string]any{"status": status.Load(), "bytes": written, "closed": closed, "end": "open"}
+	facts := map[string]any{"status": status.Load(), "bytes": uint64(written), "closed": closed, "end": "open"}
 	if closed {
 		facts["end"], facts["ended_ms"] = describeClose(endErr), a.run.sinceAttack(endedAt)
 	}

@@ -54,6 +54,7 @@ module Bench
     # Runs the selected probes one at a time, each against fresh server
     # processes, and writes one record per probe to results.jsonl.
     class Runner
+      # One deadline for a probe's whole start-up: every host and the prober.
       PREPARE_S = 60
       CLEANUP_S = 2
       PID_WAIT_S = 2
@@ -124,7 +125,7 @@ module Bench
 
       def measure(launcher, run, record)
         @sides = []
-        @pids = []
+        @pids = {} # server pid => its host side
         work = File.join(@work_root, run.id.tr(" ", "-"))
         FileUtils.mkdir_p(work)
         drive(launcher, run, record, work)
@@ -151,16 +152,18 @@ module Bench
       end
 
       def drive(launcher, run, record, work)
+        started = deadline(PREPARE_S)
         hosts = launcher.hosts(run, work).map { |spec| start(spec, work) }
-        prepared = hosts.map { |host| prepare_host(host) }
-        record.merge!("h2_engine" => prepared.map { |reply| reply.dig("environment", "h2_engine") },
-                      "environment" => prepared.first["environment"], "options" => prepared.first["options"],
+        prepared = hosts.map { |host| prepare_host(host, started) }
+        record.merge!("environment" => prepared.first["environment"], "options" => prepared.first["options"],
                       "unsupported_options" => prepared.first["unsupported_options"])
         driver = start(launcher.driver(run, prepared.map { |reply| reply.slice("address", "pids") }), work)
-        driver.expect("prepared", deadline(PREPARE_S))
+        driver.expect("prepared", started)
         driver.send_command("cmd" => "run")
         record["report"] = driver.expect("report", deadline(run.deadline_s + Matrix::SUPERVISOR_SLACK_S)).except("event")
         record["stats"] = stats(work)
+        record["h2_engine"] = record["stats"].transform_values { |stats| stats&.fetch("h2_engine") }
+        check_engines(record["h2_engine"])
       end
 
       def start(spec, work)
@@ -171,16 +174,25 @@ module Bench
         side
       end
 
-      def prepare_host(host)
-        reply = host.expect("prepared", deadline(PREPARE_S))
-        @pids.concat(reply.fetch("pids"))
+      def prepare_host(host, deadline)
+        reply = host.expect("prepared", deadline)
+        reply.fetch("pids").each { |pid| @pids[pid] = host }
         host.check_engine(reply["environment"])
         reply
       end
 
+      # A host's own report names only the process that answered prepare, which
+      # for Falcon is the container's parent, so each server process is checked.
+      def check_engines(observed)
+        @pids.each do |pid, host|
+          message = Engine.mismatch(host.spec.engine, observed.fetch(pid.to_s))
+          raise SideFailure.new("server process #{pid}", "engine", message) if message
+        end
+      end
+
       # The stats files' last values: each counts from its process's start.
       def stats(work)
-        @pids.to_h do |pid|
+        @pids.keys.to_h do |pid|
           [pid.to_s, JSON.parse(File.read(File.join(work, "#{pid}.json")))]
         rescue SystemCallError
           [pid.to_s, nil]
@@ -193,7 +205,7 @@ module Bench
       def stop
         survivors = @sides.reverse.reject { |side| side.stop(CLEANUP_S) }.map(&:name)
         limit = deadline(PID_WAIT_S)
-        remaining = @pids
+        remaining = @pids.keys
         sleep(0.01) while (remaining = remaining.select { |pid| alive?(pid) }).any? && Bench.now < limit
         survivors + remaining.map { |pid| "server process #{pid}" }
       end

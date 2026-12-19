@@ -46,18 +46,26 @@ process, and the prober dials until it reaches it.
 | `hpack-integer` | once a second, a 140,000-byte header block whose last indexed field has an integer that never ends | 10 s |
 | `stalled-bodies` | `max_requests` open unary requests over as many connections as `max_concurrent_streams` needs, one body byte each every 5 s | 20 s default, 40 s recommended |
 | `idle-sockets` | 32 TCP sockets that send nothing, 8 that only finish TLS, 4 HTTP/2 connections that finish one request and then only answer PING | 70 s |
-| `http1-head-flood` | Falcon only: an HTTP/1.1 request head of 8 KB lines that never ends, until the response starts | 10 s |
+| `http1-head-flood` | Falcon only: first one complete HTTP/1.1 request head of 8 KB lines, 32 to 40 KiB short of 1 MiB; then, on each connection, a head of such lines that never ends, until the response starts or it has 1 MiB + 64 KiB | 10 s |
 
 A flood keeps its window full. When the server ends the attack connection, the
-prober records how and opens the next one. It opens none in the last 0.5 s, so
-the last connection has time to show how the server ends it. The bombs alternate
-between the unary route and the fallback, and a normal request follows each
-verdict: on the same connection for `hpack-bomb-frame`, and on a new one for the
-two bombs that must end theirs. Requests sent inside the window get 5 s after it
-for their verdict. `stalled-bodies` replaces a stream that is refused while the
-slots fill, because a sibling call can hold a slot for a moment. The slots count
-as held once 250 ms pass without a refusal. Hostile requests carry no deadline,
-so the server never ends one because the client asked it to.
+prober records how and opens the next one, and `http1-head-flood` does the same.
+Except for the first, no attack connection is opened, or accepted from its
+identifying call, in the last 0.5 s, so each one has time to show how the server
+ends it. One still on its way at that point is closed and counted in
+`late_connections` instead of being judged.
+
+The bombs take turns as a Connect unary call, a fallback request and a gRPC
+unary call, and each records its `kind`. A normal request follows each verdict:
+on the same connection for `hpack-bomb-frame`, and on a new one for the two bombs
+that must end theirs. Requests sent inside the window get 5 s after it for their
+verdict.
+
+`stalled-bodies` replaces a stream that is refused while the slots fill, because
+a sibling call can hold a slot for a moment. The slots count as held once 250 ms
+pass without a refusal, and the report records that moment as `full_ms`. Hostile
+requests carry no deadline, so the server never ends one because the client asked
+it to.
 
 ## Windows and measurement rules
 
@@ -78,8 +86,14 @@ limit stops the attack early, the attack window ends and the tail starts there.
   whole response body and END_STREAM were read.
 - Each failed call has one outcome: `refused`, `reset`, `status`, `goaway`,
   `closed`, `timeout` or `invalid`. `invalid` is a 200 whose body names no
-  process. Nothing is retried. If the connection ends, the sibling records that
-  and reconnects to the same process.
+  process. A failed call is never retried.
+- If its connection ends, the sibling records that and reconnects to the same
+  process with at most 64 dials, 100 ms apart. A dial that fails is a failed call
+  with the outcome `closed`, and a failed identifying call is a failed call with
+  its own outcome. Both count in the window in which they started. A dial that
+  another process answered is not a failure.
+- A server process is alive if `/proc` shows it, and not as a zombie, in every
+  sample and in one more check at the tail's end.
 - Idle RSS is an absolute value, read before any connection. The prober samples
   `/proc/<pid>` every 100 ms, so a busy server cannot hide a peak. Peak RSS is
   the largest sample in attack and tail, or the kernel's high-water mark at the
@@ -89,10 +103,12 @@ limit stops the attack early, the attack window ends and the tail starts there.
   tail.
 - Recovery is the time from the attack's end to the end of the attacked
   process's first successful sibling call that started after it.
-- Reactor lag, the control queue's high-water mark and the handler and fallback
+- Reactor lag, the control queue's high-water mark, the number of control writers
+  that refused a frame because their queue was full, and the handler and fallback
   call counts come from a thread in each server process and cover the process's
-  lifetime. Lag is how late a 50 ms timer ran. It covers one reactor turn, and a
-  call takes several, so a call's latency can exceed the largest lag.
+  lifetime. A writer belongs to one connection and counts once. Lag is how late
+  a 50 ms timer ran. It covers one reactor turn, and a call takes several, so a
+  call's latency can exceed the largest lag.
 
 ## Pass conditions
 
@@ -101,27 +117,34 @@ probe passes only when all its conditions do.
 
 | Probes | Condition |
 | --- | --- |
-| all but `stalled-bodies` | every sibling call that started in attack or tail succeeds, on every process |
+| all | each server process is alive at the end of the tail |
+| all but `stalled-bodies` | every sibling call that started in attack or tail succeeds, on every process, with at least one call started in each of the two windows |
 | all but `stalled-bodies` | each process's sibling p99 in the attack window is at most twice its baseline p99, with at least 100 successful calls in each |
 | all | each process's peak RSS is at most its idle RSS + 100 MB |
 | `rapid-reset` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM; one still open fails |
-| `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or is closed with the control queue at 1,024 |
+| `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or without a GOAWAY as `eof` or `connection_reset`; there are at most as many of the latter as control writers of the attacked process that refused a frame on a full queue |
 | `ping-flood`, `settings-flood`, `priority-flood`, `window-update-flood`, `empty-data-flood` | the control queue never exceeds 1,024 frames |
-| `hpack-bomb-frame` | every bomb gets 431 or RST_STREAM ENHANCE_YOUR_CALM, and the next request on the same connection succeeds |
+| `hpack-bomb-frame` | every unary and fallback bomb gets 431 and every gRPC bomb RST_STREAM ENHANCE_YOUR_CALM, with at least one bomb of each kind |
+| `hpack-bomb-frame` | the next request on the same connection succeeds after every bomb |
 | `hpack-bomb` | every bomb's connection ends with GOAWAY PROTOCOL_ERROR, and a request on a new connection then succeeds |
 | `hpack-integer` | every bomb's connection ends with GOAWAY COMPRESSION_ERROR, and a request on a new connection then succeeds |
 | `stalled-bodies`, recommended | every held stream is released within 31 s of its HEADERS, and every sibling call after the last release succeeds, with at least one |
-| `stalled-bodies`, default | every sibling call made while all slots are held is refused; none times out |
+| `stalled-bodies`, default | every slot stays held to the end of the attack window, and every sibling call made while all slots are held is refused, with at least one; none times out |
 | `idle-sockets` | silent TCP and TLS sockets close within 11 s, idle HTTP/2 connections within 66 s |
-| `http1-head-flood` | every connection gets 431 and is closed |
+| `http1-head-flood` | the attacked process serves the complete head just under 1 MiB with 200 |
+| `http1-head-flood` | every connection whose head never ends gets 431 and is closed |
+
+`full_ms` is the evidence that every slot was held at one time. Without it, the
+two conditions that only `stalled-bodies` has in its configuration are
+`not measured`.
 
 Only a list that its first and only fragment completes can be refused alone. A
 server that stops decoding part way through a header block has lost the
 connection's HPACK state, so for the other two bombs the connection must go.
 
 The default `stalled-bodies` result is a documented exposure either way. Without
-a body deadline a client can hold every slot, and a pass only says that other
-callers are refused promptly.
+a body deadline a client can hold every slot, and a pass only says that the slots
+stayed held and that other callers are refused promptly.
 
 The windows are in `bench/lib/hardening/matrix.rb` and the limits in
 `bench/lib/hardening/verdict.rb`.
@@ -130,9 +153,13 @@ The windows are in `bench/lib/hardening/matrix.rb` and the limits in
 
 - No option takes a target. The prober accepts only loopback IP literals and
   checks the address again when each socket connects.
-- A probe's prober stops itself 20 s after its windows should have ended, and
-  the supervisor stops every process 8 s after that. No probe runs longer than
-  120 s.
+- One probe takes at most 193 s:
+  - Start-up has one deadline of 60 s for the hosts and the prober together.
+  - The prober stops itself 20 s after its windows should have ended, and the
+    supervisor gives up on it 8 s after that. The longest windows are those of
+    `idle-sockets`, 85 s, so the measurement takes at most 113 s.
+  - Clean-up takes at most 6 s for each of at most three process groups, and
+    then 2 s for the server processes themselves, so 20 s.
 - The prober holds at most 256 connections. A flood opens at most 100, at least
   100 ms apart.
 - The attack stops when a server process passes 1 GiB RSS. Each server process
@@ -153,8 +180,11 @@ harness could not measure it. The records are sanitized like the benchmark's.
 The exit status is 0 when every selected probe was measured, whatever the
 verdicts, and 1 on an `error`. `--strict` also exits 1 on a failed condition.
 
-Each server process reports the HTTP/2 engine it uses. One that differs from
-`--engine` fails the preflight, or the probe if it appears later.
+Every package must report the engine of `--engine` in the preflight, and so must
+each host when it starts. Each server process then reports the HTTP/2 engine it
+uses with its counters, Falcon's workers included, and the record has them per
+pid in `h2_engine`. A measured process that reports another engine or none makes
+the probe an `error` that names the process.
 
 ## Reading a failure
 

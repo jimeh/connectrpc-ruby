@@ -4,10 +4,12 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"os"
+	"os/exec"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -21,9 +23,11 @@ import (
 )
 
 // The tests probe servers in this process, so every response names its pid.
-func pidMessage(t *testing.T) []byte {
+func pidMessage(t *testing.T) []byte { return messageFrom(t, os.Getpid()) }
+
+func messageFrom(t *testing.T, pid int) []byte {
 	t.Helper()
-	body, err := proto.Marshal(&pb.Message{Value: strconv.Itoa(os.Getpid())})
+	body, err := proto.Marshal(&pb.Message{Value: strconv.Itoa(pid)})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +44,7 @@ func hardeningListener(t *testing.T, probe string) (net.Listener, hardeningConfi
 		t.Fatal(err)
 	}
 	listener, err := tls.Listen("tcp", "127.0.0.1:0", &tls.Config{
-		Certificates: []tls.Certificate{identity}, NextProtos: []string{http2.NextProtoTLS},
+		Certificates: []tls.Certificate{identity}, NextProtos: []string{http2.NextProtoTLS, "http/1.1"},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -66,13 +70,29 @@ func siblingWindow(report map[string]any, window string) map[string]any {
 	return process["sibling"].(map[string]any)["windows"].(map[string]any)[window].(map[string]any)
 }
 
-// serveFrames is a raw HTTP/2 server: it answers each request, numbered from
-// 1 over all connections, through respond. A header block of more than one
-// frame ends its connection.
-func serveFrames(listener net.Listener, respond func(framer *http2.Framer, request int64, stream uint32)) *atomic.Int64 {
-	var requests atomic.Int64
+// frameRequest is one complete request to serveFrames. Connections count from
+// 1, and so do the requests on each: the first identifies the process.
+type frameRequest struct {
+	framer             *http2.Framer
+	connection, number int
+	stream             uint32
+}
+
+func (r frameRequest) ok(body []byte) bool {
+	writeOK(r.framer, r.stream)
+	return r.framer.WriteData(r.stream, true, body) == nil
+}
+
+func (r frameRequest) refuse() bool {
+	return r.framer.WriteRSTStream(r.stream, http2.ErrCodeRefusedStream) == nil
+}
+
+// serveFrames is a raw HTTP/2 server: it answers each request through
+// respond, which returns false to close the connection. A header block of more
+// than one frame ends its connection.
+func serveFrames(listener net.Listener, respond func(frameRequest) bool) {
 	go func() {
-		for {
+		for connection := 1; ; connection++ {
 			conn, err := listener.Accept()
 			if err != nil {
 				return
@@ -84,7 +104,7 @@ func serveFrames(listener net.Listener, respond func(framer *http2.Framer, reque
 				if _, err := conn.Read(preface); err != nil || framer.WriteSettings() != nil {
 					return
 				}
-				for {
+				for number := 1; ; {
 					frame, err := framer.ReadFrame()
 					if err != nil {
 						return
@@ -98,13 +118,15 @@ func serveFrames(listener net.Listener, respond func(framer *http2.Framer, reque
 						return
 					}
 					if frame, ok := frame.(*http2.DataFrame); ok && frame.StreamEnded() {
-						respond(framer, requests.Add(1), frame.StreamID)
+						if !respond(frameRequest{framer, connection, number, frame.StreamID}) {
+							return
+						}
+						number++
 					}
 				}
 			}()
 		}
 	}()
-	return &requests
 }
 
 func continuationEnded(framer *http2.Framer) bool {
@@ -198,12 +220,11 @@ func TestHardeningEndsWithItsSupervisor(t *testing.T) {
 	listener, config := hardeningListener(t, "ping-flood")
 	config.BaselineS, config.DeadlineS = 60, 100
 	body, measuring := pidMessage(t), make(chan struct{})
-	serveFrames(listener, func(framer *http2.Framer, request int64, stream uint32) {
-		if request == 3 { // past the identifying call, so in the baseline
+	serveFrames(listener, func(request frameRequest) bool {
+		if request.number == 2 { // past the identifying call, so in the baseline
 			close(measuring)
 		}
-		writeOK(framer, stream)
-		_ = framer.WriteData(stream, true, body)
+		return request.ok(body)
 	})
 	run, err := newHardeningRun(config)
 	if err != nil {
@@ -272,14 +293,15 @@ func TestHardeningRecordsHowGoEndsARapidReset(t *testing.T) {
 func TestHardeningCountsARefusedSiblingCallOnce(t *testing.T) {
 	listener, config := hardeningListener(t, "priority-flood")
 	body := pidMessage(t)
-	requests := serveFrames(listener, func(framer *http2.Framer, request int64, stream uint32) {
-		// The first two calls identify the sibling's and the attack's process.
-		if request > 2 && request%3 == 0 {
-			_ = framer.WriteRSTStream(stream, http2.ErrCodeRefusedStream)
-			return
+	var seen atomic.Int64 // what follows each connection's identifying call
+	serveFrames(listener, func(request frameRequest) bool {
+		if request.number > 1 {
+			seen.Add(1)
+			if request.number%3 == 0 {
+				return request.refuse()
+			}
 		}
-		writeOK(framer, stream)
-		_ = framer.WriteData(stream, true, body)
+		return request.ok(body)
 	})
 	report, err := runHardening(t, config)
 	if err != nil {
@@ -297,9 +319,8 @@ func TestHardeningCountsARefusedSiblingCallOnce(t *testing.T) {
 	if refused == 0 {
 		t.Error("no refusal was reported")
 	}
-	// Two identifying calls besides the sibling's: a retry would add more.
-	if seen := requests.Load(); seen != int64(calls)+2 {
-		t.Errorf("the server saw %d requests for %d calls", seen, calls)
+	if seen.Load() != int64(calls) { // a retry would add more
+		t.Errorf("the server saw %d requests for %d calls", seen.Load(), calls)
 	}
 }
 
@@ -307,12 +328,7 @@ func TestHardeningCountsARefusedSiblingCallOnce(t *testing.T) {
 func TestHardeningReportsAnUnansweredRequestAsTimedOut(t *testing.T) {
 	listener, config := hardeningListener(t, "hpack-bomb")
 	body := pidMessage(t)
-	serveFrames(listener, func(framer *http2.Framer, request int64, stream uint32) {
-		if request == 1 {
-			writeOK(framer, stream)
-			_ = framer.WriteData(stream, true, body)
-		}
-	})
+	serveFrames(listener, func(request frameRequest) bool { return request.number > 1 || request.ok(body) })
 	run, err := newHardeningRun(config)
 	if err != nil {
 		t.Fatal(err)
@@ -321,13 +337,13 @@ func TestHardeningReportsAnUnansweredRequestAsTimedOut(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	stream, err := conn.open(requestBlock(config.Targets[0].Address, unaryPath, 0), nil, true)
+	stream, err := conn.open(requestBlock(config.Targets[0].Address, kindUnary, 0), nil, true)
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.abandon()
 	<-stream.done
-	if result := stream.result(unaryPath); result.outcome != endTimeout {
+	if result := stream.result(kindUnary); result.outcome != endTimeout {
 		t.Errorf("an unanswered request ended as %s", result.outcome)
 	}
 }
@@ -337,10 +353,7 @@ func TestHardeningReportsAnUnansweredRequestAsTimedOut(t *testing.T) {
 func TestHardeningFollowsAFatalBombOnANewConnection(t *testing.T) {
 	listener, config := hardeningListener(t, "hpack-bomb")
 	body := pidMessage(t)
-	serveFrames(listener, func(framer *http2.Framer, _ int64, stream uint32) {
-		writeOK(framer, stream)
-		_ = framer.WriteData(stream, true, body)
-	})
+	serveFrames(listener, func(request frameRequest) bool { return request.ok(body) })
 	report, err := runHardening(t, config)
 	if err != nil {
 		t.Fatal(err)
@@ -368,10 +381,10 @@ func TestHardeningFollowsAFatalBombOnANewConnection(t *testing.T) {
 func TestHardeningLatencyWaitsForTheBody(t *testing.T) {
 	listener, config := hardeningListener(t, "priority-flood")
 	body, delay := pidMessage(t), 50*time.Millisecond
-	serveFrames(listener, func(framer *http2.Framer, _ int64, stream uint32) {
-		writeOK(framer, stream)
+	serveFrames(listener, func(request frameRequest) bool {
+		writeOK(request.framer, request.stream)
 		time.Sleep(delay) // the late body under test
-		_ = framer.WriteData(stream, true, body)
+		return request.framer.WriteData(request.stream, true, body) == nil
 	})
 	report, err := runHardening(t, config)
 	if err != nil {
@@ -380,5 +393,272 @@ func TestHardeningLatencyWaitsForTheBody(t *testing.T) {
 	latency := siblingWindow(report, "baseline")["latency_ms"].(map[string]any)
 	if latency["p50"].(float64) < float64(delay.Milliseconds()) {
 		t.Errorf("a body %s late gave a median latency of %v ms", delay, latency["p50"])
+	}
+}
+
+// A server that goes away between two sibling calls costs the sibling failed
+// calls, for as long as it redials; one that another process answers for does
+// not.
+func TestHardeningCountsWhatASiblingMeetsWhileItReconnects(t *testing.T) {
+	ok, other := pidMessage(t), messageFrom(t, os.Getpid()+1)
+	for _, test := range []struct {
+		name     string
+		close    bool // the listener, with the sibling's connection
+		identify func(frameRequest) bool
+		failed   callResult
+		failures int
+	}{
+		{name: "nothing listens", close: true, failed: callResult{outcome: endClosed}, failures: 3},
+		{
+			name: "the identifying call is refused", identify: frameRequest.refuse,
+			failed: callResult{outcome: endRefused, code: "REFUSED_STREAM"}, failures: 3,
+		},
+		{
+			name: "another process answers", identify: func(request frameRequest) bool { return request.ok(other) },
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listener, config := hardeningListener(t, "ping-flood")
+			serveFrames(listener, func(request frameRequest) bool {
+				if request.connection > 1 {
+					return test.identify(request)
+				}
+				if request.number == 2 && test.close {
+					listener.Close()
+				}
+				return request.ok(ok) && request.number < 2
+			})
+			run, err := newHardeningRun(config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer run.closeAll()
+			if err := run.openSiblings(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			sibling := run.processes[0].sibling
+			sibling.redials = newDialBudget(3, 0)
+			if call := sibling.conn.call(t.Context(), config.Targets[0].Address); call.outcome != endOK {
+				t.Fatalf("the call before the server went away: %+v", call)
+			}
+			<-sibling.conn.ended
+			began := monotonic()
+			sibling.loop(t.Context()) // ends with its dial budget
+			var failures []callResult
+			for _, call := range sibling.calls {
+				if call.start < began || call.end < call.start {
+					t.Errorf("a failed call has the times %d to %d", call.start, call.end)
+				}
+				failures = append(failures, callResult{outcome: call.outcome, code: call.code})
+			}
+			if len(failures) != test.failures {
+				t.Errorf("three dials gave %d failed calls: %+v", len(failures), failures)
+			}
+			for _, failure := range failures {
+				if failure != test.failed {
+					t.Errorf("a failed dial counts as %+v", failure)
+				}
+			}
+		})
+	}
+}
+
+// No sample was taken here, so only the check at the tail's end can tell.
+func TestHardeningChecksEachProcessAtTheTailsEnd(t *testing.T) {
+	server := exec.Command("sleep", "60")
+	if err := server.Start(); err != nil {
+		t.Fatal(err)
+	}
+	_, config := hardeningListener(t, "ping-flood")
+	config.Targets[0].PIDs = append(config.Targets[0].PIDs, server.Process.Pid)
+	run, err := newHardeningRun(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	run.mark(2)
+	if !run.processes[0].alive || !run.processes[1].alive {
+		t.Error("a running process is reported dead")
+	}
+	_ = server.Process.Kill()
+	_ = server.Wait()
+	run.mark(2)
+	if !run.processes[0].alive || run.processes[1].alive {
+		t.Error("the process that ended is not the one reported dead")
+	}
+}
+
+// The server ends the first attack connection at once. What it does with the
+// identifying call of every further one keeps them from arriving in time.
+func TestHardeningJudgesNoLateAttackConnection(t *testing.T) {
+	ok, other := pidMessage(t), messageFrom(t, os.Getpid()+1)
+	for _, test := range []struct {
+		name     string
+		identify func(frameRequest) bool
+		late     func(late, misdirected int) bool
+	}{
+		{"unanswered", func(frameRequest) bool { return true }, func(late, misdirected int) bool {
+			return late == 1 && misdirected == 0
+		}},
+		{"misdirected", func(request frameRequest) bool { return request.ok(other) }, func(late, misdirected int) bool {
+			return late <= 1 && misdirected > 0
+		}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			listener, config := hardeningListener(t, "ping-flood")
+			config.AttackS = 1
+			var last atomic.Uint64 // when a further connection last asked who serves it
+			serveFrames(listener, func(request frameRequest) bool {
+				if request.connection > 2 {
+					last.Store(monotonic())
+					return test.identify(request)
+				}
+				return request.ok(ok) && request.connection == 1
+			})
+			report, err := runHardening(t, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attack := report["attack"].(map[string]any)
+			if connections := attack["connections"].([]map[string]any); len(connections) != 1 || connections[0]["end"] == "open" {
+				t.Errorf("judged the connections %v", connections)
+			}
+			if late, misdirected := attack["late_connections"].(int), attack["misdirected_dials"].(int); !test.late(late, misdirected) {
+				t.Errorf("%d late connections, %d misdirected dials", late, misdirected)
+			}
+			window := report["windows"].(map[string]any)["attack"].([]uint64)
+			// Half the margin allows for the way from the dial to the server.
+			if last.Load() == 0 || last.Load() > window[1]-uint64(attackReopenMargin/2) {
+				t.Errorf("a connection identified itself %v ms into the window", milliseconds(last.Load(), window[0]))
+			}
+			if elapsed := time.Duration(window[1] - window[0]); elapsed < time.Second {
+				t.Errorf("the attack window ended after %s", elapsed)
+			}
+		})
+	}
+
+	// One that is accepted although its time just ended is closed as well.
+	_, config := hardeningListener(t, "ping-flood")
+	run, err := newHardeningRun(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attack := newAttack(run, t.Context())
+	defer attack.release()
+	closed := false
+	if attack.dial(attack.window, func(ctx context.Context) (int, error) { <-ctx.Done(); return 0, nil }, func() { closed = true }) {
+		t.Error("accepted a connection after its time")
+	}
+	if !closed || attack.late != 1 {
+		t.Errorf("closed: %v, late: %d", closed, attack.late)
+	}
+}
+
+func TestHardeningReportsWhetherStalledBodiesHeldEverySlot(t *testing.T) {
+	for _, admits := range []bool{true, false} {
+		t.Run(fmt.Sprintf("admits %v", admits), func(t *testing.T) {
+			listener, config := hardeningListener(t, "stalled-bodies")
+			config.AttackS, config.MaxRequests, config.MaxStreams = 1, 6, 4
+			body := pidMessage(t)
+			server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Header.Get("Connect-Timeout-Ms") == "" { // only the stalled requests
+					if !admits {
+						panic(http.ErrAbortHandler)
+					}
+					_, _ = io.Copy(io.Discard, r.Body)
+				}
+				_, _ = w.Write(body)
+			})}
+			if err := http2.ConfigureServer(server, &http2.Server{}); err != nil {
+				t.Fatal(err)
+			}
+			go func() { _ = server.Serve(listener) }()
+			defer server.Close()
+			report, err := runHardening(t, config)
+			if err != nil {
+				t.Fatal(err)
+			}
+			attack := report["attack"].(map[string]any)
+			held := 0
+			for _, stream := range attack["streams"].([]map[string]any) {
+				if stream["kind"] == "held" {
+					held++
+				}
+			}
+			if admits && (attack["full_ms"] == nil || held != config.MaxRequests) {
+				t.Errorf("full at %v ms with %d streams held at the end", attack["full_ms"], held)
+			}
+			refused := attack["refused_while_filling"].(map[string]int)["reset INTERNAL_ERROR"]
+			if !admits && (attack["full_ms"] != nil || refused == 0) {
+				t.Errorf("full at %v ms after %d refusals", attack["full_ms"], refused)
+			}
+			windows := report["processes"].([]map[string]any)[0]["sibling"].(map[string]any)["windows"].(map[string]any)
+			if _, measured := windows["held"]; measured != admits {
+				t.Errorf("calls while every slot was held: %v", windows["held"])
+			}
+		})
+	}
+}
+
+// The server's limits sit between the two heads the probe sends.
+func TestHardeningSendsHTTP1HeadsOnBothSidesOfTheLimit(t *testing.T) {
+	listener, config := hardeningListener(t, "http1-head-flood")
+	body := pidMessage(t)
+	server := &http.Server{
+		MaxHeaderBytes: http1HeadLimit,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor == 2 { // the sibling
+				_, _ = w.Write(body)
+				return
+			}
+			fmt.Fprint(w, os.Getpid())
+		}),
+	}
+	if err := http2.ConfigureServer(server, nil); err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	report, err := runHardening(t, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	attack := report["attack"].(map[string]any)
+	near := attack["near_limit_head"].(map[string]any)
+	if size := near["bytes"].(int); size > http1NearLimit || size < http1NearLimit-http1LineBytes {
+		t.Errorf("the head near the limit has %d bytes", size)
+	}
+	if near["status"] != 200 || near["pid"] != os.Getpid() || near["error"] != nil {
+		t.Errorf("the head near the limit: %v", near)
+	}
+	for _, connection := range attack["connections"].([]map[string]any) {
+		if connection["status"] != int64(431) || connection["closed"] != true {
+			t.Errorf("a head over the limit: %v", connection)
+		}
+		if connection["bytes"].(uint64) > http1FloodLimit {
+			t.Errorf("wrote %v bytes", connection["bytes"])
+		}
+	}
+}
+
+func TestHardeningBombsTakeTurnsAsEveryKindOfRequest(t *testing.T) {
+	kinds := map[string]map[string]string{}
+	for _, kind := range bombKinds {
+		fields := map[string]string{}
+		decoder := hpack.NewDecoder(4096, func(field hpack.HeaderField) { fields[field.Name] = field.Value })
+		if _, err := decoder.Write(requestBlock("127.0.0.1:1", kind, 0)); err != nil {
+			t.Fatal(err)
+		}
+		kinds[kind] = fields
+	}
+	for kind, want := range map[string]map[string]string{
+		kindUnary:    {":method": "POST", ":path": unaryPath, "content-type": "application/proto"},
+		kindFallback: {":method": "GET", ":path": fallbackPath},
+		kindGRPC:     {":method": "POST", ":path": unaryPath, "content-type": "application/grpc", "te": "trailers"},
+	} {
+		for name, value := range want {
+			if kinds[kind][name] != value {
+				t.Errorf("a %s bomb has %s %q", kind, name, kinds[kind][name])
+			}
+		}
 	}
 }

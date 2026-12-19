@@ -28,8 +28,8 @@ const (
 	hardeningMaxConnections = 256
 	attackMaxConnections    = 100
 	attackSpacing           = 100 * time.Millisecond
-	// A flood opens no further connection this close to the window's end, so
-	// the last one has time to show how the server ends it.
+	// A flood neither opens nor accepts a further connection this close to
+	// the window's end, so the last one has time to show how the server ends it.
 	attackReopenMargin = 500 * time.Millisecond
 	// Pending verdicts of requests sent inside the attack window may arrive
 	// this long after it.
@@ -76,6 +76,7 @@ type hardeningProcess struct {
 	cpu         [3]float64
 	cpuOK       [3]bool
 	disappeared bool
+	alive       bool // at the tail's end
 }
 
 type rssSample struct{ at, kb uint64 }
@@ -308,13 +309,14 @@ func (r *hardeningRun) sample(ctx context.Context, limit context.CancelCauseFunc
 	}
 }
 
-// mark reads CPU at the attack window's start and end and the tail's end, and
-// VmHWM at both ends of the sampling window.
+// mark reads CPU at the attack window's start and end and the tail's end,
+// VmHWM at both ends of the sampling window, and whether the process is still
+// there at the tail's end.
 func (r *hardeningRun) mark(index int) {
 	for _, process := range r.processes {
 		process.cpu[index], process.cpuOK[index] = processCPUSeconds(process.pid)
 		if index != 1 {
-			process.hwm[index/2], _ = processStatusKB(process.pid, "VmHWM")
+			process.hwm[index/2], process.alive = processStatusKB(process.pid, "VmHWM")
 		}
 	}
 }
@@ -338,7 +340,7 @@ func (r *hardeningRun) processFacts(baselineStart uint64, attack *attack) []map[
 			}
 		}
 		facts[index] = map[string]any{
-			"pid": process.pid, "role": role, "alive": !process.disappeared, "rss_kb": process.rssFacts(r.attackStart, r.tailEnd),
+			"pid": process.pid, "role": role, "alive": process.alive && !process.disappeared, "rss_kb": process.rssFacts(r.attackStart, r.tailEnd),
 			"cpu": map[string]any{
 				"attack": process.cpuFacts(0, r.attackStart, r.attackEnd), "tail": process.cpuFacts(1, r.attackEnd, r.tailEnd),
 			},
@@ -510,7 +512,9 @@ func (b *dialBudget) take(ctx context.Context) error {
 	select {
 	case <-timer.C:
 	case <-ctx.Done():
-		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 	b.left--
 	b.next = time.Now().Add(b.spacing)

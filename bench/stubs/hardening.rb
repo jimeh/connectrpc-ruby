@@ -29,7 +29,7 @@ control.each_command do |command|
       writer.close
       reader.read # ends once the child has its trap
     end
-    File.write(File.join(config.fetch("stats_dir"), "#{pid}.json"), JSON.generate("control_queue_max" => 1))
+    File.write(File.join(config.fetch("stats_dir"), "#{pid}.json"), JSON.generate(config.fetch("stats")))
     control.emit("event" => "prepared", "address" => "127.0.0.1:1", "pids" => [pid], "options" => {},
                  "unsupported_options" => config.fetch("options"),
                  "environment" => { "h2_engine" => { "client" => "upstream", "server" => "upstream" } })

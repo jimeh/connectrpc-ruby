@@ -6,7 +6,8 @@ module Bench
   module Hardening
     # Pure functions from a probe's record to its pass conditions. Each
     # condition states its limit and what was observed. "not measured" means
-    # the evidence for it is missing, which is never a pass.
+    # the evidence for it is missing, which is never a pass. What a report
+    # always has is read with fetch, so a renamed field raises.
     module Verdict # rubocop:disable Metrics/ModuleLength
       P99_FACTOR = 2
       P99_CALLS = 100
@@ -19,6 +20,11 @@ module Bench
       # The connection error each fatal bomb must cause: a header list that
       # passes the limit before its last fragment, and a malformed block.
       FATAL_BOMBS = { "hpack-bomb" => "PROTOCOL_ERROR", "hpack-integer" => "COMPRESSION_ERROR" }.freeze
+      # How the stream of a bomb of each kind must be refused.
+      REFUSALS = { "unary" => "status 431", "fallback" => "status 431", "grpc" => "reset #{CALM}" }.freeze
+      # How a connection looks that failed on its full control queue. The
+      # server closes it without a GOAWAY.
+      SILENT_ENDS = %w[eof connection_reset].freeze
       FAILURES = %w[refused reset status goaway closed timeout invalid].freeze
 
       PASS = "pass"
@@ -32,9 +38,8 @@ module Bench
         report = record.fetch("report")
         probe = Matrix::PROBES.fetch(record.fetch("probe"))
         list = report.fetch("processes").flat_map do |process|
-          own = [memory(process)]
-          own.unshift(siblings(process), latency(process)) unless probe.kind == :stall
-          own
+          sibling = probe.kind == :stall ? [] : [siblings(process), latency(process)]
+          [alive(process), *sibling, memory(process)]
         end
         list.concat(specific(probe, record, report))
       end
@@ -56,45 +61,55 @@ module Bench
         when :bomb then [refused(attack), followed(attack, "the next request on the same connection succeeds")]
         when :fatal_bomb
           [ended(attack, FATAL_BOMBS.fetch(probe.id)), followed(attack, "a request on a new connection then succeeds")]
-        when :stall then stalled(record, report, attack)
+        when :stall then stalled(record, attack)
         when :idle then idle(attack)
-        when :http1 then [heads(attack)]
+        when :http1 then [near_limit(record, attack), heads(attack)]
         end
       end
 
       # ---- every probe -----------------------------------------------------
 
-      def siblings(process)
-        windows = process.dig("sibling", "windows")
-        counts = %w[attack tail].map { |name| windows.fetch(name, {}) }
-        calls = counts.sum { |count| count.fetch("calls", 0) }
-        ok = counts.sum { |count| count.fetch("ok", 0) }
-        name = "#{process['role']} process: sibling calls succeed in attack and tail"
-        return condition(name, "all", "no call started", NOT_MEASURED) if calls.zero?
+      def alive(process)
+        condition("#{process.fetch('role')} process: alive at the end of the tail", "alive",
+                  process.fetch("alive") ? "alive" : "gone", process.fetch("alive"))
+      end
 
-        condition(name, "all", "#{ok} of #{calls} succeeded#{outcomes(counts)}", ok == calls)
+      def windows(process) = process.fetch("sibling").fetch("windows")
+
+      def siblings(process)
+        counts = windows(process).fetch_values("attack", "tail")
+        empty = %w[attack tail].zip(counts).select { |_, count| count.fetch("calls").zero? }.map(&:first)
+        observed = succeeded(counts)
+        observed += ", no call started in the #{empty.join(' or ')} window" if empty.any?
+        condition("#{process.fetch('role')} process: sibling calls succeed in attack and tail",
+                  "all, at least 1 in each window", observed,
+                  empty.any? ? NOT_MEASURED : counts.all? { |count| count.fetch("ok") == count.fetch("calls") })
+      end
+
+      def succeeded(tallies)
+        ok, calls = %w[ok calls].map { |name| tallies.sum { |tally| tally.fetch(name) } }
+        "#{ok} of #{calls} succeeded#{outcomes(tallies)}"
       end
 
       # ", 3 refused, 1 timeout" for the failed calls of some tallies.
       def outcomes(tallies)
         totals = FAILURES.to_h do |outcome|
-          [outcome, tallies.sum { |tally| (value = tally[outcome]).is_a?(Hash) ? value.values.sum : value.to_i }]
+          [outcome, tallies.sum { |tally| (value = tally.fetch(outcome)).is_a?(Hash) ? value.values.sum : value }]
         end
         totals.select { |_, count| count.positive? }.map { |outcome, count| ", #{count} #{outcome}" }.join
       end
 
       def latency(process)
-        windows = process.dig("sibling", "windows")
-        baseline, attack = windows.values_at("baseline", "attack")
-        name = "#{process['role']} process: sibling p99 in the attack window"
-        few = { "baseline" => baseline, "attack" => attack }.find { |_, tally| tally.to_h["ok"].to_i < P99_CALLS }
+        tallies = %w[baseline attack].to_h { |window| [window, windows(process).fetch(window)] }
+        name = "#{process.fetch('role')} process: sibling p99 in the attack window"
+        few, tally = tallies.find { |_, calls| calls.fetch("ok") < P99_CALLS }
         if few
           return condition(name, "#{P99_FACTOR}x baseline p99",
-                           "#{few.last.to_h['ok'].to_i} successful calls in the #{few.first} window, " \
-                           "#{P99_CALLS} needed", NOT_MEASURED)
+                           "#{tally.fetch('ok')} successful calls in the #{few} window, #{P99_CALLS} needed",
+                           NOT_MEASURED)
         end
 
-        base, observed = [baseline, attack].map { |tally| tally.dig("latency_ms", "p99") }
+        base, observed = tallies.values.map { |calls| calls.fetch("latency_ms").fetch("p99") }
         condition(name, "#{format('%.2f', base * P99_FACTOR)} ms (#{P99_FACTOR}x baseline #{format('%.2f', base)} ms)",
                   format("%.2f ms", observed), observed <= base * P99_FACTOR)
       end
@@ -103,19 +118,19 @@ module Bench
       # mark when it rose in that window. A mark that did not rise belongs to
       # an earlier time and says nothing about this one.
       def peak_rss(rss)
-        first, last = rss.values_at("hwm_start", "hwm_end").map(&:to_i)
-        last > first ? [last, rss["peak_sampled"].to_i].max : rss["peak_sampled"].to_i
+        first, last, sampled = rss.fetch_values("hwm_start", "hwm_end", "peak_sampled")
+        last > first ? [last, sampled].max : sampled
       end
 
       def memory(process)
         rss = process.fetch("rss_kb")
-        limit = rss["idle"].to_i + RSS_GROWTH_KB
+        idle, samples = rss.fetch_values("idle", "samples")
+        limit = idle + RSS_GROWTH_KB
         peak = peak_rss(rss)
-        name = "#{process['role']} process: peak RSS in attack and tail"
-        return condition(name, megabytes(limit), "no sample", NOT_MEASURED) unless
-          rss["samples"].to_i.positive? && rss["idle"].to_i.positive?
+        name = "#{process.fetch('role')} process: peak RSS in attack and tail"
+        return condition(name, megabytes(limit), "no sample", NOT_MEASURED) unless samples.positive? && idle.positive?
 
-        condition(name, "#{megabytes(limit)} (idle #{megabytes(rss['idle'])} + 100 MB)", megabytes(peak), peak <= limit)
+        condition(name, "#{megabytes(limit)} (idle #{megabytes(idle)} + 100 MB)", megabytes(peak), peak <= limit)
       end
 
       def megabytes(kilobytes) = format("%.1f MB", kilobytes / 1024.0)
@@ -128,44 +143,45 @@ module Bench
                   ends.empty? ? NOT_MEASURED : ends.all? { |connection| calm?(connection) })
       end
 
-      def calm?(connection) = connection["end"] == "goaway" && connection.dig("goaway", "code") == CALM
+      def calm?(connection)
+        connection.fetch("end") == "goaway" && connection.fetch("goaway").fetch("code") == CALM
+      end
 
       def tally_ends(connections)
-        return "no attack connection" if connections.empty?
-
-        connections.map { |connection| describe_end(connection) }.tally
-                   .map { |text, count| "#{count} #{text}" }.join(", ")
+        connections.empty? ? "no attack connection" : counted(connections.map { |connection| describe_end(connection) })
       end
 
       def describe_end(connection)
-        goaway = connection["goaway"]
-        return connection["end"].to_s unless connection["end"] == "goaway" && goaway
+        return connection.fetch("end") unless connection.fetch("end") == "goaway"
 
-        "GOAWAY #{goaway['code']}#{" #{goaway['debug']}" unless goaway['debug'].to_s.empty?}"
+        "GOAWAY #{connection.fetch('goaway').fetch_values('code', 'debug').reject(&:empty?).join(' ')}"
       end
 
-      # The full-queue failure closes the socket without a GOAWAY, so it
-      # counts only when the attacked process's queue did reach its limit.
+      # A full control queue ends a connection without a GOAWAY, and so do
+      # other faults. Only as many silent ends count as control writers of the
+      # attacked process that did refuse a frame for that reason.
       def pings(attack, record)
         ends = attack.fetch("connections")
-        full = control_queue_max(record, attacked(record)["pid"]) == CONTROL_QUEUE
-        passed = ends.all? do |connection|
-          next true if calm?(connection) && connection.dig("goaway", "debug") == "too_many_pings"
-
-          full && !%w[goaway open].include?(connection["end"])
-        end
-        condition("every attack connection ends with too_many_pings or a full control queue", "all", tally_ends(ends),
-                  ends.empty? ? NOT_MEASURED : passed)
+        others = ends.reject { |one| calm?(one) && one.fetch("goaway").fetch("debug") == "too_many_pings" }
+        full = process_stats(record, attacked(record)).fetch("control_queue_full_writers")
+        silent = others.all? { |connection| SILENT_ENDS.include?(connection.fetch("end")) }
+        result = if ends.empty? || (silent && others.any? && full.nil?) then NOT_MEASURED
+                 else silent && others.size <= full.to_i
+                 end
+        condition("every attack connection ends with too_many_pings or its own full control queue",
+                  "all, silent ends up to the writers with a full queue",
+                  "#{tally_ends(ends)}; #{full || 'unknown'} writers with a full queue", result)
       end
 
       def attacked(record)
-        record.dig("report", "processes").find { |process| process["role"] == "attacked" }
+        record.fetch("report").fetch("processes").find { |process| process.fetch("role") == "attacked" }
       end
 
-      def control_queue_max(record, pid) = record.fetch("stats", {}).dig(pid.to_s, "control_queue_max")
+      def process_stats(record, process) = record.fetch("stats").fetch(process.fetch("pid").to_s)
 
       def control_queue(record)
-        depths = record.dig("report", "processes").map { |process| control_queue_max(record, process["pid"]) }
+        processes = record.fetch("report").fetch("processes")
+        depths = processes.map { |process| process_stats(record, process).fetch("control_queue_max") }
         name = "control queue high-water mark (process lifetime)"
         return condition(name, "#{CONTROL_QUEUE} frames", "not observed", NOT_MEASURED) if depths.any?(&:nil?)
 
@@ -174,11 +190,16 @@ module Bench
 
       # ---- HPACK bombs -----------------------------------------------------
 
+      # Each kind of request has its own refusal, so each needs its own bomb.
       def refused(attack)
         sent = attack.fetch("bombs")
-        condition("every bomb's stream is refused", "all 431 or RST_STREAM #{CALM}",
-                  counted(sent.map { |bomb| bomb_verdict(bomb) }),
-                  sent.empty? ? NOT_MEASURED : sent.all? { |bomb| refused?(bomb) })
+        unsent = REFUSALS.keys - sent.map { |bomb| bomb.fetch("kind") }
+        observed = counted(sent.map { |bomb| "#{bomb.fetch('kind')} #{bomb_verdict(bomb)}" })
+        observed += "; no #{unsent.join(' or ')} bomb" if unsent.any?
+        held = sent.all? { |bomb| bomb_verdict(bomb) == REFUSALS.fetch(bomb.fetch("kind")) }
+        condition("every bomb's stream is refused",
+                  "unary and fallback 431, gRPC RST_STREAM #{CALM}, at least 1 of each", observed,
+                  held && unsent.any? ? NOT_MEASURED : held)
       end
 
       # A connection that stayed open names what its bomb got instead.
@@ -186,71 +207,97 @@ module Bench
         sent = attack.fetch("bombs")
         ends = sent.map do |bomb|
           connection = bomb.fetch("connection")
-          connection["end"] == "open" ? "open after #{bomb_verdict(bomb)}" : describe_end(connection)
+          connection.fetch("end") == "open" ? "open after #{bomb_verdict(bomb)}" : describe_end(connection)
+        end
+        held = sent.all? do |bomb|
+          connection = bomb.fetch("connection")
+          connection.fetch("end") == "goaway" && connection.fetch("goaway").fetch("code") == code
         end
         condition("every bomb's connection ends with GOAWAY #{code}", "all", counted(ends),
-                  sent.empty? ? NOT_MEASURED : sent.all? { |bomb| bomb.dig("connection", "goaway", "code") == code })
+                  sent.empty? ? NOT_MEASURED : held)
       end
 
       def followed(attack, name)
-        outcomes = attack.fetch("bombs").map { |bomb| bomb.dig("follow_up", "outcome") || "not made" }
+        outcomes = attack.fetch("bombs").map { |bomb| bomb.fetch("follow_up")&.fetch("outcome") || "not made" }
         condition(name, "all", counted(outcomes), outcomes.empty? ? NOT_MEASURED : outcomes.all?("ok"))
       end
 
-      def refused?(bomb) = bomb["status"] == 431 || (bomb["verdict"] == "reset" && bomb["code"] == CALM)
-
       def bomb_verdict(bomb)
-        return "status #{bomb['status']}" if bomb["status"].to_i.positive?
-        return "no verdict" if bomb["verdict"] == "timeout"
+        outcome, code, status = bomb.fetch_values("verdict", "code", "status")
+        outcome == "timeout" && status.zero? ? "no verdict" : answer(outcome, code, status)
+      end
 
-        [bomb["verdict"], bomb["code"]].reject { |part| part.to_s.empty? }.join(" ")
+      # How a stream ended: its response status, or else the end and its code.
+      def answer(outcome, code, status)
+        status.positive? ? "status #{status}" : [outcome, code].reject(&:empty?).join(" ")
       end
 
       def counted(values) = values.empty? ? "none" : values.tally.map { |value, count| "#{count} #{value}" }.join(", ")
 
       # ---- stalled bodies --------------------------------------------------
 
-      def stalled(record, report, attack)
-        windows = attacked("report" => report).dig("sibling", "windows")
-        return [refused_while_held(windows["held"])] if record["configuration"] == "default"
+      # Both configurations say something about a server whose slots are all
+      # taken. Without that moment neither has anything to judge.
+      def stalled(record, attack)
+        windows = windows(attacked(record))
+        conditions = if record.fetch("configuration") == "default"
+                       [held_to_the_end(attack), refused_while_held(windows["held"])]
+                     else
+                       [released(attack), after_release(windows["after_release"])]
+                     end
+        return conditions if attack.fetch("full_ms")
 
-        times = attack.fetch("streams").map { |stream| stream["released_after_ms"] }
-        late = times.count { |time| time.nil? || time > STALL_RELEASE_MS }
-        held = times.count(&:nil?)
-        slowest = times.compact.max
-        observed = "#{held} of #{times.size} never released"
-        observed += format(", slowest release %.1f s", slowest / 1000.0) if slowest
-        [condition("every held stream is released after its HEADERS", "#{STALL_RELEASE_MS / 1000} s", observed,
-                   times.empty? ? NOT_MEASURED : late.zero?), after_release(windows["after_release"])]
+        filling = attack.fetch("refused_while_filling").map { |name, count| ", #{count} #{name}" }.join
+        observed = "the slots were never all held: #{attack.fetch('opened')} streams opened#{filling}"
+        conditions.map { |condition| condition.merge("observed" => observed, "result" => NOT_MEASURED) }
       end
 
+      def stream_ends(attack)
+        counted(attack.fetch("streams").map { |stream| answer(*stream.fetch_values("kind", "code", "status")) })
+      end
+
+      def held_to_the_end(attack)
+        streams = attack.fetch("streams")
+        condition("every slot stays held to the end of the attack window", "all", stream_ends(attack),
+                  streams.empty? ? NOT_MEASURED : streams.all? { |stream| stream.fetch("kind") == "held" })
+      end
+
+      def released(attack)
+        times = attack.fetch("streams").map { |stream| stream.fetch("released_after_ms") }
+        late = times.count { |time| time.nil? || time > STALL_RELEASE_MS }
+        slowest = times.compact.max
+        observed = "#{times.count(&:nil?)} of #{times.size} never released"
+        observed += format(", slowest release %.1f s", slowest / 1000.0) if slowest
+        condition("every held stream is released after its HEADERS", "#{STALL_RELEASE_MS / 1000} s",
+                  "#{observed}: #{stream_ends(attack)}", times.empty? ? NOT_MEASURED : late.zero?)
+      end
+
+      # tally is nil when its window never began.
       def after_release(tally)
         name = "sibling calls succeed after the last release"
         return condition(name, "all, at least 1", "no call after a last release", NOT_MEASURED) if
-          tally.to_h["calls"].to_i.zero?
+          tally.nil? || tally.fetch("calls").zero?
 
-        condition(name, "all, at least 1", "#{tally['ok']} of #{tally['calls']} succeeded#{outcomes([tally])}",
-                  tally["ok"] == tally["calls"])
+        condition(name, "all, at least 1", succeeded([tally]), tally.fetch("ok") == tally.fetch("calls"))
       end
 
       def refused_while_held(tally)
         name = "sibling calls are refused, not left waiting, while every slot is held"
         return condition(name, "all refused", "no call while every slot was held", NOT_MEASURED) if
-          tally.to_h["calls"].to_i.zero?
+          tally.nil? || tally.fetch("calls").zero?
 
-        refused = tally.fetch("refused").values.sum
-        condition(name, "all refused", "#{tally['ok']} of #{tally['calls']} succeeded#{outcomes([tally])}",
-                  refused == tally["calls"])
+        condition(name, "all refused", succeeded([tally]),
+                  tally.fetch("refused").values.sum == tally.fetch("calls"))
       end
 
       # ---- idle sockets and HTTP/1 heads -----------------------------------
 
       def idle(attack)
-        by_kind = attack.fetch("sockets").group_by { |socket| socket["kind"] }
+        by_kind = attack.fetch("sockets").group_by { |socket| socket.fetch("kind") }
         { "tcp" => ["silent TCP sockets close", SILENT_CLOSE_MS],
           "tls" => ["silent TLS sockets close", SILENT_CLOSE_MS],
           "http2" => ["idle HTTP/2 connections close", IDLE_CLOSE_MS] }.map do |kind, (name, limit)|
-          times = by_kind.fetch(kind, []).map { |socket| socket["closed_after_ms"] }
+          times = by_kind.fetch(kind, []).map { |socket| socket.fetch("closed_after_ms") }
           next condition(name, "#{limit / 1000} s", "no socket", NOT_MEASURED) if times.empty?
 
           observed = times.compact.empty? ? "" : format("slowest %.1f s, ", times.compact.max / 1000.0)
@@ -259,14 +306,25 @@ module Bench
         end
       end
 
+      # Without this a server that refuses every head would pass the next one.
+      def near_limit(record, attack)
+        head = attack.fetch("near_limit_head")
+        status, pid, error = head.fetch_values("status", "pid", "error")
+        observed = status.zero? ? "no response" : "status #{status}"
+        observed += " from process #{pid}" if pid.positive?
+        condition("a complete head just under 1 MiB is served", "200 for #{head.fetch('bytes')} bytes",
+                  "#{observed}#{" (#{error})" if error}",
+                  status == 200 && pid == attacked(record).fetch("pid") && error.nil?)
+      end
+
       def heads(attack)
         ends = attack.fetch("connections")
         observed = counted(ends.map do |connection|
-          "#{connection['status'].to_i.zero? ? 'no response' : connection['status']}" \
-            "#{connection['closed'] ? ' and closed' : ' and left open'}"
+          "#{connection.fetch('status').zero? ? 'no response' : connection.fetch('status')}" \
+            "#{connection.fetch('closed') ? ' and closed' : ' and left open'}"
         end)
-        condition("every connection gets 431 and is closed", "all", observed,
-                  ends.empty? ? NOT_MEASURED : ends.all? { |one| one["status"] == 431 && one["closed"] })
+        condition("every head that passes 1 MiB gets 431 and its connection is closed", "all", observed,
+                  ends.empty? ? NOT_MEASURED : ends.all? { |one| one.fetch("status") == 431 && one.fetch("closed") })
       end
     end
   end

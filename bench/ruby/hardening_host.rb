@@ -8,90 +8,11 @@
 # pid of the process that handled the request.
 require_relative "../lib/control"
 require_relative "../lib/environment"
+require_relative "../lib/hardening/stats"
 
 module Bench
   module Hardening
     ADDRESS_SPACE = 4 << 30
-
-    # One server process's counters. A side thread rewrites its file every
-    # 200 ms, so a busy reactor delays the numbers at most by the GVL.
-    class Stats
-      INTERVAL = 0.2
-      LAG_TIMER = 0.05
-
-      class << self
-        attr_accessor :current
-      end
-
-      attr_accessor :handler_calls, :fallback_calls
-      attr_reader :control_queue_max
-
-      def initialize(directory)
-        @path = File.join(directory, "#{Process.pid}.json")
-        @handler_calls = @fallback_calls = 0
-        @lag = 0.0
-        @control_queue_max = 0 if ControlQueue.installed
-        Stats.current = self
-      end
-
-      # Call in the server's reactor.
-      def start
-        @due = Bench.now + (LAG_TIMER * 1e9)
-        ::Async::Task.current.async(transient: true) { |task| tick(task) }
-        Thread.new { loop { write && sleep(INTERVAL) } }
-      end
-
-      def control_queue(depth)
-        @control_queue_max = depth if depth > @control_queue_max
-      end
-
-      private
-
-      def tick(task)
-        loop do
-          task.sleep(LAG_TIMER)
-          late
-          @due = Bench.now + (LAG_TIMER * 1e9)
-        end
-      end
-
-      # Also called off the reactor, to see a stall that has not ended.
-      def late = @lag = [@lag, (Bench.now - @due) / 1e6].max
-
-      def write
-        late
-        File.write("#{@path}.new", JSON.generate(
-                                     "at" => Bench.now, "handler_calls" => @handler_calls,
-                                     "fallback_calls" => @fallback_calls, "reactor_lag_max_ms" => @lag.round(1),
-                                     "control_queue_max" => @control_queue_max
-                                   ))
-        File.rename("#{@path}.new", @path)
-      end
-    end
-
-    # Records the control writer's queue depth after each write. A revision
-    # or engine without this exact method is reported as not observed.
-    module ControlQueue
-      class << self
-        attr_reader :installed
-
-        def install
-          internal = ::ConnectRPC::Async.const_get(:Internal)
-          return unless internal.const_defined?(:ControlWriter, false)
-
-          writer = internal.const_get(:ControlWriter)
-          return unless writer.public_method_defined?(:write) &&
-                        writer.instance_method(:write).arity == instance_method(:write).arity
-
-          writer.prepend(self)
-          @installed = true
-        end
-      end
-
-      def write(frame)
-        super.tap { Stats.current&.control_queue(@queue.size) }
-      end
-    end
 
     # The unary handler and both fallback interfaces.
     class Application
