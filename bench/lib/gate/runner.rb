@@ -34,7 +34,6 @@ module Bench
         pending = @plan.blocks.reject { |block| @store.current(block) }
         say("#{@plan.blocks.size - pending.size} of #{@plan.blocks.size} blocks are complete")
         pending.each_with_index do |block, index|
-          @store.check_source(@source.call)
           say("[#{index + 1}/#{pending.size}] #{block.id}")
           attempt = @store.start(block)
           block.units.all? { |unit| measure(attempt, unit) }
@@ -53,6 +52,7 @@ module Bench
 
       # True when the unit passed.
       def measure(attempt, unit)
+        @store.check_source(@source.call)
         @store.update(attempt, unit, status: "running", engine: unit.engine, started_at: now,
                                      load_start: Environment.load_average)
         outcome = { status: "interrupted" }

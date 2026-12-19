@@ -40,8 +40,10 @@ module Bench
       FAIL = "fail"
       PASS = "pass"
       BASELINE = "baseline"
-      # What a cell of several metrics reports: the first of these any has.
-      ORDER = [NOT_MEASURED, INCONCLUSIVE, FAIL, PASS, BASELINE].freeze
+      # What a cell of several metrics reports: the first of these any has. A
+      # metric that fails without drift fails the cell, whatever else drifted.
+      ORDER = [NOT_MEASURED, FAIL, INCONCLUSIVE, PASS, BASELINE].freeze
+      FINAL = [FAIL, PASS, BASELINE].freeze
 
       Result = Data.define(:metric, :values, :drift, :ratio, :verdict) do
         # Whether the added rounds could change what this result says.
@@ -52,16 +54,29 @@ module Bench
 
       # values: the metric's figure in each pass, or nil where it is missing.
       def judge(metric, values, engines)
-        upstream, owned = %w[upstream owned].map do |engine|
-          values.zip(engines).filter_map { |value, name| value if name == engine }
-        end
         return Result.new(metric, values, nil, nil, NOT_MEASURED) if values.any?(&:nil?)
 
-        drift = [upstream, owned].reject(&:empty?).map { |passes| drift(passes) }.max
-        if owned.any? && upstream.sum.positive?
-          ratio = rounded(owned.sum.fdiv(owned.size) / upstream.sum.fdiv(upstream.size))
-        end
-        Result.new(metric, values, drift, ratio, verdict(metric, drift, ratio))
+        passes = by_engine(values, engines)
+        drift = passes.values.map { |figures| drift(figures) }.max
+        ratio = ratio(values, engines)
+        # An owned pass without a ratio, over an upstream figure of zero, has not
+        # been compared.
+        outcome = passes.key?("owned") && !ratio ? NOT_MEASURED : verdict(metric, drift, ratio)
+        Result.new(metric, values, drift, ratio, outcome)
+      end
+
+      # The owned passes over the upstream ones, of those that were measured, or
+      # nil.
+      def ratio(values, engines)
+        upstream, owned = by_engine(values, engines).values_at("upstream", "owned")
+        return unless upstream && owned && upstream.sum.positive?
+
+        rounded(owned.sum.fdiv(owned.size) / upstream.sum.fdiv(upstream.size))
+      end
+
+      def by_engine(values, engines)
+        measured = engines.zip(values).reject { |_, value| value.nil? } # rubocop:disable Style/CollectionCompact
+        measured.group_by(&:first).transform_values { |rows| rows.map(&:last) }
       end
 
       # The difference of one engine's two passes, relative to the smaller.

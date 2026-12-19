@@ -56,12 +56,12 @@ module BenchGateSpec
 
   def bench_records(unit, figures = {})
     common = { "ruby" => unit.ruby, "group" => unit.group.id }
-    runs = unit.group.entries.product((1..unit.rounds).to_a).flat_map do |entry, round|
+    runs = unit.group.entries.product((1..unit.count).to_a).flat_map do |entry, round|
       key = common.merge("entry" => entry.id, "round" => round, "kind" => entry.kind.to_s, "engine" => unit.engine)
       run_records(key, **STEADY, **figures.fetch(entry.id, {}))
     end
-    group = { "type" => "group", "kind" => unit.group.kind.to_s, "status" => "passed", "rounds" => unit.rounds }
-    run_around(unit, "passed", [*runs, common.merge(group)], groups: [unit.group.id], rounds: unit.rounds)
+    group = { "type" => "group", "kind" => unit.group.kind.to_s, "status" => "passed", "rounds" => unit.count }
+    run_around(unit, "passed", [*runs, common.merge(group)], groups: [unit.group.id], rounds: unit.count)
   end
 
   def run_records(key, calls:, cpu:, growth:)
@@ -72,7 +72,13 @@ module BenchGateSpec
     sides = { "server" => measured, "client" => client } if key["kind"] == "host"
     [key.merge("type" => "run", "status" => "passed",
                "schedule" => { "window_start" => 0, "window_end" => 10 * SECOND }),
-     *sides.map { |role, side| key.merge("type" => "side", "role" => role, **side) }]
+     *sides.map { |role, side| key.merge("type" => "side", "role" => role, **side) },
+     key.merge("type" => "process_environment", "role" => sides.keys.first,
+               "environment" => process(key["ruby"], key["engine"]))]
+  end
+
+  def process(ruby, engine)
+    { "ruby" => "ruby #{ruby} (2026-10-23) +PRISM", "h2_engine" => { "client" => engine, "server" => engine } }
   end
 
   # The committed soak as if the unit had measured it, with the RSS of the
@@ -82,8 +88,10 @@ module BenchGateSpec
     events.first.merge!(SOURCE.slice("revision", "dirty"))
     events.first["settings"].merge!("ruby" => unit.ruby, "engine" => unit.engine)
     events.each do |event|
-      event["environment"]["h2_engine"] = { event["role"] => unit.engine } if event["type"] == "prepared"
-      next unless event["memory"] && Bench::Gate::Evidence::SOAK_SIDES.include?(event.values_at("lane", "role"))
+      next unless Bench::Gate::Evidence::SOAK_SIDES.include?(event.values_at("lane", "role"))
+
+      event["environment"] = process(unit.ruby, unit.engine) if event["type"] == "prepared"
+      next unless event["memory"]
 
       event["memory"]["rss_kb"] = event["type"] == "finish" ? post : peak
     end
@@ -148,6 +156,8 @@ end
 RSpec.describe Bench::Gate do
   let(:dir) { Dir.mktmpdir("bench-gate-spec-") }
   let(:gate) { File.join(dir, "gate") }
+  # The committed soak's, which the synthetic ones are made of.
+  let(:schedule) { { "duration" => 300, "roll_every" => 60, "seed" => 342 } }
 
   after { FileUtils.rm_rf(dir) }
 
@@ -164,14 +174,15 @@ RSpec.describe Bench::Gate do
       cells = units.chunk_while { |a, b| a.cell == b.cell }.to_a
       expect(cells.map { |cell| cell.first.cell }).to match_array(units.map(&:cell).uniq)
       expect(cells.map { |cell| [cell.first.item == "hardening", cell.map(&:pass)] }.uniq)
-        .to contain_exactly([false, [1, 2]], [true, [1]])
-      expect(units.filter_map(&:rounds).uniq).to eq([3])
+        .to contain_exactly([false, [1, 2]], [false, [1, 1, 1, 2, 2, 2]], [true, [1]])
+      expect(units.filter_map(&:rounds).uniq).to eq([1..3, 1..1, 2..2, 3..3])
+      expect(plan.omissions).to be_empty
       expect(plan.blocks.flat_map(&:units)).to eq(units)
       expect(plan.blocks.map { |block| [block.units.map(&:cell).uniq.size, block.units.size] }.tally)
-        .to eq([1, 2] => 130, [1, 1] => 2)
+        .to eq([1, 2] => 128, [1, 6] => 2, [1, 1] => 2)
 
       one = units.select { |unit| unit.pass == 1 && unit.ruby == "3.4.12" }
-      expect(one.map(&:item).tally).to eq("server" => 26, "client" => 26, "memory" => 12, "soak" => 1, "hardening" => 1)
+      expect(one.map(&:item).tally).to eq("server" => 26, "client" => 26, "memory" => 12, "soak" => 3, "hardening" => 1)
       entries = one.filter_map(&:group).flat_map(&:entries)
       expect(entries.map(&:id).uniq).to contain_exactly(
         "async-host", "async-host+tls", "falcon-h2", "falcon-h2+tls", "threaded", "threaded+tls", "per-call",
@@ -182,8 +193,8 @@ RSpec.describe Bench::Gate do
     end
 
     it "puts a comparison's passes in counterbalanced order and accepts no other" do
-      compared = plan(engines: BenchGateSpec::COMPARISON, rubies: %w[3.4.12], items: %w[soak hardening])
-      expect(compared.units.map(&:id)).to eq([*(1..4).map { |pass| "pass#{pass}-3.4.12-soak" },
+      compared = plan(engines: BenchGateSpec::COMPARISON, rubies: %w[3.4.12], items: %w[soak hardening], rounds: 1)
+      expect(compared.units.map(&:id)).to eq([*(1..4).map { |pass| "pass#{pass}-3.4.12-soak-round1" },
                                               "pass1-3.4.12-hardening", "pass2-3.4.12-hardening"])
       expect(compared.units.map(&:engine)).to eq([*BenchGateSpec::COMPARISON, "upstream", "owned"])
       expect { plan(engines: %w[upstream owned]) }.to raise_error(ArgumentError, /choose engines/)
@@ -192,7 +203,7 @@ RSpec.describe Bench::Gate do
     it "runs each unit through its existing tool, with the results in the gate directory" do
       selected = plan(rubies: [RUBY_VERSION], items: %w[server soak hardening], groups: %w[host-grpc-16b-c8],
                       cpus: { "client" => "0,1", "server" => "2-3" }, rounds: 2)
-      commands = selected.units.select { |unit| unit.pass == 1 }
+      commands = selected.units.select { |unit| unit.pass == 1 && unit.rounds&.first != 2 }
                          .map { |unit| selected.command(unit, "/out").first.drop(1).join(" ") }
       expect(selected.run_command("vendor/bench/gate")).to eq(
         "mise run bench:gate -- run vendor/bench/gate --engines upstream,upstream --ruby #{RUBY_VERSION} " \
@@ -202,7 +213,7 @@ RSpec.describe Bench::Gate do
         ["scripts/bench.rb --engine upstream --ruby #{RUBY_VERSION} --out /out " \
          "--label pass1-#{RUBY_VERSION}-host-grpc-16b-c8 --cpus client=0;1,server=2-3 --rounds 2 " \
          "--variant async-host,falcon-h2 --no-references host-grpc-16b-c8",
-         "scripts/load_soak.rb --engine upstream --out /out",
+         "scripts/load_soak.rb --engine upstream --duration 20 --roll-every 6 --seed 342 --out /out",
          "scripts/hardening.rb --engine upstream --ruby #{RUBY_VERSION} --out /out " \
          "--label pass1-#{RUBY_VERSION}-hardening --cpus server=2-3,driver=0;1"]
       )
@@ -225,6 +236,8 @@ RSpec.describe Bench::Gate do
       BenchGateSpec.records(unit).tap { |records| yield records.find { |record| record["type"] == type } }
     end
 
+    before { stub_const("Bench::Gate::Plan::SOAK", schedule) }
+
     it "accepts a finished run of each tool with all of its figures" do
       %w[server soak hardening].each { |item| expect(problem(unit(item), BenchGateSpec.records(unit(item)))).to be_nil }
     end
@@ -240,10 +253,24 @@ RSpec.describe Bench::Gate do
       expect(problem(server, records)).to start_with("revision is ")
       records = changed(server, "run_environment") { |record| record["dirty"] = true }
       expect(problem(server, records)).to eq("dirty is true, not false")
-      expect(problem(server, changed(server, "run") { |run| run["engine"] = "owned" }))
-        .to start_with("the engine in use is ")
       expect(problem(server, BenchGateSpec.records(server), cpus: { "server" => "2-3" }))
         .to eq('pinning is {"server" => "unpinned"}, not {"server" => "2-3"}')
+    end
+
+    it "refuses bench rounds that another Ruby or engine ran, or that are not each there once" do
+      server = unit("server")
+      entry = server.group.entries.first.id
+      process = lambda do |change|
+        problem(server, changed(server, "process_environment") { |record| change.call(record) })
+      end
+      expect(process.call(->(record) { record["environment"] = BenchGateSpec.process("4.0.9", "upstream") }))
+        .to eq("the Ruby of #{entry} round 1 is \"4.0.9\", not \"3.4.12\"")
+      expect(process.call(->(record) { record["environment"] = BenchGateSpec.process("3.4.12", "owned") }))
+        .to eq("the engine of #{entry} round 1 is \"owned\", not \"upstream\"")
+      expect(process.call(->(record) { record["round"] = 2 }))
+        .to eq("#{entry} round 1 has 0 server processes, not 1")
+      other = BenchGateSpec.records(server).each { |record| record["ruby"] &&= "4.0.9" }
+      expect(problem(server, other)).to end_with("round 1 has 0 server processes, not 1")
     end
 
     it "refuses bench results that stopped early, failed or lack a figure" do
@@ -269,7 +296,13 @@ RSpec.describe Bench::Gate do
         .to eq("the soak failed or is incomplete")
       sample = events.find { |event| event["type"] == "sample" && event.values_at("lane", "role") == %w[async server] }
       sample["memory"]["rss_kb"] = nil
-      expect(problem(soak, events)).to eq("a async server sample has no RSS")
+      expect(problem(soak, events)).to eq("a sample of the async server has no RSS")
+      other = BenchGateSpec.records(soak).each do |event|
+        event["environment"] = BenchGateSpec.process("4.0.9", "upstream") if event.dig("environment", "h2_engine")
+      end
+      expect(problem(soak, other)).to eq('the Ruby of transport is "4.0.9", not "3.4.12"')
+      stub_const("Bench::Gate::Plan::SOAK", schedule.merge("duration" => 20))
+      expect(problem(soak, BenchGateSpec.records(soak))).to eq("duration is 300, not 20")
     end
 
     it "refuses probe results that are incomplete or could not be measured, but not a failed probe" do
@@ -280,6 +313,8 @@ RSpec.describe Bench::Gate do
       records = BenchGateSpec.records(hardening)
       records.delete_at(1)
       expect(problem(hardening, records)).to match(/measured \d+ probes, not each of the \d+ once/)
+      expect(problem(hardening, changed(hardening, "probe") { |probe| probe["h2_engine"] = { "11" => nil } }))
+        .to end_with('is [], not ["upstream"]')
       expect(problem(hardening, changed(hardening, "supervisor") { |record| record["status"] = "interrupted" }))
         .to start_with("the last record is ")
     end
@@ -366,20 +401,26 @@ RSpec.describe Bench::Gate do
       end
     end
 
-    it "never takes a block as complete whose gate run was killed, or whose results are gone or changed" do
-      kills = { "killed" => ->(store, attempt, unit) { store.update(attempt, unit, status: "running") },
-                "gone" => ->(store, attempt, unit) { FileUtils.rm_rf(store.results(attempt, unit)) },
-                "changed" => ->(store, attempt, unit) { File.write(store.evidence(attempt, unit), "{}\n{}\n") } }
+    it "measures a block again whose gate run was killed" do
       run_gate
-      kills.each do |name, kill|
-        forget
-        complete = run_gate do |store|
-          block = store.plan.blocks[1]
-          kill.call(store, store.current(block), block.units[0])
-        end
-        expect([complete, started]).to eq([true, ids.last(2)]), name
+      forget
+      complete = run_gate do |store|
+        block = store.plan.blocks[1]
+        store.update(store.current(block), block.units[0], status: "running")
       end
-      expect(attempts(blocks[1]).map { |one| one["cause"] }.compact.uniq).to eq(["its results are missing or changed"])
+      expect([complete, started]).to eq([true, ids.last(2)])
+    end
+
+    it "neither continues nor reports a gate whose accepted results are gone or changed" do
+      run_gate
+      forget
+      file = File.join(gate, "attempts", blocks[0], "1", ids[0], "results.jsonl")
+      [-> { File.write(file, "{}\n{}\n") }, -> { File.delete(file) }].each do |damage|
+        damage.call
+        expect { run_gate }.to raise_error(ArgumentError, /#{ids[0]}.results.jsonl is missing or changed/)
+        expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /start a new directory/)
+      end
+      expect(File.exist?(File.join(behavior, "started"))).to be(false)
     end
 
     it "fails a unit whose results do not pass the evidence check" do
@@ -389,7 +430,7 @@ RSpec.describe Bench::Gate do
     end
 
     it "fails the unit during which the source changed, and measures nothing more on it" do
-      sources = [BenchGateSpec::SOURCE] * 2
+      sources = [BenchGateSpec::SOURCE] * 3
       changed = BenchGateSpec::SOURCE.merge("files" => { "Gemfile.lock" => "2" })
       expect { run_gate(now: -> { sources.shift || changed }) }
         .to raise_error(ArgumentError, /another source \(Gemfile.lock\); start a new directory/)
@@ -398,12 +439,24 @@ RSpec.describe Bench::Gate do
         .to eq("the source changed while it ran (Gemfile.lock)")
     end
 
-    it "refuses other settings, another or a dirty source, and a second run at once" do
+    it "measures nothing on a source that changed between two passes" do
+      sources = [BenchGateSpec::SOURCE] * 2
+      changed = BenchGateSpec::SOURCE.merge("revision" => "b" * 40)
+      expect { run_gate(now: -> { sources.shift || changed }) }.to raise_error(ArgumentError, /now bbbbbbbbbbbb/)
+      expect(started).to eq(ids.first(1))
+      expect(states(blocks[0])).to eq([%w[passed]])
+    end
+
+    it "refuses other settings, another machine, another or a dirty source, and a second run at once" do
       with_store(selected) do |store|
         expect { run_gate }.to raise_error(ArgumentError, /another gate run/)
         store.settle(extend: [], repeat: [])
       end
       before = File.read(File.join(gate, "gate.json"))
+      allow(Bench::Environment).to receive(:run).and_return(Bench::Environment.run(machine: nil, settings: {})
+                                                                              .merge("cpu_model" => "another"))
+      expect { with_store(selected) }.to raise_error(ArgumentError, /another machine or kernel/)
+      allow(Bench::Environment).to receive(:run).and_call_original
       expect { with_store(plan(rubies: [RUBY_VERSION], items: %w[server], groups: ["host-connect-16b-c?"], rounds: 2)) }
         .to raise_error(ArgumentError, /started with other settings \(rounds\)/)
       { { "revision" => "b" * 40 } => /revision aaaaaaaaaaaa, now bbbbbbbbbbbb/, { "dirty" => true } => /local changes/,
@@ -452,13 +505,16 @@ RSpec.describe Bench::Gate do
     # The same with the calls/s of one variant.
     def calls(*passes) = server(*passes.map { |calls| { "async-host" => figures(calls, 0.2) } })
 
-    # Applies the measurement rules, then measures what they ask for.
+    # Applies the measurement rules, then measures what they ask for, with each
+    # pass's figures per entry or one variant's calls/s.
     def settle(*passes)
       Bench::Gate::Store.open(gate, store.plan.settings, source: BenchGateSpec::SOURCE) do |store|
         now = described_class.new(store)
         store.settle(extend: now.extendable, repeat: now.repeatable)
         BenchGateSpec.measure(store) do |unit|
-          BenchGateSpec.bench_records(unit, { "async-host" => figures(passes.fetch(unit.pass - 1), 0.2) })
+          figures = passes.fetch(unit.pass - 1)
+          figures = { "async-host" => figures(figures, 0.2) } unless figures.is_a?(Hash)
+          BenchGateSpec.bench_records(unit, figures)
         end
       end
       report.render
@@ -499,12 +555,24 @@ RSpec.describe Bench::Gate do
 
     it "does not count results that its own check refuses, whatever gate.json says" do
       report = render(compared(items: %w[server], groups: groups)) do |unit|
-        BenchGateSpec.bench_records(unit).tap do |records|
-          records.each { |record| record["engine"] &&= "upstream" if record["type"] == "run" }
+        BenchGateSpec.bench_records(unit).each do |record|
+          record["environment"]["h2_engine"] = { "server" => "upstream" } if record["type"] == "process_environment"
         end
       end
       expect(row(report, "async-host", "calls/s")).to include("| 1000 | not measured | not measured | 1000 |")
-      expect(report).to include("pass2-3.4.12-host-connect-1k-c8: the engine in use is")
+      expect(report).to include("pass2-3.4.12-host-connect-1k-c8: the engine of", "Units measured: 2 of 4")
+    end
+
+    it "says what a narrowed selection leaves out" do
+      report = calls(1000, 1000, 1000, 1000)
+      expect(report).to include("- Rubies: 3.4.12; items: server; groups: host-connect-1k-c8",
+                                "**Not the whole gate: this run leaves out Ruby 4.0.9, item client, item memory, " \
+                                "item soak, item hardening, 25 of 26 server groups.**")
+    end
+
+    it "does not pass a variant whose ratio is undefined" do
+      report = server(*([{ "async-host" => figures(1000, 0.0) }] * 4))
+      expect(row(report, "async-host", "CPU")).to end_with("| 0.0% | - | not measured |")
     end
 
     it "shows a baseline's medians and drift without a verdict" do
@@ -534,17 +602,18 @@ RSpec.describe Bench::Gate do
     end
 
     it "judges memory growth and the soak's RSS by the memory limit" do
-      report = render(compared(items: %w[memory soak], groups: %w[push-idle-n100])) do |unit|
+      stub_const("Bench::Gate::Plan::SOAK", schedule)
+      report = render(compared(items: %w[memory soak], groups: %w[push-idle-n100], rounds: 1)) do |unit|
         grown = unit.engine == "owned"
-        next BenchGateSpec.soak_events(unit, grown ? 109_000 : 100_000, grown ? 89_000 : 80_000) if unit.item == "soak"
+        next BenchGateSpec.soak_events(unit, grown ? 105_000 : 100_000, grown ? 92_000 : 80_000) if unit.item == "soak"
 
         BenchGateSpec.bench_records(unit, { "async-host" => { growth: grown ? 10_500 : 10_000 },
                                             "falcon-h2" => { growth: grown ? 11_500 : 10_000 } })
       end
       expect(row(report, "async-host", "RSS growth")).to end_with("| 105.0% | pass |")
       expect(row(report, "falcon-h2", "RSS growth")).to end_with("| 115.0% | fail |")
-      expect(row(report, "server", "peak RSS")).to end_with("| 109.0% | fail |")
-      expect(row(report, "server", "RSS after GC")).to end_with("| 111.2% | fail |")
+      expect(row(report, "server", "peak RSS")).to end_with("| 105.0% | fail |")
+      expect(row(report, "server", "RSS after GC")).to end_with("| 115.0% | fail |")
     end
 
     it "asks for more rounds when an engine's passes drift by over 5% or a ratio is within its margin, ends included" do
@@ -580,7 +649,7 @@ RSpec.describe Bench::Gate do
       rendered = settle(2000, 1000, 1000, 2000)
       added = store.plan.units.select(&:added)
       expect(added.map(&:id)).to eq((1..4).map { |pass| "pass#{pass}-#{cell.tr('/', '-')}-added" })
-      expect(added.map(&:rounds)).to eq([2] * 4)
+      expect(added.map(&:rounds)).to eq([4..5] * 4)
       # Medians of 1000, 1000, 1000, 2000, 2000 and of 940, 940, 940, 1000, 1000.
       expect(row(rendered, "async-host", "calls/s")).to end_with("| 1000 | 940 | 940 | 1000 | 0.0% | 94.0% | fail |")
       expect(report.extendable).to eq([])
@@ -588,22 +657,51 @@ RSpec.describe Bench::Gate do
       expect(rendered).not_to include("Groups to measure further")
     end
 
-    it "measures a group that stays inconclusive again with all of its rounds, and never one that failed" do
+    # Both hosts' calls/s in each pass.
+    def both(*passes)
+      passes.map { |async, falcon| { "async-host" => figures(async, 0.2), "falcon-h2" => figures(falcon, 0.2) } }
+    end
+
+    it "repeats a group that stays inconclusive with all of its rounds, and keeps the cells that were decided" do
       command = "run #{gate} --engines upstream,owned,owned,upstream --ruby 3.4.12 --rounds 3 --items server " \
                 "--groups host-connect-1k-c8 --settle\n"
-      expect(calls(1000, 1000, 1000, 1100)).to include(command, "2 more rounds: #{cell}.")
-      rendered = settle(1000, 1000, 1000, 1100)
+      drifting = both([1000, 1000], [1000, 800], [1000, 800], [1100, 1000])
+      expect(server(*drifting)).to include(command, "2 more rounds: #{cell}.")
+      rendered = settle(*drifting)
       expect(row(rendered, "async-host", "calls/s")).to end_with("| inconclusive |")
+      expect(row(rendered, "falcon-h2", "calls/s")).to end_with("| 80.0% | fail |")
       expect(rendered).to include(command, "from the start: #{cell}.")
 
-      rendered = settle(1000, 900, 900, 1000)
-      expect(row(rendered, "async-host", "calls/s")).to end_with("| 90.0% | fail |")
+      rendered = settle(*both([1000, 1000], [1000, 1000], [1000, 1000], [1000, 1000]))
+      expect(row(rendered, "async-host", "calls/s")).to end_with("| 100.0% | pass |")
+      expect(row(rendered, "falcon-h2", "calls/s")).to end_with("| 80.0% | fail, kept (repeat: pass) |")
       blocks = ["3.4.12-host-connect-1k-c8", "3.4.12-host-connect-1k-c8-added"]
-      expect(rendered).to include(*blocks.map { |block| "| #{block} | 1 | inconclusive | - |" },
-                                  "blocks with earlier attempts: 2")
+      expect(rendered).to include("| server | 4 | 3 | 1 | 0 | 0 | 0 |",
+                                  *blocks.map { |one| "| #{one} | 1 | inconclusive | falcon-h2 calls/s 80.0% |" })
+      expect(rendered).not_to include("Groups to measure further")
 
-      settle(1000, 1000, 1000, 1000)
+      settle(*both([1000, 1000], [1000, 1000], [1000, 1000], [1000, 1000]))
       expect(store.plan.blocks.map { |block| store.attempts(block).size }).to eq([2, 2])
+    end
+
+    it "fails a cell on one metric even when another one drifts" do
+      first = { "async-host" => figures(1000, 0.2) }
+      slow = { "async-host" => figures(1000, 0.3) }
+      passes = [first, slow, slow, { "async-host" => figures(1100, 0.2) }]
+      server(*passes)
+      expect(row(settle(*passes), "async-host", "calls/s")).to end_with("| fail |")
+      expect(report.repeatable).to be_empty
+    end
+
+    it "shows the ratios that an attempt had missed before it stopped" do
+      slow = { "async-host" => figures(800, 0.2) }
+      server({}, slow, slow, nil)
+      with_store(compared(items: %w[server], groups: groups)) do |store|
+        BenchGateSpec.measure(store) { |unit| BenchGateSpec.records(unit) }
+      end
+      expect(report.render).to include(
+        "| 1 | interrupted before pass4-3.4.12-host-connect-1k-c8 | async-host calls/s 80.0% |"
+      )
     end
 
     it "reruns a probe matrix only by name and with a cause, and shows what failed before" do

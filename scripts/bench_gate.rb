@@ -7,7 +7,7 @@
 #   mise run bench:gate -- run vendor/bench/gate-baseline --cpus "client=0-1,server=2-3,driver=4-5"
 #   mise run bench:gate -- run vendor/bench/gate --engines upstream,owned,owned,upstream --items server
 #   mise run bench:gate -- run vendor/bench/gate-baseline --cpus "client=0-1,server=2-3,driver=4-5" --settle
-#   mise run bench:gate -- report vendor/bench/gate-baseline
+#   mise run bench:gate:report -- vendor/bench/gate-baseline
 #
 # Running a `run` command again continues it. `run` exits 0 when everything is
 # measured, 1 when something failed and 130 when it was interrupted.
@@ -22,7 +22,7 @@ require_relative "../bench/lib/runner"
 settings = {}
 options = {}
 parser = OptionParser.new do |opts|
-  opts.banner = "Usage: mise run bench:gate -- run DIR [options]\n       mise run bench:gate -- report DIR"
+  opts.banner = "Usage: mise run bench:gate -- run DIR [options]\n       mise run bench:gate:report -- DIR"
   orders = Bench::Gate::Plan::ENGINE_ORDERS.map { |order| order.join(",") }
   opts.on("--engines LIST", Array, "The HTTP/2 engine of each pass: #{orders.join(' or ')}") do |list|
     settings["engines"] = list
@@ -90,7 +90,7 @@ begin
     store.rerun_probes(options[:rerun], options[:cause]) if options[:rerun]
     Bench::Gate::Runner.new(store).run
   end
-  warn "Report: #{Bench::Gate::COMMAND} report #{directory}"
+  warn "Report: mise run bench:gate:report -- #{directory}"
   exit(complete ? 0 : 1)
 rescue ArgumentError => e
   abort e.message

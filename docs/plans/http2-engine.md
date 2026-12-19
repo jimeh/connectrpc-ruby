@@ -1054,22 +1054,27 @@ them, so whoever runs it chooses nothing after seeing a result.
   to back on one machine with pinned CPUs, in counterbalanced order (upstream,
   owned, owned, upstream), so that slow drift of the machine hardly separates
   them. A baseline has two upstream passes.
-- Every pass has 3 rounds, and its figure is their median.
+- Every pass has 3 rounds, and its figure is their median. One load soak of 20 s
+  is one round of its cells.
+- A cell fails when one of its metrics misses its limit without drift. If two
+  passes of one engine differ by more than 5% in a metric and none failed that
+  way, the cell is inconclusive.
 - **Extension.** A group gets 2 more rounds, in every pass of every engine, if in
   one of its cells two passes of one engine differ by more than 5%, or a ratio is
   within 3 percentage points of its limit for calls/s and CPU per call, or 4 for
   memory, with both ends included. Until then none of its cells has a verdict.
   All 5 rounds then count together, and the result is final unless it is
   inconclusive.
-- **Repeat.** A cell whose passes still differ by more than 5% with 5 rounds is
-  inconclusive. Its group is measured again from the start, with all 5 rounds in
-  every pass, and its limit does not move. The load soak has no rounds, so it is
-  repeated at once. A group with a final pass or fail is never repeated.
+- **Repeat.** A group with a cell that is inconclusive with 5 rounds is measured
+  again from the start, with all 5 rounds in every pass. Limits do not move. A
+  cell that was decided keeps its pass or fail: the repeat decides only the
+  inconclusive ones, and the report shows where it disagrees.
 - **Failed attempts.** A pass counts only if its tool finished, on the gate's own
   revision, engine, rounds and CPU sets, with every figure present. If a pass
   fails that check or is interrupted, all passes of its group are measured again,
-  so that the passes compared always ran back to back. Earlier attempts are kept
-  and the report lists them with their cause.
+  so that the passes compared always ran back to back. Earlier attempts are kept,
+  and the report lists them with their cause and any limit they missed. If
+  accepted results are lost or changed, the gate starts over.
 - **Probes.** The probe matrix runs once per engine, since its conditions are
   limits and not comparisons. It runs again only when a probe could not be
   measured, or for a cause outside the server that is written down when the
@@ -1089,6 +1094,13 @@ is why a cell's passes run back to back.
 | Client calls/s | 1.3% | 1.9% | 2.3% | 2.6% |
 | Client CPU per call | 0.8% | 1.4% | 2.2% | 2.3% |
 | Held-stream RSS growth | 4.0% | 5.0% | 2.9% | 3.2% |
+
+The load soak's RSS is judged on its two servers, since item 9 covers the
+client. It is noisier than the rest. In five equal soaks on Ruby 3.4.12 (machine
+load about 2 to 3), Falcon's server stayed within 5%, but the Async server's peak
+was near 62 MB once and 71 to 75 MB otherwise. Resampled, two equal passes of the
+Async server differ by over 5% in about 24% of cases with 3 rounds and 14% with
+5, so expect a repeat now and then.
 
 **Probe configurations** (proposed):
 

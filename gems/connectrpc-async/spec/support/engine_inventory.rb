@@ -73,7 +73,8 @@ class EngineInventory
   def rule_problems(file, entry, descriptions)
     unknown = [entry, *exceptions(entry)].flat_map(&:keys) - FIELDS - %w[match except]
     used = descriptions.filter_map { |description| exception_for(entry, description) }
-    unused = exceptions(entry).reject { |exception| used.include?(exception) }
+    # By identity, since of two equal exceptions only the first ever matches.
+    unused = exceptions(entry).reject { |exception| used.any? { |one| one.equal?(exception) } }
     unknown.map { |key| "#{file}: unknown field #{key.inspect}" } +
       unused.map { |exception| "#{file}: no example matches #{exception.fetch('match').inspect}" }
   end

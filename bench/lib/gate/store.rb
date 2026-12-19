@@ -17,7 +17,9 @@ module Bench
     # measure a block. Only a block's last attempt counts, and only when all of
     # its units passed. An attempt is recorded before it measures anything, and
     # its results are never moved, deleted or written again, so a killed gate
-    # run leaves at most an attempt that does not count.
+    # run leaves at most an attempt that does not count. Results that were
+    # accepted have to stay as they are: without them, nobody could tell what a
+    # later attempt replaced.
     class Store
       MACHINE = %w[machine cpu_model logical_cpus kernel].freeze
       # What a measurement runs on and git does not cover: the bundles' ignored
@@ -25,16 +27,21 @@ module Bench
       FILES = ["Gemfile.lock", "gems/connectrpc-async/Gemfile.lock", "gems/connectrpc-falcon/Gemfile.lock",
                Sides::PEER.delete_prefix("#{ROOT}/")].freeze
 
+      # The cause of the attempts that the measurement rules repeat.
+      INCONCLUSIVE = "inconclusive"
+
       # cause: why a later attempt replaced it, when no unit of it failed.
       Attempt = Data.define(:block, :number, :data) do
         def units = data["units"]
         def state(unit) = units.fetch(unit.id, {})
-        def passed? = !data["cause"] && block.units.all? { |unit| state(unit)["status"] == "passed" }
+        def accepted = block.units.select { |unit| state(unit)["status"] == "passed" }
+        def complete? = accepted.size == block.units.size
+        def current? = complete? && !data["cause"]
 
         def cause
-          return data["cause"] if data["cause"]
+          return data["cause"] if complete?
 
-          unit = block.units.find { |one| state(one)["status"] != "passed" }
+          unit = (block.units - accepted).first
           return "interrupted before #{unit.id}" if state(unit).empty?
 
           "#{unit.id}: #{state(unit).values_at('status', 'problem').compact.join(', ')}"
@@ -46,7 +53,7 @@ module Bench
       def self.path(directory) = File.join(directory, "gate.json")
 
       def self.load(directory)
-        new(directory, JSON.parse(File.read(path(directory))))
+        new(directory, JSON.parse(File.read(path(directory)))).tap(&:check_results)
       rescue Errno::ENOENT, Errno::ENOTDIR
         raise ArgumentError, "#{directory} has no gate.json; start one with `#{COMMAND} run`"
       end
@@ -84,10 +91,11 @@ module Bench
       def self.create(directory, settings, source)
         raise ArgumentError, "#{directory} holds something else" unless Dir.children(directory) == ["gate.lock"]
 
-        environment = Environment.run(machine: settings["machine"], settings: {}).slice(*MACHINE)
-        new(directory, { "settings" => settings, "source" => source, "environment" => environment, "extended" => [],
-                         "attempts" => {} }).tap(&:save)
+        new(directory, { "settings" => settings, "source" => source, "environment" => machine(settings),
+                         "extended" => [], "attempts" => {} }).tap(&:save)
       end
+
+      def self.machine(settings) = Environment.run(machine: settings["machine"], settings: {}).slice(*MACHINE)
 
       # Results inside the repository would count as a change of it.
       def self.refuse_tracked(directory)
@@ -113,7 +121,19 @@ module Bench
           raise ArgumentError, "#{@directory} was started with other settings (#{changed.join(', ')}); it resumes " \
                                "with: #{plan.run_command(@directory)}"
         end
+        machine = self.class.machine(settings)
+        raise ArgumentError, "#{@directory} was started on another machine or kernel; start a new directory" unless
+          data["environment"] == machine
+
         check_source(source)
+      end
+
+      def check_results
+        plan.blocks.flat_map { |block| attempts(block) }.each do |attempt|
+          lost = attempt.accepted.find { |unit| !intact?(attempt, unit) } or next
+          raise ArgumentError, "#{evidence(attempt, lost)} is missing or changed since it was accepted; restore it, " \
+                               "or start a new directory"
+        end
       end
 
       def check_source(source)
@@ -141,13 +161,16 @@ module Bench
       end
 
       # The block's last attempt if it counts, or nil.
-      def current(block)
-        last = attempts(block).last
-        last if last&.passed? && block.units.all? { |unit| intact?(last, unit) }
+      def current(block) = attempts(block).last&.then { |last| last if last.current? }
+
+      # The block's attempts that the rules had repeated, and then the current
+      # one or nil. A cell that was decided in one of them stays so.
+      def measurements(block)
+        attempts(block).select { |one| one.complete? && one.cause == INCONCLUSIVE } + [current(block)]
       end
 
       # Every attempt that does not count, with the cause.
-      def earlier(block) = attempts(block) - [current(block)].compact
+      def earlier(block) = attempts(block).reject(&:current?)
 
       # Absolute, since the tools run in the repository's root.
       def results(attempt, unit)
@@ -158,8 +181,6 @@ module Bench
 
       # Records a new attempt, which replaces the earlier ones as a whole.
       def start(block)
-        last = attempts(block).last
-        last.data["cause"] = "its results are missing or changed" if last&.passed?
         (data["attempts"][block.id] ||= []) << { "units" => {} }
         save
         attempts(block).last
@@ -174,7 +195,7 @@ module Bench
       # added rounds, and all rounds of those to repeat count no longer.
       def settle(extend:, repeat:)
         data["extended"] |= extend
-        replace(plan.blocks.select { |block| repeat.include?(block.cell) }, "inconclusive")
+        replace(plan.blocks.select { |block| repeat.include?(block.cell) }, INCONCLUSIVE)
       end
 
       # Has probe runs measured again, for a cause outside the server.

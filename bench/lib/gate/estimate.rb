@@ -3,6 +3,7 @@
 require_relative "../hardening/matrix"
 require_relative "../load_soak/report"
 require_relative "../supervisor"
+require_relative "plan"
 
 module Bench
   module Gate
@@ -18,15 +19,14 @@ module Bench
       PER_CLIENT_S = 0.004
       PROBE_S = 2.5
       SOAK_LANE_S = 5
-      SOAK_DURATION_S = 20
 
       module_function
 
       def seconds(unit)
         case unit.item
-        when "soak" then START_S + (LoadSoak::Report::LANES.size * (SOAK_DURATION_S + SOAK_LANE_S))
+        when "soak" then START_S + (LoadSoak::Report::LANES.size * (Plan::SOAK.fetch("duration") + SOAK_LANE_S))
         when "hardening" then START_S + Hardening::Matrix.runs.sum { |run| run.windows_s + PROBE_S }
-        else START_S + (unit.rounds * unit.group.entries.sum { |entry| run_seconds(unit.group, entry) })
+        else START_S + (unit.count * unit.group.entries.sum { |entry| run_seconds(unit.group, entry) })
         end
       end
 

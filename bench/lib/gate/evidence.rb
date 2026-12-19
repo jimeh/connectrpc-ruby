@@ -5,6 +5,7 @@ require_relative "../hardening/matrix"
 require_relative "../hardening/summary"
 require_relative "../load_soak/summary"
 require_relative "../summary"
+require_relative "plan"
 require_relative "verdict"
 
 module Bench
@@ -16,6 +17,8 @@ module Bench
     class Evidence
       # Each soak lane and role that runs connectrpc-async's HTTP/2.
       SOAK_SIDES = [%w[transport client], %w[async server], %w[falcon server], %w[falcon client]].freeze
+      # Those whose RSS the gate judges. The client's memory has its own groups.
+      SOAK_SERVERS = SOAK_SIDES.select { |_, role| role == "server" }.freeze
       # The file that holds an item's results.
       FILES = Hash.new("results.jsonl").merge("soak" => "events.jsonl").freeze
       class Refused < StandardError
@@ -78,26 +81,41 @@ module Bench
       end
 
       def bench
-        run_environment("passed", groups: [@unit.group.id], rounds: @unit.rounds)
-        summary = Summary.new(@path)
-        expect("the engine in use", [@unit.engine], summary.engines)
-        measured(summary.figures.transform_keys { |_ruby, group, entry| [group, entry] },
-                 @unit.group.entries.map { |entry| [@unit.name, entry.id] }, @unit.rounds)
+        run_environment("passed", groups: [@unit.group.id], rounds: @unit.count)
+        sides = @records.select { |record| record["type"] == "process_environment" }.group_by do |record|
+          record.values_at("ruby", "group", "entry", "round", "role")
+        end
+        @unit.group.entries.product((1..@unit.count).to_a).each do |entry, round|
+          role = %i[server host].include?(entry.kind) ? "server" : "client"
+          process(sides[[@unit.ruby, @unit.group.id, entry.id, round, role]], "#{entry.id} round #{round}", role)
+        end
+        measured(Summary.new(@path).figures,
+                 @unit.group.entries.map { |entry| [@unit.ruby, @unit.name, entry.id] }, @unit.count)
+          .transform_keys { |_ruby, group, entry| [group, entry] }
+      end
+
+      # One measured process says itself which Ruby and engine it ran.
+      def process(records, name, role)
+        raise Refused, "#{name} has #{records.to_a.size} #{role} processes, not 1" unless records&.size == 1
+
+        environment = records.first["environment"]
+        expect("the Ruby of #{name}", @unit.ruby, environment["ruby"].to_s.split[1])
+        expect("the engine of #{name}", @unit.engine, environment.dig("h2_engine", role))
       end
 
       def soak
-        environment("environment", ruby: @unit.ruby, engine: @unit.engine)
+        environment("environment", ruby: @unit.ruby, engine: @unit.engine, **Plan::SOAK.transform_keys(&:to_sym))
         summary = LoadSoak::Summary.new(@lines)
         raise Refused, "the soak failed or is incomplete" unless summary.passed?
 
-        expect("the engine in use", [@unit.engine], summary.engines.values_at(*SOAK_SIDES).uniq)
-        missing = @records.find do |record|
-          %w[sample finish].include?(record["type"]) && SOAK_SIDES.include?(record.values_at("lane", "role")) &&
-            !record.dig("memory", "rss_kb")
+        SOAK_SIDES.each do |side|
+          own = @records.select { |record| record.values_at("lane", "role") == side }
+          process(own.select { |record| record["type"] == "prepared" }, side.first, side.last)
+          raise Refused, "a sample of the #{side.join(' ')} has no RSS" unless
+            own.all? { |record| !%w[sample finish].include?(record["type"]) || record.dig("memory", "rss_kb") }
         end
-        raise Refused, "a #{missing.values_at('lane', 'role').join(' ')} sample has no RSS" if missing
-
-        measured(summary.rss.transform_values { |figures| figures.transform_values { |value| [value] } }, SOAK_SIDES, 1)
+        rss = summary.rss.transform_values { |figures| figures.transform_values { |value| [value] } }
+        measured(rss, SOAK_SERVERS, 1)
       end
 
       # Every entry has each of its metrics in every round.
@@ -124,10 +142,15 @@ module Bench
         failed = found.find { |probe| !%w[pass fail].include?(probe["verdict"]) }
         raise Refused, "#{failed.values_at('probe', 'host', 'configuration').join(' ')} was not measured" if failed
 
-        # A server that died before its last report has no engine here. Its
-        # probe already fails for that.
-        engines = found.flat_map { |probe| probe.fetch("h2_engine", {}).values }.compact
-        expect("the engine in use", [@unit.engine], engines.map { |roles| roles["server"] }.uniq)
+        # A server that died before its last report has no engine here, and its
+        # probe failed for that.
+        found.each do |probe|
+          engines = probe.fetch("h2_engine", {}).values.compact.map { |roles| roles["server"] }.uniq
+          next if engines.empty? && probe["verdict"] == "fail"
+
+          name = probe.values_at("probe", "host", "configuration").join(" ")
+          expect("the engine of #{name}", [@unit.engine], engines)
+        end
         self.class.probes(@lines)
       end
     end

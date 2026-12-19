@@ -11,13 +11,14 @@ module Bench
   module Gate
     COMMAND = "mise run bench:gate --"
 
-    # One invocation of a measuring tool: one bench group, or the whole load
-    # soak or probe matrix, on one Ruby in one pass. An added unit measures
-    # more rounds of a cell. rounds is nil for a tool without rounds.
+    # One invocation of a measuring tool: some rounds of one bench group, one
+    # load soak, which is one round, or the whole probe matrix, which has none;
+    # on one Ruby in one pass. An added unit measures more rounds of a cell.
     Unit = Data.define(:pass, :engine, :ruby, :item, :group, :rounds, :added) do
       def name = group ? group.id : item
       def cell = "#{ruby}/#{name}"
-      def id = "pass#{pass}-#{ruby}-#{name}#{'-added' if added}"
+      def count = rounds&.size
+      def id = "pass#{pass}-#{ruby}-#{name}#{"-round#{rounds.first}" if item == 'soak'}#{'-added' if added}"
     end
 
     # The units that count only together: the passes of one cell, back to back,
@@ -33,10 +34,11 @@ module Bench
       ENGINE_ORDERS = [%w[upstream upstream], %w[upstream owned owned upstream]].freeze
       BENCH_VARIANTS = { "server" => %w[async-host falcon-h2], "client" => %w[threaded per-call],
                          "memory" => %w[async-host falcon-h2 async-idle async-streams] }.freeze
-      # Rounds of a bench group in each pass, and those that Store#settle adds.
+      # Rounds of a cell in each pass, and those that Store#settle adds.
       ROUNDS = 3
       ADDED_ROUNDS = 2
       ITEMS = [*BENCH_VARIANTS.keys, "soak", "hardening"].freeze
+      SOAK = { "duration" => 20, "roll_every" => 6, "seed" => 342 }.freeze
       MEMORY_KINDS = %i[push_idle push_broadcast fleet_idle fleet_streams].freeze
       DEFAULTS = { "engines" => %w[upstream upstream], "rubies" => Matrix::RUBIES, "cpus" => {}, "rounds" => ROUNDS,
                    "items" => ITEMS, "groups" => nil, "machine" => nil }.freeze
@@ -80,9 +82,9 @@ module Bench
       # the rest. Added rounds follow every cell's first ones.
       def units
         @units ||= begin
-          first = rubies.product(work).flat_map { |ruby, (item, group)| passes(ruby, item, group) }
-          first + first.select { |unit| @extended.include?(unit.cell) }
-                       .map { |unit| unit.with(rounds: ADDED_ROUNDS, added: true) }
+          first = @settings["rounds"]
+          rounds(1..first) + rounds((first + 1)..(first + ADDED_ROUNDS), added: true)
+                             .select { |unit| @extended.include?(unit.cell) }
         end
       end
 
@@ -109,11 +111,12 @@ module Bench
         case unit.item
         when "soak"
           # The soak has no --ruby and no pinning; it runs on its own Ruby.
-          [[File.join(bin, "ruby"), "scripts/load_soak.rb", "--engine", unit.engine, "--out", directory],
+          schedule = SOAK.flat_map { |name, value| ["--#{name.tr('_', '-')}", value.to_s] }
+          [[File.join(bin, "ruby"), "scripts/load_soak.rb", "--engine", unit.engine, *schedule, "--out", directory],
            { "PATH" => "#{bin}#{File::PATH_SEPARATOR}#{ENV.fetch('PATH', '')}" }]
         when "hardening" then [tool("hardening", unit, directory), {}]
         else
-          [[*tool("bench", unit, directory), "--rounds", unit.rounds.to_s,
+          [[*tool("bench", unit, directory), "--rounds", unit.count.to_s,
             "--variant", BENCH_VARIANTS.fetch(unit.item).join(","), "--no-references", unit.group.id], {}]
         end
       end
@@ -130,6 +133,16 @@ module Bench
         refusals
       end
 
+      # What the selected items and Rubies leave out of the whole gate.
+      def omissions
+        missing = (Matrix::RUBIES - rubies).map { |ruby| "Ruby #{ruby}" } + (ITEMS - items).map { |item| "item #{item}" }
+        missing + (items & BENCH_VARIANTS.keys).filter_map do |item|
+          every = Plan.new({ "items" => [item] }).groups(item)
+          left = every.size - groups(item).size
+          "#{left} of #{every.size} #{item} groups" if left.positive?
+        end
+      end
+
       # A run command with these settings, quoted for a shell.
       def run_command(directory, *extra)
         options = { "engines" => engines, "ruby" => rubies, "cpus" => cpu_list(@settings["cpus"]),
@@ -144,13 +157,20 @@ module Bench
 
       private
 
+      def rounds(range, added: false)
+        rubies.product(work).flat_map { |ruby, (item, group)| passes(ruby, item, group, range, added) }
+      end
+
       # The probe matrix runs once per engine: its conditions are absolute
       # limits, not comparisons of two passes.
-      def passes(ruby, item, group)
-        engines.each_with_index.filter_map do |engine, index|
-          next if item == "hardening" && engines.index(engine) != index
-
-          Unit.new(index + 1, engine, ruby, item, group, (@settings["rounds"] if group), false)
+      def passes(ruby, item, group, range, added)
+        engines.each_with_index.flat_map do |engine, index|
+          parts = case item
+                  when "hardening" then engines.index(engine) == index ? [nil] : []
+                  when "soak" then range.map { |round| round..round }
+                  else [range]
+                  end
+          parts.map { |rounds| Unit.new(index + 1, engine, ruby, item, group, rounds, added) }
         end
       end
 

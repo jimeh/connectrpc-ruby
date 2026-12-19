@@ -13,10 +13,12 @@ module Bench
     # counts, so everything else shows as "not measured".
     class Report
       # settled: the measurement rules ask for no more rounds of its group.
-      Cell = Data.define(:unit, :name, :entry, :results, :settled) do
+      # later: the verdict of a repeat that came after this cell was decided.
+      Cell = Data.define(:unit, :name, :entry, :results, :settled, :later) do
         def outcome = Verdict.cell(results)
         def verdict = settled || outcome == Verdict::NOT_MEASURED ? outcome : Verdict::MORE_ROUNDS
         def close? = outcome != Verdict::NOT_MEASURED && results.any?(&:close?)
+        def label = later ? "#{verdict}, kept (repeat: #{later})" : verdict
       end
 
       def initialize(store)
@@ -26,13 +28,13 @@ module Bench
         evidence
       end
 
-      # The bench cells that the measurement rules give more rounds: every cell
+      # The cells that the measurement rules give more rounds: every cell
       # whose passes drifted, or with a ratio so close to its limit that the
       # noise of three rounds could decide it. Whoever runs the gate has no
       # choice in it.
       attr_reader :extendable
 
-      # The cells that stay inconclusive where more rounds are no option.
+      # The cells that stay inconclusive with the added rounds.
       def repeatable
         @cells.select { |cell| cell.verdict == Verdict::INCONCLUSIVE }.map { |cell| cell.unit.cell }.uniq
       end
@@ -65,50 +67,65 @@ module Bench
 
       # ---- evidence --------------------------------------------------------
 
-      # Reads every complete block's units again, as the runner did.
+      # Reads the current attempts' units again, as the runner did.
       def evidence
+        @figures = {}
         @problems = {}
         @evidence = @plan.blocks.flat_map do |block|
           attempt = @store.current(block)
-          block.units.map { |unit| [unit, (figures(attempt, unit) if attempt)] }
+          block.units.map { |unit| [unit, (figures(attempt, unit) if attempt)&.then { |found| found if found.any? }] }
         end.to_h
-        judged = @plan.units.select { |unit| unit.pass == 1 && !unit.added && Verdict::METRICS.key?(unit.item) }
+        judged = @plan.units.select { |unit| Verdict::METRICS.key?(unit.item) }.uniq(&:cell)
         cells = judged.flat_map { |unit| cells(unit) }
-        @extendable = cells.select { |cell| cell.unit.rounds && !extended?(cell.unit) && cell.close? }
-                           .map { |cell| cell.unit.cell }.uniq
+        @extendable = cells.select { |cell| !extended?(cell.unit) && cell.close? }.map { |cell| cell.unit.cell }.uniq
         @cells = cells.map { |cell| cell.with(settled: !@extendable.include?(cell.unit.cell)) }
       end
 
       def figures(attempt, unit)
-        found = Evidence.new(unit, @store.evidence(attempt, unit), source: @store.data["source"],
-                                                                   cpus: @plan.cpus(unit))
-        @problems[unit] = found.problem
-        found.figures
-      end
-
-      def cells(unit)
-        names = unit.group ? unit.group.entries.map { |entry| [unit.name, entry.id] } : Evidence::SOAK_SIDES
-        names.map do |name, entry|
-          passes = passes(unit).map { |units| units.map { |one| @evidence[one]&.fetch([name, entry], nil) || {} } }
-          results = Verdict::METRICS.fetch(unit.item).map do |metric|
-            values = passes.map { |parts| pooled(parts.map { |figures| figures[metric.id] }) }
-            Verdict.judge(metric, values, @plan.engines)
-          end
-          Cell.new(unit, name, entry, results, true)
+        @figures[[attempt.number, unit]] ||= begin
+          found = Evidence.new(unit, @store.evidence(attempt, unit), source: @store.data["source"],
+                                                                     cpus: @plan.cpus(unit))
+          @problems[unit] = found.problem if found.problem
+          found.figures || {}
         end
       end
 
-      # One pass's median over its first and added rounds, or nil when any of
-      # them is missing.
-      def pooled(parts) = (Verdict.median(parts.flatten) if parts.all?)
-
-      # A cell's units by pass, each pass with its added unit, if any.
-      def passes(unit)
-        @passes ||= @plan.units.group_by(&:cell)
-        @passes.fetch(unit.cell).group_by(&:pass).values
+      def entries(unit)
+        unit.group ? unit.group.entries.map { |entry| [unit.name, entry.id] } : Evidence::SOAK_SERVERS
       end
 
-      def extended?(unit) = passes(unit).first.size > 1
+      # A cell that an earlier measurement decided keeps that verdict when
+      # another cell has its group repeated.
+      def cells(unit)
+        blocks = blocks(unit)
+        measurements = blocks.map { |block| @store.measurements(block) }
+        times = measurements.map(&:size).max
+        entries(unit).map do |name, entry|
+          tries = Array.new(times) do |index|
+            judge(unit, [name, entry], blocks.zip(measurements.map { |attempts| attempts[index] }))
+          end
+          decided = tries.index { |results| Verdict::FINAL.include?(Verdict.cell(results)) } || (times - 1)
+          Cell.new(unit, name, entry, tries[decided], true, (Verdict.cell(tries.last) if decided < times - 1))
+        end
+      end
+
+      # attempts: the attempt of each of the cell's blocks, or nil.
+      def judge(unit, key, attempts)
+        rounds = attempts.flat_map do |block, attempt|
+          block.units.map { |one| [one.pass, (figures(attempt, one)[key] if attempt) || {}] }
+        end
+        passes = rounds.group_by(&:first).sort.map { |_, rows| rows.map(&:last) }
+        Verdict::METRICS.fetch(unit.item).map do |metric|
+          Verdict.judge(metric, passes.map { |parts| pooled(parts.map { |part| part[metric.id] }) }, @plan.engines)
+        end
+      end
+
+      # One pass's median over all of its rounds, or nil when any of them is
+      # missing.
+      def pooled(parts) = (Verdict.median(parts.flatten) if parts.all?)
+
+      def blocks(unit) = @plan.blocks.select { |block| block.cell == unit.cell }
+      def extended?(unit) = blocks(unit).any? { |block| block.units.first.added }
 
       # ---- header ----------------------------------------------------------
 
@@ -127,6 +144,8 @@ module Bench
           "- Machine: #{environment['machine'] || 'unnamed'}; #{environment['cpu_model']}, " \
           "#{environment['logical_cpus']} logical CPUs; kernel #{environment['kernel']}",
           "- CPU pinning: #{pinning}",
+          "- Rubies: #{@plan.rubies.join(', ')}; items: #{@plan.items.join(', ')}" \
+          "#{"; groups: #{@plan.settings['groups'].join(', ')}" if @plan.settings['groups']}",
           "- Passes: #{@plan.engines.join(', ')}; rounds #{rounds}",
           "- Load average (1 min) at the units' starts and ends: " \
           "#{loads.empty? ? 'unknown' : loads.minmax.join(' to ')}",
@@ -134,6 +153,8 @@ module Bench
           "#{"; blocks with earlier attempts: #{replaced}" if replaced.positive?}", ""
         )
         shortfalls.each { |text| line("**#{text}**") }
+        omissions = @plan.omissions
+        line("**Not the whole gate: this run leaves out #{omissions.join(', ')}.**") if omissions.any?
       end
 
       def rounds
@@ -171,7 +192,7 @@ module Bench
              "medians over a pass's rounds. Drift is the difference of an engine's two passes relative to the " \
              "smaller one, the larger of both engines. Above #{percent(Verdict::DRIFT_MOST)} in any metric the cell " \
              "is inconclusive. #{Verdict::MORE_ROUNDS.capitalize} means that the rules add rounds before they judge " \
-             "the cell.")
+             "the cell. A cell that was decided keeps its verdict when its group is repeated for another cell.")
         limits = @plan.items.flat_map { |item| Verdict::METRICS.fetch(item, []) }.uniq
         return unless @plan.compares?
 
@@ -195,8 +216,8 @@ module Bench
                "#{Plan::ADDED_ROUNDS} more rounds: #{extendable.join(', ')}.")
         end
         if repeatable.any?
-          line("These drifted where more rounds are no option, so they are measured again " \
-               "from the start: #{repeatable.join(', ')}.")
+          line("These still drifted with the added rounds, so they are measured again from the start: " \
+               "#{repeatable.join(', ')}.")
         end
         line("This command does that, along with anything that is not measured yet:")
         line("```sh\n#{@plan.run_command(@store.directory, '--settle')}\n```")
@@ -204,27 +225,42 @@ module Bench
 
       def replacements
         rows = @plan.blocks.flat_map do |block|
-          @store.earlier(block).map { |one| [block.id, one.number, one.cause, failures(block, one)] }
+          @store.earlier(block).map { |one| [block.id, one.number, one.cause, shortcomings(block, one)] }
         end
         return if rows.empty?
 
         line("## Earlier attempts")
-        line("None of their results count above. They stay in `attempts/<block>/<attempt>/`. A probe listed here " \
-             "failed or had an error then and has another verdict now, or none. Its earlier failure counts unless " \
-             "the cause explains it.")
-        table(["Block", "Attempt", "Cause", "Probes that changed"], rows)
+        line("Their results stay in `attempts/<block>/<attempt>/`. They count above only where a cell was decided " \
+             "before its group was repeated. The last column has what they showed that a reader should know: the " \
+             "ratios that missed a limit, over the passes that were measured, and the probes that did not pass and " \
+             "have another verdict now. A probe's earlier failure counts unless the cause explains it.")
+        table(["Block", "Attempt", "Cause", "Missed then"], rows)
       end
 
-      def failures(block, attempt)
-        unit = block.units.first
+      def shortcomings(block, attempt)
+        missed = block.item == "hardening" ? failures(block.units.first, attempt) : misses(block, attempt)
+        missed.empty? ? "none" : missed.join(", ")
+      end
+
+      def misses(block, attempt)
+        rounds = attempt.accepted.group_by(&:pass)
+        entries(block.units.first).product(Verdict::METRICS.fetch(block.item)).filter_map do |key, metric|
+          values = (1..@plan.engines.size).map do |pass|
+            pooled(rounds.fetch(pass, []).map { |unit| figures(attempt, unit).dig(key, metric.id) }) if rounds[pass]
+          end
+          ratio = Verdict.ratio(values, @plan.engines)
+          "#{key.last} #{metric.label} #{percent(ratio)}" if ratio && !metric.meets?(ratio)
+        end
+      end
+
+      def failures(unit, attempt)
         path = @store.evidence(attempt, unit)
-        return "-" unless unit.item == "hardening" && File.exist?(path)
+        return [] unless File.exist?(path)
 
         now = @evidence[unit] || {}
-        probes = Evidence.probes(File.readlines(path)).reject do |key, probe|
-          probe["verdict"] == "pass" || probe["verdict"] == now.dig(key, "verdict")
+        Evidence.probes(File.readlines(path)).filter_map do |key, probe|
+          "#{key.join(' ')} (#{probe['verdict']})" unless ["pass", now.dig(key, "verdict")].include?(probe["verdict"])
         end
-        probes.empty? ? "none" : probes.map { |key, probe| "#{key.join(' ')} (#{probe['verdict']})" }.join(", ")
       end
 
       def unfinished
@@ -248,7 +284,7 @@ module Bench
         rows = @cells.select { |cell| cell.unit.ruby == ruby && cell.unit.item == item }.flat_map do |cell|
           cell.results.map do |result|
             [cell.name, cell.entry, result.metric.label, *result.values.map { |value| number(value, result.metric) },
-             result.drift ? percent(result.drift) : "-", *([ratio(result)] if @plan.compares?), cell.verdict]
+             result.drift ? percent(result.drift) : "-", *([ratio(result)] if @plan.compares?), cell.label]
           end
         end
         table([item == "soak" ? "Workload" : "Group", item == "soak" ? "Side" : "Variant", "Metric", *pass_names,
