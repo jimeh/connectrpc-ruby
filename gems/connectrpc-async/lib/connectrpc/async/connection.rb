@@ -288,6 +288,27 @@ module ConnectRPC
         end
       end
 
+      # How much a connection reader reads before it yields to the reactor: a
+      # number of reads or a slice of time, whichever is spent first. The
+      # slice also counts time the reader spent waiting for input, so the
+      # first read after an idle wait can end it.
+      class ReadBudget
+        def initialize(frames:, seconds:)
+          @frames = frames
+          @seconds = seconds
+          restart
+        end
+
+        # Starts a new budget once the reader has yielded.
+        def restart
+          @read = 0
+          @started = Internal.now
+        end
+
+        # Counts one completed read; true once the budget is spent.
+        def spent? = (@read += 1) >= @frames || Internal.now - @started >= @seconds
+      end
+
       # Version-coupled wrappers around the selected stack, not a frame codec.
       module Connection # rubocop:disable Metrics/ModuleLength
         include Liveness
@@ -362,26 +383,26 @@ module ConnectRPC
 
         # Mirror async-http 0.105.0 and Async 2.46's eager Task#async, publishing
         # the actual transient reader before EOF/error can reenter retirement.
-        # With a `read_batch`, the reader yields to the reactor after that many
-        # frames, each read and applied in full, so buffered input cannot keep
-        # every other fiber waiting. It never yields once the connection closed.
+        # With a `read_budget`, the reader yields to the reactor once it is
+        # spent, after a frame was read and applied in full, so buffered input
+        # cannot keep every other fiber waiting. It never yields once the
+        # connection closed.
         def read_in_background(parent: ::Async::Task.current)
           raise "Connection is closed!" if closed?
           raise ::Async::Task::FinishedError if parent.finished?
 
-          batch = read_batch
+          budget = read_budget
           reader = @reader_task = ::Async::Task.new(parent, transient: true) do |task|
             @reader = task
             task.annotate("#{version} reading data for #{self.class}.")
-            read = 0
             begin
               until closed?
                 consume_window
                 read_frame
-                next unless batch && (read += 1) >= batch
+                next unless budget&.spent?
 
-                read = 0
                 task.yield unless closed?
+                budget.restart
               end
             rescue StandardError => e
               # Upstream forwards the original reader failure through close.
@@ -450,8 +471,8 @@ module ConnectRPC
 
         private
 
-        # Frames the reader applies between yields; nil never yields.
-        def read_batch = nil
+        # A new ReadBudget for the reader; nil never yields.
+        def read_budget = nil
 
         # Only server connections have a request queue.
         def close_requests = nil
@@ -1801,8 +1822,10 @@ module ConnectRPC
         # stream is reset with REFUSED_STREAM, which a client may retry.
         REFUSAL = Object.new.freeze
 
-        # Frames the server reader applies before it yields to the reactor.
+        # The server reader yields to the reactor after this many frames, or
+        # once it has read for this many seconds, whichever comes first.
         READ_BATCH = 32
+        READ_SLICE = 0.001
 
         # The advertised SETTINGS_MAX_CONCURRENT_STREAMS, enforced whether or
         # not the client has acknowledged it.
@@ -1956,8 +1979,10 @@ module ConnectRPC
 
         # One reactor serves every connection, and buffered input never makes
         # the reader wait, so a client flooding frames would otherwise starve
-        # every other connection and handler in the process.
-        def read_batch = READ_BATCH
+        # every other connection and handler in the process. The time slice
+        # bounds frames that are expensive to apply, such as large header
+        # blocks.
+        def read_budget = ReadBudget.new(frames: READ_BATCH, seconds: READ_SLICE)
 
         # A HEADERS or DATA write forgives the next client PING. As in
         # grpc-go's loopy writer, that happens before the frame is encoded,
@@ -2479,8 +2504,15 @@ module ConnectRPC
           # the peer receives the complete response/GOAWAY rather than RST.
           # Retirement closes raw only after this read has left it.
           @discarding = true
+          budget = @connection.send(:read_budget)
           begin
-            loop { @raw.readpartial(16_384) }
+            loop do
+              @raw.readpartial(16_384)
+              next unless budget&.spent?
+
+              ::Async::Task.current.yield
+              budget.restart
+            end
           ensure
             @discarding = false
             changed

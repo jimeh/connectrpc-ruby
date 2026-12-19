@@ -61,14 +61,55 @@ module ReaderFairness
   end
 
   FLOODER = File.expand_path("frame_flood.rb", __dir__)
-  # How long the flood may run. Without fairness the reactor, timers included,
-  # runs nothing else until the flood stops, so only a separate thread can
-  # bound it; the example must outlast it to observe a starved call.
+  # How long the flood may run once the server has read from it. Without
+  # fairness the reactor, timers included, runs nothing else until the flood
+  # stops, so only a separate thread can bound it; the example must outlast
+  # it to observe a starved call.
   FLOOD_SECONDS = 3
-  PROGRESS_FRAMES = 1_000
+  # Frames read from the flood before the call starts. A large header block
+  # takes milliseconds to apply, so that flood needs only a few.
+  PROGRESS_FRAMES = { "priority" => 1_000, "rapid_reset" => 1_000, "large_headers" => 3 }.freeze
   CALL_DEADLINE = 2
 
   def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+  # A flood process against a host, stopped FLOOD_SECONDS after the server
+  # first reads from it. `stopped_at` stays nil while it runs.
+  class Flood
+    attr_reader :stopped_at
+
+    def initialize(host, variant)
+      @pid = Process.spawn({ "RUBYOPT" => nil }, RbConfig.ruby, "--disable-gems", FLOODER, host.port.to_s, variant,
+                           in: File::NULL, out: File::NULL)
+      # A bound on the external process, not a synchronization: examples
+      # observe reads, the call and the flood's state instead. The reactor
+      # may be starved, so this thread watches for the first read itself,
+      # which keeps process startup out of the flood's time.
+      @watchdog = Thread.new do
+        started = now
+        sleep 0.01 until (host.counters[1]&.frames || 0).positive? || now - started > FLOOD_SECONDS
+        sleep FLOOD_SECONDS
+        @stopped_at = now
+        kill
+      end
+    end
+
+    def stop
+      @watchdog.kill.join
+      kill
+      Process.wait(@pid)
+    end
+
+    private
+
+    def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+
+    def kill
+      Process.kill(:KILL, @pid)
+    rescue Errno::ESRCH
+      nil
+    end
+  end
 
   # Starts the flood once the sibling connection has completed a call, and
   # yields the sibling's client, the flood's read counter and a proc that
@@ -81,30 +122,14 @@ module ReaderFairness
     expect(typed.echo(AsyncHelpers::MESSAGE.new(name: "warm")).message.name).to eq("warm")
     expect(host.counters.size).to eq(1)
 
-    pid = Process.spawn({ "RUBYOPT" => nil }, RbConfig.ruby, "--disable-gems", FLOODER, host.port.to_s, variant,
-                        in: File::NULL, out: File::NULL)
-    stopped = nil
-    watchdog = Thread.new do
-      # A bound on the external flood process, not a synchronization: the
-      # example observes reads, the call and the flood's state instead.
-      sleep FLOOD_SECONDS
-      stopped = now
-      Process.kill(:KILL, pid)
-    end
-    wait_until(task, "the flood connection", within: FLOOD_SECONDS + 4) { host.counters.size == 2 }
-    flood = host.counters.last
-    wait_until(task, "flood reads", within: FLOOD_SECONDS + 4) { flood.frames >= PROGRESS_FRAMES }
-    yield typed, flood, -> { stopped }
+    flood = Flood.new(host, variant)
+    within = (2 * FLOOD_SECONDS) + 2
+    wait_until(task, "the flood connection", within: within) { host.counters.size == 2 }
+    counter = host.counters.last
+    wait_until(task, "flood reads", within: within) { counter.frames >= PROGRESS_FRAMES.fetch(variant) }
+    yield typed, counter, -> { flood.stopped_at }
   ensure
-    watchdog&.kill&.join
-    if pid
-      begin
-        Process.kill(:KILL, pid)
-      rescue Errno::ESRCH
-        nil
-      end
-      Process.wait(pid)
-    end
+    flood&.stop
     transport&.close(grace: 0)
     host&.close(grace: 0)
   end

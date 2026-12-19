@@ -4,7 +4,8 @@
 # floods one connection until it is killed. Its blocking writes keep the
 # server's socket buffer full, so the server reader always finds buffered
 # input. Killing it resets the connection, so the server never reads a
-# backlog after the flood. Usage: ruby frame_flood.rb PORT priority|rapid_reset
+# backlog after the flood.
+# Usage: ruby frame_flood.rb PORT priority|rapid_reset|large_headers
 require "socket"
 
 def frame(type, flags, stream_id, payload = "")
@@ -21,6 +22,10 @@ CANCEL = 0x8
 # :authority "a" as a literal without indexing, so the decoder keeps no state.
 HEADER_BLOCK = [0x83, 0x86, 0x84, 0x01, 0x01, 0x61].pack("C*")
 PAIRS_PER_WRITE = 2048
+# 2,000 copies of accept-encoding: gzip, deflate (static index 16), one byte
+# each: about 2 KiB on the wire and 120 KB of decoded header list, which takes
+# the server milliseconds to apply.
+LARGE_BLOCK = HEADER_BLOCK + ([0x90].pack("C") * 2_000)
 
 port, variant = ARGV
 socket = TCPSocket.new("127.0.0.1", Integer(port))
@@ -44,6 +49,12 @@ when "rapid_reset"
       stream_id += 2
     end
     socket.write(chunk)
+  end
+when "large_headers"
+  stream_id = 1
+  loop do
+    socket.write(frame(HEADERS, END_STREAM_HEADERS, stream_id, LARGE_BLOCK))
+    stream_id += 2
   end
 else
   abort "unknown variant #{variant.inspect}"

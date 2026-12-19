@@ -966,17 +966,23 @@ does not admit larger gRPC headers or trailers.
 ### Reader fairness
 
 One reactor thread serves every connection of a Host, or of a Falcon worker.
-Since 0.5.7, each HTTP/2 connection's reader yields to the reactor after every
-32 frames it reads and applies, so a client that keeps its socket buffer full,
-for example with PRIORITY frames or a rapid reset (CVE-2023-44487), shares the
-reactor with other connections and handlers instead of stalling them. Before,
-the reader yielded only when the socket had nothing buffered. The yield falls
-between complete frames, never inside one, and the batch size is not an option.
-Go servers need no such rule, since each connection has its own goroutine.
+Since 0.5.7, each HTTP/2 connection's reader yields to the reactor after it has
+read and applied 32 frames, or after about 1 ms of reading, whichever comes
+first. A header block counts as one frame with its CONTINUATION frames. Before,
+the reader yielded only when its socket had nothing buffered, so a client that
+kept the buffer full, for example with PRIORITY frames, a rapid reset
+(CVE-2023-44487) or large header blocks, stalled every other connection and
+handler. The yield falls between complete frames, never inside one, and neither
+bound is an option. A draining connection that discards unread input yields the
+same way. Go servers need no such rule, since each connection has its own
+goroutine.
 
-The yield keeps other connections served; it does not limit how much CPU a
-flooding connection takes, or how many reset requests reach dispatch. The
-reader of a client `Transport` connection does not yield.
+The yield keeps other connections served, but one frame still runs to
+completion, so a single expensive header block delays the reactor for as long
+as it takes to apply. The yield does not limit how much CPU a flooding
+connection takes or how many reset requests reach dispatch. A client
+`Transport` connection's reader has no such periodic yield; it gives way only
+when it waits for input or for the frame guard.
 
 ### Accept errors
 
