@@ -22,9 +22,6 @@ changes:
     The owned engine resets the stream with PROTOCOL_ERROR when DATA does not
     add up to content-length, or when the field is not plain decimal digits.
     Today the reader gets EOFError, and Integer() forms such as +3 and 0xa pass.
-  closed-streams: >-
-    HEADERS after the peer's own RST_STREAM end the connection with
-    STREAM_CLOSED. Today they are decoded and dropped, and siblings continue.
 files:
   application_spec.rb: { role: none, peer: none, engine: none }
   backend_headers_spec.rb:
@@ -79,13 +76,7 @@ files:
   client_tls_spec.rb: { role: none, peer: none, engine: none }
   conformance_adapter_spec.rb: { role: none, peer: none, engine: none }
   connect_head_fuzz_spec.rb: { role: none, peer: none, engine: none }
-  connect_reset_spec.rb:
-    role: client
-    peer: raw
-    engine: any
-    except:
-      - { match: "/keeps reset \\d and never retries contradictory HEADERS/", change: closed-streams }
-      - { match: "never replays a POST after reset", change: closed-streams }
+  connect_reset_spec.rb: { role: client, peer: raw, engine: any }
   connection_admission_spec.rb: { role: client, peer: raw, engine: any }
   connection_attempt_spec.rb:
     role: client

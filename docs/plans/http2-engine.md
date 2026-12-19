@@ -94,7 +94,9 @@ These are fixed inputs to this plan.
 7. **Specifications first, with Go's concessions** (2026-12-19). Follow the
    RFCs. Where the Go implementations (net/http and grpc-go) make a concession,
    make a similar one and document it here, so that the engine stays compatible
-   with the reference implementations of Connect and gRPC.
+   with the reference implementations of Connect and gRPC. The
+   [closed-stream table](#frames-on-closed-streams) applies this in two more
+   places than decision 6 names.
 
 ## Goals
 
@@ -547,7 +549,7 @@ therefore says what is decided when queued and what waits for publication, as
 
 | Frame | Decided when queued | At publication |
 | --- | --- | --- |
-| RST_STREAM | The stream is closed; its writers are refused | Dropped if the peer's own RST_STREAM arrived first (§6.4); its completion still resolves |
+| RST_STREAM | The stream is closed; its writers are refused | Dropped if the peer's own RST_STREAM arrived first (§6.4), unless it answers DATA that came after that reset; its completion still resolves |
 | GOAWAY | The cutoff | Carries the lowest cutoff decided so far |
 | SETTINGS ACK | The peer's values are processed in order. Window, frame size and concurrency limits apply at once, because the peer already accepts them | HPACK encoder size changes apply here, so the size update opens the first field block after the ACK. One ACK per SETTINGS frame, in order |
 | Our SETTINGS | Nothing | Appended to the pending list, so ACKs match wire order. A larger receive window is accepted from here, because the peer may use it before its ACK reaches us; a smaller value binds the peer only after its ACK |
@@ -681,22 +683,24 @@ The engine remembers how recent ids closed, in a bounded memory: closed
 streams, and the ranges of ids the peer skipped. Each holds at most twice our
 advertised `MAX_CONCURRENT_STREAMS` entries, at least 50 (h2's count rule).
 HEADERS are always decoded first, and DATA always charged to the connection
-window and credited back, whatever the outcome.
+window and credited back, whatever the outcome, as x/net's `processData` does.
+The rows cover both roles unless they name one. Only a client can skip ids,
+since the server opens no streams.
 
 | How the id closed | HEADERS | DATA | WINDOW_UPDATE, RST_STREAM |
 | --- | --- | --- | --- |
 | We reset it | Dropped: it may have been in flight (§5.1) | Dropped | Ignored |
-| The peer reset it | Connection `STREAM_CLOSED` (§5.1) | Stream `STREAM_CLOSED` (§6.1) as in net/http, but once per stream; a departure from §6.4, see below | Ignored |
-| Both sides sent END_STREAM | Connection `STREAM_CLOSED` (§5.1) | Stream `STREAM_CLOSED` (§6.1), once per stream, as h2 and net/http do | WINDOW_UPDATE ignored; the first RST_STREAM reaches any reset subscriber the stream still has (D3 rule 3) |
-| The peer skipped it | Connection `PROTOCOL_ERROR` (§5.1.1) | Connection `STREAM_CLOSED` (§5.1) | Connection `STREAM_CLOSED` (§5.1) |
+| The peer reset it | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Stream `STREAM_CLOSED` (§6.1) as in net/http, but once per stream; a departure from §6.4, see below | Ignored |
+| Both sides sent END_STREAM | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Stream `STREAM_CLOSED` (§6.1), once per stream, as h2 and net/http do | WINDOW_UPDATE ignored; the first RST_STREAM reaches any reset subscriber the stream still has (D3 rule 3) |
+| The peer skipped it | Connection `PROTOCOL_ERROR` (§5.1.1) | Stream `STREAM_CLOSED` (§6.1), once per stream while remembered, see below | Ignored |
 | Forgotten | Dropped | Dropped | Ignored |
 
 A peer's frames arrive in the order it sent them. HEADERS after the peer's own
 RST_STREAM or END_STREAM are therefore a peer error, never a frame that was in
 flight. net/http also fails the connection for HEADERS on an old id. Only our
 own reset can cross a legitimate frame, and a forgotten id might be one of
-those, so it gets minimal processing. The cost of the connection errors is
-that one faulty client loses its other streams. Jim accepted that cost
+those, so it gets minimal processing. The cost of the server's connection errors
+is that one faulty client loses its other streams. Jim accepted that cost
 ([decision 6](#jims-decisions)): dropping the frames would have spared those
 streams but failed h2spec `5.1/9,12`.
 
@@ -715,6 +719,33 @@ x/net v0.60.0 answers with that stream error (`processData`) and grpc-go v1.85.0
 drops the DATA (`handleData`); neither ends the connection. The engine sends the
 stream error, at most once per stream while it remembers the id, and drops later
 DATA ([decisions 6 and 7](#jims-decisions)). h2spec `5.1/8` accepts it.
+
+Two rules follow from [decision 7](#jims-decisions) alone. §5.1 allows a
+connection error in both, and neither Go implementation sends one:
+
+- **The client drops late HEADERS.** grpc-go's client ignores HEADERS on a stream
+  it no longer has, and so does x/net's. The engine decodes them, so that HPACK
+  stays in sync, and drops them, so one faulty response does not cost the
+  connection's other calls. While the stream's outcome record is held, they still
+  count there as evidence against a replay ([rule 3](#d3-the-state-model)), as in
+  today's client: a call the server refused and then answered is not sent again.
+  h2spec `5.1/9,12` test servers only. A stream that is still half-closed (remote)
+  is not closed, so HEADERS there stay a stream error.
+- **The server keeps the connection on skipped ids.** x/net resets the stream for
+  DATA and ignores WINDOW_UPDATE and RST_STREAM; grpc-go ignores all three. Both
+  end the connection for HEADERS, as the engine does.
+
+**Once per stream, in bounded memory.** A closed stream's entry notes that its
+DATA was answered. A skipped id has no entry of its own, only a range, so
+answering it adds one that says the id was skipped and answered. That entry can
+drop out before the range does. The id then counts as unanswered, and its next
+DATA gets another reset. Once the range has dropped out too, the id is forgotten
+and its DATA is dropped. A client that walks through many skipped ids can
+therefore cause many resets, but never more than one per DATA frame it sends. The
+control queue bounds those that are unwritten: at 1,024 frames the connection
+fails. x/net keeps no record of skipped ids, resets on every such frame and relies
+on its own queue limit of 10,000. Whether these resets also count towards the
+budget for induced stream errors is [open question 12](#open-questions-for-jim).
 
 #### Frame rules the engine adds
 
@@ -808,7 +839,7 @@ supplies it.
 | Reader scheduling checkpoint | Yield after 32 applied frames, or once 1 ms has passed since the last yield, whichever comes first. The time counts every socket read, so large header blocks and frames split into many TLS records count in full | Go: one goroutine per connection, no rule. C-core's `max_requests_per_read = 32` counts request starts per read, not frames | Reader loop, after a whole frame is applied, never mid-frame; also while a draining connection discards input | #353 (merged, current stack) |
 | Undispatched streams per connection | Never above the stream limit: a stream reset before dispatch leaves the queue at once | async-http enqueues at HEADERS and skips closed streams only at dequeue, which grew to 227,160 entries under rapid reset before #353. Its checkpoint now lets the queue drain every 32 frames | Dispatch queue | #359 |
 | Peer resets of streams not yet dispatched | Provisional. Proposed: a net early-reset counter that rises when the peer resets a stream before dispatch and falls, not below zero, when a stream of that connection is dispatched. Over the limit, GOAWAY `ENHANCE_YOUR_CALM`. The limit is set in phase 3 and must exceed twice the stream limit, the legitimate burst #359 names (see below) | h2's 20 is a gauge of reset streams still in its accept queue (see [reference implementations](#reference-implementations)). net/http counts early resets only once a connection reaches its handler cap. grpc-go blocks the reader on its handler quota | Reader, on RST_STREAM for an undispatched stream | #359 |
-| Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused | #359 |
+| Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused. Whether resets that answer DATA on closed streams count is open question 12 | #359 |
 | Running handlers | `max_requests: 128` host-wide (unchanged) | No cap in Go; the grpc gem uses a 30-thread pool | `ServerSession` | existing |
 | Concurrent streams | `max_concurrent_streams: 100`, at most `max_requests`, enforced before the ACK, `REFUSED_STREAM` | net/http 250; grpc-go `MaxUint32`; C-core unlimited | Reader at HEADERS | existing |
 | Field list size | 64 KiB, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as name + value + 32 while decoding; over the limit, keep decoding to stay in sync and refuse the stream: 431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC, trailers and an incomplete request. A fragment larger than twice (the unused budget plus the limit), or any further fragment once the list is over, ends the connection with `PROTOCOL_ERROR` | net/http about 1 MiB; grpc-go 1.85 16 MiB (an 8 KiB switch exists, off by default); C-core 8 KiB soft, 16 KiB hard; h2 16 MiB | #354's bounded collector inside the decode step | #354 (merged, current stack) |
@@ -952,12 +983,12 @@ above stay, because they test the integration.
   fails when a loaded example has no classification or a rule matches nothing,
   so a new spec file needs an entry. Phase 0a measured role and peer by tracing
   both suites, 1,911 Async and 834 Falcon examples at `1f5eaee`.
-- **Ten examples change behaviour.** Seven change with `content-length`: today
-  a wrong length appears as an `EOFError` at the reader, and `+3`, `0xa` or
-  `1_0` count as a length, while the owned engine resets the stream
-  (`ingress_spec.rb`, `backend_headers_spec.rb`). Three change with decision 6:
-  `connect_reset_spec.rb` sends contradictory HEADERS after a peer's reset and
-  expects siblings to continue.
+- **Seven examples change behaviour,** all with `content-length`: today a wrong
+  length appears as an `EOFError` at the reader, and `+3`, `0xa` or `1_0` count
+  as a length, while the owned engine resets the stream (`ingress_spec.rb`,
+  `backend_headers_spec.rb`). Three examples of `connect_reset_spec.rb` send
+  HEADERS after a peer's reset and expect no replay and siblings that continue.
+  The client's closed-stream rules keep both.
 - **Regression gates.** The request-head, GOAWAY and reset specs from #327 to
   #339 and #352, the credit reproducers from #156 and #350
   (`spec/support/response_credit_examples.rb`), and the fallback delivery
@@ -1746,6 +1777,12 @@ C-core figures beyond the issues and the report.
     the larger of 2× the sibling's own unloaded p99 and a fixed floor, 25 ms
     until the upstream baselines settle it
     ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
+12. **Resets that answer DATA on closed streams.** For phase 3, with #359: do
+    they count towards the 1,024 induced stream errors that end a connection?
+    If they do, a long-lived async-http client that cancels many uploads on full
+    sockets could reach the limit in normal use, since each cancelled upload can
+    cause one. If they do not, only the control queue
+    limits a client that sends such DATA on purpose.
 
 ## Sources
 
