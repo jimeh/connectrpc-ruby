@@ -12,13 +12,18 @@ RSpec.describe "HTTP/2 server header list size" do
   let(:seen) { [] }
   let(:streams) { {} }
   let(:release) { Async::Promise.new }
-  # Records each call and its stream. "/hold" waits for `release`. A body
+  let(:closing) { Async::Promise.new }
+  let(:close_release) { Async::Promise.new }
+  # Records each call and its stream. "/hold" waits for `release`. "/close"
+  # answers with a body whose close resolves `closing`, then waits for
+  # `close_release`; a HEAD response closes it inside the frame guard. A body
   # read that fails, as on a reset stream, still returns a response, so a
   # response written after a reset would show on the wire.
   let(:fallback) do
     seen = self.seen
     streams = self.streams
     release = self.release
+    held_close = method(:held_close)
     lambda do |request|
       seen << [request.path, request.headers.to_h.except("content-length")]
       streams[request.path] = request.stream
@@ -28,8 +33,20 @@ RSpec.describe "HTTP/2 server header list size" do
       rescue StandardError
         nil
       end
-      Protocol::HTTP::Response[200, {}, ["ok"]]
+      Protocol::HTTP::Response[200, {}, request.path == "/close" ? held_close.call : ["ok"]]
     end
+  end
+
+  def held_close
+    body = Protocol::HTTP::Body::Buffered.new(["held"])
+    closing = self.closing
+    close_release = self.close_release
+    body.define_singleton_method(:close) do |error = nil|
+      closing.resolve(true) unless closing.resolved?
+      close_release.wait
+      super(error)
+    end
+    body
   end
 
   def with_host(task, **)
@@ -112,17 +129,47 @@ RSpec.describe "HTTP/2 server header list size" do
     wait_until(task, "GOAWAY or a response", within: 8) { client.wire.goaways.first || client.wire.headers.any? }
   end
 
-  # How long a request on a second connection takes once `frame` is written
-  # on the first.
+  # How long, once `frame` is written on the first connection, until a
+  # request on a second connection has completed and the first connection
+  # has its verdict, GOAWAY or a response. Counting the verdict too keeps a
+  # schedule that serves the second connection before a stalled decode from
+  # passing.
   def latency_beside(task, host, client, frame)
     other = keepalive_client(task, host.port)
     expect(get(other, "/warm", [])).to eq([200, "ok"])
     started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     write_frame_group(client, frame)
     expect(get(other, "/other", [])).to eq([200, "ok"])
+    wait_for_goaway(task, client)
     Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
   ensure
     close_keepalive_client(other)
+  end
+
+  # A connection that fails without GOAWAY ends at EOF instead.
+  def wait_for_verdict(task, client, id)
+    wire = client.wire
+    wait_until(task, "GOAWAY, EOF or a response to stream #{id}") do
+      wire.goaways.any? || client.eof? || wire.headers[id].positive?
+    end
+  end
+
+  # Records each call of the host session's lifecycle factory, by request
+  # path, and of its rejection hook, as :rejected.
+  def observe_hooks(host)
+    session = host.instance_variable_get(:@session)
+    calls = []
+    factory = session.instance_variable_get(:@lifecycle_factory)
+    session.instance_variable_set(:@lifecycle_factory, lambda do |request|
+      calls << request.path
+      factory&.call(request)
+    end)
+    hook = session.instance_variable_get(:@on_request_rejected)
+    session.instance_variable_set(:@on_request_rejected, lambda do
+      calls << :rejected
+      hook&.call
+    end)
+    calls
   end
 
   # A unique 8-byte PING's ACK proves the server read and answered everything
@@ -280,6 +327,42 @@ RSpec.describe "HTTP/2 server header list size" do
     end
   end
 
+  # protocol-hpack resolves an index cut off mid-integer to the entry its
+  # bytes so far name. The first request fills the dynamic table, so index
+  # 127 names an entry and only the truncation can fail the second.
+  it "fails the connection with COMPRESSION_ERROR for a block that ends inside an HPACK integer" do
+    reactor do |task|
+      with_host(task) do |_host, client|
+        context = Protocol::HPACK::Context.new
+        encode = ->(fields) { Protocol::HPACK::Compressor.new(String.new.b, context).encode(fields) }
+        fill = client.connection.next_stream_id
+        fields = pseudo("/fill", "GET") + Array.new(70) { |index| [format("x-f%02d", index), "v"] }
+        write_frame_group(client, raw_frames(fill, encode.call(fields)))
+        wait_for_stream(task, client, fill)
+
+        truncated = client.connection.next_stream_id
+        write_frame_group(client, raw_frames(truncated, encode.call(pseudo("/truncated", "GET")) + "\xff\x80".b))
+        wait_for_verdict(task, client, truncated)
+        expect(client.wire.goaways.first&.[](1)).to eq(Protocol::HTTP2::Error::COMPRESSION_ERROR)
+        expect(seen.map(&:first)).to eq(["/fill"])
+      end
+    end
+  end
+
+  # Nine continuation bytes can carry a value past a C long, which
+  # protocol-hpack's table lookup raises RangeError for.
+  it "fails the connection with COMPRESSION_ERROR for an HPACK index above 32 bits" do
+    reactor do |task|
+      with_host(task) do |_host, client|
+        stream_id = client.connection.next_stream_id
+        write_frame_group(client, raw_frames(stream_id, [0xff, *[0xff] * 8, 0x7f].pack("C*")))
+        wait_for_verdict(task, client, stream_id)
+        expect(client.wire.goaways.first&.[](1)).to eq(Protocol::HTTP2::Error::COMPRESSION_ERROR)
+        expect(seen).to be_empty
+      end
+    end
+  end
+
   it "resets an over-limit gRPC request with ENHANCE_YOUR_CALM" do
     reactor do |task|
       with_host(task, max_header_list_size: 8_192) do |_host, client|
@@ -340,6 +423,86 @@ RSpec.describe "HTTP/2 server header list size" do
 
         expect(attempt { get(client, "/later", []) }).to eq([200, "ok"])
         expect(seen.map(&:first)).to eq(["/later"])
+      end
+    end
+  end
+
+  # The HEAD response's body close holds the frame guard, so the 431 worker
+  # waits for it after the client resets the 431 stream. That worker still
+  # counts toward the stream limit, as host admission would count it.
+  it "counts a reset 431 stream toward the stream limit until its worker finishes" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192, max_concurrent_streams: 2) do |_host, client|
+        wire = client.wire
+        head = client.connection.next_stream_id
+        raw_headers(client, head, pseudo("/close", "HEAD"), end_stream: true)
+        wait_until(task, "the HEAD body's close") { closing.resolved? }
+        connection = streams["/close"].connection
+        expect(connection.guard_waiting?).to be(false)
+
+        held = client.connection.next_stream_id
+        raw_headers(client, held, [*pseudo("/held"), *pads(10)], end_stream: true)
+        wait_until(task, "the 431 worker to wait for the frame guard") { connection.guard_waiting? }
+        stream = connection.streams.fetch(held)
+        raw_reset(client, held)
+        wait_until(task, "the 431 stream's reset") { !connection.streams.key?(held) }
+
+        refused = client.connection.next_stream_id
+        raw_headers(client, refused, [*pseudo("/refused"), *pads(10)], end_stream: true)
+        wait_until(task, "the server to read the next HEADERS") { connection.remote_stream_id == refused }
+        close_release.resolve(true)
+        wait_for_stream(task, client, refused)
+        wait_until(task, "the 431 worker to finish") { stream.dispatch_finished? }
+        expect([wire.resets[refused], wire.headers[refused], wire.headers[held]])
+          .to eq([KeepaliveClient::REFUSED_STREAM, 0, 0])
+
+        # The HEAD stream is closed and the 431 worker finished: two new
+        # streams fit.
+        wait_until(task, "the HEAD response") { wire.headers[head].positive? }
+        uploads = { "/upload-a" => client.connection.next_stream_id, "/upload-b" => client.connection.next_stream_id }
+        uploads.each { |path, id| raw_headers(client, id, pseudo(path)) }
+        wait_until(task, "both fallback calls, or a reset") do
+          uploads.all? { |path, _| streams[path] } || uploads.values.any? { |id| wire.resets.key?(id) }
+        end
+        expect(uploads.values.map { |id| wire.resets[id] }).to eq([nil, nil])
+        expect(seen.map(&:first)).to eq(%w[/close /upload-a /upload-b])
+      end
+    ensure
+      close_release.resolve(true) unless close_release.resolved?
+    end
+  end
+
+  # max_requests: 1 also limits each connection to one stream, so the
+  # second connection carries the requests that host admission sees full.
+  it "answers 431 without host admission or its hooks while every max_requests slot is held" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192, max_requests: 1) do |host, client|
+        calls = observe_hooks(host)
+        raw_headers(client, client.connection.next_stream_id, pseudo("/hold", "GET"), end_stream: true)
+        wait_until(task, "the held fallback call") { streams["/hold"] }
+        other = keepalive_client(task, host.port)
+        refused = other.connection.next_stream_id
+        raw_headers(other, refused, pseudo("/refused", "GET"), end_stream: true)
+        wait_for_stream(task, other, refused)
+        expect(other.wire.resets[refused]).to eq(KeepaliveClient::REFUSED_STREAM)
+
+        expect(attempt { get(other, "/oversized", pads(10)) }).to eq([431, nil])
+        expect(calls).to eq(["/hold", :rejected, "/refused"])
+      ensure
+        release.resolve(true)
+        close_keepalive_client(other)
+      end
+    end
+  end
+
+  it "reports a 431 to neither the lifecycle factory nor the rejection hook" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192) do |host, client|
+        calls = observe_hooks(host)
+        expect(attempt { get(client, "/oversized", pads(10)) }).to eq([431, nil])
+        expect(attempt { get(client, "/after", []) }).to eq([200, "ok"])
+        expect(calls).to eq(["/after"])
+        expect(seen.map(&:first)).to eq(["/after"])
       end
     end
   end

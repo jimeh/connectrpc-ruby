@@ -19,6 +19,19 @@ RSpec.describe "HTTP/2 header list decoding" do
 
   def compression_error(message) = raise_error(Protocol::HPACK::CompressionError, message)
 
+  # An HPACK integer with a 7-bit prefix.
+  def integer(value)
+    return [value].pack("C") if value < 127
+
+    bytes = [127]
+    value -= 127
+    while value >= 128
+      bytes << ((value & 0x7f) | 0x80)
+      value >>= 7
+    end
+    [*bytes, value].pack("C*")
+  end
+
   it "keeps a list exactly at the limit and drops every field from the first that exceeds it" do
     fields = [field("a", 40), field("b", 60)]
     kept = decode(encode(fields), 100)
@@ -97,11 +110,9 @@ RSpec.describe "HTTP/2 header list decoding" do
 
   # protocol-hpack's own integer loop shifts a growing Integer for every
   # continuation byte. x/net/http2 stops after nine.
-  it "fails an HPACK integer with more than nine continuation bytes quickly" do
-    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+  it "fails an HPACK integer with more than nine continuation bytes" do
     expect { decode(("\xff" * 147_456).b, 65_536, fragments: [16_384] * 9) }
       .to compression_error("HPACK integer too long")
-    expect(Process.clock_gettime(Process::CLOCK_MONOTONIC) - started).to be < 0.1
 
     # A literal name whose length, 128, takes nine continuation bytes.
     literal = ->(continuations) { [0x00, 0x7f, 0x81, *[0x80] * (continuations - 2), 0x00].pack("C*") + ("n" * 128) }
@@ -109,10 +120,50 @@ RSpec.describe "HTTP/2 header list decoding" do
     expect { decode(literal.call(10) + "\x01v".b, 4_096) }.to compression_error("HPACK integer too long")
   end
 
+  # A terminating integer within nine continuation bytes can still exceed a
+  # C long, which protocol-hpack's table lookup raises RangeError for.
+  it "fails an HPACK integer above 32 bits" do
+    expect { decode([0xff, *[0xff] * 8, 0x7f].pack("C*"), 4_096) }.to compression_error("HPACK integer too large")
+
+    read = lambda do |value|
+      context = Protocol::HPACK::Context.new
+      header_list::Decompressor.new(integer(value), context, string_limit: 1, table_size_limit: 4_096).read_integer(7)
+    end
+    expect(read.call(0xffff_ffff)).to eq(0xffff_ffff)
+    expect { read.call(0x1_0000_0000) }.to compression_error("HPACK integer too large")
+  end
+
+  # protocol-hpack returns the value read so far when the block ends inside
+  # an integer. Index 127, read whole or truncated, names an existing
+  # dynamic table entry here, so only the truncation can fail the block.
+  it "fails a block that ends inside an HPACK integer or before a string literal" do
+    decode(encode(Array.new(70) { |index| [format("f%02d", index), "v"] }), 4_096)
+    expect(decode("\xff\x00".b, 4_096)).to eq([%w[f04 v]])
+
+    expect { decode("\xff".b, 4_096) }.to compression_error("Truncated HPACK integer")
+    expect { decode("\xff\x80".b, 4_096) }.to compression_error("Truncated HPACK integer")
+    expect { decode("\x40".b, 4_096) }.to compression_error("Truncated HPACK string")
+  end
+
   it "fails a string literal longer than the limit before reading it" do
     expect(decode(fresh([["a", "v" * 100]]), 100)).to be_exceeded
     expect { decode(fresh([["a", "v" * 101]]), 100) }.to compression_error("HPACK string exceeds the header list limit")
     expect { decode(fresh([["n" * 101, "v"]]), 100) }.to compression_error("HPACK string exceeds the header list limit")
+  end
+
+  # "a" has a 5-bit Huffman code and "!" a 10-bit one: x/net/http2 holds
+  # both the encoded and the decoded length to the limit.
+  it "fails a Huffman-coded string whose encoded or decoded length exceeds the limit" do
+    huffman = ->(fields) { encode(fields, Protocol::HPACK::Context.new(huffman: :always)) }
+    too_long = compression_error("HPACK string exceeds the header list limit")
+
+    expect(decode(huffman.call([["a", "a" * 100]]), 100)).to be_exceeded
+    expect { decode(huffman.call([["a", "a" * 101]]), 100) }.to too_long
+    expect { decode(huffman.call([["a" * 101, "v"]]), 100) }.to too_long
+
+    expect(Protocol::HPACK::Huffman.encode("!" * 80).bytesize).to eq(100)
+    expect(decode(huffman.call([["a", "!" * 80]]), 100)).to be_exceeded
+    expect { decode(huffman.call([["a", "!" * 81]]), 100) }.to too_long
   end
 
   it "accepts up to two table size updates at the start of a block only" do

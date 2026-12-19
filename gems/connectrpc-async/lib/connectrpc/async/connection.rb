@@ -1908,7 +1908,7 @@ module ConnectRPC
               response = error = written = refused = nil
               begin
                 response = if incoming.stream.header_list_exceeded?
-                             ::Protocol::HTTP::Response[431, {}, nil]
+                             header_list_refusal(incoming.stream)
                            else
                              yield(incoming)
                            end
@@ -2064,6 +2064,7 @@ module ConnectRPC
               !@resource.finished?, error)
           ensure
             stream.dispatched!
+            @header_list_refusals&.delete(stream)
             admission&.send(:complete_admission, stream)
             @resource.changed
           end
@@ -2091,10 +2092,21 @@ module ConnectRPC
           admission.send(:refuse_admission, request, written)
         end
 
-        # Open streams plus streams refused at HEADERS whose reset is unwritten.
+        # A request over the header list limit is answered with 431 without
+        # host admission. Its worker can outlive its stream, as when the peer
+        # resets it while the worker waits for the frame guard, so the stream
+        # counts toward the stream limit until its worker finishes.
+        def header_list_refusal(stream)
+          (@header_list_refusals ||= {}.compare_by_identity)[stream] = true
+          ::Protocol::HTTP::Response[431, {}, nil]
+        end
+
+        # Open streams, streams refused at HEADERS whose reset is unwritten,
+        # and closed streams whose 431 worker has not finished.
         def streams_toward_limit
           @refusals&.reject!(&:resolved?)
-          streams.size + (@refusals&.size || 0)
+          held = @header_list_refusals&.count { |stream, _| !streams.key?(stream.id) } || 0
+          streams.size + (@refusals&.size || 0) + held
         end
 
         # A refusal is delivered once its reset is written; returns true

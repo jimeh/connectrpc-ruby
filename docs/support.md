@@ -475,8 +475,10 @@ twice the unused part of the limit plus the whole limit fails the connection
 with `GOAWAY(PROTOCOL_ERROR)`, following the CVE-2023-45288 guard in Go's
 `golang.org/x/net/http2`, which adds a trailer budget; once a list is over
 the limit, any later fragment does. HPACK integers over nine continuation
-bytes, string literals longer than the limit, and misplaced or excess dynamic
-table size updates fail it with `GOAWAY(COMPRESSION_ERROR)`. Go's `net/http`
+bytes or above 2^32-1, string literals longer than the limit before or after
+Huffman decoding, blocks that end inside an integer or before a literal, and
+misplaced or excess dynamic table size updates fail it with
+`GOAWAY(COMPRESSION_ERROR)`. Go's `net/http`
 allows about 1 MiB and grpc-go 16 MiB; the lower default bounds per-field
 decoding work on the shared Ruby reactor. Raising the limit helps Connect and
 fallback requests only: gRPC and gRPC-Web field blocks stay bound by core's

@@ -159,13 +159,14 @@ module ConnectRPC
           # The server's bounded header decoding (HeaderList) replaces
           # decode_headers, reads each block's CONTINUATION frames and passes
           # a collector to Decompressor#decode, whose offset it watches. Its
-          # Decompressor subclass bounds read_integer, read_bytes and
-          # read_header, and reads bytes with read_byte.
+          # Decompressor subclass bounds read_integer, read_bytes, read_string
+          # and read_header, reads bytes with read_byte and checks end?.
           ["protocol-http2", "#{H2}::Server", :decode_headers, :public, "(_)", "Protocol::HTTP2::Connection"],
           ["protocol-http2", "Protocol::HTTP2::HeadersFrame", :continuation, :public, "()", "Protocol::HTTP2::Continued"],
           *[[:initialize, :private, "(_, _ = ?, table_size_limit: ?)"], [:decode, :public, "(_ = ?)"],
             [:offset, :public, "()"], [:read_byte, :public, "()"], [:read_integer, :public, "(_)"],
-            [:read_bytes, :public, "(_)"], [:read_header, :public, "()"]].map do |name, visibility, shape|
+            [:read_bytes, :public, "(_)"], [:read_string, :public, "()"], [:read_header, :public, "()"],
+            [:end?, :public, "()"]].map do |name, visibility, shape|
             ["protocol-hpack", "Protocol::HPACK::Decompressor", name, visibility, shape, "Protocol::HPACK::Decompressor"]
           end,
           ["async-http", "#{H2}::Request::Stream", :receive_trailing_headers, :public, "(_, _)", "#{H2}::Stream"],

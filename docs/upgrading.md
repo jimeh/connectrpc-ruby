@@ -30,7 +30,8 @@ The [changelog](../CHANGELOG.md) lists every change.
   `GOAWAY(PROTOCOL_ERROR)` for a header block fragment larger than twice the
   unused part of the limit plus the whole limit, or any later fragment once
   the list is over it, and with `GOAWAY(COMPRESSION_ERROR)` for an HPACK
-  string literal longer than the limit. If legitimate Connect or fallback
+  string literal longer than the limit, encoded or Huffman-decoded, or for
+  malformed HPACK input. If legitimate Connect or fallback
   requests carry larger headers, set `max_header_list_size:` to a larger
   integer, up to 4,294,967,295, on `ConnectRPC::Async::Host.new`,
   `ServerSession.new`, `ConnectRPC::Falcon::Server.new` or in Falcon's

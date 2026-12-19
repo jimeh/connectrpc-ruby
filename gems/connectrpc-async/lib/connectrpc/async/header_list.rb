@@ -43,15 +43,22 @@ module ConnectRPC
         # protocol-hpack's decompressor with input bounds. Each violation is a
         # CompressionError, which protocol-http2 answers with
         # GOAWAY(COMPRESSION_ERROR). It overrides the public read_integer,
-        # read_bytes and read_header, relying on read_header reading integers
-        # through read_integer and read_string slicing literals through
-        # read_bytes. It reads no instance variables of its superclass.
+        # read_bytes, read_string and read_header, relying on read_header
+        # reading integers through read_integer and literals through
+        # read_string, and on read_string reading its length through
+        # read_integer and slicing the literal through read_bytes. It reads no
+        # instance variables of its superclass.
         class Decompressor < ::Protocol::HPACK::Decompressor
           # x/net/http2's readVarInt fails once its shift reaches 63, after
           # nine continuation bytes, which still admits every 32-bit value
           # with room to spare. protocol-hpack's own loop is unbounded and
           # shifts an ever larger Integer for each byte.
           INTEGER_CONTINUATIONS = 9
+
+          # Every valid index, string length and table size fits in 32 bits,
+          # as the header list limit does. A larger index would raise
+          # RangeError instead of CompressionError in protocol-hpack.
+          INTEGER_MAX = 0xffff_ffff
 
           # RFC 7541 section 4.2: dynamic table size updates come only at the
           # start of a block, at most two from an encoder. Uncounted, a block
@@ -65,17 +72,20 @@ module ConnectRPC
             @field = false
           end
 
+          # protocol-hpack returns the value read so far when the block ends
+          # inside an integer; that is a truncated block here.
           def read_integer(bits)
             mask = (1 << bits) - 1
-            value = bits.zero? ? 0 : read_byte & mask
+            value = bits.zero? ? 0 : integer_byte & mask
             return value unless value == mask
 
             INTEGER_CONTINUATIONS.times do |index|
-              byte = read_byte
-              return value unless byte
-
+              byte = integer_byte
               value += (byte & 0x7f) << (7 * index)
-              return value if byte < 0x80
+              next unless byte < 0x80
+              raise ::Protocol::HPACK::CompressionError, "HPACK integer too large" if value > INTEGER_MAX
+
+              return value
             end
             raise ::Protocol::HPACK::CompressionError, "HPACK integer too long"
           end
@@ -91,6 +101,22 @@ module ConnectRPC
             super
           end
 
+          # As in x/net/http2, a Huffman-coded literal's decoded string is
+          # held to the limit too; it is at most 8/5 of the encoded length, so
+          # decoding it stays bounded. protocol-hpack reads the Huffman flag
+          # with peek_byte, which fails on a block that ends before the
+          # literal, so that is checked first.
+          def read_string
+            raise ::Protocol::HPACK::CompressionError, "Truncated HPACK string" if end?
+
+            string = super
+            if string.bytesize > @string_limit
+              raise ::Protocol::HPACK::CompressionError, "HPACK string exceeds the header list limit"
+            end
+
+            string
+          end
+
           def read_header
             header = super
             if header[:type] == :change_table_size
@@ -103,6 +129,10 @@ module ConnectRPC
             end
             header
           end
+
+          private
+
+          def integer_byte = read_byte || raise(::Protocol::HPACK::CompressionError, "Truncated HPACK integer")
         end
 
         # Receives each decoded field from the decompressor.

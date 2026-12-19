@@ -919,7 +919,8 @@ hundreds of megabytes of header values.
   reaches RPC routing, the `fallback:` or Falcon's Rack fallback, does not take
   a `max_requests` slot, and is not reported to metrics, traces or
   `on_request_rejected`. It still counts toward the connection's stream limit
-  until the stream closes. The size check runs before
+  until the server has finished answering it, even when the client resets the
+  stream first. The size check runs before
   [request field validation](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#http2-request-fields),
   so a request whose kept pseudo-header fields are incomplete or invalid, as
   when a required one was dropped, is reset with
@@ -938,12 +939,15 @@ hundreds of megabytes of header values.
   plus a trailer budget. The server keeps no separate trailer accounting, so
   its trailer budget is the whole limit. Once a list is over the limit, both
   budgets are 0 and any later fragment of the block fails the connection.
-- Oversized or misplaced HPACK input fails the connection with
+- Oversized, truncated or misplaced HPACK input fails the connection with
   `GOAWAY(COMPRESSION_ERROR)`. As x/net/http2's decoder does, the server
   rejects an integer with more than nine continuation bytes and a string
-  literal longer than `max_header_list_size:` bytes. Following RFC 7541
-  section 4.2, it also rejects a dynamic table size update after a field, and
-  more than the two an encoder may send at the start of a block.
+  literal longer than `max_header_list_size:` bytes, whether encoded or after
+  Huffman decoding. It also rejects an integer above 2^32-1, which no valid
+  index, length or table size reaches, and a block that ends inside an
+  integer or before a string literal. Following RFC 7541 section 4.2, it
+  rejects a dynamic table size update after a field, and more than the two an
+  encoder may send at the start of a block.
 
 Decoding past the limit therefore reaches at most the end of the fragment
 being decoded, 16 KiB with this server's frame size, plus one field that
