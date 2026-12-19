@@ -90,7 +90,8 @@ These are fixed inputs to this plan.
    connection, as the [closed-stream table](#frames-on-closed-streams) sets
    out, instead of being dropped. Amended the same day: DATA after the peer's
    own reset resets only that stream, once, and the connection stays open.
-   HEADERS there still end it.
+   HEADERS there still end it on the server; for the client, decision 7 leads to
+   another rule.
 7. **Specifications first, with Go's concessions** (2026-12-19). Follow the
    RFCs. Where the Go implementations (net/http and grpc-go) make a concession,
    make a similar one and document it here, so that the engine stays compatible
@@ -671,7 +672,7 @@ message, so each direction of a stream also has a message state (§8.1):
 | §5.1.1 a new stream id must exceed every id the peer opened; otherwise connection `PROTOCOL_ERROR`; skipped ids close implicitly | Reader, by the same table | Our override bypassed the check (h2spec `5.1.1/2`). Since PR #366, HEADERS with request pseudo-header fields on an absent lower id are a connection `PROTOCOL_ERROR`; other HEADERS there are still decoded and dropped |
 | §5.1.1 id exhaustion: an endpoint that runs out of ids opens a new connection | Client: the connection stops being reusable once the next id would pass 2^31-1; `ConnectionManager` opens a replacement and calls in flight finish. Server: nothing to do, because frame parsing masks the reserved bit, so no id past 2^31-1 arrives | `next_stream_id` increments without a check (`connection.rb:174-180`); frame encoding raises later |
 | §5.1.2 HEADERS over the advertised `MAX_CONCURRENT_STREAMS` is a stream `REFUSED_STREAM` | Reader, counting open streams plus refused streams whose reset is unwritten, enforced before the client's ACK | `ServerConnection#receive_headers` and `streams_toward_limit` (`connection.rb:1677-1919`) |
-| §5.4 at most one stream error per stream; the first wins | Outcome owner: the first `commit_reset` wins; later ones are no-ops | Scattered `closed?` checks |
+| §5.4 at most one stream error per stream; the first wins | Outcome owner: the first `commit_reset` wins; later ones are no-ops. On [closed streams](#frames-on-closed-streams) this holds while the engine remembers that it answered the id | Scattered `closed?` checks |
 | §5.4.1 connection error: GOAWAY with the last processed id and the error, then close TCP | Reader or control writer moves to `failing`; the control writer writes the GOAWAY within `frame_write_timeout`; shutdown closes | protocol-http2 `read_frame` rescues and sends GOAWAY on the reader (`connection.rb:208-231`) |
 | §5.4.1 a NO_ERROR GOAWAY may be followed by an error GOAWAY | Allowed: a drain can end in `failing` | Same |
 | §5.4.2 RST_STREAM is the last frame on a stream; never answer RST_STREAM with RST_STREAM | Writers refuse frames after `commit_reset`; the engine never answers RST_STREAM with a reset. The one reset it queues for a stream the peer reset answers DATA; see the table below | protocol-http2 |
@@ -742,10 +743,11 @@ drop out before the range does. The id then counts as unanswered, and its next
 DATA gets another reset. Once the range has dropped out too, the id is forgotten
 and its DATA is dropped. A client that walks through many skipped ids can
 therefore cause many resets, but never more than one per DATA frame it sends. The
-control queue bounds those that are unwritten: at 1,024 frames the connection
-fails. x/net keeps no record of skipped ids, resets on every such frame and relies
-on its own queue limit of 10,000. Whether these resets also count towards the
-budget for induced stream errors is [open question 12](#open-questions-for-jim).
+control queue bounds those that are unwritten: it holds 1,024 frames, and the
+connection fails when another is queued while it is full. x/net keeps no record of
+skipped ids, resets on every such frame and relies on its own queue limit of
+10,000. Whether these resets also count towards the budget for induced stream
+errors is [open question 12](#open-questions-for-jim).
 
 #### Frame rules the engine adds
 
