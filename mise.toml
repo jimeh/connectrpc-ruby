@@ -341,6 +341,12 @@ description = "Time HTTP/2 bodies through a local added-latency proxy to compare
 depends = ["async:setup"]
 run = "mise exec -- ruby gems/connectrpc-async/scripts/run.rb window_benchmark"
 
+# docs/plans/hardening-probes.md; starts and probes this repository's own hosts.
+[tasks."async:hardening"]
+description = "Probe the Async and Falcon hosts on localhost with bounded hostile HTTP/2 and HTTP/1.1 traffic (non-gating)"
+depends = ["async:setup", "falcon:setup", "bench:peer"]
+run = "mise exec -- ruby scripts/hardening.rb"
+
 [tasks."async:example"]
 description = "Run generated unary HTTP/2 localhost example"
 depends = ["async:setup"]

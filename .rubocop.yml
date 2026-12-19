@@ -31,6 +31,7 @@ Metrics/BlockLength:
     # measurement, check and report step together.
     - bench/**/*.rb
     - scripts/bench.rb
+    - scripts/hardening.rb
     - "*.gemspec"
     - gems/*/*.gemspec
     - typecheck/prove.rb

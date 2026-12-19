@@ -37,7 +37,10 @@ CI runs only the jobs `scripts/ci_scope.rb` selects; a new ci.yml job or gem nee
 its `CIScope::JOBS` mapping, which `spec/ci_scope_spec.rb` enforces.
 `bench/` holds the non-gating benchmark harness and its Go peer; read the
 Benchmarks section of [development](docs/development.md) and
-[the plan](docs/plans/benchmarks.md) before changing it.
+[the plan](docs/plans/benchmarks.md) before changing it. `scripts/hardening.rb`,
+`bench/lib/hardening/`, `bench/ruby/hardening_host.rb` and
+`bench/peer/hardening*.go` are the non-gating `async:hardening` probes, whose
+contract is [hardening probes](docs/plans/hardening-probes.md).
 
 Before protocol, adapter, message-binding, or public-API work, read
 [design](docs/design.md). Keep shared protocol code independent of HTTP hosting

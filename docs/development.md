@@ -1672,6 +1672,17 @@ is refused before anything starts. With `--cpus`, the Go fleet and the Ruby
 push host take the `server` set, the Ruby client the `client` set and the Go
 subscriber the `driver` set.
 
+`--engine NAME` (`upstream`, the default, or `owned`) requests the HTTP/2 engine
+of the connectrpc-async sides. The harness sets `CONNECTRPC_ASYNC_H2_ENGINE` for
+every Ruby side, so a value in your shell has no effect. The variable is
+development tooling, not a supported option. Each side reports the engine it
+really uses for its role. The preflight refuses a package that uses another one,
+and a run fails, naming the side, if its measured side does. A run record has
+`engine` when its measured side uses connectrpc-async's HTTP/2: the Async client
+variants, `async-host` and `falcon-h2`. Only `upstream` exists today, so
+`--engine owned` is refused before any run. `bench:load-soak` takes the same
+option.
+
 `--plant ROLE=KIND` (repeatable, development only) injects a fault into every
 selected run to check that the harness catches it on real sides:
 `server=corrupt` or `server=status` (the Go server or Ruby host corrupts a response or fails
@@ -1797,6 +1808,31 @@ Read the results with these boundaries in mind.
 CI checks the core accounting and Go peer only. The relay, probes and
 synthetic faults affect throughput, so use the benchmark matrix for
 comparisons.
+
+### Hardening probes
+
+The [hardening probes](plans/hardening-probes.md) send bounded hostile HTTP/2
+and HTTP/1.1 traffic to this repository's own Async and Falcon hosts on
+localhost and record whether each pass condition held. They run locally on Linux
+and are not gating. Failed conditions are expected on today's engine, and the
+task still exits 0 unless a probe could not be measured.
+
+```sh
+mise run async:hardening -- --list
+mise run async:hardening -- --probe rapid-reset --host async --configuration default
+mise run async:hardening -- --cpus "server=0-1,driver=2-3" --label baseline   # about 40 minutes
+mise run async:hardening -- --ruby 3.4.12,4.0.9 --strict                       # fail on a failed condition
+mise run async:hardening -- --render vendor/bench/<dir>                        # rerender summary.md
+```
+
+`--ruby 4.0.9` needs `MISE_RUBY_VERSION=4.0.9 mise run setup ::: async:setup :::
+falcon:setup` once. `--engine` works as it does for `bench`. Results go to
+`vendor/bench/hardening-<UTC timestamp>-<engine>/`. Run nothing else heavy
+meanwhile, because the latency condition compares windows a few seconds apart.
+
+`spec/bench_hardening_spec.rb` tests the verdicts and the supervisor with stub
+sides, and the Go peer's `bench/peer/hardening_test.go` tests the bounds and
+outcomes. Neither starts a Ruby host.
 
 ## Official browser development
 
