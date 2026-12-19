@@ -975,8 +975,8 @@ between frames, so a client that kept it full, for example with PRIORITY
 frames, a rapid reset (CVE-2023-44487) or large header blocks, stalled every
 other connection and handler. The yield falls between complete frames, never
 inside one, and neither bound is an option. A draining connection that discards
-unread input yields after every 32 reads. Go servers need no such rule, since
-each connection has its own goroutine.
+unread input yields on the same budget, counting each socket read. Go servers
+need no such rule, since each connection has its own goroutine.
 
 io-stream flushes buffered output before every socket read, and that flush
 waits for a response write blocked on a full socket. A reader that yields lets
@@ -1140,8 +1140,10 @@ nonnegative or nil and requires `max_connection_age`.
 - **Control frames.** Every HTTP/2 connection writes its GOAWAYs, drain PINGs,
   stream resets and, since 0.3.0, its BDP PINGs and receive window growth
   frames, and with keepalive its PING ACKs too, through a per-connection
-  control writer, so the reader never blocks writing its own
-  replies. A client connection's reader can still stall at its next buffer
+  control writer, so the reader never blocks writing those replies. A GOAWAY
+  that answers a connection error the reader finds, such as an oversized header
+  fragment, is the exception: the reader writes it itself, and the connection
+  then closes. A client connection's reader can still stall at its next buffer
   refill, which flushes pending output, behind an outbound write that does not
   finish; since 0.5.7 a server reader refills without flushing (see
   [Reader fairness](#reader-fairness)). Each control
