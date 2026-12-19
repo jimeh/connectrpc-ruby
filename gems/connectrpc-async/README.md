@@ -1141,8 +1141,10 @@ nonnegative or nil and requires `max_connection_age`.
   stream resets and, since 0.3.0, its BDP PINGs and receive window growth
   frames, and with keepalive its PING ACKs too, through a per-connection
   control writer, so the reader never blocks writing its own
-  replies. The reader can still stall at its next buffer refill, which flushes
-  pending output, behind an outbound write that does not finish. Each control
+  replies. A client connection's reader can still stall at its next buffer
+  refill, which flushes pending output, behind an outbound write that does not
+  finish; since 0.5.7 a server reader refills without flushing (see
+  [Reader fairness](#reader-fairness)). Each control
   frame must be written within `timeout` seconds of being queued, including any
   wait behind another stream's stuck frame, and its own write within 100 ms;
   otherwise the connection is aborted. Since 0.3.0, a stuck
