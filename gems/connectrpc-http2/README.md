@@ -32,9 +32,18 @@ where those matter for interoperability:
   repeated the earlier one, rather than ending the connection.
 - The RFC 7540 priority scheme is ignored, including a stream that depends on
   itself.
+- DATA that a client sends after its own reset gets one `STREAM_CLOSED` reset,
+  although section 6.4 forbids answering a reset. The connection stays open.
 
-It ends the connection where the RFC allows a choice for HEADERS on a stream the
-peer already ended or reset, because those frames cannot have been in flight.
+Where the RFC allows either, a server ends the connection for HEADERS on a stream
+the client already ended or reset, and a client drops such a frame.
+
+A response may repeat `content-length` if every value is identical, as RFC 9110
+section 8.6 allows and Go's client does. `headers` keeps the fields as received.
+
+It is stricter than Go's server in two cases. A request with a `content-length`
+but no content is malformed, as section 8.1.1 says, and so is a request that
+repeats `content-length`.
 
 ## Development
 

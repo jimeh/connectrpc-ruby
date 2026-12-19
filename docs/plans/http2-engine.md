@@ -1686,6 +1686,28 @@ cover production code and are inferred unless marked measured.
   673; the model replaces most of the first and the frame dispatch of the
   second, and adds the message states and the outcome record.
 
+- **Built:** about 1,450 lines of code, more than estimated: the estimate did
+  not count the value types, the control queue, the settings bookkeeping or the
+  client role's sending half. Both properties run in `http2:test`, because the
+  model lives there. Decisions made on the way:
+  - A `content-length` with no content (a request or response whose head has
+    END_STREAM) is malformed, as §8.1.1 says. x/net's server accepts it. The
+    engine does not, because forwarding a length that the content does not have
+    is how requests get smuggled through an HTTP/1.1 hop, such as the Rack
+    fallback behind a proxy.
+  - A response may repeat an identical `content-length`, as RFC 9110 §8.6 allows
+    and x/net's client does. A request may not, as today.
+  - A reserved stream that the connection can no longer open stays reserved
+    until it is reset or the connection ends, and is then `:unsent`.
+  - `:refused` is an outcome only the server can cause. A client that resets with
+    REFUSED_STREAM is `:local_reset` there and `:peer_reset` on the server.
+  - Our stream and header list limits apply from the start, before the peer has
+    seen them, as in x/net. Other settings wait for publication or the ACK.
+  - An error GOAWAY names the last stream that passed the header list limit, so
+    a request turned away for its size stays safe to retry.
+  - The sink must not raise: an exception from inside a `commit_*` call loses a
+    frame that HPACK has already encoded. Phase 1b isolates every callback.
+
 ### Phase 1b: server prototype on h2c and TLS
 
 - **Scope:** the owned connection for the server role on h2c and TLS: the
