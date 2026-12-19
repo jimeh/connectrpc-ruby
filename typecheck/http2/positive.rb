@@ -19,4 +19,4 @@ describe = lambda { |outcome|
 }
 # @type var outcomes: Array[ConnectRPC::HTTP2::Outcome]
 outcomes = []
-puts outcomes.map { |outcome| describe.call(outcome) }
+puts(outcomes.map { |outcome| describe.call(outcome) })

@@ -227,6 +227,7 @@ Metrics/ModuleLength:
     - gems/connectrpc-http2/lib/connectrpc/http2/model/connection_frames.rb
     - gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb
     - gems/connectrpc-http2/lib/connectrpc/http2/model/sending.rb
+    - typecheck/api_check.rb
 
 # Generated handlers_for keeps its lookup in one method (see Metrics/AbcSize).
 Metrics/CyclomaticComplexity:
