@@ -55,6 +55,8 @@ Metrics/BlockLength:
     - gems/connectrpc-sentry/scripts/**/*.rb
     - gems/connectrpc-hyper/spec/**/*.rb
     - gems/connectrpc-hyper/scripts/**/*.rb
+    - gems/connectrpc-http2/spec/**/*.rb
+    - gems/connectrpc-http2/scripts/**/*.rb
     - gems/connectrpc-testing/spec/**/*.rb
     - gems/connectrpc-testing/scripts/**/*.rb
     - gems/connectrpc-falcon/spec/**/*.rb
@@ -111,6 +113,8 @@ Metrics/MethodLength:
     - gems/connectrpc-sentry/scripts/**/*.rb
     - gems/connectrpc-hyper/spec/**/*.rb
     - gems/connectrpc-hyper/scripts/**/*.rb
+    - gems/connectrpc-http2/spec/**/*.rb
+    - gems/connectrpc-http2/scripts/**/*.rb
     - gems/connectrpc-testing/spec/**/*.rb
     - gems/connectrpc-testing/scripts/**/*.rb
     - gems/connectrpc-falcon/spec/**/*.rb
@@ -166,6 +170,8 @@ Metrics/AbcSize:
     - gems/connectrpc-sentry/scripts/**/*.rb
     - gems/connectrpc-hyper/spec/**/*.rb
     - gems/connectrpc-hyper/scripts/**/*.rb
+    - gems/connectrpc-http2/spec/**/*.rb
+    - gems/connectrpc-http2/scripts/**/*.rb
     - gems/connectrpc-testing/spec/**/*.rb
     - gems/connectrpc-testing/scripts/**/*.rb
     - gems/connectrpc-falcon/spec/**/*.rb

@@ -9,6 +9,7 @@
 /gems/connectrpc-health/.bundle/
 /gems/connectrpc-sentry/.bundle/
 /gems/connectrpc-hyper/.bundle/
+/gems/connectrpc-http2/.bundle/
 # Compiled connectrpc-hyper extension and Rust/rake-compiler build outputs.
 /gems/connectrpc-hyper/lib/connectrpc/hyper/**/*.so
 /gems/connectrpc-hyper/lib/connectrpc/hyper/**/*.bundle
