@@ -69,7 +69,7 @@ module Bench
         "plant" => fleet_plant(:server, group)
       ).compact
       SideSpec.new(name: "Ruby #{entry.id} host", role: :server, command: command, env: env, chdir: chdir,
-                   config: config)
+                   config: config, engine: requested_engine(entry))
     end
 
     def fleet_subscriber(group, parameters, work)

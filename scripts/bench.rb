@@ -29,7 +29,8 @@ require_relative "../bench/lib/sides"
 require_relative "../bench/lib/summary"
 
 options = { rounds: nil, primary_rounds: nil, cpus: {}, yjit: false, rubies: [RUBY_VERSION], label: "adhoc",
-            machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil, plants: {} }
+            machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil, plants: {},
+            engine: Bench::Engine::DEFAULT }
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: mise run bench -- [options] SCENARIO..."
   opts.separator "SCENARIO is a group id or shell pattern, `primary`, `phase1`, `phase2`, `fleet` or `all`; " \
@@ -55,6 +56,9 @@ parser = OptionParser.new do |opts|
   opts.on("--ruby LIST", Array, "Rubies for the Ruby sides, run in turn: 3.4.12,4.0.9 (default: this Ruby)") do |list|
     options[:rubies] = list.uniq
   end
+  opts.on("--engine NAME", Bench::Engine::NAMES,
+          "HTTP/2 engine of the connectrpc-async sides: #{Bench::Engine::NAMES.join(', ')} " \
+          "(default #{Bench::Engine::DEFAULT})") { |name| options[:engine] = name }
   opts.on("--label LABEL", /\A[\w.-]+\z/, "Results directory label") { |v| options[:label] = v }
   opts.on("--machine NAME", "Machine label recorded with the results") { |v| options[:machine] = v }
   opts.on("--seed N", Integer, "Order seed (default 1)") { |n| options[:seed] = n }
@@ -117,7 +121,7 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
   begin
     sides = options[:rubies].to_h do |ruby|
       [ruby, Bench::Sides.new(ruby: ruby, cpus: options[:cpus], certificates: certificates, yjit: options[:yjit],
-                              plants: options[:plants])]
+                              plants: options[:plants], engine: options[:engine])]
     end
     unplanted = sides.values.first.unplanted(groups)
     abort "Cannot plant a fault in every selected run:\n  #{unplanted.join("\n  ")}" unless unplanted.empty?
@@ -131,7 +135,8 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
   settings = {
     "label" => options[:label], "machine" => options[:machine], "scenarios" => scenarios,
     "groups" => groups.map(&:id), "variants" => options[:variants], "rubies" => options[:rubies],
-    "yjit" => options[:yjit], "seed" => options[:seed], "rounds" => rounds, "primary_rounds" => primary_rounds,
+    "yjit" => options[:yjit], "engine" => options[:engine], "seed" => options[:seed], "rounds" => rounds,
+    "primary_rounds" => primary_rounds,
     "warmup_s" => timing.warmup, "window_s" => timing.window, "drain_s" => timing.drain,
     "cleanup_s" => timing.cleanup, "pinning" => sides.values.first.pinning,
     "first_call_processes" => Bench::Runner::FIRST_CALL_PROCESSES

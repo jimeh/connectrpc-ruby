@@ -130,9 +130,11 @@ module BenchHarnessSpec
   class StubSides
     attr_reader :works
 
-    def initialize(server: {}, client: {}, hook: nil)
+    # engine: the HTTP/2 engine the stub client must report, which it never does.
+    def initialize(server: {}, client: {}, hook: nil, engine: nil)
       @server = server
       @client = client
+      @engine = engine && { "client" => engine }
       @hook = hook
       @works = []
     end
@@ -143,7 +145,7 @@ module BenchHarnessSpec
       client = { "concurrency" => 1 }.merge(@client).merge(loop_config)
       client["connections"] = "per_call" if entry.connections == :per_call
       server = @server.respond_to?(:call) ? @server.call(group) : @server
-      [BenchHarnessSpec.server_spec(work, server), BenchHarnessSpec.client_spec(work, client)]
+      [BenchHarnessSpec.server_spec(work, server), BenchHarnessSpec.client_spec(work, client).with(engine: @engine)]
     end
 
     def with_yjit = self
@@ -1484,6 +1486,87 @@ RSpec.describe "Benchmark harness" do
       expect(problems.grep(/bundle/)).to eq([])
     ensure
       FileUtils.rm_rf(bin)
+    end
+  end
+
+  describe "the HTTP/2 engine" do
+    let(:work) { Dir.mktmpdir("bench-engine-") }
+    let(:certificates) { { ca_file: "/certs/ca.pem", cert_file: "/certs/cert.pem", key_file: "/certs/key.pem" } }
+
+    after { FileUtils.rm_rf(work) }
+
+    it "sets the engine on every Ruby side and expects it only where connectrpc-async's HTTP/2 is measured" do
+      sides = Bench::Sides.new(ruby: RUBY_VERSION, certificates: certificates, engine: "owned")
+      expected = Hash.new { |hash, key| hash[key] = [] }
+      Bench::Matrix.all.each do |group|
+        group.entries.each do |entry|
+          [sides, sides.with_yjit].each do |launcher|
+            launcher.run(group, entry, work: "/w").each do |side|
+              ruby = side.env.key?("RUBYOPT")
+              expect(side.env[Bench::Engine::VARIABLE]).to eq(ruby ? "owned" : nil)
+              expected[side.engine] |= [entry.variant] if ruby
+            end
+          end
+        end
+      end
+      expect(expected).to match(
+        { "client" => "owned" } => contain_exactly("threaded", "per-call", "threaded-observed"),
+        { "server" => "owned" } => contain_exactly("async-host", "falcon-h2"),
+        nil => contain_exactly("hyper-pooled", "hyper-per-call", "hyper-pooled-observed", "net-http", "falcon",
+                               "falcon-h1", "falcon-h1-rack")
+      )
+      expect { Bench::Sides.new(ruby: RUBY_VERSION, engine: "other") }.to raise_error(ArgumentError, /"other"/)
+    end
+
+    it "reports the engine of each role that a process loaded" do
+      expect(Bench::Environment.ruby_process).to include("h2_engine" => nil)
+      stub_const("ConnectRPC::Async::Internal", Module.new)
+      expect(Bench::Engine.observed).to eq("client" => "upstream", "server" => "upstream")
+      selector = Module.new { def self.engine(role) = { client: :upstream, server: :owned }.fetch(role) }
+      stub_const("ConnectRPC::Async::Internal::H2", selector)
+      expect(Bench::Engine.observed).to eq("client" => "upstream", "server" => "owned")
+    end
+
+    it "records the engine with a run and fails a side that runs another, naming it" do
+      group = Bench::Matrix.group(id: "engine", kind: :warm, protocol: "connect", payload: "16b", concurrency: 1,
+                                  entries: [Bench::Matrix.ruby_entry("threaded", false)])
+      runs = [nil, "upstream"].map do |engine|
+        runner = Bench::Runner.new(groups: [group], sides: BenchHarnessSpec::StubSides.new(engine: engine),
+                                   out: File.join(work, engine.to_s, "results"), settings: {}, log: nil, rounds: 1,
+                                   timing: BenchHarnessSpec::TIMING, seed: 1, primary_rounds: 1)
+        runner.run
+        File.readlines(runner.results_path).map { |line| JSON.parse(line) }.find { |record| record["type"] == "run" }
+      end
+      expect(runs.first).to include("engine" => nil, "status" => "passed")
+      expect(runs.last).to include("engine" => "upstream", "status" => "failed", "failure" => include(
+        "side" => "stub client", "kind" => "engine",
+        "message" => "its HTTP/2 client role uses the unreported engine, not the requested upstream"
+      ))
+    end
+
+    it "refuses in the preflight a package that does not run the requested engine in a measured role" do
+      File.write(File.join(work, "ruby"), <<~SH)
+        #!/bin/sh
+        if [ "$1" = "-v" ]; then echo "ruby #{RUBY_VERSION} (stub)"; exit 0; fi
+        echo 'h2_engine {"client":"owned","server":"upstream"}'
+      SH
+      File.chmod(0o755, File.join(work, "ruby"))
+      sides = Bench::Sides.new(ruby: RUBY_VERSION, engine: "owned")
+      allow(sides).to receive(:ruby_bin).and_return(work)
+      refusal = "the core package on Ruby #{RUBY_VERSION}: its HTTP/2 server role uses the upstream engine, " \
+                "not the requested owned"
+      expect(sides.unready({ core: %w[client server] })).to include(refusal)
+      expect(sides.unready({ core: %w[client] }).grep(/engine/)).to eq([])
+    end
+
+    it "names the engine in the summary, and still renders results without the field" do
+      path = File.join(work, "results.jsonl")
+      summaries = [{}, { "engine" => "upstream" }].map do |settings|
+        File.write(path, "#{JSON.generate('type' => 'run_environment', 'settings' => settings)}\n")
+        Bench::Summary.render(path)
+      end
+      expect(summaries.first).not_to include("HTTP/2 engine")
+      expect(summaries.last).to include("- HTTP/2 engine of the connectrpc-async sides: upstream")
     end
   end
 

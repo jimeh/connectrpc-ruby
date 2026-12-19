@@ -1,7 +1,9 @@
 # frozen_string_literal: true
 
+require "json"
 require "open3"
 require "rbconfig"
+require_relative "engine"
 require_relative "environment"
 require_relative "fleet_sides"
 require_relative "matrix"
@@ -24,6 +26,9 @@ module Bench
   # => kind, passed to each run's side that takes that kind. The Falcon
   # watcher host takes no server plant and a Ruby client's run has no driver,
   # so #unplanted names the selected runs a plant would miss.
+  #
+  # engine: the HTTP/2 engine requested from every Ruby side, always set in
+  # its environment so that an ambient value cannot leak in (bench/lib/engine.rb).
   #
   # The sides of fleet runs (D10) are in bench/lib/fleet_sides.rb.
   class Sides
@@ -52,8 +57,11 @@ module Bench
     # ruby: the version every Ruby side runs ("3.4.12"). cpus: role (client,
     # server, driver) => taskset CPU list, or empty for unpinned runs.
     # certificates: {ca_file:, cert_file:, key_file:} for TLS entries.
-    def initialize(ruby:, cpus: {}, certificates: nil, yjit: false, plants: {})
+    def initialize(ruby:, cpus: {}, certificates: nil, yjit: false, plants: {}, engine: Engine::DEFAULT)
+      raise ArgumentError, "unknown HTTP/2 engine #{engine.inspect}" unless Engine::NAMES.include?(engine)
+
       @ruby = ruby
+      @engine = engine
       @cpus = cpus.transform_keys(&:to_sym)
       @cpu_sets = @cpus.transform_values { |list| self.class.cpu_set(list) }
       overlapping = @cpu_sets.keys.combination(2).find { |a, b| @cpu_sets[a].intersect?(@cpu_sets[b]) }
@@ -67,7 +75,10 @@ module Bench
       end
     end
 
-    def with_yjit = self.class.new(ruby: @ruby, cpus: @cpus, certificates: @certificates, yjit: true, plants: @plants)
+    def with_yjit
+      self.class.new(ruby: @ruby, cpus: @cpus, certificates: @certificates, yjit: true, plants: @plants,
+                     engine: @engine)
+    end
 
     # The unique CPUs of a taskset list such as "2-3,5".
     def self.cpu_set(list)
@@ -107,9 +118,20 @@ module Bench
     # must run and report its version, and each package must load its
     # library through the same launcher and environment its sides use
     # (bench/ruby/preflight.rb), which fails on an incomplete bundle or, for
-    # hyper, a missing extension for this Ruby minor.
+    # hyper, a missing extension for this Ruby minor. It must also run the
+    # requested HTTP/2 engine in each role the selection measures.
     def missing(groups)
-      packages = groups.flat_map { |group| packages(group) }.uniq
+      roles = Hash.new { |hash, key| hash[key] = [] }
+      groups.flat_map(&:entries).each do |entry|
+        next unless (package = package_for(entry))
+
+        roles[package] |= [Matrix.engine_role(entry)].compact
+      end
+      unready(roles)
+    end
+
+    # What keeps these packages, each with its engine roles, from running.
+    def unready(packages)
       problems = []
       problems << "the Go peer is not built; run `mise run bench:peer`" unless File.executable?(PEER)
       return problems if packages.empty?
@@ -117,13 +139,14 @@ module Bench
       ruby_problem = ruby_check
       return problems << ruby_problem if ruby_problem
 
-      packages.each do |package|
-        problem = if Dir.exist?(File.join(ROOT, BUNDLE_DIRS.fetch(package), "ruby", abi))
-                    preflight(package)
-                  else
-                    "the #{package} bundle for Ruby #{@ruby} is missing"
-                  end
-        problems << "#{problem}; run `#{setup_command(package)}`" if problem
+      packages.each do |package, roles|
+        unless Dir.exist?(File.join(ROOT, BUNDLE_DIRS.fetch(package), "ruby", abi))
+          problems << "the #{package} bundle for Ruby #{@ruby} is missing; run `#{setup_command(package)}`"
+          next
+        end
+
+        problem = preflight(package, roles)
+        problems << problem if problem
       end
       problems
     end
@@ -137,13 +160,17 @@ module Bench
       e.message
     end
 
-    def preflight(package)
+    def preflight(package, roles)
       command, chdir, env = ruby_command(package, "preflight", package.to_s)
       output, status = Open3.capture2e(env, *command, chdir: chdir)
-      return if status.success?
+      if status.success?
+        mismatch = Engine.mismatch(roles.to_h { |role| [role, @engine] },
+                                   JSON.parse(output[/^h2_engine (.+)$/, 1] || "null"))
+        return mismatch && "the #{package} package on Ruby #{@ruby}: #{mismatch}"
+      end
 
       detail = Sanitize.text(output.lines.map(&:strip).reject(&:empty?).last(3).join(" | "))
-      "the #{package} bundle for Ruby #{@ruby} does not load (#{detail})"
+      "the #{package} bundle for Ruby #{@ruby} does not load (#{detail}); run `#{setup_command(package)}`"
     end
 
     def setup_command(package)
@@ -153,14 +180,18 @@ module Bench
 
     def default_ruby = Matrix::RUBIES.first
 
-    def packages(group)
-      group.entries.filter_map do |entry|
-        case entry.kind
-        when :client then Matrix::VARIANTS.fetch(entry.variant).package
-        when :server then :falcon
-        when :host then Matrix::HOSTS.fetch(entry.variant).package
-        end
+    def package_for(entry)
+      case entry.kind
+      when :client then Matrix::VARIANTS.fetch(entry.variant).package
+      when :server then :falcon
+      when :host then Matrix::HOSTS.fetch(entry.variant).package
       end
+    end
+
+    # What an entry's measured side must report (SideSpec#engine).
+    def requested_engine(entry)
+      role = Matrix.engine_role(entry)
+      role && { role => @engine }
     end
 
     # One line per selected group and requested plant that some of the
@@ -207,8 +238,9 @@ module Bench
       variant = entry.variant
       command, chdir, env = ruby_command(Matrix::VARIANTS.fetch(variant).package, "first_call", variant)
       client = SideSpec.new(name: "#{entry.id} first call", role: :client, command: command, env: env,
-                            chdir: chdir, config: tls_client(entry).merge("payload" => group.payload_bytes,
-                                                                          "protocol" => group.protocol))
+                            chdir: chdir, engine: requested_engine(entry),
+                            config: tls_client(entry).merge("payload" => group.payload_bytes,
+                                                            "protocol" => group.protocol))
       [go_server(group, entry, work), client]
     end
 
@@ -252,7 +284,7 @@ module Bench
         "contention_threads" => group.kind == :contention ? 4 : 0
       ).merge(loop_config)
       SideSpec.new(name: "Ruby #{entry.id} client", role: :client, command: command, env: env, chdir: chdir,
-                   config: config)
+                   config: config, engine: requested_engine(entry))
     end
 
     def falcon_server(group, entry)
@@ -273,7 +305,7 @@ module Bench
       config.merge!("cert_file" => @certificates.fetch(:cert_file), "key_file" => @certificates.fetch(:key_file)) if
         entry.tls
       SideSpec.new(name: "Ruby #{entry.id} host", role: :server, command: command, env: env, chdir: chdir,
-                   config: config)
+                   config: config, engine: requested_engine(entry))
     end
 
     def tls_client(entry)
@@ -294,7 +326,8 @@ module Bench
 
     def ruby_env(package)
       env = base_env.merge("PATH" => "#{ruby_bin}#{File::PATH_SEPARATOR}#{ENV.fetch('PATH', '')}",
-                           "RUBYOPT" => @yjit ? "--yjit" : nil, "RUBY_THREAD_TIMESLICE" => nil)
+                           "RUBYOPT" => @yjit ? "--yjit" : nil, "RUBY_THREAD_TIMESLICE" => nil,
+                           Engine::VARIABLE => @engine)
       if package == :core
         env.merge!("BUNDLE_GEMFILE" => File.join(ROOT, "Gemfile"), "BUNDLE_PATH" => File.join(ROOT, "vendor/bundle"),
                    "BUNDLE_USER_HOME" => File.join(ROOT, "vendor/bundler"), "BUNDLE_IGNORE_CONFIG" => "true",

@@ -248,6 +248,7 @@ module Bench
                          "group_kind" => group.kind.to_s, "protocol" => group.protocol, "payload" => group.payload,
                          "concurrency" => group.concurrency, "loop" => group.loop.to_s, "rule" => group.rule.to_s,
                          "yjit" => group.yjit, "timeslice" => group.timeslice, "loop_config" => loop_config)
+      run["engine"] = result["engine"]
       run["fleet"] = Fleet.parameters(group.fleet, entry) if group.fleet
       run.merge!(result.slice("status", "failure", "failures", "schedule", "reconcile", "elapsed_s", "survivors"))
       run["prepared"] = result.select { |key, _| key.start_with?("prepared_") }

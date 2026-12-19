@@ -13,7 +13,7 @@ module Bench
         @settings = settings
         @directory = directory
         @work = File.join(File.dirname(directory), ".work", File.basename(directory))
-        @launcher = Sides.new(ruby: RUBY_VERSION)
+        @launcher = Sides.new(ruby: RUBY_VERSION, engine: settings.fetch(:engine, Engine::DEFAULT))
         @sides = {}
       end
 
@@ -71,7 +71,10 @@ module Bench
                             else
                               [[Sides::PEER, "soak"], ROOT, @launcher.go_env(:driver)]
                             end
-        spec = SideSpec.new(name: "#{@lane}-#{role}", role: role, command: command, env: env, chdir: dir, config: {})
+        # The controls side ("spec") reports no environment.
+        engine = { role => env[Engine::VARIABLE] } if package && Engine::ROLES.include?(role)
+        spec = SideSpec.new(name: "#{@lane}-#{role}", role: role, command: command, env: env, chdir: dir, config: {},
+                            engine: engine)
         side = @sides[role] = SideProcess.new(spec, @work)
         side.start
       end
@@ -96,6 +99,7 @@ module Bench
         spawn_side(role, package)
         reply = request(role, "prepare", seconds: 30, config: { role: role, seed: @settings[:seed], **config })
         record("prepared", "role" => role, "environment" => reply.fetch("environment"))
+        @sides.fetch(role).check_engine(reply["environment"])
         reply
       end
 

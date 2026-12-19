@@ -4,6 +4,7 @@ require "digest"
 require "etc"
 require "open3"
 require "socket"
+require_relative "engine"
 require_relative "procfs"
 
 module Bench
@@ -70,7 +71,8 @@ module Bench
         "pid" => Process.pid, "ruby" => RUBY_DESCRIPTION, "yjit" => yjit?,
         "variables" => ENV.select { |key, _| RUBY_VARIABLES.match?(key) }.sort.to_h,
         "affinity" => Procfs.status_field("Cpus_allowed_list"),
-        "gems" => Gem.loaded_specs.sort.to_h { |name, spec| [name, spec.version.to_s] }
+        "gems" => Gem.loaded_specs.sort.to_h { |name, spec| [name, spec.version.to_s] },
+        "h2_engine" => Engine.observed
       }
       if defined?(::OpenSSL::OPENSSL_LIBRARY_VERSION)
         record["openssl"] = { "library" => ::OpenSSL::OPENSSL_LIBRARY_VERSION, "gem" => ::OpenSSL::VERSION }

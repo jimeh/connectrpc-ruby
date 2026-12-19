@@ -3,6 +3,7 @@
 require "fileutils"
 require "json"
 require_relative "control"
+require_relative "engine"
 require_relative "environment"
 require_relative "ledger"
 require_relative "reconcile"
@@ -10,8 +11,11 @@ require_relative "reconcile"
 module Bench
   # One side of a run: a command in its own process group, speaking the
   # control protocol. `config` is its prepare payload; `name` names it in
-  # every failure.
-  SideSpec = Data.define(:name, :role, :command, :env, :chdir, :config)
+  # every failure. `engine` is the HTTP/2 engine a measured side must report
+  # for its role ({ "server" => "upstream" }), or nil for any other side.
+  SideSpec = Data.define(:name, :role, :command, :env, :chdir, :config, :engine) do
+    def initialize(engine: nil, **) = super
+  end
 
   # A side that broke the protocol, failed a check, exited badly or hung.
   class SideFailure < StandardError
@@ -85,6 +89,13 @@ module Bench
         raise SideFailure.new(name, "check", "#{failure['check']} check failed: #{failure['message']}", record: reply)
       end
       reply
+    end
+
+    # Fails a side whose process reports another HTTP/2 engine than its spec
+    # requests.
+    def check_engine(environment)
+      message = Engine.mismatch(@spec.engine, environment&.fetch("h2_engine", nil))
+      raise SideFailure.new(name, "engine", message) if message
     end
 
     def closed? = @closed
@@ -215,6 +226,7 @@ module Bench
     ensure
       Thread.handle_interrupt(Object => :never) { stop_all }
       @result["elapsed_s"] = ((Bench.now - started) / 1e9).round(3)
+      @result["engine"] = @specs.values.filter_map(&:engine).first&.values&.first
       @result["logs"] = logs
     end
 
@@ -238,6 +250,7 @@ module Bench
       prepared = side.expect("prepared", deadline(@timing.prepare))
       @result["environments"][role.to_s] = prepared["environment"]
       @result["prepared_#{role}"] = prepared.except("environment", "event")
+      side.check_engine(prepared["environment"])
       prepared
     end
 
@@ -393,6 +406,7 @@ module Bench
       side.send_command("cmd" => "prepare", "config" => config)
       reply = side.expect("first_call", deadline(@timing.prepare))
       environments << reply["environment"]
+      side.check_engine(reply["environment"])
       side.finish(deadline(@timing.cleanup))
       release(role)
       reply.except("event", "environment")
