@@ -86,7 +86,7 @@ module BenchGateSpec # rubocop:disable Metrics/ModuleLength
   # The committed soak as if the unit had measured it, with memory figures of
   # the engine's sides that include what it did not record yet. figures: by
   # lane, kB of RSS under load and after the last GC, and then also of glibc's
-  # large blocks and of live slots.
+  # large blocks and of live slots. Under load those two are always the same.
   SOAK_FIGURES = { peak: 100_000, post: 80_000, large: 50_000, slots: 10_000 }.freeze
 
   def soak_events(unit, figures = {})
@@ -100,7 +100,8 @@ module BenchGateSpec # rubocop:disable Metrics/ModuleLength
       next unless event["memory"]
 
       side = SOAK_FIGURES.merge(figures.fetch(event["lane"], {}))
-      event["memory"].merge!("rss_kb" => side[event["type"] == "finish" ? :post : :peak], "heap_live_slots" => 9_000,
+      side = side.merge(post: side[:peak], large: 60_000, slots: 20_000) unless event["type"] == "finish"
+      event["memory"].merge!("rss_kb" => side[:post], "heap_live_slots" => 9_000,
                              "live_slot_bytes" => side[:slots] * 1024)
       event["memory"]["mallinfo2"].merge!("uordblks" => 50_000 * 1024, "hblkhd" => side[:large] * 1024)
     end
@@ -902,6 +903,14 @@ RSpec.describe Bench::Gate do
         "| rapid-reset | async | default | pass | pass |"
       )
       expect(report).not_to include("| rapid-reset | async | default | control queue |")
+    end
+
+    it "shows each engine's own limit of a differing condition where the limits differ" do
+      rendered = render(compared(items: %w[hardening])) do |unit|
+        one = unit.engine == "owned" ? { "limit" => "26 ms" } : { "limit" => "25 ms", "result" => "fail" }
+        BenchGateSpec.probe_records(unit, { %w[ping-flood async default] => { **one, "observed" => "25.5 ms" } })
+      end
+      expect(rendered).to include("| control queue | upstream: 25 ms; owned: 26 ms | fail (25.5 ms) | pass (25.5 ms) |")
     end
   end
 end

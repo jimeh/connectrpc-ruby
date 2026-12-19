@@ -354,19 +354,27 @@ module Bench
 
         line("Conditions that differ between the engines, with what each observed:")
         table(["Probe", "Host", "Configuration", "Condition", "Limit", *names],
-              keys.flat_map { |key| differing(key, passes) })
+              keys.flat_map { |key| differing(key, passes, names) })
       end
 
       # Only passes that measured the probe can differ from each other.
-      def differing(key, passes)
+      def differing(key, passes, names)
         conditions = passes.map { |probes| probes.dig(key, "conditions").to_a.to_h { |one| [one["condition"], one] } }
         conditions.flat_map(&:keys).uniq.filter_map do |name|
           found = conditions.map { |pass| pass[name] }
           next if found.compact.map { |one| one["result"] }.uniq.size < 2
 
-          [*key, name, found.compact.first["limit"],
+          [*key, name, limits(found, names),
            *found.map { |one| one ? "#{one['result']} (#{one['observed']})" : Verdict::NOT_MEASURED }]
         end
+      end
+
+      # A limit relative to the run's own baseline can differ between engines.
+      def limits(found, names)
+        limits = names.zip(found).filter_map { |name, one| [name, one["limit"]] if one }
+        return limits.first.last if limits.map(&:last).uniq.one?
+
+        limits.map { |name, limit| "#{name}: #{limit}" }.join("; ")
       end
     end
   end
