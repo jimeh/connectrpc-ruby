@@ -24,7 +24,7 @@ module ConnectRPC
         VERSIONS = {
           "async" => "Async::VERSION", "async-http" => "Async::HTTP::VERSION",
           "protocol-http2" => "Protocol::HTTP2::VERSION", "protocol-http1" => "Protocol::HTTP1::VERSION",
-          "io-stream" => "IO::Stream::VERSION"
+          "protocol-hpack" => "Protocol::HPACK::VERSION", "io-stream" => "IO::Stream::VERSION"
         }.freeze
 
         H2 = "Async::HTTP::Protocol::HTTP2"
@@ -156,6 +156,15 @@ module ConnectRPC
               "Protocol::HTTP2::FlowControlled"],
              ["protocol-http2", "#{H2}::#{side}", :receive_ping, :public, "(_)", "Protocol::HTTP2::Connection"]]
           end,
+          # The server's bounded header decoding (HeaderList) replaces
+          # decode_headers, reads each block's CONTINUATION frames and passes
+          # a collector to Decompressor#decode, whose offset it watches.
+          ["protocol-http2", "#{H2}::Server", :decode_headers, :public, "(_)", "Protocol::HTTP2::Connection"],
+          ["protocol-http2", "Protocol::HTTP2::HeadersFrame", :continuation, :public, "()", "Protocol::HTTP2::Continued"],
+          ["protocol-hpack", "Protocol::HPACK::Decompressor", :decode, :public, "(_ = ?)",
+           "Protocol::HPACK::Decompressor"],
+          ["protocol-hpack", "Protocol::HPACK::Decompressor", :offset, :public, "()", "Protocol::HPACK::Decompressor"],
+          ["async-http", "#{H2}::Request::Stream", :receive_trailing_headers, :public, "(_, _)", "#{H2}::Stream"],
           ["protocol-http2", "Protocol::HTTP2::PendingSettings", :append, :public, "(_)",
            "Protocol::HTTP2::PendingSettings"],
           ["protocol-http2", "Protocol::HTTP2::Window", :capacity=, :public, "(_)", "Protocol::HTTP2::Window"],

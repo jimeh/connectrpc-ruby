@@ -45,7 +45,7 @@ module ConnectRPC
                      request_body_timeout: 60, response_body_timeout: 60, frame_write_timeout: 60,
                      stream_receive_window: 65_536,
                      connection_receive_window: 16_777_216, dynamic_receive_windows: true,
-                     max_receive_window: MAX_RECEIVE_WINDOW)
+                     max_receive_window: MAX_RECEIVE_WINDOW, max_header_list_size: 65_536)
         @host = host
         @requested_port = port
         @addresses = [].freeze
@@ -68,7 +68,8 @@ module ConnectRPC
           frame_write_timeout: frame_write_timeout,
           stream_receive_window: stream_receive_window,
           connection_receive_window: connection_receive_window,
-          dynamic_receive_windows: dynamic_receive_windows, max_receive_window: max_receive_window
+          dynamic_receive_windows: dynamic_receive_windows, max_receive_window: max_receive_window,
+          max_header_list_size: max_header_list_size
         )
       end
 

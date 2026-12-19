@@ -106,7 +106,8 @@ Include `ConnectRPC::Falcon::Environment` in each service:
   `request_body_timeout:`, `response_body_timeout:`, `frame_write_timeout:`,
   `stream_receive_window:`, `connection_receive_window:`,
   `dynamic_receive_windows:` and `max_receive_window:`. Since 0.5.7 it also
-  accepts [`http1_max_request_head_bytes:`](#http1-request-head-limit).
+  accepts [`http1_max_request_head_bytes:`](#http1-request-head-limit) and
+  [`max_header_list_size:`](#http2-header-list-limit).
 - Since 0.3.0, `connectrpc_close_grace` sets the managed worker stop grace in
   seconds (default 5); see [Shutdown](#shutdown).
 - `url` describes the listener.
@@ -206,7 +207,21 @@ fresh count. Body bytes, chunk framing and trailers do not count. The upstream
 On the first complete line that takes the total over the limit, Falcon stops
 parsing before routing, writes an empty HTTP 431 response with
 `Connection: close` and closes without draining input. A client still writing
-may see a reset instead of the response. HTTP/2 limits are unchanged.
+may see a reset instead of the response. HTTP/2 requests use the separate
+[header list limit](#http2-header-list-limit).
+
+### HTTP/2 header list limit
+
+Since 0.5.7, native HTTP/2 connections advertise and enforce
+`SETTINGS_MAX_HEADER_LIST_SIZE`, 64 KiB (65,536) by default, as the Async
+`Host` does. Set `max_header_list_size:` to an integer from 1 to 2^32-1 on
+`ConnectRPC::Falcon::Server.new` or in `server_options` to change it. A request
+over the limit gets an empty HTTP 431 before RPC routing and before the Rack
+fallback, so protocol-rack never joins thousands of repeated header values into
+one `HTTP_*` entry. A gRPC or gRPC-Web request, or request trailers, over the
+limit get `RST_STREAM(ENHANCE_YOUR_CALM)`, and an oversized header block
+fragment fails the connection. See
+[Header list limit](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#header-list-limit).
 
 ### Unsupported on this listener
 

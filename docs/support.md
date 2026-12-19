@@ -460,6 +460,21 @@ applies. On aggregate overflow Falcon writes an empty HTTP 431 and closes
 without processing later requests. A peer still sending may see a reset.
 See the [Falcon guide](../gems/connectrpc-falcon/README.md#http1-request-head-limit).
 
+### HTTP/2 header list limit
+
+Since 0.5.7, the Async `Host` and Falcon advertise
+`SETTINGS_MAX_HEADER_LIST_SIZE`, 64 KiB by default, on every HTTP/2
+connection and enforce it while decoding each header block, whether or not
+the client acknowledged it. `max_header_list_size:` sets it. Each field counts
+name and value bytes plus 32. A request over the limit gets an empty HTTP 431
+before RPC or fallback dispatch; a gRPC or gRPC-Web request, or request
+trailers, over it get `RST_STREAM(ENHANCE_YOUR_CALM)`. A header block fragment
+larger than twice the unused part of the limit fails the connection with
+`GOAWAY(PROTOCOL_ERROR)`, as in Go's `golang.org/x/net/http2`. Go's `net/http`
+allows about 1 MiB and grpc-go 16 MiB; the lower default bounds per-field
+decoding work on the shared Ruby reactor. See the
+[Async guide](../gems/connectrpc-async/README.md#header-list-limit).
+
 ### Falcon Connect H1 retirement
 
 Since 0.3.0, Falcon reads the remainder of incomplete original Connect H1

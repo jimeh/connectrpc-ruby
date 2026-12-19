@@ -6,14 +6,18 @@ module ConnectRPC
   module Async
     module Internal
       # A server advertises its per-connection stream limit, which can be
-      # lower than its host-wide request admission.
-      def self.settings(max_requests, max_concurrent_streams: max_requests, stream_window: 65_536)
-        {
+      # lower than its host-wide request admission, and its header list
+      # limit. A client advertises no header list limit.
+      def self.settings(max_requests, max_concurrent_streams: max_requests, stream_window: 65_536,
+                        max_header_list_size: nil)
+        settings = {
           ::Protocol::HTTP2::Settings::ENABLE_PUSH => 0,
           ::Protocol::HTTP2::Settings::MAXIMUM_CONCURRENT_STREAMS => max_concurrent_streams,
           ::Protocol::HTTP2::Settings::MAXIMUM_FRAME_SIZE => 16_384,
           ::Protocol::HTTP2::Settings::INITIAL_WINDOW_SIZE => stream_window
         }
+        settings[::Protocol::HTTP2::Settings::MAXIMUM_HEADER_LIST_SIZE] = max_header_list_size if max_header_list_size
+        settings
       end
 
       # From the RFC 9113 initial window, 65,535, to the largest it allows.
@@ -1033,6 +1037,7 @@ module ConnectRPC
         # call, right after it assigns the request's headers. A rejected
         # header block leaves them unset, or raises.
         def receive_initial_headers(headers, end_stream)
+          headers = initial_header_list(headers)
           # async-http also sends nonfinal second HEADERS here. Plain
           # CONNECT has no routing path and remains unsupported.
           raise InvalidFields if enqueued? || RequestFields.validate(headers) != :valid
@@ -1042,7 +1047,11 @@ module ConnectRPC
           result
         end
 
+        # Trailers over the connection's header list limit reset the stream
+        # with ENHANCE_YOUR_CALM, before field validation.
         def receive_trailing_headers(headers, end_stream)
+          raise HeaderList::Exceeded if header_list_exceeds?(headers)
+
           raise InvalidFields unless end_stream && RequestFields.validate(headers, trailers: true) == :valid
 
           # Headers#add checks trailer policy one field at a time. Check
@@ -1055,6 +1064,9 @@ module ConnectRPC
         end
 
         def enqueued? = !!@request_enqueued
+
+        # Answered with 431 without dispatch or host admission.
+        def header_list_exceeded? = !!@header_list_exceeded
 
         # Called as the stream's dispatch worker ends. The worker waits for the
         # response's output, whose body closes after END_STREAM, unless it was
@@ -1192,6 +1204,25 @@ module ConnectRPC
         end
 
         private
+
+        def header_list_exceeds?(headers) = headers.is_a?(HeaderList::Fields) && headers.exceeded?
+
+        # A header list over the connection's limit resets a gRPC or gRPC-Web
+        # request with ENHANCE_YOUR_CALM, as an oversized gRPC field block
+        # does. Any other request keeps only its pseudo-header fields, so
+        # upstream still builds and enqueues it, and is answered with 431.
+        def initial_header_list(headers)
+          return headers unless header_list_exceeds?(headers)
+          raise HeaderList::Exceeded if grpc_content_type?(headers)
+
+          @header_list_exceeded = true
+          headers.select { |key, _value| key.start_with?(":") }
+        end
+
+        # gRPC and gRPC-Web content types, as `Stream` detects them.
+        def grpc_content_type?(headers)
+          headers.any? { |key, value| key.casecmp?("content-type") && value.downcase.start_with?("application/grpc") }
+        end
 
         # HPACK labels literals UTF-8. Preserve opaque bytes for the gRPC
         # content-type check and HTTP parsers without mutating table entries.
@@ -1733,6 +1764,11 @@ module ConnectRPC
         # not the client has acknowledged it.
         attr_accessor :stream_limit
 
+        # The advertised SETTINGS_MAX_HEADER_LIST_SIZE, enforced on every
+        # decoded header block whether or not the client has acknowledged it.
+        # Nil decodes without a limit.
+        attr_accessor :max_header_list_size
+
         # The session that reserves host admission for each new stream while
         # its HEADERS are read. Nil skips HEADERS-time admission.
         attr_accessor :admission
@@ -1763,6 +1799,7 @@ module ConnectRPC
         # until its reset is written, as a client that honours the limit
         # counts it until the reset arrives.
         def receive_headers(frame)
+          @header_frame = frame
           stream_id = frame.stream_id
           return super if streams.key?(stream_id) || !valid_remote_stream_id?(stream_id)
 
@@ -1786,6 +1823,20 @@ module ConnectRPC
           decode_headers(frame.unpack)
           @remote_stream_id = stream_id
           upkeep.refuse(stream_id)
+        ensure
+          @header_frame = nil
+        end
+
+        # Every block, including those of refused and closed streams, is
+        # decoded within the header list limit, using the fragments of the
+        # HEADERS frame being received.
+        def decode_headers(data)
+          limit = max_header_list_size
+          return super unless limit
+
+          fragments = @header_frame ? HeaderList.fragments(data.bytesize, @header_frame) : [data.bytesize]
+          HeaderList.decode(data, @decoder, limit: limit, table_size_limit: @local_settings.header_table_size,
+                                            fragments: fragments)
         end
 
         # With server keepalive, the reader only decides; the control writer
@@ -1828,7 +1879,11 @@ module ConnectRPC
             worker = ::Async::Task.new(task, finished: false) do |_worker, incoming|
               response = error = written = refused = nil
               begin
-                response = yield(incoming)
+                response = if incoming.stream.header_list_exceeded?
+                             ::Protocol::HTTP::Response[431, {}, nil]
+                           else
+                             yield(incoming)
+                           end
                 if (refused = response.equal?(REFUSAL))
                   response = nil
                   next written = refuse(incoming.stream)
@@ -1999,6 +2054,7 @@ module ConnectRPC
           admission = self.admission
           return if !admission || !upkeep || retiring?
           return unless stream.is_a?(RequestStream) && stream.enqueued? && !stream.closed?
+          return if stream.header_list_exceeded?
           return if admission.send(:reserve_admission, stream)
 
           request = stream.request

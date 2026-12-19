@@ -25,7 +25,7 @@ module ConnectRPC
                      response_body_timeout: 60, frame_write_timeout: 60,
                      stream_receive_window: 65_536,
                      connection_receive_window: 16_777_216, dynamic_receive_windows: true,
-                     max_receive_window: MAX_RECEIVE_WINDOW)
+                     max_receive_window: MAX_RECEIVE_WINDOW, max_header_list_size: 65_536)
         initialize_affinity
         raise ArgumentError, "application must be callable" unless application.respond_to?(:call)
         raise ArgumentError, "stop_accepting must be callable" if stop_accepting && !stop_accepting.respond_to?(:call)
@@ -51,6 +51,7 @@ module ConnectRPC
         # One connection can never have more streams admitted than the host,
         # so a client queues locally instead of sending streams to refuse.
         @max_concurrent_streams = [max_concurrent_streams, @max_requests].min
+        @max_header_list_size = Internal::HeaderList.limit(max_header_list_size)
         @stream_receive_window = Internal.receive_window(stream_receive_window, "stream_receive_window")
         @connection_receive_window = Internal.receive_window(connection_receive_window, "connection_receive_window")
         @receive_window_limit = Internal.receive_window_limit(dynamic_receive_windows, max_receive_window)
@@ -359,12 +360,14 @@ module ConnectRPC
         resource.connection = connection
         connection.resource = resource
         connection.stream_limit = @max_concurrent_streams
+        connection.max_header_list_size = @max_header_list_size
         connection.admission = self
         connection.receive_windows(stream: @stream_receive_window, connection: @connection_receive_window,
                                    limit: @receive_window_limit)
         connection.read_connection_preface(Internal.settings(@max_requests,
                                                              max_concurrent_streams: @max_concurrent_streams,
-                                                             stream_window: @stream_receive_window))
+                                                             stream_window: @stream_receive_window,
+                                                             max_header_list_size: @max_header_list_size))
         connection.grow_connection_window
         resource
       end

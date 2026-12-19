@@ -101,12 +101,15 @@ frame_write_timeout: 60, handshake_timeout: 10, idle_timeout: 60,
 refresh_interval: 60, refresh_jitter: 0.1, refresh_timeout: 10,
 on_tls_error: nil, keepalive: ServerKeepalive.new, fallback: nil,
 stream_receive_window: 65_536, connection_receive_window: 16_777_216,
-dynamic_receive_windows: true, max_receive_window: 1_048_576)` returns a host.
+dynamic_receive_windows: true, max_receive_window: 1_048_576,
+max_header_list_size: 65_536)` returns a host.
 `fallback:`, `max_concurrent_streams:`, `request_body_timeout:`,
 `response_body_timeout:`, `frame_write_timeout:`, `stream_receive_window:`,
 `connection_receive_window:`, `dynamic_receive_windows:` and
 `max_receive_window:` are available since 0.3.0. The receive windows size
 request uploads; see [Flow-control windows](#flow-control-windows).
+`max_header_list_size:` is available since 0.5.7; see
+[Header list limit](#header-list-limit).
 
 - `start` binds/listens before returning self; `port` and `addresses` expose the
   actual binding. Since 0.3.0, every address `host` resolves to listens on one
@@ -896,6 +899,52 @@ These limits do not bound every way to hold a slot:
   keeps a bounded stream, since each grant starts a new wait, as with nginx's
   `send_timeout`. A call deadline, `max_connection_age` with
   `max_connection_age_grace`, or `close` ends it.
+
+### Header list limit
+
+Since 0.5.7, each HTTP/2 connection advertises `max_header_list_size:`
+(default 65,536, an integer from 1 to 2^32-1) as its
+`SETTINGS_MAX_HEADER_LIST_SIZE` and enforces it on every header block it
+decodes, whether or not the client has acknowledged its SETTINGS. A list counts
+each field's name and value bytes plus 32, as RFC 9113 and RFC 7541 define it.
+The limit applies while the block is decoded: once a field would take the list
+over the limit, that field and every later one are dropped, while the rest of
+the block is still decoded so the connection's HPACK state stays in sync, as in
+Go's `golang.org/x/net/http2`. A small compressed block that refers to one
+large HPACK table entry thousands of times therefore never expands into
+hundreds of megabytes of header values.
+
+- A request whose list is over the limit gets an empty HTTP 431 response
+  (`Request Header Fields Too Large`), as Go's `net/http` sends. It never
+  reaches RPC routing, the `fallback:` or Falcon's Rack fallback, does not take
+  a `max_requests` slot, and is not reported to metrics, traces or
+  `on_request_rejected`. It still counts toward the connection's stream limit
+  until the stream closes. A request whose own required pseudo-header fields
+  were cut off gets async-http's reset for a malformed request instead,
+  `RST_STREAM(STREAM_CLOSED)` with async-http 0.105.
+- A gRPC or gRPC-Web request over the limit is reset with
+  `RST_STREAM(ENHANCE_YOUR_CALM)`, which gRPC clients report as
+  `resource_exhausted`. That is the reset an oversized gRPC field block
+  already gets.
+- Request trailers over the limit reset the stream with
+  `RST_STREAM(ENHANCE_YOUR_CALM)`.
+- A HEADERS or CONTINUATION fragment larger than twice the part of the limit
+  still unused when decoding reaches it fails the whole connection with
+  `GOAWAY(PROTOCOL_ERROR)`, as `golang.org/x/net/http2` does since
+  CVE-2023-45288. Once a list is over the limit, any later fragment of the
+  block does so, so decoding past the limit stops within one 16 KiB fragment,
+  or at the end of one field that crosses out of it. protocol-hpack decodes the
+  whole block at once, so a single literal field spanning several fragments is
+  decoded before they are checked; a 137 KB Huffman-coded literal, the largest
+  a block allows, took about 40 ms to decode in a local measurement on Ruby
+  3.4.
+
+The default is stricter than Go's `net/http`, about 1 MiB, and grpc-go 1.85,
+16 MiB, and looser than the grpc gem (C-core), 8 KiB soft and 16 KiB hard.
+64 KiB matches core's gRPC field limit and keeps the cost of decoding a block
+small: Ruby decodes each field separately on the reactor that serves every
+connection of the process, so a large list delays all of them. Raise it for
+clients that send larger headers.
 
 ### Accept errors
 
@@ -2071,8 +2120,9 @@ The session forwards TLS lifecycle/identity operations, bounded `close` and
 raw-first `abort` for listener/setup failure. Its `keepalive:` (default
 `ServerKeepalive.new`), graceful `idle_timeout`, `max_concurrent_streams:`,
 `request_body_timeout:`, `response_body_timeout:` and `frame_write_timeout:`
-(all since 0.3.0) and the [receive windows](#flow-control-windows) apply to
-HTTP/2 resources only; see [Stream admission](#stream-admission). An application other
+(all since 0.3.0), the [receive windows](#flow-control-windows) and
+`max_header_list_size:` (since 0.5.7, see [Header list limit](#header-list-limit))
+apply to HTTP/2 resources only; see [Stream admission](#stream-admission). An application other
 than `Application` gets the request and response body bounds on every HTTP/2
 request. Falcon's HTTP/1 resource keeps
 closing idle connections, has no keepalive, and answers a request with a bare
@@ -2113,8 +2163,11 @@ Ruby Integer: `+10`, hexadecimal and underscores can normalize before core;
 malformed/duplicate lengths may reset/close connections, and singleton header
 policies can produce bare errors before core. These outcomes are tested and
 are not a full protocol conformance claim. Settings use 16KiB frames, the
-configured stream window and bounded stream admission; they do not bound total
-process memory or HPACK/header-continuation buffering.
+configured stream window, bounded stream admission and, on servers, the
+[header list limit](#header-list-limit), which bounds decoded header lists.
+They do not bound total process memory. A server buffers at most one HEADERS
+frame and 8 CONTINUATION frames per header block, the protocol-http2 limit,
+before decoding it.
 
 ### Flow-control windows
 
