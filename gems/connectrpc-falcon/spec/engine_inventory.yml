@@ -1,0 +1,199 @@
+# The engine inventory of this suite: what each example runs, so that the owned
+# HTTP/2 engine's gate can tell which examples apply to it. The HTTP/2 engine
+# plan's phase 0a (docs/plans/http2-engine.md) defines the fields.
+# engine_inventory_spec.rb fails when a loaded example has no classification or
+# a rule matches nothing.
+#
+# A file's rule covers all its examples. An exception changes fields for the
+# examples whose full description contains "match", or matches it when it is
+# written /as a pattern/. The first exception that matches wins.
+#
+#   role:      which of our HTTP/2 connections the example runs: server, client,
+#              both, or none
+#   peer:      what is at the other end: own (our other role), async-http (its
+#              stock connection), raw (the spec writes or reads frames itself),
+#              or none (no HTTP/2 peer connection, such as a bare socket)
+#   engine:    any (must pass on each engine that has the role), upstream
+#              (tests code that is deleted with the upstream engine), or none
+#   prototype: true for the server prototype's set (phase 1b)
+#   change:    an approved behaviour change the owned engine makes to it
+changes: {}
+files:
+  body_cleanup_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "/over h2\\z/", role: server, peer: async-http, engine: any }
+  engine_inventory_spec.rb: { role: none, peer: none, engine: none }
+  environment_spec.rb: { role: none, peer: none, engine: none }
+  fallback_cancellation_frameworks_spec.rb:
+    role: server
+    peer: async-http
+    engine: any
+    except:
+      - { match: "cancels a Rails action when its HTTP/1.1 client closes mid-call", role: none, peer: none, engine: none }
+  fallback_cancellation_spec.rb: { role: none, peer: none, engine: none }
+  fallback_delivery_spec.rb: { role: server, peer: async-http, engine: any }
+  fallback_delivery_window_spec.rb: { role: server, peer: async-http, engine: any }
+  fallback_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "executes ordinary Rails authentication and CSRF", role: both, peer: own, engine: any }
+  get_spec.rb: { role: both, peer: own, engine: any }
+  grpc_bounds_spec.rb: { role: both, peer: own, engine: any }
+  grpc_web_spec.rb:
+    role: server
+    peer: async-http
+    engine: any
+    except:
+      - { match: "/\\bH1\\b|\\bhttp1\\b/", role: none, peer: none, engine: none }
+  http1_admission_join_spec.rb: { role: none, peer: none, engine: none }
+  http1_adversarial_spec.rb: { role: none, peer: none, engine: none }
+  http1_bounds_spec.rb: { role: none, peer: none, engine: none }
+  http1_client_spec.rb: { role: none, peer: none, engine: none }
+  http1_corrections_spec.rb: { role: none, peer: none, engine: none }
+  http1_disconnect_pipelining_spec.rb: { role: none, peer: none, engine: none }
+  http1_disconnect_reads_spec.rb: { role: none, peer: none, engine: none }
+  http1_disconnect_spec.rb: { role: none, peer: none, engine: none }
+  http1_disconnect_writes_spec.rb: { role: none, peer: none, engine: none }
+  http1_flush_spec.rb: { role: none, peer: none, engine: none }
+  http1_grace_spec.rb: { role: none, peer: none, engine: none }
+  http1_idle_spec.rb: { role: none, peer: none, engine: none }
+  http1_lifecycle_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "/\\bh2//", role: server, peer: async-http, engine: any }
+  http1_read_first_spec.rb: { role: none, peer: none, engine: none }
+  http1_request_head_spec.rb: { role: none, peer: none, engine: none }
+  http1_retirement_spec.rb: { role: none, peer: none, engine: none }
+  http1_streaming_spec.rb: { role: none, peer: none, engine: none }
+  http1_unary_spec.rb: { role: none, peer: none, engine: none }
+  http1_watcher_spec.rb: { role: none, peer: none, engine: none }
+  ingress_spec.rb:
+    role: server
+    peer: raw
+    engine: any
+    except:
+      - { match: "serves concurrent native bodies at 65535-byte", role: both, peer: own }
+  late_send_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "writes no h2 message from a", role: server, peer: async-http, engine: any }
+  listener_spec.rb: { role: none, peer: none, engine: none }
+  mixed_get_spec.rb:
+    role: both
+    peer: own
+    engine: any
+    except:
+      - { match: "/falcon/http1/", role: none, peer: none, engine: none }
+  process_workers_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "drains a real h2 Web worker", role: server, peer: async-http, engine: any }
+      - { match: "bounds ordinary H2 Rack input in", role: server, peer: raw, engine: any }
+      - { match: "applies server keepalive in a real", role: server, peer: raw, engine: any }
+      - { match: "keeps a healthy worker serving while", role: both, peer: own, engine: any }
+      - { match: "loads and polls independently after prepare", role: both, peer: own, engine: any }
+  rack_completion_retirement_spec.rb: { role: server, peer: async-http, engine: any }
+  rack_completion_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "/over h2\\z/", role: server, peer: async-http, engine: any }
+      - { match: "/\\bHTTP/2\\b/", role: server, peer: async-http, engine: any }
+  rails_fiber_isolation_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "/over h2\\z/", role: server, peer: async-http, engine: any }
+  rejected_input_owner_spec.rb: { role: none, peer: none, engine: none }
+  rejected_input_spec.rb: { role: none, peer: none, engine: none }
+  resource_retirement_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "/\\bh2\\b/", role: both, peer: own, engine: any }
+  response_request_events_spec.rb:
+    role: both
+    peer: own
+    engine: any
+    except:
+      - { match: "absence ends no server request when", peer: raw }
+      - { match: "Response start and request end on Falcon HTTP/1.1", role: none, peer: none, engine: none }
+      - { match: "Response start and request end on Falcon gRPC-Web", role: server, peer: async-http }
+      - { match: "native preflight rejections on the host's", role: server, peer: async-http }
+      - { match: "starts a Connect unary 415 rejection once", role: server, peer: async-http }
+      - { match: "starts a Connect unary 405 rejection once", role: server, peer: async-http }
+  retirement_preemption_spec.rb: { role: none, peer: none, engine: none }
+  retirement_reader_spec.rb:
+    role: server
+    peer: none
+    engine: any
+    except:
+      - { match: "Falcon H2 reader ownership retires H2-client", role: client }
+      - { match: "Falcon H2 reader ownership publishes H2-client", role: client }
+  service_cancellation_spec.rb: { role: none, peer: none, engine: none }
+  shared_h2_spec.rb:
+    role: server
+    peer: raw
+    engine: any
+    except:
+      - { match: "proves a valid resumable positive control,", peer: async-http }
+      - { match: "Falcon shared reviewed HTTP/2 TLS and wire lifecycle raw-aborts", role: client }
+      - { match: "cancels Context when the host resets", role: both }
+      - { match: "keeps a gRPC Context uncancelled when", role: both }
+      - { match: "keeps Context uncancelled after a client", role: both }
+      - { match: "cancels every connection's Context before a", role: both }
+      - { match: "Falcon shared reviewed HTTP/2 TLS and wire lifecycle cancels", role: both, peer: own }
+      - { match: "completes a drain when the peer", role: both, peer: own }
+      - { match: "Falcon shared reviewed HTTP/2 TLS and wire lifecycle keeps", role: both, peer: own }
+      - { match: "Falcon shared reviewed HTTP/2 TLS and wire lifecycle preserves", role: both, peer: own }
+      - { match: "skips response body output after a", role: both, peer: own }
+      - { match: "Falcon shared reviewed HTTP/2 TLS and wire lifecycle enforces", role: both, peer: own }
+      - { match: "fails a drain at its grace", role: both, peer: own }
+      - { match: "ends a drain at once, before", role: both, peer: own }
+      - { match: "waits after handler return for the", role: both, peer: own }
+      - { match: "captures a cutoff, retires pending old", role: both, peer: own }
+      - { match: "recomputes the timeout after guard and", role: both, peer: own }
+      - { match: "expires a guard-queued call without late", role: both, peer: own }
+      - { match: "retains core default/nil and huge logical", role: both, peer: own }
+      - { match: "signals a sibling and completes retirement", role: both, peer: own }
+      - { match: "shares connection retirement across overlapping drains", role: both, peer: own }
+  stream_interceptors_spec.rb: { role: none, peer: none, engine: none }
+  streaming_spec.rb: { role: both, peer: own, engine: any }
+  task_retention_spec.rb: { role: none, peer: none, engine: none }
+  teardown_outcome_spec.rb: { role: none, peer: none, engine: none }
+  tls_spec.rb:
+    role: both
+    peer: own
+    engine: any
+    except:
+      - { match: "scopes the authenticated leaf to the", role: server, peer: async-http }
+      - { match: "accounts for setup timeouts of a", role: none, peer: none, engine: none }
+      - { match: "preserves explicit wire chains and rotates", role: server, peer: none }
+      - { match: "serves cached handshakes during source outage", role: server, peer: none }
+  unary_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "ConnectRPC::Falcon::Server serves native", role: both, peer: own, engine: any }
+  upgrade_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "resets malformed HTTP/2 requests and answers", role: server, peer: async-http, engine: any }
+  upstream_contract_spec.rb: { role: none, peer: none, engine: none }
