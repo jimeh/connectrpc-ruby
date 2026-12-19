@@ -18,6 +18,17 @@ The [changelog](../CHANGELOG.md) lists every change.
   larger positive Integer on `ConnectRPC::Falcon::Server.new` or in
   `server_options`, for example `server_options { { http1_max_request_head_bytes: 2_097_152 } }`.
   The individual line, body and HTTP/2 limits are unchanged.
+- If an HTTP/2 peer resets a stream and then sends response HEADERS on
+  that stream while the connectrpc-async client is still writing the request
+  head, the reset now decides the call. Previously the client could accept
+  the response instead. The client discards those HEADERS and skips the
+  unary retry even if the reset was `REFUSED_STREAM`.
+- If a GOAWAY sets the last stream ID below the call's ID and the peer then
+  sends response HEADERS for that call while the client is still writing
+  its request head, connectrpc-async now returns `unavailable`. Previously
+  it could resend a Connect unary request, including a POST, when
+  `retry_refused: true`. The HEADERS contradict the peer's claim that it
+  never processed the request.
 - A Rack fallback over HTTP/2, on connectrpc-falcon or behind the
   connectrpc-async `Host`'s `fallback:` (a Rails app included), now finishes
   its response later. The stream writes the frame that ends the response

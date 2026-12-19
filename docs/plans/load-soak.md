@@ -63,9 +63,9 @@ among eligible events from no opportunities or missing instrumentation.
 
 | Path | Observe |
 | --- | --- |
-| #317 | Request head flushes, resets received and first resets held during the flush. Exclude local replay of a held reset. |
+| #317 | Request head writes, peer resets received and the first reset before response HEADERS during the same stream's request head write. Keep the historical key `held_reset`. The client now handles the reset immediately without buffering it. |
 | #329 | Response heads and GOAWAYs overlapping a request head flush, including which streams the GOAWAY refused. |
-| #334 | Of refusals during the head, how many registered the writer on a drained connection. |
+| #334 | Count a GOAWAY refusal during a request head write only if the stream was still active when the GOAWAY arrived. Count `writer_registered` when the drained connection captures that refused head's writer. Exclude waits for accepted writes. |
 | #337 | Streaming attempts, refusals and final error causes, including producer failures. |
 | #282 | Fallback requests, peer resets before END_STREAM and the subset after body EOF. Distinguish other close errors. |
 | #338 | Drains, active streams and outstanding fallback closes at retirement and grace expiry. Report elapsed time and last observations even if shutdown hangs. |

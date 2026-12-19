@@ -76,19 +76,36 @@ module Bench
           super
         end
 
-        # Count at connection ingress, including late resets, never the
-        # stream's local replay of @head_reset after its flush.
+        # Count every peer reset, including late ones. Only the first reset
+        # before response HEADERS can still find the writing head in streams.
         def receive_reset_stream(frame)
           stream = streams[frame.stream_id]
-          Probes.reset(stream&.instance_variable_get(:@soak) || Probes.current, frame)
+          counts = stream&.instance_variable_get(:@soak) || Probes.current
+          Probes.reset(counts, frame)
+          counts["held_reset"] += 1 if stream && @head.equal?(stream) && !stream.response_headers?
           super
         end
 
         def receive_goaway(frame)
           c = Probes.current
           c["goaways"] += 1
-          c["goaway_overlap"] += 1 if streams.each_value.any? { |s| s.instance_variable_get(:@head_flushing) }
+          c["goaway_overlap"] += 1 if @head
+          # A previous reset may already have removed the writing head.
+          @soak_head = @head if @head && streams.key?(@head.id)
           super
+        ensure
+          @soak_head = nil
+        end
+
+        # The capture precedes stream close callbacks, which can yield to
+        # the writer. Exclude drains that only waited for an accepted write.
+        def close!
+          super.tap do
+            next unless @soak_head && @soak_head.id > goaway_stream_id
+            next unless @writer && @drained_writer.equal?(@writer)
+
+            @soak_head.instance_variable_get(:@soak)["writer_registered"] += 1
+          end
         end
       end
 
@@ -103,14 +120,9 @@ module Bench
           super
         end
 
-        def receive_reset_stream(frame)
-          holding = @head_flushing && state == :idle && !@head_reset
-          super.tap { @soak["held_reset"] += 1 if holding && @head_reset.equal?(frame) }
-        end
-
         def receive_initial_headers(headers, end_stream)
           @soak["responses"] += 1
-          @soak["response_overlap"] += 1 if @head_flushing
+          @soak["response_overlap"] += 1 if connection.instance_variable_get(:@head).equal?(self)
           super
         end
 
@@ -122,20 +134,10 @@ module Bench
               @soak["goaway_refused"] += 1
               @soak["last_refused_id"] = id
               @soak["last_cutoff"] = connection.goaway_stream_id
-              @soak["head_refused"] += 1 if @head_flushing
+              @soak["head_refused"] += 1 if connection.instance_variable_get(:@soak_head).equal?(self)
             end
           end
           super
-        end
-
-        private
-
-        def refused_during_head(error)
-          super.tap do
-            if @refused_head && connection.instance_variable_get(:@refused_head_writer).equal?(@head_writer)
-              @soak["writer_registered"] += 1
-            end
-          end
         end
       end
 

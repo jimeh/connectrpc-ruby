@@ -336,7 +336,7 @@ RSpec.describe "Caller Async timeouts around client calls" do
   # Dispatch registers a worker that fails at once; the stream's cleanup joins it.
   def inject_stream_worker(transport, failure, resource: nil)
     transport.define_singleton_method(:dispatch_stream) do |operation, _body|
-      stream = Struct.new(:state).new(:closed)
+      stream = Struct.new(:state) { def finish_grpc_call = nil }.new(:closed)
       operation[:response] = Struct.new(:stream) { def close = nil }.new(stream)
       operation[:resource] = resource if resource
       worker = Async::Task.new(@lifetime, finished: false) { raise failure }

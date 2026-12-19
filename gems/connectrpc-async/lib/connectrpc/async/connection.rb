@@ -730,7 +730,7 @@ module ConnectRPC
         def admit(stream, chunk)
           stream.connection.synchronize do
             next if stream.response_ended?
-            raise IOError, "HTTP/2 stream is closed!" if stream.closed?
+            raise IOError, "HTTP/2 stream is closed!" if stream.closed? || stream.outcome.reset_committed?
 
             size = stream.available_frame_size
             next chunk unless size.positive?
@@ -1180,315 +1180,300 @@ module ConnectRPC
         end
       end
 
-      # A response that ends with END_STREAM while the request body is open
-      # ends the request too, as in grpc-go's client: the reader latches the
-      # end, retires the producer and wakes the output, which stops at a frame
-      # boundary and writes RST_STREAM(NO_ERROR). A producer that closed its
-      # side first commits a clean END_STREAM instead.
-      class ResponseStream < ::Async::HTTP::Protocol::HTTP2::Response::Stream
-        include Stream
+      # The response belongs to the call even after the connection forgets
+      # its stream. Decide here without yielding, before waking either side.
+      # HEADERS are independent evidence against replay, even after a reset.
+      class ClientOutcome
+        attr_reader :error, :peer_reset
 
-        # `peer_reset` is the code of the RST_STREAM with which the peer cut
-        # the response short, nil without one.
-        attr_reader :output_task, :peer_reset
-
-        def response_ended? = !!@response_ended
-
-        # Marks a gRPC call. A content-type the server sends also sets `grpc?`,
-        # even on a Connect call.
-        def grpc_mark!
-          @grpc_call = true
-          super
+        def headers!
+          @headers ||= @peer_reset ? :late : :received
         end
 
-        # A body cut short looks like one that ended when the peer reset the
-        # stream with NO_ERROR, or when async-http or protocol-http2 reset it
-        # for a frame it rejected. Only the peer's END_STREAM completes it.
+        def headers? = !!@headers
+        def reset_before_headers? = @peer_reset && @headers != :received
+        def complete? = @result == :complete || early?
+        def early? = @result == :early
+        def write_failed? = @result == :write_failed
+        def reset_committed? = !!@reset_committed
+        def commit_reset! = @reset_committed = true
+
+        def complete(early)
+          return if @result
+
+          @result = early ? :early : :complete
+        end
+
+        def reset(code)
+          return if @result
+
+          @peer_reset = code
+          @result = code == ::Protocol::HTTP2::Error::REFUSED_STREAM ? :refused : :reset
+        end
+
+        # Keep the exception supplied by protocol-http2, including its
+        # distinct GOAWAY and RST_STREAM refusals. NO_ERROR has no exception.
+        def closed(error)
+          return if complete? || write_failed?
+
+          @error = error
+          return if @result
+
+          @result = error.is_a?(::Protocol::HTTP::RefusedError) ? :goaway : :failed
+        end
+
+        # Dispatch failed before a response head. Even a reset received
+        # meanwhile cannot turn a partial write into a retry or a gRPC status.
+        def write_failed(error)
+          # A reset after a response head was already visible to the call.
+          return if @peer_reset && !reset_before_headers?
+
+          @result = :write_failed
+          @error = error
+          @peer_reset = nil
+        end
+
+        def retryable?(error)
+          %i[goaway refused].include?(@result) && @error.equal?(error) && !headers?
+        end
+
         def check_complete!
-          return if @response_complete
+          return if complete?
+          raise @error if write_failed?
           raise ::Protocol::HTTP2::StreamError.for(@peer_reset) if @peer_reset
 
+          @result ||= :failed
           raise ::Protocol::HTTP2::ProtocolError, "Response ended without END_STREAM"
         end
+      end
 
-        # Output unwinding on a retiring connection must not attempt another
-        # write or reset on its closed socket. A cancelled upload means the
-        # call no longer needs the stream, which RFC 9113 section 8.7 signals
-        # with CANCEL; upstream resets every output error with INTERNAL_ERROR.
-        # Once the response ended, the reset is NO_ERROR however the output
-        # ended, cancellation by cleanup included.
-        def finish_output(error = nil)
-          return if connection.retiring?
+      # protocol-http2 0.29.2 applies send transitions after flush. Both the
+      # framer write and flush can yield to the reader. Commit under the guard
+      # before handoff, leaving only close callbacks until after the flush.
+      # Included below Stream so gRPC validates the entire block before HPACK.
+      module ClientSend
+        def send_headers(headers, flags = 0)
+          check_headers!
+          write_headers(headers, flags)
+          close_if_finished
+        end
 
-          if @response_ended
-            @output = nil
-            reset_ended
-            return
+        def send_data(data, flags = 0, **)
+          unless %i[open half_closed_remote].include?(state) && !@outcome.reset_committed?
+            raise ::Protocol::HTTP2::ProtocolError, "Cannot send data in state: #{state}"
           end
-          if error.is_a?(::Async::Cancel) && !closed?
-            @output = nil
-            send_reset_stream(::Protocol::HTTP2::Error::CANCEL)
-            return
+
+          frame = ::Protocol::HTTP2::DataFrame.new(id, flags)
+          frame.pack(data, **)
+          # No yield since ClientOutput checked the available size. Once
+          # charged, even a stream closed during the wait owes the peer DATA.
+          consume_remote_window(frame)
+          closing = false
+          connection.write_stream_frame(self, final_data: frame.end_stream?) do |framer|
+            closing = transition(frame) == :close
+            framer.write_frame(frame)
           end
+          close! if closing
+          close_if_finished
+        end
+
+        def send_reset_stream(code = 0)
+          raise ::Protocol::HTTP2::ProtocolError, "Cannot reset idle stream" if state == :idle
+
+          write_reset(code)
+        end
+
+        # A rejected END_STREAM can already have reset the stream inside
+        # process_headers before protocol-http2 calls close! again.
+        def close!(code = nil)
+          super unless closed?
+        end
+
+        private
+
+        def check_headers!
+          return if send_headers? && !@outcome.reset_committed?
+
+          raise ::Protocol::HTTP2::ProtocolError, "Cannot send headers in state: #{state}"
+        end
+
+        def write_headers(headers, flags)
+          initial = state == :idle
+          closing = false
+          connection.write_stream_frame(self, head: initial) do |framer|
+            check_headers!
+            frame = ::Protocol::HTTP2::HeadersFrame.new(id, flags)
+            frame.pack(connection.encode_headers(headers), maximum_size: connection.maximum_frame_size)
+            closing = transition(frame) == :close
+            framer.write_frame(frame)
+          end
+          close! if closing
+        rescue StandardError => e
+          if initial
+            # Only the provisional reset loses to a failed request head.
+            # A gRPC header validation error is independent of that write.
+            @grpc_error = @grpc_reset = nil if @outcome.reset_before_headers?
+            @outcome.write_failed(e)
+          end
+          raise
+        end
+
+        def transition(frame)
+          case state
+          when :idle, :open
+            @state = frame.end_stream? ? :half_closed_local : :open
+          when :half_closed_remote then return :close if frame.end_stream?
+          when :reserved_local then @state = :half_closed_remote
+          end
+          nil
+        end
+
+        # Releasing the semaphore may immediately resume another sender.
+        # Publish the reset first. Even a queued cleanup that resumes before
+        # this writer returns must finish the close outside the guard.
+        def write_reset(code, cleanup: false)
+          acquired = false
+          connection.synchronize do
+            acquired = true
+            next if closed? || @outcome.reset_committed?
+
+            if cleanup && response_ended?
+              next if connection.retiring?
+
+              code = ::Protocol::HTTP2::Error::NO_ERROR
+            end
+            frame = ::Protocol::HTTP2::ResetStreamFrame.new(id)
+            frame.pack(code)
+            @outcome.commit_reset!
+            connection.write_frame(frame)
+          end
+        ensure
+          close! if acquired && @outcome.reset_committed?
+        end
+      end
+
+      class ResponseStream < ::Async::HTTP::Protocol::HTTP2::Response::Stream
+        include ClientSend
+        include Stream
+
+        attr_reader :output_task, :outcome
+
+        def initialize(...)
+          super
+          @outcome = ClientOutcome.new
+        end
+
+        def response_ended? = @outcome.early?
+        def response_headers? = @outcome.headers?
+        def check_complete! = @outcome.check_complete!
+
+        # The content type can set grpc? even on a Connect call.
+        def grpc_mark!
+          @grpc_call = :active
           super
         end
 
-        # A body attached after the response ended starts retired, so its
-        # output ends at once with the reset. One attached after the stream
-        # closed with an error before the response ended, as when a GOAWAY
-        # refused it during its request head, closes with that error, which
-        # the producer's next write raises.
+        def finish_grpc_call
+          @grpc_call = :finished
+          connection.forget_grpc_reset(id)
+        end
+
+        def finish_output(error = nil)
+          # async-http has already dropped the body. Detach the finished
+          # output before the reset writer closes the stream.
+          return @output = nil if @outcome.reset_committed?
+          return if connection.retiring?
+
+          if response_ended?
+            @output = nil
+            reset_in_cleanup
+          elsif error.is_a?(::Async::Cancel) && !closed?
+            @output = nil
+            send_reset_stream(::Protocol::HTTP2::Error::CANCEL)
+          else
+            super
+          end
+        end
+
+        # async-http attaches a POST body even if the peer answered or
+        # closed the stream before the request HEADERS write returned.
         def send_body(body, trailer = nil, &)
-          body.retire if @response_ended && body.respond_to?(:retire)
-          return body.close(@close_error) if closed? && !@response_ended
+          body.retire if response_ended? && body.respond_to?(:retire)
+          return body.close(@outcome.error) if closed? && !response_ended?
 
           super { |task| @output_task = task }
         end
 
-        # The one RST_STREAM(NO_ERROR) after the response ended, written by
-        # the output or by cleanup, whichever holds the frame guard first. It
-        # is skipped once the stream closed, as by a peer reset. Cancellation
-        # is deferred across the frame, its flush and the close. A failed
-        # write closes the stream locally, keeping the received response, and
-        # fails the connection.
-        def reset_ended
-          connection.synchronize do
-            ::Async::Task.current.defer_cancel do
-              next if closed? || connection.retiring?
+        # An early response ends the upload with NO_ERROR instead of CANCEL.
+        # A failed NO_ERROR write retires the connection but keeps the reply.
+        def reset_in_cleanup
+          return if closed?
+          return close! if state == :idle || @outcome.write_failed?
 
-              frame = ::Protocol::HTTP2::ResetStreamFrame.new(id)
-              frame.pack(::Protocol::HTTP2::Error::NO_ERROR)
-              write_frame(frame)
-              close! unless closed?
-            end
-          end
+          write_reset(::Protocol::HTTP2::Error::CANCEL, cleanup: true)
         rescue UnusableConnection
-          nil
+          raise unless response_ended?
         rescue StandardError => e
+          raise unless response_ended?
+
           close! unless closed?
           resource = connection.resource
           resource&.abort(e) unless resource&.peer_departed? || resource&.outlives_peer?(e)
         end
 
-        # Ends an abandoned call's stream. After the response ended this is
-        # the NO_ERROR reset, unless the output already wrote it; both recheck
-        # inside the frame guard, so only one is written, and the close stops
-        # an output still attached. Otherwise CANCEL, also decided inside the
-        # guard: while cleanup waits for it the stream may close, as by a peer
-        # reset, or the response may end. A response that ended takes the
-        # NO_ERROR path after the guard is released, so a failed reset retires
-        # the connection from outside the guard, as every other abort does.
-        def reset_in_cleanup
-          return reset_ended if @response_ended
-          return close! if state == :idle
-          return if closed?
-
-          ended = connection.synchronize do
-            next false if closed?
-            next true if @response_ended
-
-            send_reset_stream(::Protocol::HTTP2::Error::CANCEL)
-            false
-          end
-          reset_ended if ended
-        end
-
-        # async-http resets a stream whose HEADERS fail validation, and
-        # protocol-http2 then records the frame's END_STREAM on the closed
-        # stream anyway. Restoring the closed state keeps the end unlatched
-        # and stops cleanup from resetting the stream a second time.
         def receive_headers(frame)
-          request_open = state == :open
+          @outcome.headers!
           super
-          return @state = :closed unless connection.streams[id].equal?(self)
-
-          response_ended if request_open && state == :half_closed_remote
+          # protocol-http2 still marks the remote half closed after
+          # process_headers rejected the block and reset the stream.
+          @state = :closed unless connection.streams[id].equal?(self)
         end
 
-        def receive_data(frame)
-          request_open = state == :open
-          super
-          response_ended if request_open && state == :half_closed_remote
-        end
-
-        # protocol-http2 moves a stream out of idle only once its request
-        # HEADERS are flushed, and fails the whole connection on a reset of
-        # an idle stream. A peer that read the HEADERS may reset the stream
-        # while a full socket holds the flush. That reset waits here for the
-        # flush and then ends only this stream, as in connect-go; a close
-        # before the flush returns takes its outcome instead (see #closed).
-        #
-        # A head with END_STREAM then becomes half_closed_local even when the
-        # reader closed the stream during the flush, or the whole response
-        # arrived; the stream stays closed, or closes, as it would had that
-        # happened after the flush, and cleanup does not reset it. A GOAWAY
-        # removes a refused stream before it closes it, so only a close that
-        # ran counts: until it runs, the refusal must still reach the call.
-        #
-        # A GOAWAY that refused the stream during the flush proves the peer
-        # never processes it, so once it drained the connection a failed
-        # flush abandons the rest of the head and the call reads the refusal.
-        # Our own retirement also wakes the flush with a write failure; that
-        # failure, and any without the proof, is raised.
-        def send_headers(headers, flags = 0)
-          return super unless state == :idle
-
-          begin
-            @head_flushing = true
-            @head_writer = ::Async::Task.current
-            super
-          rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
-            raise unless @refused_head && !connection.retirement_started?
-          ensure
-            @head_flushing = false
-            @head_writer = nil
-          end
-          if flags.anybits?(::Protocol::HTTP2::END_STREAM)
-            if @closed_run then @state = :closed
-            elsif @response_complete && connection.streams[id].equal?(self) then close!
-            end
-          end
-          reset = @head_reset
-          @head_reset = nil
-          receive_reset_stream(reset) if reset && !closed?
-        end
-
-        # protocol-http2 opens a stream once its request HEADERS are flushed,
-        # and fails the call if the stream already left idle. The client's
-        # reader moves it during the flush on the peer's answer: response
-        # HEADERS open it, or end it as half_closed_remote, and a GOAWAY below
-        # it closes it as refused. The stream keeps that state, as it would
-        # had the answer arrived after the flush. A response that ended
-        # retires the body attached next; on a closed stream the body is
-        # closed and the call reads the close.
-        def open!
-          return super if state == :idle
-
-          @response_ended = true if state == :half_closed_remote
-          self
-        end
-
-        # A response that ended was fully received, so a close with an error,
-        # as by connection retirement, keeps its unread bytes for the caller.
-        #
-        # A reset held during the request head's flush closed the stream
-        # first; see #send_headers. A later close before the flush returns,
-        # as by a GOAWAY refusal, takes the reset's outcome instead, as it
-        # would after the flush. A drained connection still waits for the
-        # head's writer, so the call reads that outcome.
-        #
-        # A close with an error before the response ended, such as a refusal,
-        # closes the producer's side with it before upstream stops the
-        # output, whose own close of the body would otherwise hand the
-        # producer the output's cancellation.
-        def closed(error)
-          @closed_run = true
-          if @head_flushing
-            refused_during_head(error)
-            error = held_reset_error(error)
-          end
-          detach_input if @response_ended
-          if error && !@response_ended
-            @close_error = error
-            @output&.stream_closed(error)
-          end
-          super
-        end
-
-        # A reset after the response's end leaves a Connect response complete,
-        # with its unread bytes; on gRPC a nonzero reset still fails the read.
-        # The latch decides instead of the state, because request HEADERS or
-        # an END_STREAM in flight at that end set half_closed_local afterwards.
-        def receive_reset_stream(frame)
-          # The first reset during the request HEADERS flush; see #send_headers.
-          return @head_reset ||= frame if @head_flushing && state == :idle
-
-          record_reset(frame.unpack) unless state == :idle
-          super
-        end
-
-        # Any response HEADERS, including 1xx, show the server saw the request,
-        # so a later refusal no longer proves it was never processed.
         def receive_initial_headers(headers, end_stream)
-          @response_headers = true
           super
-          # Interim HEADERS set no headers; a rejected head closed the stream.
-          @response_complete = true if end_stream && self.headers && !closed?
+          # Interim HEADERS set no headers. A rejected head closed the stream.
+          data_ended if end_stream && self.headers && !closed?
         end
 
-        # Rejected trailers raise before the end is recorded.
         def receive_trailing_headers(headers, end_stream)
           super
-          @response_complete = true if end_stream
+          data_ended if end_stream
         end
 
-        def response_headers? = !!@response_headers
+        def receive_reset_stream(frame)
+          unless state == :idle
+            @outcome.reset(frame.unpack)
+            detach_input if @outcome.complete? && !@grpc_call
+          end
+          super
+        end
+
+        def closed(error)
+          @outcome.closed(error)
+          detach_input if response_ended?
+          # The producer must see the original failure before upstream stops
+          # the output and closes the same body with its own cancellation.
+          @output&.stream_closed(error) if error && !response_ended?
+          super
+        end
 
         private
 
         def output_class = ClientOutput
-        def data_ended = @response_complete = true
 
-        # Detaches the ended body from the stream, so the stream's close
-        # leaves its unread bytes to the caller.
+        # Before attachment, an open POST still has a producer, a GET does
+        # not. Once the output has finished it has committed END_STREAM.
+        def data_ended
+          early = @output ? !@output.committed? : !@output_task && state != :half_closed_local
+          @outcome.complete(early)
+          connection.watch_grpc_reset(self) { |code| record_grpc_reset(code) } if @grpc_call == :active
+          @output&.response_ended if response_ended?
+        end
+
         def detach_input
           input = @input
           @input = nil
           input&.retire
-        end
-
-        # Records a peer reset with `code` of a stream past idle.
-        def record_reset(code)
-          if @response_complete
-            detach_input unless @grpc_call
-          else
-            @peer_reset = code
-          end
-        end
-
-        # Spends the held reset, if any, recording it as #receive_reset_stream
-        # does, and returns the error protocol-http2's close! derives from its
-        # code; `error` without one.
-        def held_reset_error(error)
-          reset = @head_reset or return error
-          @head_reset = nil
-          code = reset.unpack
-          record_grpc_reset(code) if @grpc
-          record_reset(code)
-          case code
-          when ::Protocol::HTTP2::Error::REFUSED_STREAM then ::Protocol::HTTP::RefusedError.new("Stream refused.")
-          when ::Protocol::HTTP2::Error::NO_ERROR then nil
-          else ::Protocol::HTTP2::StreamError.for(code)
-          end
-        end
-
-        # Runs in the reader without yielding.
-        def response_ended
-          output = @output
-          return if !output || output.committed?
-
-          @response_ended = true
-          output.response_ended
-        end
-
-        # Runs in the reader, inside protocol-http2's receive_goaway, when a
-        # GOAWAY closes this stream while its request head flushes. Upstream
-        # removes every refused stream, then decides the connection's state,
-        # before it closes any, so `streams` holds only accepted ones. A
-        # connection the GOAWAY left with no stream at all ends its reader,
-        # whose abort would cancel the head's writer; the connection waits
-        # for that writer instead. With an accepted stream left, the
-        # connection drains, or an error GOAWAY fails it at once.
-        def refused_during_head(error)
-          return unless error.is_a?(::Protocol::HTTP::RefusedError)
-          return unless connection.goaway_received? && id > connection.goaway_stream_id
-          return unless connection.closed? && connection.streams.empty?
-
-          writer = @head_writer
-          return unless writer && connection.writers.key?(writer)
-
-          @refused_head = true
-          connection.refused_head(writer)
         end
       end
 
@@ -1510,17 +1495,73 @@ module ConnectRPC
 
         def receive_goaway(frame)
           _, code, debug = frame.unpack
+          @receiving_goaway = true
+          @graceful_goaway = code.zero?
           @resource&.calmed! if code == ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM && debug == "too_many_pings"
           super
         ensure
+          @receiving_goaway = false
           @resource&.unusable
         end
 
-        # Records `writer`, still flushing the request head of a stream that
-        # a GOAWAY refused and that left this connection with no stream. See
-        # ResponseStream#refused_during_head.
-        def refused_head(writer)
-          @refused_head_writer = writer
+        # Only one frame can be in flight. Keep the head or final DATA
+        # reachable even after the reader removed its stream.
+        def write_stream_frame(stream, head: false, final_data: false, &)
+          synchronize do
+            @head = stream if head
+            @final_data = stream if final_data
+            begin
+              write_frames(&)
+            rescue IOError, SystemCallError, OpenSSL::SSL::SSLError
+              # A graceful drain of an accepted write proves nothing about
+              # processing. Only a drained GOAWAY below the head permits
+              # abandoning a failed write, before our own raw shutdown.
+              raise unless refused_head && @writer.equal?(@drained_writer) && !retirement_started?
+            ensure
+              @head = @final_data = nil
+            end
+          end
+        end
+
+        # When the two END_STREAMs cross, protocol-http2 removes the stream
+        # before the final DATA write returns. Keep only the call's reset
+        # handler until the first reset or the end of the gRPC call.
+        def watch_grpc_reset(stream, &record)
+          return unless @final_data.equal?(stream)
+
+          (@crossed_grpc ||= {})[stream.id] = record
+        end
+
+        def forget_grpc_reset(id)
+          @crossed_grpc&.delete(id)
+        end
+
+        def receive_reset_stream(frame)
+          forget_grpc_reset(frame.stream_id)&.call(frame.unpack)
+          super
+        end
+
+        # An illegal answer after a reset still vetoes replay. Upstream
+        # decodes and discards that block to keep the HPACK tables in sync.
+        def receive_headers(frame)
+          @head.outcome.headers! if @head&.closed? && @head.id == frame.stream_id
+          super
+        end
+
+        # protocol-http2 sets the cutoff and removes every refused stream
+        # before closing the connection, then runs potentially yielding stream
+        # callbacks. Capture the proof here, even for an error GOAWAY or a
+        # head already reset. Removal alone never closes a stream.
+        def close!
+          super.tap do
+            next unless goaway_received? && streams.empty?
+
+            if refused_head
+              @drained_writer = @writer if @receiving_goaway
+            elsif @graceful_goaway && accepted_write_ended?
+              @drained_writer = @writer
+            end
+          end
         end
 
         # Starts the task that writes connection credit and receive-window
@@ -1541,31 +1582,43 @@ module ConnectRPC
 
         private
 
-        # Wakes the reader's wait once the refused head's writer has left the
-        # frame guard.
-        def writer_left(task)
-          return unless task.equal?(@refused_head_writer)
-
-          @refused_head_writer = nil
-          @refused_head_left&.resolve(true)
+        def refused_head
+          @head if @head && goaway_received? && @head.id > goaway_stream_id
         end
 
-        # The reader's abort would cancel the refused head's writer inside
-        # its flush, before the call reads the refusal. The reader has
-        # stopped reading, so it waits, within the cleanup allowance as a
-        # refused stream's output does before a resend, for that writer to
-        # leave the frame guard. On expiry the abort fails the stuck frame's
-        # connection, and the call is not resent.
+        # A response can finish a GET or cross the last DATA before the
+        # flush returns. A reset before response HEADERS can likewise
+        # close a head immediately.
+        def accepted_write_ended?
+          if @head
+            outcome = @head.outcome
+            return !outcome.early? if outcome.complete?
+
+            return outcome.reset_before_headers?
+          end
+
+          @final_data&.outcome&.complete?
+        end
+
+        def writer_left(task)
+          return unless task.equal?(@drained_writer)
+
+          @drained_writer = nil
+          @writer_left&.resolve(true)
+        end
+
+        # The reader has stopped reading. Give the last write the existing
+        # cleanup allowance before its abort cancels the writer raw-first.
         def await_refused_head
-          writer = @refused_head_writer or return
+          writer = @drained_writer or return
           return unless @writers.key?(writer)
 
-          @refused_head_left = ::Async::Promise.new
-          Internal.wait_event(@refused_head_left, Internal.now + Internal::CLEANUP_SECONDS)
+          @writer_left = ::Async::Promise.new
+          Internal.wait_event(@writer_left, Internal.now + Internal::CLEANUP_SECONDS)
         rescue Internal::Expired
           nil
         ensure
-          @refused_head_left = nil
+          @writer_left = nil
         end
 
         # Whether the writer task runs and can still reach the peer.
