@@ -8,8 +8,8 @@ frames and `Framer` and on protocol-hpack, server role first. Base: `8cc2d3b`.
 The plan merged as #367. Each phase below ships as its own PR or PRs. File and
 line references are to `8cc2d3b` unless they name another revision, so "today"
 in the tables below predates #352 (`e97c34c`), #356's fix in PR #366
-(`1f5eaee`) and #354's fix in PR #369 (`2f09b26`) except where a row names
-them. The plan was checked by an independent reviewer; see [Second
+(`1f5eaee`), #354's fix in PR #369 (`2f09b26`) and #353's fix in PR #368
+(`e7b87b2`) except where a row names them. The plan was checked by an independent reviewer; see [Second
 opinion](#second-opinion).
 
 Throughout, **measured** means read from the repository, the installed gems or
@@ -69,8 +69,9 @@ These are fixed inputs to this plan.
    ship now on the current stack, in units an owned engine can reuse. #359
    (reset budget) and #357 (body deadline) wait for the owned engine. #353
    (reader fairness) and #352 (client consolidation) finish on the current
-   stack. Merged so far: #352 (`e97c34c`), #356's fix (PR #366, `1f5eaee`)
-   and #354's fix (PR #369, `2f09b26`).
+   stack. All four have merged: #352 (`e97c34c`), #356's fix (PR #366,
+   `1f5eaee`), #354's fix (PR #369, `2f09b26`) and #353's fix (PR #368,
+   `e7b87b2`).
 3. **Keep the way back open.** A narrow engine seam that today's async-http
    path also implements; protocol-http2's frames and `Framer` and
    protocol-hpack used only through their public API; written criteria for
@@ -761,8 +762,8 @@ supplies it.
 
 | Limit | Default | Parity | Enforced in the owned engine | Tracked |
 | --- | --- | --- | --- | --- |
-| Reader scheduling checkpoint | Yield after 32 applied frames | Go: one goroutine per connection, no rule. C-core's `max_requests_per_read = 32` counts request starts per read, not frames, so 32 is a starting value to validate | Reader loop, after a whole frame is applied, never mid-frame | #353 (current stack now) |
-| Undispatched streams per connection | Never above the stream limit: a stream reset before dispatch leaves the queue at once | async-http enqueues at HEADERS and skips closed streams only at dequeue, which grew to 227,160 entries under rapid reset | Dispatch queue | #359 |
+| Reader scheduling checkpoint | Yield after 32 applied frames, or once 1 ms has passed since the last yield, whichever comes first. The time counts every socket read, so large header blocks and frames split into many TLS records count in full | Go: one goroutine per connection, no rule. C-core's `max_requests_per_read = 32` counts request starts per read, not frames | Reader loop, after a whole frame is applied, never mid-frame; also while a draining connection discards input | #353 (merged, current stack) |
+| Undispatched streams per connection | Never above the stream limit: a stream reset before dispatch leaves the queue at once | async-http enqueues at HEADERS and skips closed streams only at dequeue, which grew to 227,160 entries under rapid reset before #353. Its checkpoint now lets the queue drain every 32 frames | Dispatch queue | #359 |
 | Peer resets of streams not yet dispatched | Provisional. Proposed: a net early-reset counter that rises when the peer resets a stream before dispatch and falls, not below zero, when a stream of that connection is dispatched. Over the limit, GOAWAY `ENHANCE_YOUR_CALM`. The limit is set in phase 3 and must exceed twice the stream limit, the legitimate burst #359 names (see below) | h2's 20 is a gauge of reset streams still in its accept queue (see [reference implementations](#reference-implementations)). net/http counts early resets only once a connection reaches its handler cap. grpc-go blocks the reader on its handler quota | Reader, on RST_STREAM for an undispatched stream | #359 |
 | Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused | #359 |
 | Running handlers | `max_requests: 128` host-wide (unchanged) | No cap in Go; the grpc gem uses a 30-thread pool | `ServerSession` | existing |
@@ -835,7 +836,7 @@ trade-off, recorded under [risks](#risks).
 | protocol-hpack | `Compressor#encode`, `Decompressor#decode(collector)` with `table_size_limit:`, `Context` with `table_size:` | PR #369 made it a direct dependency (`>= 1.5.1, < 2`), with contract rows for the methods `HeaderList::Decompressor` overrides or calls, and specs for the call order it relies on, including that `decode` appends with `<<`. The methods are public, but that order is not a documented API, so the engine gem needs the same rows and specs |
 | #354's `HeaderList` (collector and bounded decompressor) | The decode step | Moves into the engine gem. Engine-independent: takes the block, its fragment sizes, the HPACK context and the limit, and returns the fields or an over-limit result; no `ServerConnection` state |
 | #356's validator | After decode, before admission | Moves into the engine gem. Engine-independent: takes decoded fields and returns the stream error; the stream-id ordering check it adds to `ServerConnection#receive_headers` is rebuilt in the owned reader |
-| #353's scheduling checkpoint | Reader loop | The batch constant and its spec carry over; the spec waits on a seam observation instead of `frame_read` |
+| #353's scheduling checkpoint (`ReadBudget`) | Reader loop | The budget, its constants and its specs carry over; the specs count reads through a seam observation instead of wrapping `read_frame`. The refill rule carries over too: io-stream flushes output before each socket read, so a reader that yields could wait behind a blocked response write. PR #368 skips that flush with `UnflushedRefill`, and the owned reader needs the same |
 | `IngressQueue`, `BDPEstimator`, `ReceiveWindows`' credit policy | Input buffer, stream and connection credit | Generic versions in the engine gem; `ReceiveWindows` is rebased from protocol-http2's `Window` and `PendingSettings` onto owned window and settings records |
 | `Ingress` | Request and response bodies | Stays in connectrpc-async: it subclasses a `Protocol::HTTP` body (`ingress.rb:52`), and reads from the engine's buffer |
 | `ControlWriter`, `WriteWatchdog` | Control path, write deadlines | Generic versions in the engine gem: today both call `Resource` directly (`server_upkeep.rb:33-140, 234-340`), so they take a failure callback and a task owner instead |
@@ -1200,7 +1201,7 @@ cover production code and are inferred unless marked measured.
 | Phase | Needs |
 | --- | --- |
 | 0a harness and baselines | nothing |
-| 0b specs on the seam | 0a; #353 merged, because it edits `connection.rb` (#352, #354 and #356 already are) |
+| 0b specs on the seam | 0a. #352, #353, #354 and #356, which edit `connection.rb`, have all merged |
 | 0c seam and adapter | 0b |
 | 1a engine gem, pure model | #354 and #356 (both merged), whose units move in. Independent of 0b and 0c |
 | 1b server prototype | 0c, 1a |
