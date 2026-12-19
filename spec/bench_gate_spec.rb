@@ -485,6 +485,21 @@ RSpec.describe Bench::Gate do
       expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
     end
 
+    it "reports a running gate whose tool has not begun its results, but not one that lost them" do
+      with_store(selected) do |store|
+        attempt = store.start(store.plan.blocks.first)
+        unit = attempt.block.units.first
+        store.update(attempt, unit, status: "running")
+        expect(Bench::Gate::Report.new(Bench::Gate::Store.load(gate)).render).to include("#{unit.id}: running")
+        store.update(attempt, unit, results: true)
+        expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
+        attempt.units[unit.id].delete("results")
+        store.save
+      end
+      expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /create it empty/)
+      expect { run_gate }.to raise_error(ArgumentError, /create it empty/)
+    end
+
     it "neither continues nor reports a gate whose results are gone or changed, also those of a failed unit" do
       behave("fail-#{ids[0]}")
       run_gate
@@ -825,9 +840,10 @@ RSpec.describe Bench::Gate do
     it "names the server in a repeated soak and in what finished passes of an earlier attempt missed" do
       # The results are the figures themselves, since a real soak takes long to
       # read and the evidence check has its own specs.
-      allow(Bench::Gate::Evidence).to receive(:new) do |_, path, **|
+      allow(Bench::Gate::Evidence).to receive(:new) do |unit, path, **|
+        rss = unit.engine == "owned" ? 2 : 1
         figures = JSON.parse(File.read(path)).to_h do |lane, allocated|
-          [[lane, "server"], { allocated: [allocated], slot_bytes: [1], peak: [1], post_gc: [1], slots: [1] }]
+          [[lane, "server"], { allocated: [allocated], slot_bytes: [1], peak: [rss], post_gc: [rss], slots: [1] }]
         end
         instance_double(Bench::Gate::Evidence, problem: nil, figures: figures)
       end
@@ -890,6 +906,18 @@ RSpec.describe Bench::Gate do
       expect(render(selected) { |unit| BenchGateSpec.records(unit) }).to include("| ping-flood async default (fail) |")
       File.delete(partial)
       expect { store }.to raise_error(ArgumentError, /missing or changed/)
+    end
+
+    it "says so when an earlier probe run left no results, instead of showing no failures" do
+      selected = plan(rubies: %w[3.4.12], items: %w[hardening])
+      with_store(selected) do |store|
+        attempt = store.start(store.plan.blocks.first)
+        unit = attempt.block.units.first
+        store.update(attempt, unit, status: "running")
+        BenchGateSpec.write(store.evidence(attempt, unit), [])
+      end
+      expect(render(selected) { |unit| BenchGateSpec.records(unit) })
+        .to include("| pass1-3.4.12-hardening: running | no results |")
     end
 
     it "lists the probes' verdicts and the conditions that differ between the engines, without judging them" do
