@@ -17,7 +17,7 @@ module Bench
     class Evidence
       # Each soak lane and role that runs connectrpc-async's HTTP/2.
       SOAK_SIDES = [%w[transport client], %w[async server], %w[falcon server], %w[falcon client]].freeze
-      # Those whose RSS the gate judges. The client's memory has its own groups.
+      # Those whose memory the gate judges. The client's has its own groups.
       SOAK_SERVERS = SOAK_SIDES.select { |_, role| role == "server" }.freeze
       # What the last sample of a soak's side has to hold, after its final GC.
       SOAK_MEMORY = %w[rss_kb heap_live_slots live_slot_bytes uordblks hblkhd].freeze
@@ -124,8 +124,8 @@ module Bench
         SOAK_SIDES.each do |side|
           soak_side(side.join(" "), @records.select { |record| record.values_at("lane", "role") == side })
         end
-        rss = summary.rss.transform_values { |figures| figures.transform_values { |value| [value] } }
-        measured(rss, SOAK_SERVERS, 1)
+        memory = summary.memory_figures.transform_values { |figures| figures.transform_values { |value| [value] } }
+        measured(memory, SOAK_SERVERS, 1)
       end
 
       def soak_side(name, records)

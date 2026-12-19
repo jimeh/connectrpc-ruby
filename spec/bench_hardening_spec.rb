@@ -218,9 +218,21 @@ RSpec.describe "bench hardening probes" do
                  "fail"]])
     end
 
-    it "compares p99 with twice the process's own baseline, and does not measure it from under 100 calls" do
-      expect(unmet("rapid-reset") { |record| windows(record)["attack"] = tally(800, p99: 8.01) })
-        .to eq([["attacked process: sibling p99 in the attack window", "8.01 ms", "fail"]])
+    it "limits p99 to the larger of 25 ms and twice the process's own baseline" do
+      p99 = lambda do |baseline, attack|
+        changed = record("rapid-reset")
+        windows(changed).merge!("baseline" => tally(800, p99: baseline), "attack" => tally(800, p99: attack))
+        verdict.conditions(changed).find do |one|
+          one["condition"] == "attacked process: sibling p99 in the attack window"
+        end
+      end
+      pairs = [[4.0, 25.0], [4.0, 25.01], [12.5, 25.01], [13.0, 26.0], [13.0, 26.01]]
+      expect(pairs.map { |pair| p99[*pair]["result"] }).to eq(%w[pass fail fail pass fail])
+      expect(p99[4.0, 8.01]).to include("limit" => "25.00 ms (2x baseline 4.00 ms, at least 25 ms)",
+                                        "observed" => "8.01 ms")
+    end
+
+    it "does not measure p99 from under 100 calls" do
       expect(unmet("rapid-reset") { |record| windows(record)["attack"] = tally(99) })
         .to eq([["attacked process: sibling p99 in the attack window",
                  "99 successful calls in the attack window, 100 needed", "not measured"]])

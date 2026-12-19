@@ -83,10 +83,13 @@ module BenchGateSpec # rubocop:disable Metrics/ModuleLength
     { "ruby" => "ruby #{ruby} (2026-10-23) +PRISM", "h2_engine" => { "client" => engine, "server" => engine } }
   end
 
-  # The committed soak as if the unit had measured it, with the RSS of the
-  # engine's sides under load and after the last GC, and what it did not record
-  # yet.
-  def soak_events(unit, peak = 100_000, post = 80_000)
+  # The committed soak as if the unit had measured it, with memory figures of
+  # the engine's sides that include what it did not record yet. figures: by
+  # lane, kB of RSS under load and after the last GC, and then also of glibc's
+  # large blocks and of live slots.
+  SOAK_FIGURES = { peak: 100_000, post: 80_000, large: 50_000, slots: 10_000 }.freeze
+
+  def soak_events(unit, figures = {})
     events = File.readlines(SOAK).map { |line| JSON.parse(line) }
     events.first.merge!(SOURCE.slice("revision", "dirty"))
     events.first["settings"].merge!("ruby" => unit.ruby, "engine" => unit.engine)
@@ -96,8 +99,10 @@ module BenchGateSpec # rubocop:disable Metrics/ModuleLength
       event["environment"] = process(unit.ruby, unit.engine) if event["type"] == "prepared"
       next unless event["memory"]
 
-      event["memory"].merge!("rss_kb" => event["type"] == "finish" ? post : peak, "live_slot_bytes" => 10_000_000)
-      event["memory"]["mallinfo2"]["hblkhd"] = 2_000_000
+      side = SOAK_FIGURES.merge(figures.fetch(event["lane"], {}))
+      event["memory"].merge!("rss_kb" => side[event["type"] == "finish" ? :post : :peak], "heap_live_slots" => 9_000,
+                             "live_slot_bytes" => side[:slots] * 1024)
+      event["memory"]["mallinfo2"].merge!("uordblks" => 50_000 * 1024, "hblkhd" => side[:large] * 1024)
     end
   end
 
@@ -670,19 +675,39 @@ RSpec.describe Bench::Gate do
       end
     end
 
-    it "judges memory growth and the soak's RSS by the memory limit" do
-      stub_const("Bench::Gate::Plan::SOAK", schedule)
-      report = render(compared(items: %w[memory soak], groups: %w[push-idle-n100], rounds: 1)) do |unit|
+    it "judges memory growth by the memory limit" do
+      report = render(compared(items: %w[memory], groups: %w[push-idle-n100], rounds: 1)) do |unit|
         grown = unit.engine == "owned"
-        next BenchGateSpec.soak_events(unit, grown ? 105_000 : 100_000, grown ? 92_000 : 80_000) if unit.item == "soak"
-
         BenchGateSpec.bench_records(unit, { "async-host" => { growth: grown ? 10_500 : 10_000 },
                                             "falcon-h2" => { growth: grown ? 11_500 : 10_000 } })
       end
       expect(row(report, "async-host", "RSS growth")).to end_with("| 105.0% | pass |")
       expect(row(report, "falcon-h2", "RSS growth")).to end_with("| 115.0% | fail |")
-      expect(row(report, "server", "peak RSS")).to end_with("| 105.0% | fail |")
-      expect(row(report, "server", "RSS after GC")).to end_with("| 115.0% | fail |")
+    end
+
+    it "judges each of the soak's two memory figures after GC by the memory limit, and only shows the others" do
+      stub_const("Bench::Gate::Plan::SOAK", schedule)
+      rendered = render(compared(items: %w[soak], rounds: 1)) do |unit|
+        next BenchGateSpec.soak_events(unit) if unit.engine == "upstream"
+
+        # RSS is over the limit, and drifts between the two owned passes.
+        rss = { peak: 120_000 + (unit.pass * 10_000), post: 100_000 + (unit.pass * 10_000) }
+        BenchGateSpec.soak_events(unit, "async" => { **rss, large: 55_000 }, "falcon" => { **rss, slots: 11_500 })
+      end
+      rows = rendered.lines(chomp: true).grep(/\| (async|falcon) \| server \|/)
+      expect(rows).to contain_exactly(
+        "| async | server | glibc memory after GC, kB | 100000 | 105000 | 105000 | 100000 | 0.0% | 105.0% | pass |",
+        "| async | server | live slots after GC, kB | 10000 | 10000 | 10000 | 10000 | 0.0% | 100.0% | pass |",
+        "| async | server | peak RSS, kB | 100000 | 140000 | 150000 | 100000 | 7.1% | 145.0% | not judged |",
+        "| async | server | RSS after GC, kB | 80000 | 120000 | 130000 | 80000 | 8.3% | 156.2% | not judged |",
+        "| async | server | live slots after GC, count | 9000 | 9000 | 9000 | 9000 | 0.0% | 100.0% | not judged |",
+        "| falcon | server | glibc memory after GC, kB | 100000 | 100000 | 100000 | 100000 | 0.0% | 100.0% | fail |",
+        "| falcon | server | live slots after GC, kB | 10000 | 11500 | 11500 | 10000 | 0.0% | 115.0% | fail |",
+        "| falcon | server | peak RSS, kB | 100000 | 140000 | 150000 | 100000 | 7.1% | 145.0% | not judged |",
+        "| falcon | server | RSS after GC, kB | 80000 | 120000 | 130000 | 80000 | 8.3% | 156.2% | not judged |",
+        "| falcon | server | live slots after GC, count | 9000 | 9000 | 9000 | 9000 | 0.0% | 100.0% | not judged |"
+      )
+      expect(report.extendable).to eq([])
     end
 
     it "asks for more rounds when an engine's passes drift by over 5% or a ratio is within its margin, ends included" do
@@ -706,6 +731,10 @@ RSpec.describe Bench::Gate do
         .to eq([false, true, true, true, false])
       expect([1059, 1060, 1100, 1140, 1141].map { |value| close.call(metrics::RSS_GROWTH, value) })
         .to eq([false, true, true, true, false])
+      [metrics::ALLOCATED, metrics::SLOT_BYTES].each do |metric|
+        expect([1089, 1090, 1100, 1110, 1111].map { |value| close.call(metric, value) })
+          .to eq([false, true, true, true, false])
+      end
     end
 
     it "gives no verdict to any cell of a group that needs more rounds" do
@@ -796,10 +825,12 @@ RSpec.describe Bench::Gate do
       # The results are the figures themselves, since a real soak takes long to
       # read and the evidence check has its own specs.
       allow(Bench::Gate::Evidence).to receive(:new) do |_, path, **|
-        figures = JSON.parse(File.read(path)).to_h { |lane, post| [[lane, "server"], { peak: [1], post_gc: [post] }] }
+        figures = JSON.parse(File.read(path)).to_h do |lane, allocated|
+          [[lane, "server"], { allocated: [allocated], slot_bytes: [1], peak: [1], post_gc: [1], slots: [1] }]
+        end
         instance_double(Bench::Gate::Evidence, problem: nil, figures: figures)
       end
-      # Each pass's RSS after GC in its rounds, for Async and Falcon.
+      # What glibc has allocated after GC in each pass's rounds, for Async and Falcon.
       attempt = lambda do |*passes|
         with_store(compared(items: %w[soak], rounds: 1)) do |store|
           now = described_class.new(store)
@@ -818,7 +849,7 @@ RSpec.describe Bench::Gate do
       expect(attempt.call(steady, slow.first(1) + [nil]))
         .to include("| 3.4.12-soak-repeat1 | 1 | interrupted before pass2-3.4.12-soak-round2-repeat1 | not compared |")
       expect(attempt.call(steady, slow, slow, steady.first(2) + [nil]))
-        .to include("before pass4-3.4.12-soak-round3-repeat1 | falcon server RSS after GC, kB 125.0% |")
+        .to include("before pass4-3.4.12-soak-round3-repeat1 | falcon server glibc memory after GC, kB 125.0% |")
       expect(attempt.call(*([steady] * 4)))
         .to include("| 3.4.12/soak | async server | repeat 1 |", "| 3.4.12/soak | falcon server | first |")
       expect(store.plan.blocks.map { |block| block.units.size }).to eq([4, 8, 12])

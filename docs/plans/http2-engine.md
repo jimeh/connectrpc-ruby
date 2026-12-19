@@ -1028,7 +1028,8 @@ run; changing one later needs Jim's approval.
 5. h2spec meets the target above.
 6. The throughput margin holds for `async-host` and `falcon-h2` in `phase2`'s
    `host-*` and `host-fresh-*` groups, with server CPU. Memory: the `fleet`
-   held-stream groups and the load soak's RSS stay within 10% of upstream.
+   held-stream groups stay within 10% of upstream, and so do the load soak's
+   [two memory figures](#soak-memory), each on its own.
 7. The hardening probe matrix passes with the conditions below.
 
 **Client**
@@ -1061,8 +1062,8 @@ them, so whoever runs it chooses nothing after seeing a result.
   way, the cell is inconclusive.
 - **Extension.** A group gets 2 more rounds, in every pass of every engine, if in
   one of its cells two passes of one engine differ by more than 5%, or a ratio is
-  within 3 percentage points of its limit for calls/s and CPU per call, or 4 for
-  memory, with both ends included. Until then none of its cells has a verdict.
+  within 3 percentage points of its limit for calls/s and CPU per call, 4 for
+  held-stream memory, or 1 for the load soak's memory, with both ends included. Until then none of its cells has a verdict.
   All 5 rounds then count together, and the result is final unless it is
   inconclusive.
 - **Repeat.** A group with a cell that is inconclusive with 5 rounds is measured
@@ -1085,8 +1086,9 @@ them, so whoever runs it chooses nothing after seeing a result.
 Three rounds cost little accuracy. The table resamples the rounds of the
 committed baselines in `bench/results` (144 server, 72 client and 24 memory
 cells). The distances above are the three-round ratio errors, rounded up at the
-limit. Resampling covers the noise within one run, not drift over hours, which
-is why a cell's passes run back to back.
+limit; the soak's is derived [below](#soak-memory). Resampling covers the noise
+within one run, not drift over hours, which is why a cell's passes run back to
+back.
 
 | Measure | Equal passes differ by over 5%: 5 rounds | 3 rounds | Ratio error, 95th percentile: 5 rounds | 3 rounds |
 | --- | --- | --- | --- | --- |
@@ -1096,7 +1098,16 @@ is why a cell's passes run back to back.
 | Client CPU per call | 0.8% | 1.4% | 2.2% | 2.3% |
 | Held-stream RSS growth | 4.0% | 5.0% | 2.9% | 3.2% |
 
-The load soak is judged on its two servers, since item 9 covers the client. Its
+<a id="soak-memory"></a>**Load soak memory.** The soak is judged on its two
+servers, since item 9 covers the client, by two figures after the final GC: what
+glibc has allocated (`uordblks + hblkhd`) and the bytes in live heap slots. Jim
+chose them on 2026-12-19, before the baselines. Each must stay within 10% of
+upstream on its own, because neither covers the other: glibc's figures leave out
+Ruby's heap slots, and those leave out what objects keep outside their slot. The
+report also shows peak RSS, RSS after GC and the number of live slots. They have
+no limit and no part in a verdict, an extension or a repeat. A count of slots
+treats one of 40 bytes like one of 640.
+
 RSS is too noisy for a 10% limit. In eight equal soaks on Ruby 3.4.12 the Async
 server's peak was 61 to 62 MB twice and 71 to 75 MB six times, because Ruby's heap
 grows once by about 11 MB at a random time, which can be after the soak's 20 s.
@@ -1115,10 +1126,13 @@ of 60 s on 3.4.12, and three of 20 s on 4.0.9.
 | Live heap slots, 94,000 to 103,000 | <0.1% | <0.1% | <0.1% |
 | Bytes in live heap slots, 5.0 to 5.6 MB | <0.1% | <0.1% | <0.1% |
 
-Neither kind covers the other: glibc's figures leave out Ruby's heap slots, and
-those leave out what objects keep outside their slot. A count of slots treats one
-of 40 bytes like one of 640. Every soak records all of these, so the figure can be
-chosen without measuring again.
+The distance of 1 percentage point comes from these 13 soaks and the four of a
+gate rehearsal, two on each Ruby. Each set (20 s and 60 s on 3.4.12, and 4.0.9) was
+resampled 20,000 times per server into a comparison at the limit: four passes of
+three soaks, each pass its median, with the owned passes 10% above the upstream
+ones. The 95th percentile of the ratio's error was at most 0.55 points for glibc's
+figure and 0.04 for slot bytes, and the largest error of all was 0.70. The other
+distances round their error up in the same way. RSS after GC had up to 5.7 points.
 
 **Probe configurations** (proposed):
 
@@ -1129,7 +1143,7 @@ chosen without measuring again.
 
 | Probe | Pass condition |
 | --- | --- |
-| All | A sibling connection's calls all succeed, with p99 latency, read after the body, within 2× its unloaded p99. Peak RSS stays within 100 MB of the idle process. The stalled-body probe replaces the first condition |
+| All | A sibling connection's calls all succeed, with p99 latency, read after the body, within the larger of 2× its unloaded p99 and 25 ms. Peak RSS stays within 100 MB of the idle process. The stalled-body probe replaces the first condition |
 | Rapid reset | The connection ends with GOAWAY `ENHANCE_YOUR_CALM` from the early-reset or induced-error budget |
 | Control-frame floods (PING, SETTINGS, PRIORITY, WINDOW_UPDATE, empty DATA) | PING floods end with `too_many_pings` or the full-queue failure. The control queue never exceeds 1,024 frames. Empty DATA ends by the budget if phase 3 adopts one |
 | HPACK bomb in one frame | Only the stream is refused over the field list limit (431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC), and a later request on the same connection succeeds |
@@ -1138,6 +1152,14 @@ chosen without measuring again.
 | Stalled bodies | Recommended: every stalled slot is released within `request_body_deadline` plus 1 s, and sibling calls then succeed. Default: slots stay held, and siblings are refused within their own deadline instead of hanging. This is a documented exposure, not a pass for direct exposure |
 | Idle sockets | A silent handshake closes within `handshake_timeout` plus 1 s. An idle HTTP/2 connection closes within `idle_timeout` plus the drain's 5 s PING wait and 1 s EOF grace (`server_upkeep.rb:389-390`). Occupancy up to `max_connections` meanwhile stays a documented limit |
 | HTTP/1 head flood (Falcon) | 431 and close at 1 MiB (#355) |
+
+The 25 ms floor is there because 2× an unloaded p99 of a few milliseconds is
+within scheduling noise. In one pilot that p99 ranged from 3 to 12 ms, so the
+limit moved between 6 and 24 ms, and a process that was not attacked missed it by
+0.2 ms. With every sibling call served, header blocks refused once a second gave 7
+to 25 ms. The PING flood, which does hurt siblings, gave 40 ms or more. The
+upstream baselines settle the floor's final value, before any run on the owned
+engine.
 
 The direct-exposure statement names the recommended configuration it was
 tested with, for TLS and for mTLS. It does not cover the default
@@ -1716,14 +1738,10 @@ C-core figures beyond the issues and the report.
     stream reset departs from §6.4, which forbids frames on a stream after the
     peer reset it. HEADERS, which `5.1/9,12` test, would still end the
     connection.
-11. **Sibling latency limit of the hardening probes.** Keep 2× the sibling's
-    own unloaded p99, or use the larger of that and a fixed floor
-    (recommended, set from the final baselines; the pilots suggest 25 ms)? In
-    one pilot the unloaded p99 ranged from 3 to 12 ms, so the limit moved
-    between 6 and 24 ms. With every sibling call served, header blocks refused
-    once a second gave 7 to 25 ms, and a process that was not attacked missed
-    its limit by 0.2 ms. The PING flood, which does hurt siblings, gave 40 ms
-    or more.
+11. **Sibling latency limit of the hardening probes.** Answered on 2026-12-19:
+    the larger of 2× the sibling's own unloaded p99 and a fixed floor, 25 ms
+    until the upstream baselines settle it
+    ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
 
 ## Sources
 

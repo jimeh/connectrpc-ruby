@@ -14,8 +14,9 @@ module Bench
     class Report
       # tries: the results of each measurement of the cell. decided: the first one
       # with a final verdict, or the last. settled: the measurement rules ask for
-      # no more rounds of its group.
-      Cell = Data.define(:unit, :name, :entry, :tries, :settled) do
+      # no more rounds of its group. shown: each measurement's figures that are
+      # not judged.
+      Cell = Data.define(:unit, :name, :entry, :tries, :shown, :settled) do
         def decided = tries.index { |results| Verdict::FINAL.include?(Verdict.cell(results)) } || (tries.size - 1)
         def results = tries[decided]
         def outcome = Verdict.cell(results)
@@ -108,16 +109,18 @@ module Bench
 
       def cells(unit)
         entries(unit).map do |key|
-          tries = @plan.measurements(unit.cell).map { |blocks| judge(unit, key, blocks.flat_map(&:units)) }
-          Cell.new(unit, *key, tries, true)
+          tries, shown = [Verdict::METRICS, Verdict::SHOWN].map do |metrics|
+            @plan.measurements(unit.cell).map { |blocks| judge(metrics[unit.item], key, blocks.flat_map(&:units)) }
+          end
+          Cell.new(unit, *key, tries, shown, true)
         end
       end
 
-      def judge(unit, key, units)
+      def judge(metrics, key, units)
         passes = units.group_by(&:pass).sort.map do |_, rounds|
           rounds.map { |one| @evidence[one]&.fetch(key, nil) || {} }
         end
-        Verdict::METRICS.fetch(unit.item).map do |metric|
+        metrics.map do |metric|
           Verdict.judge(metric, passes.map { |parts| pooled(parts.map { |part| part[metric.id] }) }, @plan.engines)
         end
       end
@@ -195,6 +198,8 @@ module Bench
              "#{percent(Verdict::DRIFT_MOST)} fails its cell. Otherwise a metric with more drift makes the cell " \
              "inconclusive. #{Verdict::MORE_ROUNDS.capitalize} means that the rules add rounds before they judge " \
              "the cell. A cell that was decided keeps its verdict when its group is repeated for another cell.")
+        shown = @plan.items.flat_map { |item| Verdict::SHOWN[item] }.map(&:label)
+        line("Shown for information, without a limit or a say in any verdict: #{shown.join('; ')}.") if shown.any?
         limits = @plan.items.flat_map { |item| Verdict::METRICS.fetch(item, []) }.uniq
         return unless @plan.compares?
 
@@ -322,9 +327,10 @@ module Bench
       def results(ruby, item)
         line("### #{item.capitalize}")
         rows = @cells.select { |cell| cell.unit.ruby == ruby && cell.unit.item == item }.flat_map do |cell|
-          cell.results.map do |result|
+          (cell.results + cell.shown[cell.decided]).map do |result|
             [cell.name, cell.entry, result.metric.label, *result.values.map { |value| number(value, result.metric) },
-             result.drift ? percent(result.drift) : "-", *([ratio(result)] if @plan.compares?), cell.label]
+             result.drift ? percent(result.drift) : "-", *([ratio(result)] if @plan.compares?),
+             result.verdict == Verdict::NOT_JUDGED ? result.verdict : cell.label]
           end
         end
         table([item == "soak" ? "Workload" : "Group", item == "soak" ? "Side" : "Variant", "Metric", *pass_names,

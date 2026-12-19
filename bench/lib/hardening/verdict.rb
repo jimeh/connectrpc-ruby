@@ -10,6 +10,9 @@ module Bench
     # always has is read with fetch, so a renamed field raises.
     module Verdict # rubocop:disable Metrics/ModuleLength
       P99_FACTOR = 2
+      # The least that limit is, in ms. The upstream baselines settle it, before
+      # any run on the owned engine (docs/plans/http2-engine.md, D8).
+      P99_FLOOR_MS = 25
       P99_CALLS = 100
       RSS_GROWTH_KB = 100 * 1024
       CONTROL_QUEUE = 1024
@@ -108,14 +111,15 @@ module Bench
         name = "#{process.fetch('role')} process: sibling p99 in the attack window"
         few, tally = tallies.find { |_, calls| calls.fetch("ok") < P99_CALLS }
         if few
-          return condition(name, "#{P99_FACTOR}x baseline p99",
+          return condition(name, "#{P99_FACTOR}x baseline p99, at least #{P99_FLOOR_MS} ms",
                            "#{tally.fetch('ok')} successful calls in the #{few} window, #{P99_CALLS} needed",
                            NOT_MEASURED)
         end
 
         base, observed = tallies.values.map { |calls| calls.fetch("latency_ms").fetch("p99") }
-        condition(name, "#{format('%.2f', base * P99_FACTOR)} ms (#{P99_FACTOR}x baseline #{format('%.2f', base)} ms)",
-                  format("%.2f ms", observed), observed <= base * P99_FACTOR)
+        limit = [base * P99_FACTOR, P99_FLOOR_MS].max
+        condition(name, "#{format('%.2f', limit)} ms (#{P99_FACTOR}x baseline #{format('%.2f', base)} ms, " \
+                        "at least #{P99_FLOOR_MS} ms)", format("%.2f ms", observed), observed <= limit)
       end
 
       # The largest sample in the sampling window, or the kernel's high-water

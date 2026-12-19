@@ -65,14 +65,18 @@ module Bench
       # Whether the soak is complete and replays without a fault.
       def passed? = status == "passed"
 
-      # For comparing soaks with each other (bench/lib/gate/): each side's
-      # highest RSS under load and its RSS after the final GC, in kB, keyed by
-      # lane and role.
-      def rss
+      # For comparing soaks with each other (bench/lib/gate/), keyed by lane and
+      # role: each side's highest RSS under load, and after the final GC its RSS,
+      # what glibc has allocated and the live heap slots' bytes, all in kB, and
+      # the number of those slots.
+      def memory_figures
         sides = @events.group_by { |event| event.values_at("lane", "role") }.select { |key, _| key.all? }
         sides.to_h do |key, rows|
           samples, post = memory_samples(rows)
-          [key, { peak: samples.filter_map { |sample| sample["rss_kb"] }.max, post_gc: post["rss_kb"] }]
+          allocated = post.values_at("uordblks", "hblkhd")
+          [key, { peak: samples.filter_map { |sample| sample["rss_kb"] }.max, post_gc: post["rss_kb"],
+                  allocated: (allocated.sum / 1024.0 if allocated.all?),
+                  slot_bytes: post["live_slot_bytes"]&.fdiv(1024), slots: post["heap_live_slots"] }]
         end
       end
 

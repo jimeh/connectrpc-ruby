@@ -1870,7 +1870,7 @@ default), and `--items` selects some of them:
 | `server` | `async-host` and `falcon-h2` in the `host-*` and `host-fresh-*` groups |
 | `client` | `threaded` in the `warm-*` groups and `per-call` in the `fresh-*` groups |
 | `memory` | both hosts in `push-idle-*` and `push-broadcast-*`, and the Async client in `fleet-idle-*` and `fleet-streams-*` |
-| `soak` | `bench:load-soak`, for both servers' RSS; each round is one soak of 20 s |
+| `soak` | `bench:load-soak`, for both servers' memory after the final GC; each round is one soak of 20 s |
 | `hardening` | the whole `async:hardening` matrix, once per engine |
 
 The whole baseline takes about 9 hours, so a run can be interrupted and
@@ -1911,7 +1911,8 @@ its command.
 | `inconclusive` | An engine's passes still differ by over 5% with the added rounds |
 | `not measured` | Evidence is missing or was refused; the report says why |
 
-The limits are in `bench/lib/gate/verdict.rb`. The hardening section lists the
+The limits are in `bench/lib/gate/verdict.rb`. The soak's RSS and its number of
+live slots are shown as `not judged`. The hardening section lists the
 probes' own verdicts and which conditions differ between the engines, without a
 verdict of its own. A probe run can be repeated only by name and with a written
 cause, for example `--rerun-probes pass1-3.4.12-hardening --cause "the VM paused"`.
