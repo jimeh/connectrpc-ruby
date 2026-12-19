@@ -2,39 +2,44 @@
 
 require "time"
 require_relative "../environment"
+require_relative "evidence"
 require_relative "store"
 
 module Bench
   module Gate
-    # Runs the units that are not complete, one at a time and in order. A
-    # failed unit does not stop the next one. An Interrupt stops the running
-    # tool, records its unit as interrupted and goes on to the caller.
+    # Measures the blocks that are not complete, one at a time and in order. A
+    # block's passes count only together, so one that fails ends the block's
+    # attempt, and the next attempt measures all of them. It does not stop the
+    # next block. An Interrupt stops the running tool, records its unit as
+    # interrupted and goes on to the caller.
     class Runner
       # A tool stops its own sides on SIGTERM, and renders what it has.
       STOP_S = 60
 
       # command: unit and results directory => [command, environment].
-      # source: the repository's current revision and state.
-      def initialize(store, units, command:, source: -> { Environment.git }, log: $stderr)
+      # problem: unit and evidence file => why it does not count, or nil.
+      # source: the checkout's current state, as Store.source gives it.
+      def initialize(store, command: store.plan.method(:command), problem: nil, source: Store.method(:source),
+                     log: $stderr)
         @store = store
-        @units = units
+        @plan = store.plan
         @command = command
+        @problem = problem || method(:refusal)
         @source = source
         @log = log
       end
 
-      # True when every unit is complete.
+      # True when every block is complete.
       def run
-        @store.locked do |lock|
-          pending = @units.reject { |unit| @store.complete?(unit) }
-          say("#{@units.size - pending.size} of #{@units.size} units are complete")
-          pending.each_with_index do |unit, index|
-            @store.check_source(@source.call)
-            say("[#{index + 1}/#{pending.size}] #{unit.id} (#{unit.engine})")
-            say("#{unit.id}: #{measure(unit, lock)}")
-          end
+        pending = @plan.blocks.reject { |block| @store.current(block) }
+        say("#{@plan.blocks.size - pending.size} of #{@plan.blocks.size} blocks are complete")
+        pending.each_with_index do |block, index|
+          @store.check_source(@source.call)
+          say("[#{index + 1}/#{pending.size}] #{block.id}")
+          attempt = @store.start(block)
+          block.units.all? { |unit| measure(attempt, unit) }
         end
-        @units.all? { |unit| @store.complete?(unit) }
+        @plan.blocks.all? { |block| @store.current(block) }
       end
 
       private
@@ -42,33 +47,52 @@ module Bench
       def say(message) = @log&.puts(message)
       def now = Time.now.utc.iso8601
 
-      def measure(unit, lock)
-        @store.clear(unit)
-        @store.update(unit, status: "running", engine: unit.engine, started_at: now, ended_at: nil, exit_status: nil,
-                            load_start: Environment.load_average, load_end: nil)
+      def refusal(unit, path)
+        Evidence.new(unit, path, source: @store.data["source"], cpus: @plan.cpus(unit)).problem
+      end
+
+      # True when the unit passed.
+      def measure(attempt, unit)
+        @store.update(attempt, unit, status: "running", engine: unit.engine, started_at: now,
+                                     load_start: Environment.load_average)
         outcome = { status: "interrupted" }
-        outcome = supervise(unit, lock)
-        outcome[:status]
+        outcome = supervise(attempt, unit)
+        say("#{unit.id} (#{unit.engine}): #{outcome.values_at(:status, :problem).compact.join(', ')}")
+        outcome[:status] == "passed"
       ensure
         Thread.handle_interrupt(Object => :never) do
-          @store.update(unit, **outcome, ended_at: now, load_end: Environment.load_average) if outcome
+          @store.update(attempt, unit, **outcome, ended_at: now, load_end: Environment.load_average) if outcome
         end
       end
 
-      def supervise(unit, lock)
-        command, environment = @command.call(unit, @store.results(unit))
+      def supervise(attempt, unit)
+        status = execute(unit, *@command.call(unit, @store.results(attempt, unit)))
+        file = @store.evidence(attempt, unit)
+        problem = rejected(unit, status, file)
+        return { status: "failed", problem: problem } if problem
+
+        { status: "passed", sha256: Store.digest(file) }
+      end
+
+      # Why the unit does not count, or nil.
+      def rejected(unit, status, file)
+        return status.exited? ? "exit #{status.exitstatus}" : "signal #{status.termsig}" unless status.success?
+        return "no results" unless File.exist?(file)
+
+        changed = @store.changes(@source.call)
+        changed ? "the source changed while it ran (#{changed})" : @problem.call(unit, file)
+      end
+
+      def execute(unit, command, environment)
         waiter = nil
-        begin
-          Thread.handle_interrupt(Object => :never) do
-            pid = Process.spawn(environment, *command, chdir: ROOT, in: File::NULL, pgroup: true, lock => lock)
-            waiter = Process.detach(pid)
-          end
-          status = waiter.value
-        ensure
-          Thread.handle_interrupt(Object => :never) { stop(unit, waiter) } if waiter&.alive?
+        Thread.handle_interrupt(Object => :never) do
+          pid = Process.spawn(environment, *command, chdir: ROOT, in: File::NULL, pgroup: true,
+                                                     @store.lock => @store.lock)
+          waiter = Process.detach(pid)
         end
-        passed = status.success? && File.exist?(@store.evidence(unit))
-        { status: passed ? "passed" : "failed", exit_status: status.exitstatus || "signal #{status.termsig}" }
+        waiter.value
+      ensure
+        Thread.handle_interrupt(Object => :never) { stop(unit, waiter) } if waiter&.alive?
       end
 
       def stop(unit, waiter)

@@ -1,8 +1,7 @@
 # frozen_string_literal: true
 
-require_relative "../hardening/summary"
-require_relative "../load_soak/summary"
-require_relative "../summary"
+require_relative "../hardening/matrix"
+require_relative "evidence"
 require_relative "plan"
 require_relative "store"
 require_relative "verdict"
@@ -10,39 +9,38 @@ require_relative "verdict"
 module Bench
   module Gate
     # Renders gate.md from a gate directory, also from a partial one. What to
-    # expect comes from the plan, so evidence that is missing, failed or from
-    # another engine than the pass asked for shows as "not measured".
+    # expect comes from the plan, and only evidence that its check accepts
+    # counts, so everything else shows as "not measured".
     class Report
-      # Each soak lane and role that runs connectrpc-async's HTTP/2.
-      SOAK_SIDES = [%w[transport client], %w[async server], %w[falcon server], %w[falcon client]].freeze
-
-      Cell = Data.define(:ruby, :item, :unit, :name, :entry, :results) do
-        def verdict = Verdict.cell(results)
-        def close? = verdict != Verdict::NOT_MEASURED && results.any?(&:close?)
+      # settled: the measurement rules ask for no more rounds of its group.
+      Cell = Data.define(:unit, :name, :entry, :results, :settled) do
+        def outcome = Verdict.cell(results)
+        def verdict = settled || outcome == Verdict::NOT_MEASURED ? outcome : Verdict::MORE_ROUNDS
+        def close? = outcome != Verdict::NOT_MEASURED && results.any?(&:close?)
       end
 
-      def initialize(directory, store: Store.load(directory))
-        @directory = directory
+      def initialize(store)
         @store = store
         @plan = store.plan
-        @observed = {}
         @lines = []
         evidence
       end
 
-      # The bench cells that the plan's rule gives more rounds: every cell whose
-      # passes drifted, or with a ratio so close to its limit that the noise of
-      # three rounds could decide it. Whoever runs the gate has no choice in it.
-      def extendable
-        @cells.select { |cell| cell.unit.rounds && !extended?(cell.unit) && cell.close? }
-              .map { |cell| cell.unit.cell }.uniq
+      # The bench cells that the measurement rules give more rounds: every cell
+      # whose passes drifted, or with a ratio so close to its limit that the
+      # noise of three rounds could decide it. Whoever runs the gate has no
+      # choice in it.
+      attr_reader :extendable
+
+      # The cells that stay inconclusive where more rounds are no option.
+      def repeatable
+        @cells.select { |cell| cell.verdict == Verdict::INCONCLUSIVE }.map { |cell| cell.unit.cell }.uniq
       end
 
       def render
         header
         overview
-        extensions
-        repeats
+        unsettled
         replacements
         unfinished
         @plan.rubies.each do |ruby|
@@ -67,58 +65,36 @@ module Bench
 
       # ---- evidence --------------------------------------------------------
 
-      # Reads every complete unit: its rounds' figures keyed by [name, entry],
-      # or a hardening unit's probes. A unit with a run on another engine has
-      # none.
+      # Reads every complete block's units again, as the runner did.
       def evidence
-        @evidence = @plan.units.to_h { |unit| [unit, (figures(unit) if @store.complete?(unit))] }
+        @problems = {}
+        @evidence = @plan.blocks.flat_map do |block|
+          attempt = @store.current(block)
+          block.units.map { |unit| [unit, (figures(attempt, unit) if attempt)] }
+        end.to_h
         judged = @plan.units.select { |unit| unit.pass == 1 && !unit.added && Verdict::METRICS.key?(unit.item) }
-        @cells = judged.flat_map { |unit| cells(unit) }
+        cells = judged.flat_map { |unit| cells(unit) }
+        @extendable = cells.select { |cell| cell.unit.rounds && !extended?(cell.unit) && cell.close? }
+                           .map { |cell| cell.unit.cell }.uniq
+        @cells = cells.map { |cell| cell.with(settled: !@extendable.include?(cell.unit.cell)) }
       end
 
-      def figures(unit)
-        engines, found = case unit.item
-                         when "soak" then soak(unit)
-                         when "hardening" then probes(unit)
-                         else bench(unit)
-                         end
-        @observed[unit] = engines
-        found if engines == [unit.engine]
-      end
-
-      def bench(unit)
-        summary = Summary.new(@store.evidence(unit))
-        [summary.engines, summary.figures.transform_keys { |_ruby, group, entry| [group, entry] }]
-      end
-
-      def soak(unit)
-        summary = LoadSoak::Summary.new(File.readlines(@store.evidence(unit)))
-        [summary.engines.values_at(*SOAK_SIDES).uniq,
-         summary.rss.transform_values { |figures| figures.transform_values { |value| [value] if value } }]
-      end
-
-      def probes(unit)
-        probes = read_probes(@store.evidence(unit))
-        # A server that died before its last report has no engine here. Its
-        # probe already fails for that.
-        engines = probes.values.flat_map { |probe| probe.fetch("h2_engine", {}).values }.compact
-        [engines.map { |roles| roles["server"] }.uniq, probes]
-      end
-
-      def read_probes(path)
-        Hardening::Summary.new(File.readlines(path)).probes
-                          .to_h { |probe| [probe.values_at("probe", "host", "configuration"), probe] }
+      def figures(attempt, unit)
+        found = Evidence.new(unit, @store.evidence(attempt, unit), source: @store.data["source"],
+                                                                   cpus: @plan.cpus(unit))
+        @problems[unit] = found.problem
+        found.figures
       end
 
       def cells(unit)
-        names = unit.group ? unit.group.entries.map { |entry| [unit.name, entry.id] } : SOAK_SIDES
+        names = unit.group ? unit.group.entries.map { |entry| [unit.name, entry.id] } : Evidence::SOAK_SIDES
         names.map do |name, entry|
           passes = passes(unit).map { |units| units.map { |one| @evidence[one]&.fetch([name, entry], nil) || {} } }
           results = Verdict::METRICS.fetch(unit.item).map do |metric|
             values = passes.map { |parts| pooled(parts.map { |figures| figures[metric.id] }) }
             Verdict.judge(metric, values, @plan.engines)
           end
-          Cell.new(unit.ruby, unit.item, unit, name, entry, results)
+          Cell.new(unit, name, entry, results, true)
         end
       end
 
@@ -139,22 +115,23 @@ module Bench
       def header
         data = @store.data
         environment = data["environment"]
-        states = @plan.units.map { |unit| @store.state(unit) }
-        loads = states.flat_map { |state| [state["load_start"], state["load_end"]] }.filter_map { |load| load&.first }
-        replaced = @plan.units.count { |unit| @store.replaced(unit).any? }
+        attempts = @plan.blocks.filter_map { |block| @store.current(block) }
+        loads = attempts.flat_map { |attempt| attempt.units.values }
+                        .flat_map { |state| [state["load_start"], state["load_end"]] }.filter_map { |load| load&.first }
+        replaced = @plan.blocks.count { |block| @store.earlier(block).any? }
         line("# HTTP/2 engine gate")
         purpose = @plan.compares? ? "compares the owned engine with upstream" : "is an upstream baseline"
         line("Limits and method: `docs/plans/http2-engine.md`, D8. This report #{purpose}.")
         @lines.push(
-          "- Revision: #{data['revision']}#{' (dirty tree)' if data['dirty']}",
+          "- Revision: #{data['source']['revision']}",
           "- Machine: #{environment['machine'] || 'unnamed'}; #{environment['cpu_model']}, " \
           "#{environment['logical_cpus']} logical CPUs; kernel #{environment['kernel']}",
           "- CPU pinning: #{pinning}",
-          "- Passes: #{@plan.engines.join(', ')}; engines observed: #{observed}; rounds #{rounds}",
+          "- Passes: #{@plan.engines.join(', ')}; rounds #{rounds}",
           "- Load average (1 min) at the units' starts and ends: " \
           "#{loads.empty? ? 'unknown' : loads.minmax.join(' to ')}",
-          "- Units complete: #{@plan.units.count { |unit| @store.complete?(unit) }} of #{@plan.units.size}" \
-          "#{"; #{replaced} with replaced results" if replaced.positive?}", ""
+          "- Units measured: #{@evidence.values.compact.size} of #{@plan.units.size}" \
+          "#{"; blocks with earlier attempts: #{replaced}" if replaced.positive?}", ""
         )
         shortfalls.each { |text| line("**#{text}**") }
       end
@@ -174,32 +151,27 @@ module Bench
         @plan.items.include?("soak") ? "#{sets}; the soak is unpinned" : sets
       end
 
-      def observed
-        engines = @observed.values.flatten.uniq.map { |engine| engine || "unreported" }
-        engines.empty? ? "none" : engines.join(", ")
-      end
-
       # What keeps these results from being gate evidence at all.
       def shortfalls
         settings = @plan.settings
         texts = []
-        texts << "The tree was not known to be clean." unless @store.data["dirty"] == false
-        texts << "The gate needs #{Plan::ROUNDS} rounds." if settings["rounds"] < Plan::ROUNDS
-        texts << "The gate needs pinned CPUs." if settings["cpus"].empty?
+        texts << "The gate needs exactly #{Plan::ROUNDS} rounds." if settings["rounds"] != Plan::ROUNDS
+        texts << "The gate needs separate CPU sets for client and server." unless Plan.separated?(settings["cpus"])
         texts.map { |text| "Not gate evidence: #{text}" }
       end
 
       def overview
         line("## Overview")
         rows = Verdict::METRICS.keys.intersection(@plan.items).map do |item|
-          verdicts = @cells.select { |cell| cell.item == item }.map(&:verdict).tally
+          verdicts = @cells.select { |cell| cell.unit.item == item }.map(&:verdict).tally
           [item, verdicts.values.sum, *outcomes.map { |verdict| verdicts.fetch(verdict, 0) }]
         end
         table(["Item", "Cells", *outcomes], rows)
         line("A cell is one Ruby, group and variant with its TLS mode; nothing is pooled across cells. Values are " \
              "medians over a pass's rounds. Drift is the difference of an engine's two passes relative to the " \
              "smaller one, the larger of both engines. Above #{percent(Verdict::DRIFT_MOST)} in any metric the cell " \
-             "is inconclusive.")
+             "is inconclusive. #{Verdict::MORE_ROUNDS.capitalize} means that the rules add rounds before they judge " \
+             "the cell.")
         limits = @plan.items.flat_map { |item| Verdict::METRICS.fetch(item, []) }.uniq
         return unless @plan.compares?
 
@@ -209,78 +181,71 @@ module Bench
 
       def outcomes
         compared = @plan.compares? ? [Verdict::PASS, Verdict::FAIL] : [Verdict::BASELINE]
-        [*compared, Verdict::INCONCLUSIVE, Verdict::NOT_MEASURED]
+        [*compared, Verdict::MORE_ROUNDS, Verdict::INCONCLUSIVE, Verdict::NOT_MEASURED]
       end
 
       def percent(share) = share.infinite? ? "no base" : format("%.1f%%", share * 100)
 
-      def extensions
-        cells = extendable
-        return if cells.empty?
+      def unsettled
+        return if extendable.empty? && repeatable.empty?
 
-        line("## Groups that need more rounds")
-        line("A cell of these #{cells.size} groups drifted or is close to a limit, so their verdicts are not final. " \
-             "This command adds #{Plan::ADDED_ROUNDS} rounds to every pass of each: #{cells.join(', ')}.")
-        line("```sh\n#{@plan.run_command(@directory, '--extend')}\n```")
-      end
-
-      def repeats
-        units = (@cells.select { |cell| cell.verdict == Verdict::INCONCLUSIVE }.map { |cell| cell.unit.cell } -
-          extendable).uniq
-        return if units.empty?
-
-        line("## Inconclusive units")
-        line("These #{units.size} units drifted, and more rounds are not an option. This command measures just them " \
-             "again, in every pass:")
-        line("```sh\n#{@plan.run_command(@directory, '--repeat', units.join(','), '--cause', 'inconclusive')}\n```")
+        line("## Groups to measure further")
+        if extendable.any?
+          line("A cell in each of these drifted or is close to a limit, so every pass needs " \
+               "#{Plan::ADDED_ROUNDS} more rounds: #{extendable.join(', ')}.")
+        end
+        if repeatable.any?
+          line("These drifted where more rounds are no option, so they are measured again " \
+               "from the start: #{repeatable.join(', ')}.")
+        end
+        line("This command does that, along with anything that is not measured yet:")
+        line("```sh\n#{@plan.run_command(@store.directory, '--settle')}\n```")
       end
 
       def replacements
-        units = @plan.units.select { |unit| @store.replaced(unit).any? }
-        return if units.empty?
+        rows = @plan.blocks.flat_map do |block|
+          @store.earlier(block).map { |one| [block.id, one.number, one.cause, failures(block, one)] }
+        end
+        return if rows.empty?
 
-        line("## Replaced results")
-        line("An earlier attempt left results that a later one replaced. A probe listed here failed or had an error " \
-             "then and has another verdict now; its earlier failure counts unless the cause explains it.")
-        table(["Unit", "Cause", "Results", "Probes that changed"], units.flat_map do |unit|
-          @store.replaced(unit).map { |path, cause| [unit.id, cause, File.dirname(path), changed(unit, path)] }
-        end)
+        line("## Earlier attempts")
+        line("None of their results count above. They stay in `attempts/<block>/<attempt>/`. A probe listed here " \
+             "failed or had an error then and has another verdict now, or none. Its earlier failure counts unless " \
+             "the cause explains it.")
+        table(["Block", "Attempt", "Cause", "Probes that changed"], rows)
       end
 
-      def changed(unit, path)
-        return "-" unless unit.item == "hardening"
+      def failures(block, attempt)
+        unit = block.units.first
+        path = @store.evidence(attempt, unit)
+        return "-" unless unit.item == "hardening" && File.exist?(path)
 
         now = @evidence[unit] || {}
-        probes = read_probes(path).reject do |key, probe|
+        probes = Evidence.probes(File.readlines(path)).reject do |key, probe|
           probe["verdict"] == "pass" || probe["verdict"] == now.dig(key, "verdict")
         end
         probes.empty? ? "none" : probes.map { |key, probe| "#{key.join(' ')} (#{probe['verdict']})" }.join(", ")
       end
 
       def unfinished
-        rows = @plan.units.reject { |unit| @evidence[unit] }.map do |unit|
-          [unit.id, @store.complete?(unit) ? "measured #{@observed[unit].join(', ')}" : status(unit)]
+        rows = @plan.blocks.filter_map do |block|
+          problems = block.units.filter_map { |unit| "#{unit.id}: #{@problems[unit]}" if @problems[unit] }
+          next if @store.current(block) && problems.empty?
+
+          [block.id, problems.first || @store.attempts(block).last&.cause || "not run"]
         end
         return if rows.empty?
 
-        line("## Units without evidence")
-        table(%w[Unit State], rows)
-        line("Run what is missing with:\n\n```sh\n#{@plan.run_command(@directory)}\n```")
-      end
-
-      def status(unit)
-        state = @store.state(unit)
-        return "not run" if state.empty?
-        return "results missing" if state["status"] == "passed"
-
-        "#{state['status']}#{" (exit #{state['exit_status']})" if state['exit_status']}"
+        line("## Blocks without evidence")
+        table(%w[Block State], rows)
+        line("Measure what is missing with:\n\n```sh\n#{@plan.run_command(@store.directory)}\n```")
       end
 
       # ---- results ---------------------------------------------------------
 
       def results(ruby, item)
         line("### #{item.capitalize}")
-        rows = @cells.select { |cell| cell.ruby == ruby && cell.item == item }.flat_map do |cell|
+        rows = @cells.select { |cell| cell.unit.ruby == ruby && cell.unit.item == item }.flat_map do |cell|
           cell.results.map do |result|
             [cell.name, cell.entry, result.metric.label, *result.values.map { |value| number(value, result.metric) },
              result.drift ? percent(result.drift) : "-", *([ratio(result)] if @plan.compares?), cell.verdict]

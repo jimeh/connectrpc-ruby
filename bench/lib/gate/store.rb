@@ -1,26 +1,47 @@
 # frozen_string_literal: true
 
+require "digest"
 require "fileutils"
 require "json"
 require "open3"
-require "time"
 require_relative "../environment"
+require_relative "../sides"
+require_relative "evidence"
 require_relative "plan"
 
 module Bench
   module Gate
-    # A gate directory: gate.json, with the settings and revision of the first
-    # start and the state of every unit, and units/<unit id>/, each with one
-    # tool's results. Only "passed" counts as complete. "running" is what a
-    # killed gate run leaves behind, and a unit without a state has not run.
-    # Results that another attempt replaces move to replaced/ with their cause.
+    # A gate directory: gate.json, and each tool's results in
+    # attempts/<block>/<number>/<unit>/. gate.json holds the settings and source
+    # of the first start, the cells with added rounds, and every attempt to
+    # measure a block. Only a block's last attempt counts, and only when all of
+    # its units passed. An attempt is recorded before it measures anything, and
+    # its results are never moved, deleted or written again, so a killed gate
+    # run leaves at most an attempt that does not count.
     class Store
-      SOURCE = %w[revision dirty diff_sha256].freeze
       MACHINE = %w[machine cpu_model logical_cpus kernel].freeze
-      # The file whose absence means a unit's results are gone.
-      EVIDENCE = { "soak" => "events.jsonl" }.freeze
+      # What a measurement runs on and git does not cover: the bundles' ignored
+      # locks and the built Go peer.
+      FILES = ["Gemfile.lock", "gems/connectrpc-async/Gemfile.lock", "gems/connectrpc-falcon/Gemfile.lock",
+               Sides::PEER.delete_prefix("#{ROOT}/")].freeze
 
-      attr_reader :data
+      # cause: why a later attempt replaced it, when no unit of it failed.
+      Attempt = Data.define(:block, :number, :data) do
+        def units = data["units"]
+        def state(unit) = units.fetch(unit.id, {})
+        def passed? = !data["cause"] && block.units.all? { |unit| state(unit)["status"] == "passed" }
+
+        def cause
+          return data["cause"] if data["cause"]
+
+          unit = block.units.find { |one| state(one)["status"] != "passed" }
+          return "interrupted before #{unit.id}" if state(unit).empty?
+
+          "#{unit.id}: #{state(unit).values_at('status', 'problem').compact.join(', ')}"
+        end
+      end
+
+      attr_reader :directory, :data, :lock
 
       def self.path(directory) = File.join(directory, "gate.json")
 
@@ -30,27 +51,42 @@ module Bench
         raise ArgumentError, "#{directory} has no gate.json; start one with `#{COMMAND} run`"
       end
 
-      # Opens the directory for a run, or creates it. Evidence of one gate
-      # comes from one revision and one set of settings.
-      def self.start(directory, settings, source: Environment.git)
+      # The revision and files that the tools run from.
+      def self.source
+        files = FILES.to_h do |name|
+          file = File.join(ROOT, name)
+          [name, (Digest::SHA256.file(file).hexdigest if File.exist?(file))]
+        end
+        { **Environment.git.slice("revision", "dirty"), "files" => files }
+      end
+
+      # Opens the directory for a run, or creates it, and holds it for the
+      # block. The lock goes to the running tool too, so that a tool outliving a
+      # killed gate run still holds it. Evidence of one gate comes from one
+      # clean source and one set of settings.
+      def self.open(directory, settings, source: self.source)
         refuse_tracked(directory)
-        unless File.exist?(path(directory))
-          raise ArgumentError, "#{directory} holds something else" if Dir.exist?(directory) && !Dir.empty?(directory)
+        raise ArgumentError, "the checkout has local changes; commit or remove them first" unless
+          source["dirty"] == false
 
-          FileUtils.mkdir_p(directory)
-          environment = Environment.run(machine: settings["machine"], settings: {}).slice(*MACHINE)
-          return new(directory, { "settings" => settings, **source.slice(*SOURCE), "environment" => environment,
-                                  "extended" => [], "units" => {} }).tap(&:save)
-        end
+        FileUtils.mkdir_p(directory)
+        File.open(File.join(directory, "gate.lock"), File::RDWR | File::CREAT) do |lock|
+          raise ArgumentError, "another gate run, or a tool it started, still uses #{directory}" unless
+            lock.flock(File::LOCK_EX | File::LOCK_NB)
 
-        load(directory).tap do |store|
-          changed = settings.keys.reject { |key| store.data["settings"][key] == settings[key] }
-          if changed.any?
-            raise ArgumentError, "#{directory} was started with other settings (#{changed.join(', ')}); it resumes " \
-                                 "with: #{store.plan.run_command(directory)}"
-          end
-          store.check_source(source)
+          store = File.exist?(path(directory)) ? load(directory) : create(directory, settings, source)
+          store.hold(lock)
+          store.check(settings, source)
+          yield store
         end
+      end
+
+      def self.create(directory, settings, source)
+        raise ArgumentError, "#{directory} holds something else" unless Dir.children(directory) == ["gate.lock"]
+
+        environment = Environment.run(machine: settings["machine"], settings: {}).slice(*MACHINE)
+        new(directory, { "settings" => settings, "source" => source, "environment" => environment, "extended" => [],
+                         "attempts" => {} }).tap(&:save)
       end
 
       # Results inside the repository would count as a change of it.
@@ -62,76 +98,92 @@ module Bench
         raise ArgumentError, "#{directory} is in the repository and not ignored; use vendor/bench/<name>" if
           status.exitstatus == 1
       end
-      private_class_method :refuse_tracked
+      private_class_method :create, :refuse_tracked
 
       def initialize(directory, data)
         @directory = directory
         @data = data
       end
 
-      def check_source(source)
-        return if data.slice(*SOURCE) == source.slice(*SOURCE)
+      def hold(lock) = @lock = lock
 
-        raise ArgumentError, "#{@directory} was started at #{describe(data)}, and this is #{describe(source)}; " \
-                             "start a new directory"
-      end
-
-      # Holds the directory for the block. The lock goes to the running tool
-      # too, so that a tool outliving a killed gate run still holds it.
-      def locked
-        File.open(File.join(@directory, "gate.lock"), File::RDWR | File::CREAT) do |lock|
-          raise ArgumentError, "another gate run, or a tool it started, still uses #{@directory}" unless
-            lock.flock(File::LOCK_EX | File::LOCK_NB)
-
-          yield lock
+      def check(settings, source)
+        changed = settings.keys.reject { |key| data["settings"][key] == settings[key] }
+        if changed.any?
+          raise ArgumentError, "#{@directory} was started with other settings (#{changed.join(', ')}); it resumes " \
+                               "with: #{plan.run_command(@directory)}"
         end
+        check_source(source)
       end
 
-      def plan = Plan.new(data["settings"], extended: data["extended"])
+      def check_source(source)
+        changed = changes(source)
+        return unless changed
 
-      # Gives these cells more rounds, in every pass.
-      def extend_cells(cells)
-        data["extended"] |= cells
-        save
+        raise ArgumentError, "#{@directory} was started on another source (#{changed}); start a new directory"
       end
+
+      # What differs from the source of the first start, or nil.
+      def changes(source)
+        was = data["source"]
+        return "revision #{was['revision'][0, 12]}, now #{source['revision'][0, 12]}" if
+          was["revision"] != source["revision"]
+        return "local changes" if source["dirty"] != false
+
+        files = was["files"].keys.reject { |name| was["files"][name] == source["files"][name] }
+        files.join(", ") if files.any?
+      end
+
+      def plan = @plan ||= Plan.new(data["settings"], extended: data["extended"])
+
+      def attempts(block)
+        data["attempts"].fetch(block.id, []).each_with_index.map { |one, index| Attempt.new(block, index + 1, one) }
+      end
+
+      # The block's last attempt if it counts, or nil.
+      def current(block)
+        last = attempts(block).last
+        last if last&.passed? && block.units.all? { |unit| intact?(last, unit) }
+      end
+
+      # Every attempt that does not count, with the cause.
+      def earlier(block) = attempts(block) - [current(block)].compact
 
       # Absolute, since the tools run in the repository's root.
-      def results(unit) = File.expand_path(File.join(@directory, "units", unit.id))
-      def evidence(unit) = File.join(results(unit), EVIDENCE.fetch(unit.item, "results.jsonl"))
-      def state(unit) = data["units"].fetch(unit.id, {})
-      def complete?(unit) = state(unit)["status"] == "passed" && File.exist?(evidence(unit))
-
-      # Makes room for an attempt, so attempts never mix. What an earlier one
-      # left moves to replaced/, since it may hold failures that a reader has
-      # to know about.
-      def clear(unit)
-        if File.exist?(evidence(unit))
-          replaced = state(unit).fetch("replaced", [])
-          kept = File.join("replaced", "#{unit.id}-#{replaced.size + 1}")
-          FileUtils.mkdir_p(File.join(@directory, "replaced"))
-          File.rename(results(unit), File.join(@directory, kept))
-          cause = state(unit)["cause"] || "#{state(unit)['status']} (exit #{state(unit)['exit_status'] || 'unknown'})"
-          update(unit, cause: nil, replaced: [*replaced, { "results" => kept, "cause" => cause }])
-        end
-        FileUtils.rm_rf([results(unit), File.join(@directory, "units", ".work", unit.id)])
-        FileUtils.mkdir_p(File.dirname(results(unit)))
+      def results(attempt, unit)
+        File.expand_path(File.join(@directory, "attempts", attempt.block.id, attempt.number.to_s, unit.id))
       end
 
-      # The evidence files that later attempts replaced, with their causes.
-      def replaced(unit)
-        state(unit).fetch("replaced", []).map do |one|
-          [File.join(@directory, one["results"], File.basename(evidence(unit))), one["cause"]]
-        end
+      def evidence(attempt, unit) = File.join(results(attempt, unit), Evidence::FILES[unit.item])
+
+      # Records a new attempt, which replaces the earlier ones as a whole.
+      def start(block)
+        last = attempts(block).last
+        last.data["cause"] = "its results are missing or changed" if last&.passed?
+        (data["attempts"][block.id] ||= []) << { "units" => {} }
+        save
+        attempts(block).last
       end
 
-      def update(unit, **fields)
-        data["units"][unit.id] = state(unit).merge(fields.transform_keys(&:to_s))
+      def update(attempt, unit, **fields)
+        attempt.units[unit.id] = attempt.state(unit).merge(fields.transform_keys(&:to_s))
         save
       end
 
-      # Has complete units measured again for a reason that stays on record.
-      def repeat(units, cause)
-        units.select { |unit| complete?(unit) }.each { |unit| update(unit, status: "pending", cause: cause) }
+      # Applies the measurement rules' outcome: the cells to extend get their
+      # added rounds, and all rounds of those to repeat count no longer.
+      def settle(extend:, repeat:)
+        data["extended"] |= extend
+        replace(plan.blocks.select { |block| repeat.include?(block.cell) }, "inconclusive")
+      end
+
+      # Has probe runs measured again, for a cause outside the server.
+      def rerun_probes(ids, cause)
+        blocks = plan.blocks.select { |block| block.item == "hardening" && current(block) }
+        unknown = (ids - blocks.map(&:id)).join(", ")
+        raise ArgumentError, "no complete probe run #{unknown}; gate.md names them" unless unknown.empty?
+
+        replace(blocks.select { |block| ids.include?(block.id) }, cause)
       end
 
       def save
@@ -140,9 +192,20 @@ module Bench
         File.rename(temporary, self.class.path(@directory))
       end
 
+      def self.digest(path) = Digest::SHA256.file(path).hexdigest
+
       private
 
-      def describe(source) = "#{source['revision'].to_s[0, 12]}#{' with local changes' if source['dirty']}"
+      def replace(blocks, cause)
+        blocks.filter_map { |block| current(block) }.each { |attempt| attempt.data["cause"] = cause }
+        @plan = nil
+        save
+      end
+
+      def intact?(attempt, unit)
+        file = evidence(attempt, unit)
+        File.exist?(file) && self.class.digest(file) == attempt.state(unit)["sha256"]
+      end
     end
   end
 end

@@ -1851,7 +1851,7 @@ mise run bench:gate -- run --list                        # every unit, with esti
 mise run bench:gate -- run vendor/bench/gate-baseline \
   --cpus "client=0-1,server=2-3,driver=4-5" --machine desk
 mise run bench:gate -- run vendor/bench/gate-baseline \
-  --cpus "client=0-1,server=2-3,driver=4-5" --machine desk --extend
+  --cpus "client=0-1,server=2-3,driver=4-5" --machine desk --settle
 mise run bench:gate -- run vendor/bench/gate-server \
   --engines upstream,owned,owned,upstream --items server,hardening
 mise run bench:gate -- report vendor/bench/gate-baseline # writes gate.md, also from a partial run
@@ -1872,28 +1872,44 @@ default), and `--items` selects some of them:
 | `hardening` | the whole `async:hardening` matrix, once per engine |
 
 The whole baseline takes about 9 hours, so a run can be interrupted and
-continued. Each bench group, soak and probe matrix is one unit, run by the
-existing tool into `DIR/units/<unit>/`. `DIR/gate.json` records the settings, the
-revision, and each unit's times, load average and exit status. Repeating the
-command skips the complete units and measures an interrupted or failed one
-again from the start. Results that a new attempt replaces move to
-`DIR/replaced/`, and the report lists them with their cause. It refuses other settings, another revision or changed
-local files, so leave the checkout alone until the run is done. Go reference
-runs are left out, since nothing here depends on them.
+continued by repeating the command. The passes of a group count only together: if
+one fails or is interrupted, the next run measures all of them again. Every
+attempt has its own directory, `DIR/attempts/<block>/<attempt>/<unit>/`, where a
+block is a group's passes, a soak's passes or one probe run. Nothing in it is
+overwritten. `DIR/gate.json` records the settings, the source, and every attempt
+with its times, load average, outcome and a digest of its results.
+
+A gate runs from one clean checkout. It records the revision, the ignored
+`Gemfile.lock` files and the built Go peer, checks them before and after every
+unit, and refuses a checkout with local changes. Leave the checkout alone until
+the run is done. A tool's results count only when they show a finished run of
+that unit on that source, engine and CPU set, with every figure
+(`bench/lib/gate/evidence.rb`). Go reference runs are left out, since nothing here
+depends on them.
 
 The report compares a cell only with itself: one Ruby, group, variant and TLS
 mode. The [measurement rules](plans/http2-engine.md#measurement-rules) say when a
-group needs more than its 3 rounds. `--extend` applies them to the results so
-far: it adds 2 rounds to every pass of each group that needs them, and you cannot
-choose the groups. Run it once everything else is complete.
+group needs more rounds or has to be repeated. `--settle` applies them to the
+results so far and then measures what they ask for, so nobody chooses the groups.
+Run it once everything is measured, and again for as long as the report prints
+its command.
 
-If an engine's two passes differ by more than 5% in any metric, the cell is
-`inconclusive`. Once more rounds are not an option, the report prints the
-`--repeat` command that measures those units again in every pass. `--repeat` needs
-a `--cause`, which stays on record. Missing or failed evidence is `not measured`.
+| Cell | Meaning |
+| --- | --- |
+| `pass`, `fail` | Final |
+| `baseline` | Both passes are upstream, so there is nothing to compare |
+| `needs more rounds` | The group drifted or is close to a limit with 3 rounds |
+| `inconclusive` | An engine's passes still differ by over 5%, where more rounds are no option |
+| `not measured` | Evidence is missing or was refused; the report says why |
+
 The limits are in `bench/lib/gate/verdict.rb`. The hardening section lists the
 probes' own verdicts and which conditions differ between the engines, without a
-verdict of its own.
+verdict of its own. A probe run can be repeated only by name and with a written
+cause, for example `--rerun-probes pass1-3.4.12-hardening --cause "the VM paused"`.
+The report then shows the cause beside the probes that had failed before.
+
+`--rounds` other than 3, or no separate CPU sets for client and server, is fine
+for a smoke run. The report says that the result is then no gate evidence.
 
 Once started, a run needs no network. The task itself checks the Go modules
 first, which needs none either when they are in the module cache.
@@ -1903,8 +1919,8 @@ role. A pass on `owned` is refused before it starts if a selected role has no
 owned engine yet. The `memory` item covers both roles (the `push-*` groups are
 the server's), and so does `soak`. The load soak has no CPU pinning.
 
-`spec/bench_gate_spec.rb` tests the order, resuming and the verdicts with stub
-tools and synthetic results.
+`spec/bench_gate_spec.rb` tests the order, resuming, the evidence check and the
+verdicts with stub tools and synthetic results.
 
 ## Official browser development
 

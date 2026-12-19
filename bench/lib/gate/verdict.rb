@@ -20,7 +20,7 @@ module Bench
       Metric = Data.define(:id, :label, :digits, :margin, :least, :most) do
         def initialize(least: nil, most: nil, **) = super
         def meets?(ratio) = least ? ratio >= least : ratio <= most
-        def near?(ratio) = (ratio - (least || most)).abs <= margin
+        def near?(ratio) = Verdict.rounded((ratio - (least || most)).abs) <= margin
         def limit = least ? "at least #{percent(least)}" : "at most #{percent(most)}"
         def percent(share) = "#{(share * 100).round}%"
       end
@@ -33,6 +33,9 @@ module Bench
                   "soak" => [RSS_PEAK, RSS_POST_GC] }.freeze
 
       NOT_MEASURED = "not measured"
+      # The measurement rules add rounds to the cell's group first, whatever
+      # its ratios say so far.
+      MORE_ROUNDS = "needs more rounds"
       INCONCLUSIVE = "inconclusive"
       FAIL = "fail"
       PASS = "pass"
@@ -55,7 +58,9 @@ module Bench
         return Result.new(metric, values, nil, nil, NOT_MEASURED) if values.any?(&:nil?)
 
         drift = [upstream, owned].reject(&:empty?).map { |passes| drift(passes) }.max
-        ratio = owned.sum.fdiv(owned.size) / upstream.sum.fdiv(upstream.size) if owned.any? && upstream.sum.positive?
+        if owned.any? && upstream.sum.positive?
+          ratio = rounded(owned.sum.fdiv(owned.size) / upstream.sum.fdiv(upstream.size))
+        end
         Result.new(metric, values, drift, ratio, verdict(metric, drift, ratio))
       end
 
@@ -64,8 +69,12 @@ module Bench
         low, high = passes.minmax
         return 0.0 if low == high
 
-        low.positive? ? (high - low).fdiv(low) : Float::INFINITY
+        low.positive? ? rounded((high - low).fdiv(low)) : Float::INFINITY
       end
+
+      # Keeps binary fractions from deciding a comparison: 0.98 - 0.95 is
+      # slightly more than 0.03 as Floats.
+      def rounded(share) = share.round(9)
 
       def verdict(metric, drift, ratio)
         return INCONCLUSIVE if drift > DRIFT_MOST

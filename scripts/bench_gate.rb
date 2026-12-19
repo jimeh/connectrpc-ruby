@@ -6,11 +6,11 @@
 #   mise run bench:gate -- run --list
 #   mise run bench:gate -- run vendor/bench/gate-baseline --cpus "client=0-1,server=2-3,driver=4-5"
 #   mise run bench:gate -- run vendor/bench/gate --engines upstream,owned,owned,upstream --items server
-#   mise run bench:gate -- run vendor/bench/gate-baseline --cpus "client=0-1,server=2-3,driver=4-5" --extend
+#   mise run bench:gate -- run vendor/bench/gate-baseline --cpus "client=0-1,server=2-3,driver=4-5" --settle
 #   mise run bench:gate -- report vendor/bench/gate-baseline
 #
-# Running a `run` command again continues it. `run` exits 0 when every unit is
-# complete, 1 when one failed and 130 when it was interrupted.
+# Running a `run` command again continues it. `run` exits 0 when everything is
+# measured, 1 when something failed and 130 when it was interrupted.
 require "optparse"
 require_relative "../bench/lib/gate/estimate"
 require_relative "../bench/lib/gate/plan"
@@ -49,25 +49,25 @@ parser = OptionParser.new do |opts|
     settings["groups"] = list
   end
   opts.on("--machine NAME", "Machine label recorded with the results") { |name| settings["machine"] = name }
-  opts.on("--extend", "Also add #{Bench::Gate::Plan::ADDED_ROUNDS} rounds to the groups that the report says need " \
-                      "them") { options[:extend] = true }
-  opts.on("--repeat LIST", Array, "Measure only these complete units again, in every pass: RUBY/GROUP, RUBY/soak " \
-                                  "or RUBY/hardening; needs --cause") { |list| options[:repeat] = list }
-  opts.on("--cause TEXT", "Why --repeat is needed, recorded with the results it replaces") do |cause|
+  opts.on("--settle", "First apply the measurement rules: add #{Bench::Gate::Plan::ADDED_ROUNDS} rounds to the " \
+                      "groups that need them, and repeat those that stay inconclusive") { options[:settle] = true }
+  opts.on("--rerun-probes LIST", Array, "First set these probe runs aside, named as in gate.md, for a cause outside " \
+                                        "the server; needs --cause") { |list| options[:rerun] = list }
+  opts.on("--cause TEXT", "The cause for --rerun-probes, kept with the earlier results") do |cause|
     options[:cause] = cause
   end
   opts.on("--list", "Print every unit with its estimated time and exit") { options[:list] = true }
 end
 command, directory, *rest = parser.parse!(ARGV)
 abort parser.help unless %w[run report].include?(command) && rest.empty? && (directory || options[:list])
-abort "--repeat and --cause go together" unless options.key?(:repeat) == options.key?(:cause)
+abort "--rerun-probes and --cause go together" unless options.key?(:rerun) == options.key?(:cause)
 abort "--cause needs a reason" if options[:cause]&.strip&.empty?
 
 begin
   if command == "report"
     abort "report takes no options" unless settings.empty? && options.empty?
     path = File.join(directory, "gate.md")
-    File.write(path, Bench::Gate::Report.new(directory).render)
+    File.write(path, Bench::Gate::Report.new(Bench::Gate::Store.load(directory)).render)
     puts "Report: #{path}"
     exit
   end
@@ -78,16 +78,18 @@ begin
     exit
   end
 
-  problems = plan.problems(options[:repeat] ? plan.passes_of(options[:repeat]) : plan.units)
+  problems = plan.problems
   abort "Cannot start:\n  #{problems.join("\n  ")}" unless problems.empty?
 
-  store = Bench::Gate::Store.start(directory, plan.settings)
-  store.extend_cells(Bench::Gate::Report.new(directory).extendable) if options[:extend]
-  plan = store.plan
-  units = options[:repeat] ? plan.passes_of(options[:repeat]) : plan.units
-  store.repeat(units, options[:cause]) if options[:repeat]
   Bench::Runner.trap_term
-  complete = Bench::Gate::Runner.new(store, units, command: plan.method(:command)).run
+  complete = Bench::Gate::Store.open(directory, plan.settings) do |store|
+    if options[:settle]
+      report = Bench::Gate::Report.new(store)
+      store.settle(extend: report.extendable, repeat: report.repeatable)
+    end
+    store.rerun_probes(options[:rerun], options[:cause]) if options[:rerun]
+    Bench::Gate::Runner.new(store).run
+  end
   warn "Report: #{Bench::Gate::COMMAND} report #{directory}"
   exit(complete ? 0 : 1)
 rescue ArgumentError => e

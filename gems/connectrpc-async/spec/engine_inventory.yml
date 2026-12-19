@@ -62,7 +62,13 @@ files:
       - { match: "accepts Transport and HTTP1Transport origins with a bare root path", role: both, peer: own, engine: any }
       - { match: "distinguishes closed from full ThreadedTransport admission", role: both, peer: own, engine: any }
   client_failure_spec.rb: { role: none, peer: none, engine: none }
-  client_send_spec.rb: { role: client, peer: raw, engine: upstream }
+  client_send_spec.rb:
+    role: client
+    peer: raw
+    engine: upstream
+    except:
+      - { match: "captures drained GOAWAY proof before closing", engine: any }
+      - { match: "keeps a failed head write when GOAWAY leaves", engine: any }
   client_sni_spec.rb:
     role: none
     peer: none

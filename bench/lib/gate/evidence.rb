@@ -1,0 +1,135 @@
+# frozen_string_literal: true
+
+require "json"
+require_relative "../hardening/matrix"
+require_relative "../hardening/summary"
+require_relative "../load_soak/summary"
+require_relative "../summary"
+require_relative "verdict"
+
+module Bench
+  module Gate
+    # What one unit's tool wrote, checked against what the unit asked for: a
+    # finished run of that tool, on that Ruby, engine, revision and CPU set,
+    # with every figure the gate needs from it. The results count only without
+    # a problem.
+    class Evidence
+      # Each soak lane and role that runs connectrpc-async's HTTP/2.
+      SOAK_SIDES = [%w[transport client], %w[async server], %w[falcon server], %w[falcon client]].freeze
+      # The file that holds an item's results.
+      FILES = Hash.new("results.jsonl").merge("soak" => "events.jsonl").freeze
+      class Refused < StandardError
+      end
+
+      # figures: each round's value of every metric, keyed by [name, entry]; or
+      # for the probe matrix each probe's record, keyed by [probe, host,
+      # configuration]. problem: why the results do not count, or nil.
+      attr_reader :figures, :problem
+
+      # source: the revision the gate runs on. cpus: the unit's CPU lists.
+      def initialize(unit, path, source:, cpus: {})
+        @unit = unit
+        @path = path
+        @lines = File.readlines(path)
+        @source = source
+        @cpus = cpus
+        @figures = read
+      rescue Refused => e
+        @problem = e.message
+      rescue StandardError => e
+        @problem = "unreadable results (#{e.class}: #{e.message})"
+      end
+
+      # A run's probes, also from a partial file.
+      def self.probes(lines)
+        Hardening::Summary.new(lines).probes
+                          .to_h { |probe| [probe.values_at("probe", "host", "configuration"), probe] }
+      end
+
+      private
+
+      def read
+        @records = @lines.map { |line| JSON.parse(line) }
+        case @unit.item
+        when "soak" then soak
+        when "hardening" then probes
+        else bench
+        end
+      end
+
+      def expect(what, expected, found)
+        raise Refused, "#{what} is #{found.inspect}, not #{expected.inspect}" unless found == expected
+      end
+
+      # The run's first record, with what every tool writes there.
+      def environment(type, **settings)
+        record = @records.first || {}
+        expect("the first record", type, record["type"])
+        expect("revision", @source["revision"], record["revision"])
+        expect("dirty", false, record["dirty"])
+        settings.each { |name, value| expect(name, value, record.dig("settings", name.to_s)) }
+      end
+
+      # The bench and the probes end with their supervisor's verdict on the run.
+      def run_environment(finished, **settings)
+        environment("run_environment", label: @unit.id, rubies: [@unit.ruby], engine: @unit.engine, **settings)
+        expect("pinning", @cpus, @records.first.dig("settings", "pinning").to_h.slice(*@cpus.keys))
+        expect("the last record", ["supervisor", finished], @records.last.values_at("type", "status"))
+      end
+
+      def bench
+        run_environment("passed", groups: [@unit.group.id], rounds: @unit.rounds)
+        summary = Summary.new(@path)
+        expect("the engine in use", [@unit.engine], summary.engines)
+        measured(summary.figures.transform_keys { |_ruby, group, entry| [group, entry] },
+                 @unit.group.entries.map { |entry| [@unit.name, entry.id] }, @unit.rounds)
+      end
+
+      def soak
+        environment("environment", ruby: @unit.ruby, engine: @unit.engine)
+        summary = LoadSoak::Summary.new(@lines)
+        raise Refused, "the soak failed or is incomplete" unless summary.passed?
+
+        expect("the engine in use", [@unit.engine], summary.engines.values_at(*SOAK_SIDES).uniq)
+        missing = @records.find do |record|
+          %w[sample finish].include?(record["type"]) && SOAK_SIDES.include?(record.values_at("lane", "role")) &&
+            !record.dig("memory", "rss_kb")
+        end
+        raise Refused, "a #{missing.values_at('lane', 'role').join(' ')} sample has no RSS" if missing
+
+        measured(summary.rss.transform_values { |figures| figures.transform_values { |value| [value] } }, SOAK_SIDES, 1)
+      end
+
+      # Every entry has each of its metrics in every round.
+      def measured(figures, keys, rounds)
+        keys.each do |key|
+          Verdict::METRICS.fetch(@unit.item).each do |metric|
+            values = figures.dig(key, metric.id).to_a.compact
+            raise Refused, "#{key.join(' ')} has #{values.size} rounds of #{metric.label}, not #{rounds}" unless
+              values.size == rounds
+          end
+        end
+        figures
+      end
+
+      # A probe may fail, but each of them was measured, once.
+      def probes
+        run_environment("complete")
+        found = @records.select { |record| record["type"] == "probe" }
+        keys = found.map { |probe| [probe["ruby"], *probe.values_at("probe", "host", "configuration")] }
+        expected = Hardening::Matrix.runs.map { |run| [@unit.ruby, run.probe.id, run.host, run.configuration.id] }
+        raise Refused, "it measured #{keys.size} probes, not each of the #{expected.size} once" unless
+          keys.tally == expected.tally
+
+        failed = found.find { |probe| !%w[pass fail].include?(probe["verdict"]) }
+        raise Refused, "#{failed.values_at('probe', 'host', 'configuration').join(' ')} was not measured" if failed
+
+        # A server that died before its last report has no engine here. Its
+        # probe already fails for that.
+        engines = found.flat_map { |probe| probe.fetch("h2_engine", {}).values }.compact
+        expect("the engine in use", [@unit.engine], engines.map { |roles| roles["server"] }.uniq)
+        self.class.probes(@lines)
+      end
+    end
+  end
+end

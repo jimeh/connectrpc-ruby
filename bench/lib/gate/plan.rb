@@ -20,13 +20,20 @@ module Bench
       def id = "pass#{pass}-#{ruby}-#{name}#{'-added' if added}"
     end
 
+    # The units that count only together: the passes of one cell, back to back,
+    # with its first or its added rounds. Each probe run is one of its own.
+    Block = Data.define(:id, :units) do
+      def cell = units.first.cell
+      def item = units.first.item
+    end
+
     # What one gate directory measures, from its settings: a Hash with string
     # keys, as gate.json holds it.
     class Plan
       ENGINE_ORDERS = [%w[upstream upstream], %w[upstream owned owned upstream]].freeze
       BENCH_VARIANTS = { "server" => %w[async-host falcon-h2], "client" => %w[threaded per-call],
                          "memory" => %w[async-host falcon-h2 async-idle async-streams] }.freeze
-      # Rounds of a bench group in each pass, and what Report#extendable adds.
+      # Rounds of a bench group in each pass, and those that Store#settle adds.
       ROUNDS = 3
       ADDED_ROUNDS = 2
       ITEMS = [*BENCH_VARIANTS.keys, "soak", "hardening"].freeze
@@ -36,6 +43,18 @@ module Bench
       # The roles whose engine the non-bench tools measure, per package.
       TOOL_ROLES = { "soak" => { async: Engine::ROLES, falcon: %w[server] },
                      "hardening" => { async: %w[server], falcon: %w[server] } }.freeze
+
+      # Whether the client and the server have CPU sets without a CPU in
+      # common.
+      def self.separated?(cpus)
+        client, server = cpus.values_at("client", "server").map { |list| cpu_numbers(list) }
+        client.any? && server.any? && !client.intersect?(server)
+      end
+
+      def self.cpu_numbers(list)
+        list.to_s.split(",").flat_map { |part| Range.new(*part.split("-").map(&:to_i).minmax).to_a }
+      end
+      private_class_method :cpu_numbers
 
       attr_reader :settings
 
@@ -67,14 +86,21 @@ module Bench
         end
       end
 
+      def blocks
+        @blocks ||= units.group_by { |unit| block_id(unit) }.map { |id, members| Block.new(id, members) }
+      end
+
       def groups(item) = work.filter_map { |name, group| group if name == item }
 
-      # The same Ruby, group and item in every pass, added rounds included.
-      def passes_of(cells)
-        unknown = cells - units.map(&:cell)
-        raise ArgumentError, "no such unit: #{unknown.join(', ')}" unless unknown.empty?
-
-        units.select { |unit| cells.include?(unit.cell) }
+      # The taskset CPU lists that the unit's tool gets, by role. The soak takes
+      # none.
+      def cpus(unit)
+        cpus = @settings["cpus"]
+        case unit.item
+        when "soak" then {}
+        when "hardening" then { "server" => cpus["server"], "driver" => cpus["driver"] || cpus["client"] }.compact
+        else cpus
+        end
       end
 
       # [command, environment] of the tool writing into the directory.
@@ -85,15 +111,15 @@ module Bench
           # The soak has no --ruby and no pinning; it runs on its own Ruby.
           [[File.join(bin, "ruby"), "scripts/load_soak.rb", "--engine", unit.engine, "--out", directory],
            { "PATH" => "#{bin}#{File::PATH_SEPARATOR}#{ENV.fetch('PATH', '')}" }]
-        when "hardening" then [tool("hardening", unit, directory, hardening_cpus), {}]
+        when "hardening" then [tool("hardening", unit, directory), {}]
         else
-          [[*tool("bench", unit, directory, @settings["cpus"]), "--rounds", unit.rounds.to_s,
+          [[*tool("bench", unit, directory), "--rounds", unit.rounds.to_s,
             "--variant", BENCH_VARIANTS.fetch(unit.item).join(","), "--no-references", unit.group.id], {}]
         end
       end
 
-      # Why the selected units cannot run here, checked before anything starts.
-      def problems(units)
+      # Why the units cannot run here, checked before anything starts.
+      def problems
         refusals = Fleet.refusals(units.filter_map(&:group).uniq(&:id), Environment.limits)
         units.group_by { |unit| [unit.ruby, unit.engine] }.each do |(ruby, engine), selected|
           checked = sides(ruby, engine)
@@ -128,25 +154,24 @@ module Bench
         end
       end
 
+      def block_id(unit)
+        unit.item == "hardening" ? unit.id : "#{unit.ruby}-#{unit.name}#{'-added' if unit.added}"
+      end
+
       def quote(argument)
         argument.match?(%r{\A[\w.,:=@%/+-]+\z}) ? argument : "'#{argument.gsub("'", "'\\\\''")}'"
       end
 
-      def tool(name, unit, directory, cpus)
+      def tool(name, unit, directory)
         command = [RbConfig.ruby, "scripts/#{name}.rb", "--engine", unit.engine, "--ruby", unit.ruby,
                    "--out", directory, "--label", unit.id]
-        command.push("--cpus", cpu_list(cpus).join(",")) unless cpus.empty?
+        command.push("--cpus", cpu_list(cpus(unit)).join(",")) unless cpus(unit).empty?
         command.push("--machine", @settings["machine"]) if @settings["machine"]
         command
       end
 
       # The tools' own form, where a CPU list inside a pair uses semicolons.
       def cpu_list(cpus) = cpus.map { |role, list| "#{role}=#{list.tr(',', ';')}" }
-
-      def hardening_cpus
-        cpus = @settings["cpus"]
-        { "server" => cpus["server"], "driver" => cpus["driver"] || cpus["client"] }.compact
-      end
 
       def work
         @work ||= begin

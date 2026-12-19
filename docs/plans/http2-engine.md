@@ -1035,9 +1035,9 @@ run; changing one later needs Jim's approval.
 
 8. The margin holds for `threaded` in `phase1`'s `warm-*` groups and
    `per-call` in its `fresh-*` groups, with client CPU.
-9. Memory within 10% of upstream in a new workload: an Async client holding
-   many idle streams and connections. The fleet's only Ruby client is Hyper
-   (`bench/lib/fleet_matrix.rb:26-42`), so nothing measures this today.
+9. Memory within 10% of upstream for an Async client holding many idle
+   connections (`async-idle` in the `fleet-idle-*` groups) and many idle
+   streams (`async-streams` in `fleet-streams-*`).
 10. The gem's client suite passes against `x/net/http2` and raw-frame servers,
     including a hostile server (header floods, GOAWAY and reset sequences).
 
@@ -1058,12 +1058,18 @@ them, so whoever runs it chooses nothing after seeing a result.
 - **Extension.** A group gets 2 more rounds, in every pass of every engine, if in
   one of its cells two passes of one engine differ by more than 5%, or a ratio is
   within 3 percentage points of its limit for calls/s and CPU per call, or 4 for
-  memory. All 5 rounds then count together, and the result is final unless it is
+  memory, with both ends included. Until then none of its cells has a verdict.
+  All 5 rounds then count together, and the result is final unless it is
   inconclusive.
 - **Repeat.** A cell whose passes still differ by more than 5% with 5 rounds is
-  inconclusive. Its group is measured again from the start, in every pass, and
-  its limit does not move. The load soak has no rounds, so it is repeated at
-  once.
+  inconclusive. Its group is measured again from the start, with all 5 rounds in
+  every pass, and its limit does not move. The load soak has no rounds, so it is
+  repeated at once. A group with a final pass or fail is never repeated.
+- **Failed attempts.** A pass counts only if its tool finished, on the gate's own
+  revision, engine, rounds and CPU sets, with every figure present. If a pass
+  fails that check or is interrupted, all passes of its group are measured again,
+  so that the passes compared always ran back to back. Earlier attempts are kept
+  and the report lists them with their cause.
 - **Probes.** The probe matrix runs once per engine, since its conditions are
   limits and not comparisons. It runs again only when a probe could not be
   measured, or for a cause outside the server that is written down when the

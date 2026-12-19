@@ -8,14 +8,16 @@ require_relative "../lib/runner"
 
 directory, behavior = ARGV
 plan = Bench::Gate::Plan.new({ "rubies" => [RUBY_VERSION], "items" => %w[server], "groups" => ["host-connect-16b-c?"] })
-source = { "revision" => "stub", "dirty" => false, "diff_sha256" => nil }
+source = { "revision" => "stub", "dirty" => false, "files" => {} }
 command = lambda do |unit, out|
   [[RbConfig.ruby, File.expand_path("gate_tool.rb", __dir__), out, behavior, unit.id], {}]
 end
 Bench::Runner.trap_term
 begin
-  store = Bench::Gate::Store.start(directory, plan.settings, source: source)
-  exit(Bench::Gate::Runner.new(store, plan.units, command: command, source: -> { source }, log: nil).run ? 0 : 1)
+  complete = Bench::Gate::Store.open(directory, plan.settings, source: source) do |store|
+    Bench::Gate::Runner.new(store, command: command, problem: ->(*) {}, source: -> { source }, log: nil).run
+  end
+  exit(complete ? 0 : 1)
 rescue Interrupt
   exit 130
 end

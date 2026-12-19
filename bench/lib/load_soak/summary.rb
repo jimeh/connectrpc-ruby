@@ -39,8 +39,7 @@ module Bench
 
       def render
         env = @events.find { |e| e["type"] == "environment" } || {}
-        failures = @events.select { |e| e["type"] == "failure" }
-        @out = ["# Sustained load soak", "**#{status(failures)}**", *failures.map { |e| failure(e) }]
+        @out = ["# Sustained load soak", "**#{status}**", *failures.map { |e| failure(e) }]
         @out << "Revision `#{env['revision']}`, dirty `#{env['dirty']}`. Settings `#{env['settings'].to_json}`."
         @out << "#{env['cpu_model']}, #{env['logical_cpus']} CPUs. Kernel `#{env['kernel']}`."
         @out << "The client groups calls by start epoch, stream events by attempt epoch, and GOAWAYs by arrival. " \
@@ -61,6 +60,9 @@ module Bench
         end
         @out.join("\n\n") << "\n"
       end
+
+      # Whether the soak is complete and replays without a fault.
+      def passed? = status == "passed"
 
       # For comparing soaks with each other (bench/lib/gate/): each side's
       # highest RSS under load and its RSS after the final GC, in kB, keyed by
@@ -111,7 +113,9 @@ module Bench
         data.all? { |counts| counts.is_a?(Hash) && counts.values.all?(Integer) }
       end
 
-      def status(failures)
+      def failures = @events.select { |event| event["type"] == "failure" }
+
+      def status
         return "failed or incomplete" if @partial || !failures.empty?
 
         Replay.new(@events).check
