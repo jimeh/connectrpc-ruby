@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -315,7 +316,10 @@ func (c *rawH2) describe(r *hardeningRun) map[string]any {
 	c.write.Unlock()
 	c.state.Lock()
 	defer c.state.Unlock()
-	facts := map[string]any{"opened_ms": r.sinceAttack(c.opened), "frames": frames, "bytes": c.bytes.Load()}
+	facts := map[string]any{
+		"opened_ms": r.sinceAttack(c.opened), "frames": frames, "bytes": c.bytes.Load(),
+		"port": c.conn.LocalAddr().(*net.TCPAddr).Port,
+	}
 	switch {
 	case c.goaway != nil && (!c.abandoned || c.goaway.Code != http2.ErrCodeNo.String()):
 		facts["end"], facts["goaway"], facts["ended_ms"] = endGoAway, c.goaway, r.sinceAttack(c.goawayAt)

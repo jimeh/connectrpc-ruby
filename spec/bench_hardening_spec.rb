@@ -17,8 +17,8 @@ module BenchHardeningSpec
   module_function
 
   # The fixtures carry every field that bench/peer/hardening.go reports.
-  def connection(ending, goaway: nil)
-    fields = { "opened_ms" => 1.0, "frames" => 400, "bytes" => 6_800, "end" => ending }
+  def connection(ending, goaway: nil, port: 40_000)
+    fields = { "opened_ms" => 1.0, "frames" => 400, "bytes" => 6_800, "port" => port, "end" => ending }
     fields["goaway"] = { "code" => goaway, "debug" => "", "last_stream_id" => 1 } if goaway
     ending == "open" ? fields : fields.merge("ended_ms" => 9.0)
   end
@@ -97,10 +97,10 @@ module BenchHardeningSpec
                     "hwm_start" => 45_000, "hwm_end" => 60_100 } }
   end
 
-  def stats(queue: 1, full: 0, engine: "upstream")
+  def stats(queue: 1, full: [], engine: "upstream")
     { "at" => 1, "h2_engine" => { "client" => engine, "server" => engine }, "handler_calls" => 2_000,
       "fallback_calls" => 0, "reactor_lag_max_ms" => 5.0, "control_queue_max" => queue,
-      "control_queue_full_writers" => full }
+      "control_queue_full_ports" => full }
   end
 
   # A record on which every condition of the probe holds.
@@ -184,7 +184,7 @@ RSpec.describe "bench hardening probes" do
 
     it "raises on a renamed field instead of reading it as nil" do
       { "idle-sockets" => %w[report processes 0 alive], "settings-flood" => %w[stats 11 control_queue_max],
-        "ping-flood" => %w[stats 11 control_queue_full_writers], "stalled-bodies" => %w[report attack full_ms],
+        "ping-flood" => %w[stats 11 control_queue_full_ports], "stalled-bodies" => %w[report attack full_ms],
         "rapid-reset" => %w[report processes 0 rss_kb hwm_end], "hpack-bomb-frame" => %w[report attack bombs 0 kind],
         "hpack-bomb" => %w[report attack bombs 0 connection], "http1-head-flood" => %w[report attack near_limit_head],
         "hpack-integer" => %w[report processes 1 sibling windows tail timeout] }.each do |probe, (*parents, field)|
@@ -252,26 +252,28 @@ RSpec.describe "bench hardening probes" do
         .to eq([[name, "no attack connection", "not measured"]])
     end
 
-    it "accepts as many silently closed ping connections as writers with a full queue, and no other end" do
+    it "accepts a silently closed ping connection only when its own control queue was full" do
       name = "every attack connection ends with too_many_pings or its own full control queue"
       calm = "1 GOAWAY ENHANCE_YOUR_CALM too_many_pings"
-      silent = %w[eof connection_reset].map { |ending| connection(ending) }
+      silent = [connection("eof", port: 40_001), connection("connection_reset", port: 40_002)]
       closed = record("ping-flood")
       attack(closed)["connections"].concat(silent)
-      closed["stats"]["11"]["control_queue_full_writers"] = 2
+      closed["stats"]["11"]["control_queue_full_ports"] = [40_001, 40_002]
       expect(verdict.verdict(verdict.conditions(closed))).to eq("pass")
 
-      { [silent, 1] => ["#{calm}, 1 eof, 1 connection_reset; 1 writers with a full queue", "fail"],
-        [silent, nil] => ["#{calm}, 1 eof, 1 connection_reset; unknown writers with a full queue", "not measured"],
-        [[connection("error: tls: bad record MAC")], 1] =>
-          ["#{calm}, 1 error: tls: bad record MAC; 1 writers with a full queue", "fail"],
-        [[connection("open")], nil] => ["#{calm}, 1 open; unknown writers with a full queue", "fail"],
-        [[connection("goaway", goaway: "NO_ERROR")], 1] =>
-          ["#{calm}, 1 GOAWAY NO_ERROR; 1 writers with a full queue", "fail"] }.each do |(ends, full), expected|
+      # The connection with the GOAWAY has port 40,000, and its queue can be
+      # full as well.
+      { [silent, [40_000, 40_001]] => ["#{calm}, 1 eof, 1 connection_reset; 1 silent without a full queue", "fail"],
+        [silent, nil] => ["#{calm}, 1 eof, 1 connection_reset; 2 silent with an unobserved full queue",
+                          "not measured"],
+        [[connection("error: tls: bad record MAC")], [40_000]] => ["#{calm}, 1 error: tls: bad record MAC", "fail"],
+        [[connection("open")], nil] => ["#{calm}, 1 open", "fail"],
+        [[connection("goaway", goaway: "NO_ERROR")], [40_000]] => ["#{calm}, 1 GOAWAY NO_ERROR", "fail"] }
+        .each do |(ends, full), expected|
         expect(unmet("ping-flood") do |record|
           attack(record)["connections"].concat(ends)
-          record["stats"]["11"]["control_queue_full_writers"] = full
-          record["stats"]["12"]["control_queue_full_writers"] = 9
+          record["stats"]["11"]["control_queue_full_ports"] = full
+          record["stats"]["12"]["control_queue_full_ports"] = [40_001, 40_002]
         end).to eq([[name, *expected]])
       end
     end
@@ -290,6 +292,9 @@ RSpec.describe "bench hardening probes" do
       { bomb("unary", "status", status: 200) => "1 unary status 200",
         bomb("unary", "reset", code: "ENHANCE_YOUR_CALM") => "1 unary reset ENHANCE_YOUR_CALM",
         bomb("fallback", "reset", code: "PROTOCOL_ERROR") => "1 fallback reset PROTOCOL_ERROR",
+        bomb("unary", "reset", code: "CANCEL", status: 431) => "1 unary reset CANCEL after status 431",
+        bomb("grpc", "reset", code: "ENHANCE_YOUR_CALM", status: 200) =>
+          "1 grpc reset ENHANCE_YOUR_CALM after status 200",
         bomb("grpc", "status", status: 431) => "1 grpc status 431" }.each do |served, observed|
         expect(unmet("hpack-bomb-frame") { |record| attack(record)["bombs"] << served })
           .to eq([[refused, "#{passing}, #{observed}", "fail"]])
@@ -484,12 +489,16 @@ RSpec.describe "bench hardening probes" do
 
   # The host process itself needs the Async bundle, so a stand-in writer
   # refuses frames here the way ControlWriter does.
-  it "counts each control writer that refused a frame on a full queue once" do
+  it "lists the client port of each connection that overran its control queue once" do
     answer = Struct.new(:value) { def resolved? = !value.nil? }
+    resource = Struct.new(:raw)
     writer = Class.new do
       attr_writer :stopped
 
-      define_method(:initialize) { @queue = [] }
+      define_method(:initialize) do |port|
+        @queue = []
+        @resource = resource.new(Struct.new(:remote_address).new(Addrinfo.tcp("127.0.0.1", port)))
+      end
       define_method(:stopped?) { @stopped }
       define_method(:write) do |frame|
         next answer.new(false) if @stopped || @queue.size >= 2
@@ -502,14 +511,14 @@ RSpec.describe "bench hardening probes" do
     allow(Bench::Hardening::ControlQueue).to receive(:installed).and_return(true)
     Dir.mktmpdir do |dir|
       stats = Bench::Hardening::Stats.new(dir)
-      full = writer.new
-      stopped = writer.new
+      full = writer.new(40_001)
+      stopped = writer.new(40_002)
       stopped.stopped = true
       4.times { full.write(:ping) }
       stopped.write(:ping)
       stats.write
       expect(JSON.parse(File.read(File.join(dir, "#{Process.pid}.json"))))
-        .to include("control_queue_max" => 2, "control_queue_full_writers" => 1, "h2_engine" => nil)
+        .to include("control_queue_max" => 2, "control_queue_full_ports" => [40_001], "h2_engine" => nil)
     end
   ensure
     Bench::Hardening::Stats.current = nil

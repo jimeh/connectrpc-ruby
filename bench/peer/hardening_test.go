@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -250,7 +251,9 @@ func TestHardeningRecordsHowGoEndsARapidReset(t *testing.T) {
 	config.AttackS = 1 // leaves time to reopen before the margin
 	body, release := pidMessage(t), make(chan struct{})
 	var limited, unlimited atomic.Int64
+	var ports sync.Map // of the clients, as the server sees them
 	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ports.Store(r.RemoteAddr, true)
 		// Only the attack's requests have no body. Their handlers never
 		// finish, so the resets pile up until the server's limit.
 		if request, _ := io.ReadAll(r.Body); len(request) == 0 {
@@ -281,6 +284,11 @@ func TestHardeningRecordsHowGoEndsARapidReset(t *testing.T) {
 	if first["end"] != "goaway" || first["goaway"].(*goAway).Code != "ENHANCE_YOUR_CALM" ||
 		first["ended_ms"] == nil {
 		t.Errorf("the first connection ended as %v %v", first["end"], first["goaway"])
+	}
+	for _, connection := range connections {
+		if _, seen := ports.Load(fmt.Sprintf("127.0.0.1:%d", connection["port"])); !seen {
+			t.Errorf("the server saw no client on port %v", connection["port"])
+		}
 	}
 	if limited.Load() > 0 || unlimited.Load() > 0 {
 		t.Errorf("%d attack requests had a deadline and %d sibling calls had none", limited.Load(), unlimited.Load())
@@ -640,25 +648,47 @@ func TestHardeningSendsHTTP1HeadsOnBothSidesOfTheLimit(t *testing.T) {
 	}
 }
 
+// The probe's own loop sends harmless requests here, so the server sees what
+// each reported kind of bomb really is.
 func TestHardeningBombsTakeTurnsAsEveryKindOfRequest(t *testing.T) {
-	kinds := map[string]map[string]string{}
-	for _, kind := range bombKinds {
-		fields := map[string]string{}
-		decoder := hpack.NewDecoder(4096, func(field hpack.HeaderField) { fields[field.Name] = field.Value })
-		if _, err := decoder.Write(requestBlock("127.0.0.1:1", kind, 0)); err != nil {
-			t.Fatal(err)
+	listener, config := hardeningListener(t, "bomb-kinds")
+	config.AttackS = 2.5 // three bombs, one a second
+	hardeningProbes["bomb-kinds"] = bombs(func(address, kind string) []byte { return requestBlock(address, kind, 0) }, false)
+	defer delete(hardeningProbes, "bomb-kinds")
+	body := pidMessage(t)
+	served := make(chan string, 16)
+	server := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Connect-Timeout-Ms") == "" { // not one of the prober's own calls
+			served <- strings.Join([]string{r.Method, r.URL.Path, r.Header.Get("Content-Type"), r.Header.Get("Te")}, " ")
 		}
-		kinds[kind] = fields
+		_, _ = w.Write(body)
+	})}
+	if err := http2.ConfigureServer(server, nil); err != nil {
+		t.Fatal(err)
 	}
-	for kind, want := range map[string]map[string]string{
-		kindUnary:    {":method": "POST", ":path": unaryPath, "content-type": "application/proto"},
-		kindFallback: {":method": "GET", ":path": fallbackPath},
-		kindGRPC:     {":method": "POST", ":path": unaryPath, "content-type": "application/grpc", "te": "trailers"},
-	} {
-		for name, value := range want {
-			if kinds[kind][name] != value {
-				t.Errorf("a %s bomb has %s %q", kind, name, kinds[kind][name])
-			}
+	go func() { _ = server.Serve(listener) }()
+	defer server.Close()
+	report, err := runHardening(t, config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := map[string]string{
+		kindUnary:    "POST " + unaryPath + " application/proto ",
+		kindFallback: "GET " + fallbackPath + "  ",
+		kindGRPC:     "POST " + unaryPath + " application/grpc trailers",
+	}
+	sent := report["attack"].(map[string]any)["bombs"].([]map[string]any)
+	if len(sent) != len(requests) || len(served) != len(sent) {
+		t.Fatalf("sent %d bombs, served %d", len(sent), len(served))
+	}
+	for _, bomb := range sent {
+		kind := bomb["kind"].(string)
+		if request := <-served; request != requests[kind] {
+			t.Errorf("a %s bomb was %q", kind, request)
 		}
+		delete(requests, kind)
+	}
+	if len(requests) > 0 {
+		t.Errorf("no bomb of the kinds %v", requests)
 	}
 }

@@ -103,12 +103,11 @@ limit stops the attack early, the attack window ends and the tail starts there.
   tail.
 - Recovery is the time from the attack's end to the end of the attacked
   process's first successful sibling call that started after it.
-- Reactor lag, the control queue's high-water mark, the number of control writers
-  that refused a frame because their queue was full, and the handler and fallback
-  call counts come from a thread in each server process and cover the process's
-  lifetime. A writer belongs to one connection and counts once. Lag is how late
-  a 50 ms timer ran. It covers one reactor turn, and a call takes several, so a
-  call's latency can exceed the largest lag.
+- Reactor lag, the control queue's high-water mark, the client port of each
+  connection that overran its control queue, and the handler and fallback call
+  counts come from a thread in each server process and cover the process's
+  lifetime. Lag is how late a 50 ms timer ran. It covers one reactor turn, and a
+  call takes several, so a call's latency can exceed the largest lag.
 
 ## Pass conditions
 
@@ -122,9 +121,9 @@ probe passes only when all its conditions do.
 | all but `stalled-bodies` | each process's sibling p99 in the attack window is at most twice its baseline p99, with at least 100 successful calls in each |
 | all | each process's peak RSS is at most its idle RSS + 100 MB |
 | `rapid-reset` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM; one still open fails |
-| `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or without a GOAWAY as `eof` or `connection_reset`; there are at most as many of the latter as control writers of the attacked process that refused a frame on a full queue |
+| `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or without a GOAWAY as `eof` or `connection_reset` after its own control writer refused a frame on a full queue, matched by the client port |
 | `ping-flood`, `settings-flood`, `priority-flood`, `window-update-flood`, `empty-data-flood` | the control queue never exceeds 1,024 frames |
-| `hpack-bomb-frame` | every unary and fallback bomb gets 431 and every gRPC bomb RST_STREAM ENHANCE_YOUR_CALM, with at least one bomb of each kind |
+| `hpack-bomb-frame` | every unary and fallback bomb gets a complete 431 response and every gRPC bomb RST_STREAM ENHANCE_YOUR_CALM, with at least one bomb of each kind |
 | `hpack-bomb-frame` | the next request on the same connection succeeds after every bomb |
 | `hpack-bomb` | every bomb's connection ends with GOAWAY PROTOCOL_ERROR, and a request on a new connection then succeeds |
 | `hpack-integer` | every bomb's connection ends with GOAWAY COMPRESSION_ERROR, and a request on a new connection then succeeds |

@@ -20,8 +20,11 @@ module Bench
       # The connection error each fatal bomb must cause: a header list that
       # passes the limit before its last fragment, and a malformed block.
       FATAL_BOMBS = { "hpack-bomb" => "PROTOCOL_ERROR", "hpack-integer" => "COMPRESSION_ERROR" }.freeze
-      # How the stream of a bomb of each kind must be refused.
+      # How the stream of a bomb of each kind must be refused. A 431 counts
+      # only as a complete response.
       REFUSALS = { "unary" => "status 431", "fallback" => "status 431", "grpc" => "reset #{CALM}" }.freeze
+      # The ends of a stream whose whole response arrived.
+      COMPLETE = %w[ok status invalid].freeze
       # How a connection looks that failed on its full control queue. The
       # server closes it without a GOAWAY.
       SILENT_ENDS = %w[eof connection_reset].freeze
@@ -158,19 +161,22 @@ module Bench
       end
 
       # A full control queue ends a connection without a GOAWAY, and so do
-      # other faults. Only as many silent ends count as control writers of the
-      # attacked process that did refuse a frame for that reason.
+      # other faults. A silent end counts only for a connection whose own
+      # control writer, matched by the prober's port, refused a frame for that
+      # reason.
       def pings(attack, record)
         ends = attack.fetch("connections")
+        full = process_stats(record, attacked(record)).fetch("control_queue_full_ports")
         others = ends.reject { |one| calm?(one) && one.fetch("goaway").fetch("debug") == "too_many_pings" }
-        full = process_stats(record, attacked(record)).fetch("control_queue_full_writers")
-        silent = others.all? { |connection| SILENT_ENDS.include?(connection.fetch("end")) }
-        result = if ends.empty? || (silent && others.any? && full.nil?) then NOT_MEASURED
-                 else silent && others.size <= full.to_i
-                 end
-        condition("every attack connection ends with too_many_pings or its own full control queue",
-                  "all, silent ends up to the writers with a full queue",
-                  "#{tally_ends(ends)}; #{full || 'unknown'} writers with a full queue", result)
+        silent, wrong = others.partition { |one| SILENT_ENDS.include?(one.fetch("end")) }
+        unexplained = silent.reject { |one| full.to_a.include?(one.fetch("port")) }
+        observed = tally_ends(ends)
+        observed += "; #{unexplained.size} silent #{full ? 'without a' : 'with an unobserved'} full queue" if
+          unexplained.any?
+        result = wrong.empty? && unexplained.empty?
+        result = NOT_MEASURED if ends.empty? || (wrong.empty? && unexplained.any? && full.nil?)
+        condition("every attack connection ends with too_many_pings or its own full control queue", "all", observed,
+                  result)
       end
 
       def attacked(record)
@@ -227,9 +233,13 @@ module Bench
         outcome == "timeout" && status.zero? ? "no verdict" : answer(outcome, code, status)
       end
 
-      # How a stream ended: its response status, or else the end and its code.
+      # How a stream ended: the status of a complete response, or else the end
+      # and its code. A status whose response never finished is added to them.
       def answer(outcome, code, status)
-        status.positive? ? "status #{status}" : [outcome, code].reject(&:empty?).join(" ")
+        return "status #{status}" if COMPLETE.include?(outcome)
+
+        ending = [outcome, code].reject(&:empty?).join(" ")
+        status.zero? ? ending : "#{ending} after status #{status}"
       end
 
       def counted(values) = values.empty? ? "none" : values.tally.map { |value, count| "#{count} #{value}" }.join(", ")
