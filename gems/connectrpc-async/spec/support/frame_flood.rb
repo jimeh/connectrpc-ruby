@@ -26,8 +26,9 @@ CANCEL = 0x8
 HEADER_BLOCK = [0x83, 0x86, 0x84, 0x01, 0x01, 0x61].pack("C*")
 PAIRS_PER_WRITE = 2048
 # 2,000 copies of accept-encoding: gzip, deflate (static index 16), one byte
-# each: about 2 KiB on the wire and 120 KB of decoded header list, which takes
-# the server milliseconds to apply.
+# each: about 2 KiB on the wire and 120 KB of decoded header list. That is
+# over the server's 64 KiB header list limit, but the server still decodes
+# the whole block before it refuses the request, which takes it milliseconds.
 LARGE_BLOCK = HEADER_BLOCK + ([0x90].pack("C") * 2_000)
 # A frame of an unknown type, which the server reads in full and ignores, at
 # the default maximum frame size, written a few bytes per write.
