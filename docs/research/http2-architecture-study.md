@@ -92,6 +92,9 @@ Jim's decisions:
    returning to upstream. After the default flips, delete the old engine
    rather than keep two long-term.
 
+The same day Jim added that the engine should be generic and compliant with
+the HTTP/2 specification, not hard-coupled to Connect RPC or gRPC.
+
 [The engine plan](../plans/http2-engine.md) carries these out: the seam, the
 state model, the hardening policy set, the phases and the return criteria.
 

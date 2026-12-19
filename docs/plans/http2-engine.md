@@ -72,12 +72,21 @@ These are fixed inputs to this plan.
    protocol-hpack used only through their public API; written criteria for
    returning to upstream. After the default flips, delete the old engine
    rather than keep two long-term.
+4. **Generic and spec-compliant** (added on 2026-12-19, after the second
+   opinion). The engine's scope comes from this project's requirements, but it
+   is a general HTTP/2 implementation, not hard-coupled to Connect RPC or
+   gRPC. [D9](#d9-a-standalone-engine-gem) turns this into a boundary and
+   proposes a separate, independently usable gem; open question 11 asks Jim
+   to confirm the packaging.
 
 ## Goals
 
 - **One HTTP/2 connection and stream layer the project owns,** in Ruby on
   async, for both roles. Every stream state transition is decided by code in
   this repository, before the frame that causes it is handed to the socket.
+- **A general HTTP/2 engine.** RFC 9113 decides its behaviour, and it knows
+  nothing about Connect, gRPC, Rack or this project's hosts. Our requirements
+  decide which optional features it has and in what order they are built.
 - **Direct exposure.** The Async `Host` and Falcon meet the hardening policy
   set below with parity-first defaults and pass the hardening probe matrix.
 - **Conformance.** h2spec passes on every server target, or each remaining
@@ -95,8 +104,12 @@ These are fixed inputs to this plan.
 
 - HTTP/1.1. Falcon's HTTP/1 resource, `HTTP1Transport` and the Connect HTTP/1
   paths keep async-http and protocol-http1.
-- Server push, RFC 9218 priorities and extended CONNECT. Push stays disabled
-  in both directions; PRIORITY and PRIORITY_UPDATE are validated and ignored.
+- Server push, RFC 9218 priorities and extended CONNECT (RFC 8441). All three
+  are optional, so leaving them out keeps the engine compliant: push stays
+  disabled in both directions, and PRIORITY and PRIORITY_UPDATE are validated
+  and ignored. The engine's API must not prevent adding them later.
+- A general HTTP server or client. The engine ends at connections and streams;
+  routing, pooling, retries, TLS setup and Rack stay with its users.
 - A Rust or C engine (option (c) stays deferred for 0.x).
 - Per-client admission shares (#358). They need an identity model and belong
   to `ServerSession`, not the engine.
@@ -128,6 +141,9 @@ The work counts as done when all of these hold:
 7. `docs/design.md` replaces "No production daemon claim is made" with the
    direct-exposure statement #360 owns, and the Async and Falcon READMEs
    describe the engine, its limits and the recommended settings.
+8. The engine loads and passes its own suite, including h2spec and the Go
+   `x/net/http2` peers, without any ConnectRPC code
+   ([D9](#d9-a-standalone-engine-gem)).
 
 ## Verified facts
 
@@ -287,7 +303,10 @@ The seam is the set of calls in [the seam today](#the-seam-today), reduced to
 named methods on two internal objects, an engine connection and an engine
 stream, plus a factory. Every consumer calls only these. Both engines implement
 them: `Upstream`, a thin adapter over today's `ServerConnection` and
-`ClientConnection`, and `Owned`. Nothing in the seam is public API or SPI; it
+`ClientConnection`, and `Owned`, a thin adapter over the engine gem in
+[D9](#d9-a-standalone-engine-gem). The seam keeps RPC-specific methods such as
+`grpc?` and `exchange=`; the adapter implements them, and the engine below it
+does not have them. Nothing in the seam is public API or SPI; it
 lives under `ConnectRPC::Async::Internal` and its signatures follow the
 private inventory rules in [RBS guidance](../rbs.md).
 
@@ -295,7 +314,7 @@ Server side:
 
 | Seam method | Used by | `Upstream` today | `Owned` |
 | --- | --- | --- | --- |
-| `Engine.server(io_stream, resource:, admission:, stream_limit:, windows:)` | `ServerSession#setup_connection` | `ServerConnection.new` plus the four setters (`server_session.rb:358-364`) | Builds the owned connection |
+| `Engine.server(io_stream, resource:, admission:, stream_limit:, windows:)` | `ServerSession#setup_connection` | `ServerConnection.new` plus the four setters (`server_session.rb:358-364`) | Builds an engine connection and the adapter around it |
 | `setup(settings)` | same | `read_connection_preface`, `grow_connection_window` (`server_session.rb:365-368`) | Reads the preface and the first SETTINGS and writes ours and the connection WINDOW_UPDATE directly, bounded by `handshake_timeout`. No control writer exists yet: `ServerSession#serve` starts upkeep after setup (`server_session.rb:314-322, 376-387`) |
 | `start_reading` then `each { \|request\| ... }` returning a response or `REFUSAL` | `ServerSession#serve`, after `keep_up` | `start_connection`, `ServerConnection#each` (`connection.rb:1730`) | Starts the reader task once the control writer exists, then runs the dispatch loop over admitted streams |
 | `http2?` predicate on the connection and the request | `ServerSession#serve`, `Application#call` | `is_a?` checks (`server_session.rb:316`, `application.rb:214`) | Same predicate |
@@ -321,11 +340,14 @@ finds the stream, and the guarded reroute boundary stays where
 
 The seam keeps three properties:
 
-- **Engine-independent units stay outside it.** `Resource`, `ServerUpkeep`,
-  `ControlWriter`, `WriteWatchdog`, `Ingress`, `BDPEstimator`, the admission
-  join in `ServerSession`, #354's bounded collector and #356's validator are
-  used by both engines unchanged.
-- **Requests and responses stay `Protocol::HTTP` objects.** The owned engine
+- **Host and RPC policy stays above it.** `Resource`, `ServerUpkeep`,
+  `KeepaliveMonitor` and the admission join in `ServerSession` serve both
+  engines through the seam. The HTTP/2 mechanisms (`ControlWriter`,
+  `WriteWatchdog`, the credit policy, `BDPEstimator`, #354's collector and
+  #356's validator) belong to the engine;
+  [D6](#d6-what-is-reused-and-what-it-needs) says how they move.
+- **Requests and responses stay `Protocol::HTTP` objects.** The `Owned`
+  adapter maps the engine's fields and bytes to them. It
   builds `Protocol::HTTP::Request` objects with the methods the inventory in
   phase 0a lists, and reads `Protocol::HTTP::Response` bodies the way
   `ResponseOutput` does today (`connection.rb:597-603, 646-678`): a
@@ -383,8 +405,13 @@ applies on the client today.
    - **processing cancellation:** whether the handler's token fired, and why;
    - **delivery:** whether the final DATA or trailers were committed and
      written, and whether the body closed;
-   - **cleanup:** admission completion on the server; exchange cleanup and
-     the gRPC reset handler on the client.
+   - **cleanup:** which holders still need the record. The engine sees only
+     holders; admission, the exchange and the gRPC reset handler are the
+     adapter's.
+
+   The engine records HTTP/2 facts only. Where a rule below mentions gRPC,
+   Rack or admission, the `Owned` adapter applies it by reading the record or
+   by subscribing to the stream's reset and completion events.
 
    Precedence when facts conflict, taken from #352 (`ClientOutcome`,
    `connection.rb:1103-1163`) and today's server (`server_session.rb:608-629`):
@@ -399,9 +426,10 @@ applies on the client today.
    - An early response (§8.1) is a normal end. The server may reset the
      request side with `NO_ERROR` after its END_STREAM, and the client treats
      that reset as the end of the request, not as an error.
-   - For gRPC, a CANCEL that arrives after both END_STREAMs crossed still
-     reaches the call's cancellation: the reset handler stays registered until
-     the first reset or call cleanup, as #352 keeps it.
+   - A reset that arrives after both END_STREAMs crossed is still delivered to
+     the stream's reset subscribers, until the first reset or the last
+     holder's release. The adapter's gRPC subscriber
+     turns a late CANCEL into the call's cancellation, as #352 does.
    - On the server, committing END_STREAM, writing it, closing the body and
      completing admission are four facts. `rack.response_finished` and
      admission read delivery and cleanup, never protocol state alone.
@@ -508,7 +536,7 @@ How each actor reports to the outcome owner:
 | §5.1 half-closed (remote): DATA or HEADERS received is a stream `STREAM_CLOSED` error | Reader | protocol-http2 |
 | §5.1 closed: send nothing but PRIORITY | Writer check under the guard | `closed_during_write` and `#352` compensations (`connection.rb:1174-1180`) |
 | §5.1 closed after we sent RST_STREAM: minimally process and discard in-flight frames of any type: decode HEADERS, charge DATA to the connection window | A bounded memory of recently closed ids records how each closed (local reset, peer reset, both END_STREAMs). Its size follows h2's count rule: twice our advertised `MAX_CONCURRENT_STREAMS`, at least 50. For a local reset, HEADERS are decoded and dropped, DATA is charged, credited back and dropped, and WINDOW_UPDATE and RST_STREAM are ignored | protocol-http2 ignores DATA on closed ids, charging the window (`connection.rb:431-445`); `ServerConnection#receive_headers` decodes and drops (`connection.rb:1677-1695`) |
-| §5.1 closed by the peer (its RST_STREAM, or both END_STREAMs): WINDOW_UPDATE and RST_STREAM may still arrive; any other frame may get minimal processing or a connection `STREAM_CLOSED` error | DATA on a remembered id: charge, credit back, stream `STREAM_CLOSED`, applying the DATA-specific §6.1 rule as h2 does. HEADERS: decoded and dropped (minimal processing), so `5.1/9,12` stay justified exceptions; [open question 10](#open-questions-for-jim) offers the connection-error alternative. WINDOW_UPDATE and RST_STREAM: ignored | Ignored (h2spec `5.1/8,11` fail; `5.1/9,12` recorded as RFC 7540 expectations) |
+| §5.1 closed by the peer (its RST_STREAM, or both END_STREAMs): WINDOW_UPDATE and RST_STREAM may still arrive; any other frame may get minimal processing or a connection `STREAM_CLOSED` error | DATA on a remembered id: charge, credit back, stream `STREAM_CLOSED`, applying the DATA-specific §6.1 rule as h2 does. HEADERS: decoded and dropped (minimal processing), so `5.1/9,12` stay justified exceptions; [open question 10](#open-questions-for-jim) offers the connection-error alternative. WINDOW_UPDATE: ignored. RST_STREAM: no state change, but the first one reaches any reset subscriber the stream still has (D3 rule 3) | Ignored (h2spec `5.1/8,11` fail; `5.1/9,12` recorded as RFC 7540 expectations) |
 | Ids the memory cannot classify: evicted ids, and ids §5.1.1 closed implicitly because the peer skipped them | Minimal processing for every frame type, never an error. Eviction is no evidence the peer saw our reset, so an error there could hit a legitimate in-flight frame. Telling skipped ids from forgotten ones would need per-id history for the connection's life, which the engine does not keep | protocol-http2 `closed_stream_id?` compares against the highest id |
 | §5.1 "other signals" may upgrade closed-stream frames to `PROTOCOL_ERROR`; timers SHOULD NOT be used | Not used. The memory is count-bounded; [open question 5](#open-questions-for-jim) covers h2's time bound | n/a |
 | §5.1.1 a new stream id must exceed every id the peer opened; otherwise connection `PROTOCOL_ERROR`; skipped ids close implicitly | Reader | Our override bypasses the check (h2spec `5.1.1/2`); #356 fixes it on the current stack |
@@ -575,6 +603,12 @@ Each limit follows the parity policy the hardening issues use: grpc-go and
 net/http first, stricter only for a Ruby-specific hazard, and then generous or
 opt-in. The Ruby hazard is concrete: one reactor serves every connection in a
 process, and admission is a host-wide pool.
+
+The engine owns each HTTP/2 limit's mechanism and takes its value as
+configuration, with the values below as safe defaults. Limits whose "enforced"
+column names `ServerSession` or `ServerUpkeep` are this project's policy and
+stay outside it. Where this project's reply differs from the plain RFC error
+(a 400 response, the `too_many_pings` debug data), the caller supplies it.
 
 | Limit | Default | Parity | Enforced in the owned engine | Tracked |
 | --- | --- | --- | --- | --- |
@@ -643,14 +677,20 @@ trade-off, recorded under [risks](#risks).
 | --- | --- | --- |
 | protocol-http2 frame classes and `Framer` | `Framer.new(io_stream)`, `read_connection_preface`, `write_connection_preface`, `read_frame(max)`, `write_frame`, `flush`; each frame's `pack`, `unpack`, flags and `stream_id` | Stays pinned to the 0.29 patch series (`~> 0.29.2` in `connectrpc-async.gemspec:42-45`); new contract rows for these methods replace today's 20; the reader dispatches on the frame class, not `apply`; PRIORITY is parsed by the engine because `FRAMES` has no class for it |
 | protocol-hpack | `Compressor#encode`, `Decompressor#decode(collector)` with `table_size_limit:`, `Context` with `table_size:` | A patch pin of its own in the async gemspec (today transitive `~> 1.4`); a contract row and a spec pinning that `decode` appends with `<<` (#354's collector depends on it) |
-| #354's bounded collector | The decode step | Engine-independent from the start: takes a byte budget and returns fields or an over-limit result; no `ServerConnection` state |
-| #356's validator | After decode, before admission | Engine-independent: takes decoded fields and returns the stream error; the stream-id ordering check it adds to `ServerConnection#receive_headers` is rebuilt in the owned reader |
+| #354's bounded collector | The decode step | Moves into the engine gem. Engine-independent from the start: takes a byte budget and returns fields or an over-limit result; no `ServerConnection` state |
+| #356's validator | After decode, before admission | Moves into the engine gem. Engine-independent: takes decoded fields and returns the stream error; the stream-id ordering check it adds to `ServerConnection#receive_headers` is rebuilt in the owned reader |
 | #353's scheduling checkpoint | Reader loop | The batch constant and its spec carry over; the spec waits on a seam observation instead of `frame_read` |
 | `Ingress`, `BDPEstimator`, `ReceiveWindows`' credit policy | Stream input, connection credit | `ReceiveWindows` is rebased from protocol-http2's `Window` and `PendingSettings` onto owned window and settings records |
-| `ControlWriter`, `WriteWatchdog`, `ServerUpkeep`, `KeepaliveMonitor` | Control path, timers | Unchanged, through the seam |
+| `ControlWriter`, `WriteWatchdog` | Control path, write deadlines | Generic versions in the engine gem: today both call `Resource` directly (`server_upkeep.rb:33-140, 234-340`), so they take a failure callback and a task owner instead |
+| `ServerUpkeep`, `KeepaliveMonitor` | Idle, age, drain and PING policy | Stay in connectrpc-async, through the seam |
 | `Resource` | Retirement | Unchanged, through the seam |
 | `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset; streaming bodies keep async-http's order |
-| protocol-http `Request`, `Response`, bodies | Rack fallback, Falcon middleware, `Application` | Unchanged types |
+| protocol-http `Request`, `Response`, bodies | Rack fallback, Falcon middleware, `Application` | Unchanged types, built by the adapter; the engine API does not use them |
+
+Units that move into the engine gem are copied there in the phase that needs
+them, and the upstream engine keeps its originals until phases 5 and 8 delete
+them. That duplicates code for a while, but the current stack gains no
+dependency on an unreleased gem.
 
 ### D7. Conformance and tests
 
@@ -677,6 +717,16 @@ inventory gains an engine dimension, so the upstream engine's result and the
 owned engine's are both pinned while both run. The upstream baseline itself
 changes when #356 lands (its 14 header validation cases pass), so the owned
 engine is compared with the baseline of its own base revision.
+
+#### The engine's own suite
+
+The engine gem is tested without ConnectRPC code: h2spec against a minimal
+echo server built on the gem alone, both roles against Go's `x/net/http2`
+peers, unit specs for the RFC mapping, and the property tests. This suite
+covers what RPC traffic rarely uses, including trailers in both directions,
+informational (1xx) responses, HEAD, bodiless responses, plain CONNECT (§8.5)
+as a byte tunnel, padding and unknown frame types. The four h2spec targets
+above stay, because they test the integration.
 
 #### The existing suites
 
@@ -739,6 +789,8 @@ phase 2 makes them pass, then become required. New jobs need their `CIScope::JOB
 (`spec/ci_scope_spec.rb` enforces it). The manual h2spec workflow gains the
 same dimension.
 
+The engine gem also needs its own job for its suite, on both Rubies.
+
 #### Go/no-go gate for flipping the default
 
 A role's default flips only when, on the same revision and both Rubies:
@@ -799,6 +851,50 @@ deletion waits a release is open question 7.
 its deletion, async-http is used only for HTTP/1 and its protocol selector,
 and protocol-http2 only for frames.
 
+### D9. A standalone engine gem
+
+The engine is proposed as its own gem under `gems/`, with its own bundle,
+tasks, coverage and CI job like the other packages here, and usable without
+ConnectRPC. The reason is reliability: a package that cannot see RPC code has
+to get its behaviour from RFC 9113, and can be tested against other HTTP/2
+implementations directly. Use by others is a benefit, not a requirement that
+drives scope.
+
+**Boundary.**
+
+- **Dependencies:** async, io-stream, protocol-http2 (frames and `Framer`) and
+  protocol-hpack. No ConnectRPC gem, async-http, Rack or protobuf.
+  connectrpc-async depends on the engine, never the reverse.
+- **Interface:** it takes a connected IO, a role, settings, limits and a
+  parent task. Streams expose header fields, bytes, trailers, flow-control
+  consumption, reset and the outcome record. Accepting or refusing a stream,
+  connection failure, reset and completion are callbacks or events.
+- **Not in the interface:** `grpc?`, `exchange=`, admission, `Resource`,
+  deadlines in RPC terms, Rack hooks, and `Protocol::HTTP` objects. These
+  belong to the `Owned` adapter in connectrpc-async.
+- **Enforcement:** a spec loads the gem in its own bundle and fails if a
+  ConnectRPC or async-http constant is defined. A second check rejects
+  references to RPC, gRPC or Rack names in its `lib/`.
+
+**Compliance and scope.** RFC 9113 requirements are implemented whether or
+not an RPC client uses them. Optional features are added when this project
+needs them. Where the RFC allows a choice, the engine takes the one that is
+safest for any HTTP/2 peer, not the one that suits gRPC. Hardening can be
+stricter than the RFC asks, as a configurable limit.
+
+**Releases.** The gem can stay unreleased until the server flip, with the
+`owned` selector available only in the repository. It must be published no
+later than the first connectrpc-async release that depends on it, and its
+README marks the API as unstable for 0.x. `scripts/release_train.rb:21`
+derives paths from a `connectrpc-` prefix and one shared version, so a
+neutral name needs release tooling changes.
+
+**Alternative.** Keep the engine in connectrpc-async under its own namespace
+with the same enforced boundary, and extract it later. That saves the package,
+signature and release work now, but gives a weaker boundary and no independent
+use. The boundary matters more than the packaging, so either choice keeps the
+rest of this plan unchanged.
+
 ## Phases
 
 Each phase is one PR the coordinator can hand to a worker. Line estimates are
@@ -837,14 +933,15 @@ Phase 1a has no sockets and can start earlier.
 
 ### Phase 1a: transition model and frame contracts
 
-- **Scope:** the D3 connection and stream state machine and outcome record as
-  pure code with no sockets; frame dispatch by class, including PRIORITY
+- **Scope:** the engine gem's skeleton (bundle, tasks, CI job, boundary
+  checks; D9) and, in it, the D3 connection and stream state machine and
+  outcome record as pure code with no sockets; frame dispatch by class, including PRIORITY
   parsing, the stream 0 rules and WINDOW_UPDATE validation; the closed-stream
   memory; the frame and HPACK contract rows for `Framer` and protocol-hpack.
 - **Evidence:** the frame-sequence property test against a reference model of
   the D3 tables, the bounded HPACK collector property, and unit specs for
-  every row of the RFC mapping.
-- **Size:** 500 to 700 lines. Basis (inferred): protocol-http2's `stream.rb`
+  every row of the RFC mapping; the boundary checks.
+- **Size:** 500 to 700 lines plus package files. Basis (inferred): protocol-http2's `stream.rb`
   is 470 measured lines and its `connection.rb` 673; the model replaces most
   of the first and the frame dispatch of the second, and adds the outcome
   record.
@@ -855,10 +952,11 @@ Phase 1a has no sockets and can start earlier.
   reader with the scheduling checkpoint, the write path under the guard with
   the D3 commit points, the control writer, static receive windows with
   consumption-bounded ingress, HPACK with #354's collector and #356's
-  validator, the `content-length` check, GOAWAY on errors, dispatch through
-  the seam. Out of scope: BDP growth, drains, keepalive, the Rack fallback's
+  validator, the `content-length` check, GOAWAY on errors, and the `Owned`
+  adapter that dispatches through the seam. Out of scope: BDP growth, drains, keepalive, the Rack fallback's
   delivery order, retirement beyond abort, the timers.
-- **Evidence:** h2spec on Async h2c and TLS with the owned engine meets the
+- **Evidence:** h2spec against the gem's echo server, and its `x/net/http2`
+  client peer; h2spec on Async h2c and TLS with the owned engine meets the
   [target](#h2spec-target), with the open questions' cases listed as expected
   results; these specs pass on the owned engine: `unary_spec.rb`,
   `streaming_spec.rb`, `connect_reset_spec.rb`, `grpc_frames_spec.rb`,
@@ -867,7 +965,8 @@ Phase 1a has no sockets and can start earlier.
   `receive_window_spec.rb` with dynamic windows off,
   `connection_credit_spec.rb`, and the peer reset and output stop cases of
   `server_data_credit_spec.rb:79`; a non-gating CI lane.
-- **Size:** 700 to 1,000 lines. Basis (inferred): async-http's HTTP/2 layer
+- **Size:** 850 to 1,300 lines, of which 150 to 300 are the adapter (about
+  the size of phase 0b's). Basis for the rest (inferred): async-http's HTTP/2 layer
   is 1,301 measured lines, of which the client-only `client.rb` and
   `response.rb` are 349, and today's server classes in `connection.rb` are
   511 measured lines.
@@ -924,9 +1023,11 @@ Phase 1a has no sockets and can start earlier.
   `PerCallTransport` and `ConnectionManager`; a client reader scheduling
   checkpoint (the follow-up #353 leaves); client field list limits against a
   hostile server. May split into prototype and parity like phases 1 and 2.
-- **Evidence:** client specs, `async:conformance:threaded` and `:per-call`,
+- **Evidence:** the gem's client role against an `x/net/http2` server;
+  client specs, `async:conformance:threaded` and `:per-call`,
   Go interop, the #327 to #339 and #352 regression specs on both engines.
-- **Size:** 800 to 1,300 lines. Basis (inferred): today's client classes in
+- **Size:** 900 to 1,500 lines, of which 100 to 200 are the client adapter.
+  Basis for the rest (inferred): today's client classes in
   `connection.rb` (`ClientOutput`, `ResponseStream`, `ClientConnection`) are
   502 measured lines over 349 measured lines of async-http client code, and
   #352 reshapes them with a net 29 more lines in `connection.rb`; the client
@@ -948,11 +1049,11 @@ The gate for the client role, using the `threaded` and `per-call` groups of
 
 ### Size overall
 
-Inferred: the server ranges of phases 0a to 3 add up to 2,550 to 3,900
-lines, and the client's to 800 to 1,300, about 3,350 to 5,200 in all, against 1,955 measured
-lines of `connection.rb` outside `Resource` that phases 5 and 8 delete and
-2,853 measured upstream lines the package stops using. The study's 2,000 to
-3,500 covered a first implementation of both roles without the hardening set
+Inferred: the server ranges of phases 0a to 3 add up to 2,700 to 4,200
+lines, and the client's to 900 to 1,500, about 3,600 to 5,700 in all
+including both adapters. Against that, phases 5 and 8 delete 1,955 measured
+lines of `connection.rb` outside `Resource`, and the package stops using
+2,853 measured upstream lines. The study's 2,000 to 3,500 covered a first implementation of both roles without the hardening set
 and was called optimistic for parity; this range adds parity and hardening.
 
 ## Returning to upstream
@@ -1007,6 +1108,10 @@ unnecessary. The deleted adapter stays recoverable from the phase 5 and phase
 - **Frame-layer coupling remains.** protocol-http2's frame classes and
   protocol-hpack stay dependencies; a bug there still needs an upstream fix or
   a local frame class.
+
+- **A public gem to support.** Independent use brings requests and reports
+  beyond this project's needs. The unstable 0.x API and the non-goals limit
+  that, but do not remove it.
 
 ## Second opinion
 
@@ -1080,6 +1185,8 @@ Judgement calls, with both positions:
 Not checked by the reviewer: upstream GitHub activity and CI timings, which
 this plan's author gathered, and protocol-rack's installed method inventory,
 because the Falcon bundle was not installed; phase 0a takes that inventory.
+Decision 4 and D9 were added after the review, so the reviewer did not see
+them.
 
 ## Open questions for Jim
 
@@ -1115,6 +1222,11 @@ because the Falcon bundle was not installed; phase 0a takes that inventory.
     processing, recommended: it never fails a connection for a frame that
     may have been in flight), or answer with a connection `STREAM_CLOSED`
     error while the id is remembered, which passes h2spec `5.1/9,12`?
+11. **Engine packaging.** A separate gem from phase 1a (recommended: its own
+    bundle enforces the boundary) or a namespace inside connectrpc-async,
+    extracted later? For a gem: its name (a neutral one fits independent use
+    better than `connectrpc-http2`), and whether it shares this repository's
+    version or has its own.
 
 ## Sources
 
