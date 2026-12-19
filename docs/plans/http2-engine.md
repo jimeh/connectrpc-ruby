@@ -1102,10 +1102,23 @@ server's peak was 61 to 62 MB twice and 71 to 75 MB six times, because Ruby's he
 grows once by about 11 MB at a random time, which can be after the soak's 20 s.
 Two passes of the same engine can land on either side, and rounds do not average
 that out: resampled, two equal engines would fail in about 3% of comparisons, and
-one that uses 20% more memory would pass in about 2%. The memory in use after the
-final GC (glibc's `uordblks`) stayed within 0.8% on both servers, and the live heap
-slots within 0.1%. Every soak records all of these, so the figure can be chosen
-without measuring again.
+one that uses 20% more memory would pass in about 2%.
+
+What is in use after the final GC is far steadier. The table has the largest
+difference between equal soaks of both servers, in later runs: six of 20 s and four
+of 60 s on 3.4.12, and three of 20 s on 4.0.9.
+
+| After the final GC | 3.4.12, 20 s | 3.4.12, 60 s | 4.0.9, 20 s |
+| --- | --- | --- | --- |
+| RSS | 6.3% | 7.0% | 4.7% |
+| Allocated by glibc (`uordblks + hblkhd`), 21 to 24 MB | 0.7% | 0.3% | 0.1% |
+| Live heap slots, 94,000 to 103,000 | <0.1% | <0.1% | <0.1% |
+| Bytes in live heap slots, 5.0 to 5.6 MB | <0.1% | <0.1% | <0.1% |
+
+Neither kind covers the other: glibc's figures leave out Ruby's heap slots, and
+those leave out what objects keep outside their slot. A count of slots treats one
+of 40 bytes like one of 640. Every soak records all of these, so the figure can be
+chosen without measuring again.
 
 **Probe configurations** (proposed):
 
