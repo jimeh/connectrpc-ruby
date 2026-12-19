@@ -88,7 +88,13 @@ These are fixed inputs to this plan.
    [D10](#d10-gem-versions)'s option B.
 6. **Frames on streams the peer closed** (2026-12-19). They end the
    connection, as the [closed-stream table](#frames-on-closed-streams) sets
-   out, instead of being dropped.
+   out, instead of being dropped. Amended the same day: DATA after the peer's
+   own reset resets only that stream, once, and the connection stays open.
+   HEADERS there still end it.
+7. **Specifications first, with Go's concessions** (2026-12-19). Follow the
+   RFCs. Where the Go implementations (net/http and grpc-go) make a concession,
+   make a similar one and document it here, so that the engine stays compatible
+   with the reference implementations of Connect and gRPC.
 
 ## Goals
 
@@ -666,7 +672,7 @@ message, so each direction of a stream also has a message state (§8.1):
 | §5.4 at most one stream error per stream; the first wins | Outcome owner: the first `commit_reset` wins; later ones are no-ops | Scattered `closed?` checks |
 | §5.4.1 connection error: GOAWAY with the last processed id and the error, then close TCP | Reader or control writer moves to `failing`; the control writer writes the GOAWAY within `frame_write_timeout`; shutdown closes | protocol-http2 `read_frame` rescues and sends GOAWAY on the reader (`connection.rb:208-231`) |
 | §5.4.1 a NO_ERROR GOAWAY may be followed by an error GOAWAY | Allowed: a drain can end in `failing` | Same |
-| §5.4.2 RST_STREAM is the last frame on a stream; never answer RST_STREAM with RST_STREAM | Writers refuse frames after `commit_reset`; the engine never queues a reset for a stream the peer reset; see the table below | protocol-http2 |
+| §5.4.2 RST_STREAM is the last frame on a stream; never answer RST_STREAM with RST_STREAM | Writers refuse frames after `commit_reset`; the engine never answers RST_STREAM with a reset. The one reset it queues for a stream the peer reset answers DATA; see the table below | protocol-http2 |
 | §5.4.3 TCP loss with open streams: not retryable | Outcome `connection_lost`; only `refused` (REFUSED_STREAM or above the GOAWAY id) stays retryable, as in the [refused-stream retry](../../gems/connectrpc-async/README.md#reroutes-and-the-refused-stream-retry) | `ClientOutcome#retryable?` (#352) |
 
 #### Frames on closed streams
@@ -680,7 +686,7 @@ window and credited back, whatever the outcome.
 | How the id closed | HEADERS | DATA | WINDOW_UPDATE, RST_STREAM |
 | --- | --- | --- | --- |
 | We reset it | Dropped: it may have been in flight (§5.1) | Dropped | Ignored |
-| The peer reset it | Connection `STREAM_CLOSED` (§5.1) | Connection `STREAM_CLOSED`. §6.1 asks for a stream error, §6.4 forbids sending one after the peer's reset, and §5.4.1 lets a connection error replace it | Ignored |
+| The peer reset it | Connection `STREAM_CLOSED` (§5.1) | Stream `STREAM_CLOSED` (§6.1) as in net/http, but once per stream; a departure from §6.4, see below | Ignored |
 | Both sides sent END_STREAM | Connection `STREAM_CLOSED` (§5.1) | Stream `STREAM_CLOSED` (§6.1), once per stream, as h2 and net/http do | WINDOW_UPDATE ignored; the first RST_STREAM reaches any reset subscriber the stream still has (D3 rule 3) |
 | The peer skipped it | Connection `PROTOCOL_ERROR` (§5.1.1) | Connection `STREAM_CLOSED` (§5.1) | Connection `STREAM_CLOSED` (§5.1) |
 | Forgotten | Dropped | Dropped | Ignored |
@@ -694,17 +700,21 @@ that one faulty client loses its other streams. Jim accepted that cost
 ([decision 6](#jims-decisions)): dropping the frames would have spared those
 streams but failed h2spec `5.1/9,12`.
 
-Phase 0a found that DATA after the peer's own reset is not only a faulty
-client's behaviour. protocol-http2 0.29.2's `Stream#send_reset_stream` writes
-the frame before it closes the stream, so an output task keeps sending while
-that write waits on a full socket. Measured with an upload reset while the
-server had stopped reading: a stock async-http 0.105.0 client sent 18 DATA
-frames after its RST_STREAM, and connectrpc-async 0.5.6, the latest release,
-sent one. The current client, with #352, sent none. x/net v0.60.0 answers such
-DATA with a stream `STREAM_CLOSED` error (`processData`) and grpc-go drops it
-(`handleData`); neither ends the connection.
-[Open question 10](#open-questions-for-jim) asks whether the DATA row should
-follow them.
+DATA after the peer's own reset is the exception, because legitimate clients
+send it. protocol-http2 0.29.2's `Stream#send_reset_stream` writes the frame
+before it closes the stream, so an output task keeps sending while that write
+waits on a full socket. Phase 0a measured an upload reset while the server had
+stopped reading: a stock async-http 0.105.0 client sent 18 DATA frames after its
+RST_STREAM, and connectrpc-async 0.5.6, the latest release, sent one. The current
+client, with #352, sent none. Ending the connection would cost such a client
+every other call on it.
+
+The RFC does not settle the answer. §6.1 asks for a stream `STREAM_CLOSED` error,
+while §6.4 forbids sending frames on a stream after receiving its RST_STREAM.
+x/net v0.60.0 answers with that stream error (`processData`) and grpc-go v1.85.0
+drops the DATA (`handleData`); neither ends the connection. The engine sends the
+stream error, at most once per stream while it remembers the id, and drops later
+DATA ([decisions 6 and 7](#jims-decisions)). h2spec `5.1/8` accepts it.
 
 #### Frame rules the engine adds
 
@@ -1729,15 +1739,9 @@ C-core figures beyond the issues and the report.
 9. **Upstream.** Offer the owned engine's findings (validation, budgets) to
    socketry as issues under #92 once phase 3 lands, with your go-ahead per
    ask?
-10. **DATA after the peer's own reset.** Keep ending the connection, as
-    decision 6 and the [closed-stream table](#frames-on-closed-streams) say,
-    or answer with one stream `STREAM_CLOSED` reset per stream, as net/http
-    does (recommended: async-http clients and connectrpc-async up to 0.5.6
-    send such DATA when they cancel an upload on a full socket, and would lose
-    every other call on the connection; h2spec `5.1/8` accepts either)? The
-    stream reset departs from §6.4, which forbids frames on a stream after the
-    peer reset it. HEADERS, which `5.1/9,12` test, would still end the
-    connection.
+10. **DATA after the peer's own reset.** Answered on 2026-12-19: one stream
+    `STREAM_CLOSED` reset per stream, and the connection stays open
+    ([decision 6](#jims-decisions), [closed-stream table](#frames-on-closed-streams)).
 11. **Sibling latency limit of the hardening probes.** Answered on 2026-12-19:
     the larger of 2× the sibling's own unloaded p99 and a fixed floor, 25 ms
     until the upstream baselines settle it
