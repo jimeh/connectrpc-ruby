@@ -17,7 +17,9 @@ module FrameSequence
   # decode, or encodes out of order, breaks the next one.
   class Driver # rubocop:disable Metrics/ClassLength
     FRAMES = ::Protocol::HTTP2
-    OVERSIZED = [["x-large", "a" * 600]].freeze
+    # Each field fits the list limit, because a single larger one would be a
+    # compression error instead.
+    OVERSIZED = Array.new(3) { |index| ["x-large-#{index}", "a" * 150] }.freeze
 
     attr_reader :events, :streams
 
@@ -169,6 +171,10 @@ module FrameSequence
       frame = @model.commit_headers(stream, [[":method", method.to_s.upcase], *target], end_stream: end_stream)
       @streams[stream.id] = stream
       check_block(frame, ":method", method.to_s.upcase)
+    rescue ConnectRPC::HTTP2::UnavailableError, ConnectRPC::HTTP2::StateError
+      # What the engine does with a reservation it could not use.
+      @model.reset(stream, 8)
+      raise
     end
 
     def respond(id, status, end_stream)
@@ -238,10 +244,16 @@ module FrameSequence
 
   # Chooses operations by what the reference model says would be interesting.
   class Generator
+    FATAL = %i[receive_headers receive_data receive_reset receive_window_update receive_settings
+               receive_settings_ack receive_priority receive_goaway].freeze
+
     def initialize(role, random)
       @role = role
       @random = random
       @reference = ReferenceModel.new(role, max_streams: MAX_STREAMS)
+      @fatal = one(*FATAL)
+      # Runs the connection window dry, because its credit stays unwritten.
+      @flood = @fatal == :receive_data && chance?(0.5)
     end
 
     def sequence(covered)
@@ -258,12 +270,12 @@ module FrameSequence
     end
 
     # Operations that end the connection are kept rarely, so that sequences get
-    # deep enough to combine the other rules.
+    # deep enough to combine the other rules. Each sequence keeps those of one
+    # kind more often, so that the unlikely ones are reached as well.
     def survivable
       loop do
         operation = pick
-        rare = @reference.kind(operation[1]) == :skipped if operation[1].is_a?(Integer)
-        return operation if @reference.phase == :failing || chance?(rare ? 0.3 : 0.04)
+        return operation if @reference.phase == :failing || chance?(operation.first == @fatal ? 0.5 : 0.01)
 
         trial = Marshal.load(Marshal.dump(@reference))
         trial.apply(operation)
@@ -275,7 +287,7 @@ module FrameSequence
     def one(*values) = values.sample(random: @random)
 
     def pick
-      return [:publish] if chance?(0.3)
+      return [:publish] if chance?(@flood ? 0.02 : 0.3)
 
       @random.rand < 0.45 ? call : receive
     end
@@ -284,7 +296,7 @@ module FrameSequence
       known = @reference.streams.keys
       id = chance?(0.8) ? one(*@reference.live.map(&:id)) : one(*known)
       return open unless id && chance?(@role == :client ? 0.7 : 1)
-      return [one(:send_goaway, :abort), one(0, 2)] if chance?(0.01)
+      return [chance?(0.9) ? :send_goaway : :abort, one(0, 2)] if chance?(0.06)
 
       case @random.rand(10)
       when 0..3 then [:respond, id, one(103, 200, 200, 204, 304, 404), chance?(0.2)]
@@ -304,6 +316,9 @@ module FrameSequence
     end
 
     def receive
+      credited = @reference.live.any? { |stream| stream.send_window > @reference.peer_window }
+      return [:receive_settings, { initial_window: (2**31) - 1 }] if credited && chance?(0.4)
+
       case @random.rand(100)
       when 0..34 then receive_headers
       when 35..64 then [:receive_data, id, *content]
@@ -327,7 +342,7 @@ module FrameSequence
       values
     end
 
-    def content = [one(0, 1, 5, 10, 3000, 16_384), one(nil, nil, 0, 20), chance?(0.3)]
+    def content = [@flood ? 16_384 : one(0, 1, 5, 10, 3000, 16_384), one(nil, nil, 0, 20), chance?(0.3)]
 
     def receive_headers
       details = {}

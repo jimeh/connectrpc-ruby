@@ -8,10 +8,15 @@ puts limits.connection_window + limits.control_frames
 
 # @type var describe: ^(ConnectRPC::HTTP2::Outcome) -> String
 describe = lambda { |outcome|
-  next "open" unless outcome.result
+  result = outcome.result
+  next "open" unless result
   next "retry" if outcome.unprocessed?
 
   error = outcome.error
-  error.is_a?(ConnectRPC::HTTP2::StreamError) && error.remote? ? "peer reset #{error.code}" : outcome.result.to_s
+  next "reset by the peer" if error.is_a?(ConnectRPC::HTTP2::StreamError) && error.remote?
+
+  outcome.code == ConnectRPC::HTTP2::ErrorCode::CANCEL ? "cancelled" : result.to_s
 }
-describe.call(ConnectRPC::HTTP2::Outcome.new(result: :peer_reset, code: ConnectRPC::HTTP2::ErrorCode::CANCEL))
+# @type var outcomes: Array[ConnectRPC::HTTP2::Outcome]
+outcomes = []
+puts outcomes.map { |outcome| describe.call(outcome) }

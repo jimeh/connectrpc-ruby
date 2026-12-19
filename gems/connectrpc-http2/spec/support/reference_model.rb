@@ -75,10 +75,9 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     if values.key?(:initial_window)
       change = values[:initial_window] - @peer_window
       @peer_window = values[:initial_window]
-      sending = live.reject { |stream| stream.sent == :done }
-      return fail!(FLOW) if sending.any? { |stream| stream.send_window + change > MAX_WINDOW }
+      return fail!(FLOW) if live.any? { |stream| stream.send_window + change > MAX_WINDOW }
 
-      sending.each { |stream| stream.send_window += change }
+      live.each { |stream| stream.send_window += change }
     end
     @peer_streams = values[:max_streams] if values.key?(:max_streams)
     @queue << [:settings_ack]
@@ -117,7 +116,6 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return if server?
 
     live.select { |stream| stream.id > @goaway }.each do |stream|
-      stream.code = REFUSED unless stream.result
       close(stream, :refused, by: :local)
     end
   end
@@ -137,7 +135,6 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
     stream = @streams.fetch(id)
     return reset_locally(stream, PROTOCOL) if increment.zero?
-    return if stream.sent == :done
     return reset_locally(stream, FLOW) if stream.send_window + increment > MAX_WINDOW
 
     stream.send_window += increment
@@ -152,11 +149,12 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     when :live
       stream.code = code unless stream.result
       notify_reset(stream)
-      close(stream, code == REFUSED ? :refused : :peer_reset, by: :peer)
+      # Section 8.7: only a server can refuse a request.
+      close(stream, code == REFUSED && !server? ? :refused : :peer_reset, by: :peer)
     when :complete
       notify_reset(stream)
       stream.by = :peer
-    when :local
+    when :local, :skipped
       drop_reset(id)
     end
   end
@@ -207,7 +205,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
   def reserve
     limit = @peer_streams && live.size + @reserved.size >= @peer_streams
-    return :raised if @state != :open || @goaway || @cutoff || limit
+    return :raised if dead? || @goaway || @cutoff || limit
 
     @reserved << Stream.new(state: :idle, sent: :head, received: :head, got: 0, handed: true)
     :ok
@@ -237,11 +235,11 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   def respond(id, status, end_stream)
     stream = @streams[id]
     return unless stream&.handed
-    return :raised unless stream.live? && stream.sent == :head
+    return :raised unless stream.live? && stream.sent == :head && !(status < 200 && end_stream)
 
     unless status < 200
       stream.sent = stream.verb == :connect && status < 300 ? :tunnel : :content
-      stream.silent = stream.verb == :head || [204, 304].include?(status)
+      stream.silent = stream.sent != :tunnel && (stream.verb == :head || [204, 304].include?(status))
       local_end(stream) if end_stream
     end
     :ok
@@ -253,7 +251,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return :raised unless stream.live? && %i[content tunnel].include?(stream.sent)
     return :raised if size.positive? && stream.silent
 
-    count = [size, stream.send_window, @connection_send, FRAME].min
+    count = size.zero? ? 0 : [size, stream.send_window, @connection_send, FRAME].min
     return :blocked if size.positive? && !count.positive?
 
     if size.positive?
@@ -261,7 +259,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
       @connection_send -= count
     end
     local_end(stream) if end_stream && count == size
-    [size.positive? ? count : 0, end_stream && count == size]
+    [count, end_stream && count == size]
   end
 
   def send_trailers(id)
@@ -297,7 +295,9 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   # The next control frame other than WINDOW_UPDATE. A reset of a stream the
   # peer reset meanwhile was already dropped.
   def publish
-    entry = @queue.shift
+    while (entry = @queue.shift)&.first == :obsolete
+      @streams[entry[1]]&.refusal_unwritten = false
+    end
     return unless entry
 
     case entry.first
@@ -350,22 +350,24 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
                         send_window: @peer_window, receive_window: @window, expected: details[:length])
     counted = live.size + @streams.values.count(&:refusal_unwritten)
     @streams[id] = stream
-    return refuse(stream) if (@cutoff && id > @cutoff) || counted >= @max_streams
+    return refuse(stream, end_stream) if (@cutoff && id > @cutoff) || counted >= @max_streams
 
-    @processed = id
+    # A list over the limit is turned away before anything looks at its fields.
+    @processed = id unless shape == :oversized
     bad = %i[malformed oversized trailers interim final].include?(shape) ||
-          (shape == :post && end_stream && details[:length].to_i.positive?)
+          (shape != :connect && end_stream && details[:length].to_i.positive?)
     return reject(stream, shape, end_stream, details) if bad
 
     stream.received = :tunnel if shape == :connect
     @events << [:admit, id]
     stream.handed = true
-    return refuse(stream) if details[:admit] == false
+    return refuse(stream, end_stream) if details[:admit] == false
 
     remote_end(stream) if end_stream
   end
 
-  def refuse(stream)
+  def refuse(stream, end_stream)
+    stream.remote_ended = true if end_stream
     reset_locally(stream, REFUSED, :refused)
     stream.refusal_unwritten = true
   end
@@ -397,7 +399,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
     status = details.fetch(:status)
     stream.received = stream.verb == :connect && status < 300 ? :tunnel : :content
-    stream.bodiless = stream.verb == :head || [204, 304].include?(status)
+    # RFC 9110 section 9.3.6: any 2xx response to CONNECT, 204 included.
+    stream.bodiless = stream.received != :tunnel && (stream.verb == :head || [204, 304].include?(status))
     stream.expected = details[:length]
     return reset_locally(stream, PROTOCOL) if end_stream && wrong_length?(stream, true)
 
@@ -461,10 +464,10 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   end
 
   # Section 6.4: no RST_STREAM in answer to one, so a queued one is obsolete,
-  # and so is a reply on a stream that is closed.
+  # and so is a reply on a stream that is closed. It keeps its place, and a
+  # refused stream its slot, until it would be sent.
   def drop_reset(id)
-    @queue.reject! { |entry| %i[reset reply].include?(entry.first) && entry[1] == id }
-    @streams.fetch(id).refusal_unwritten = false
+    @queue.map! { |entry| %i[reset reply].include?(entry.first) && entry[1] == id ? [:obsolete, id] : entry }
   end
 
   def fail!(code)

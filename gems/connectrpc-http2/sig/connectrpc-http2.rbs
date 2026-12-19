@@ -9,14 +9,14 @@ module ConnectRPC
     end
 
     class ConnectionError < Error
-      attr_reader code: Integer
-      def initialize: (?String? message, ?code: Integer, ?remote: bool) -> void
+      attr_reader code: Integer?
+      def initialize: (String message, ?code: Integer?, ?remote: bool) -> void
       def remote?: () -> bool
     end
 
     class StreamError < Error
-      attr_reader code: Integer
-      def initialize: (?String? message, ?code: Integer, ?remote: bool) -> void
+      attr_reader code: Integer?
+      def initialize: (String message, ?code: Integer?, ?remote: bool) -> void
       def remote?: () -> bool
     end
 
@@ -74,14 +74,12 @@ module ConnectRPC
       def with: (?connection_window: Integer, ?control_frames: Integer) -> self
     end
 
-    # How a stream ended, or nil results while it is open.
+    # How a stream ended. The engine builds it; `result` is nil while undecided.
     class Outcome < Data
       attr_reader result: result?
       attr_reader code: Integer?
-      attr_reader error: StandardError?
+      attr_reader error: Error?
 
-      def self.new: (?result: result?, ?code: Integer?, ?error: StandardError?, ?early: bool, ?headers_received: bool,
-                     ?end_written: bool, ?reset_written: bool) -> instance
       def early?: () -> bool
       def headers_received?: () -> bool
       def end_written?: () -> bool
