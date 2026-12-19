@@ -1441,7 +1441,11 @@ Connection and stream classes are specified only, without stubs.
 
 `unprocessed?` is true for `:refused` and `:unsent` unless `headers_received?`.
 It can turn false later, when a contradictory HEADERS arrives, and never true
-again, so a caller that retries reads it after `wait`. A refusal by GOAWAY that
+again, so a caller that retries reads it after `wait`. `wait` ends when the
+stream is closed and our last frame is written, not when the peer can send no
+more, so HEADERS that arrive after the caller read the outcome cannot call a
+retry back. Only a peer that breaks section 8.7 sends them. A caller that has to
+rule that out waits until the connection has ended before it reads the outcome. A refusal by GOAWAY that
 came before a failed head write stands, as [D3](#d3-the-state-model) says. `error` still shows
 the failed write, so the adapter can keep today's narrower rule.
 
