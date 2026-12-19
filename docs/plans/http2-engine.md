@@ -675,7 +675,7 @@ message, so each direction of a stream also has a message state (§8.1):
 | §5.4 at most one stream error per stream; the first wins | Outcome owner: the first `commit_reset` wins; later ones are no-ops. On [closed streams](#frames-on-closed-streams) this holds while the engine remembers that it answered the id | Scattered `closed?` checks |
 | §5.4.1 connection error: GOAWAY with the last processed id and the error, then close TCP | Reader or control writer moves to `failing`; the control writer writes the GOAWAY within `frame_write_timeout`; shutdown closes | protocol-http2 `read_frame` rescues and sends GOAWAY on the reader (`connection.rb:208-231`) |
 | §5.4.1 a NO_ERROR GOAWAY may be followed by an error GOAWAY | Allowed: a drain can end in `failing` | Same |
-| §5.4.2 RST_STREAM is the last frame on a stream; never answer RST_STREAM with RST_STREAM | Writers refuse frames after `commit_reset`; the engine never answers RST_STREAM with a reset. The one reset it queues for a stream the peer reset answers DATA; see the table below | protocol-http2 |
+| §5.4.2 RST_STREAM is the last frame on a stream; never answer RST_STREAM with RST_STREAM | Writers refuse frames after `commit_reset`; the engine never answers RST_STREAM with a reset. The one reset it queues for a stream the peer reset answers DATA on the server; see the table below | protocol-http2 |
 | §5.4.3 TCP loss with open streams: not retryable | Outcome `connection_lost`; only `refused` (REFUSED_STREAM or above the GOAWAY id) stays retryable, as in the [refused-stream retry](../../gems/connectrpc-async/README.md#reroutes-and-the-refused-stream-retry) | `ClientOutcome#retryable?` (#352) |
 
 #### Frames on closed streams
@@ -691,9 +691,10 @@ since the server opens no streams.
 | How the id closed | HEADERS | DATA | WINDOW_UPDATE, RST_STREAM |
 | --- | --- | --- | --- |
 | We reset it | Dropped: it may have been in flight (§5.1) | Dropped | Ignored |
-| The peer reset it | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Stream `STREAM_CLOSED` (§6.1) as in net/http, but once per stream; a departure from §6.4, see below | Ignored |
-| Both sides sent END_STREAM | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Stream `STREAM_CLOSED` (§6.1), once per stream, as h2 and net/http do | WINDOW_UPDATE ignored; the first RST_STREAM reaches any reset subscriber the stream still has (D3 rule 3) |
+| The peer reset it | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Server: stream `STREAM_CLOSED` (§6.1) as in net/http, but once per stream; a departure from §6.4, see below. Client: dropped | Ignored |
+| Both sides sent END_STREAM | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Server: stream `STREAM_CLOSED` (§6.1), once per stream, as h2 and net/http do. Client: dropped | WINDOW_UPDATE ignored; the first RST_STREAM reaches any reset subscriber the stream still has (D3 rule 3) |
 | The peer skipped it | Connection `PROTOCOL_ERROR` (§5.1.1) | Stream `STREAM_CLOSED` (§6.1), once per stream while remembered, see below | Ignored |
+| A GOAWAY refused it (client) | Dropped, see below | Dropped | Ignored |
 | Forgotten | Dropped | Dropped | Ignored |
 
 A peer's frames arrive in the order it sent them. HEADERS after the peer's own
@@ -705,14 +706,14 @@ is that one faulty client loses its other streams. Jim accepted that cost
 ([decision 6](#jims-decisions)): dropping the frames would have spared those
 streams but failed h2spec `5.1/9,12`.
 
-DATA after the peer's own reset is the exception, because legitimate clients
-send it. protocol-http2 0.29.2's `Stream#send_reset_stream` writes the frame
-before it closes the stream, so an output task keeps sending while that write
-waits on a full socket. Phase 0a measured an upload reset while the server had
-stopped reading: a stock async-http 0.105.0 client sent 18 DATA frames after its
-RST_STREAM, and connectrpc-async 0.5.6, the latest release, sent one. The current
-client, with #352, sent none. Ending the connection would cost such a client
-every other call on it.
+On the server, DATA after the peer's own reset is the exception, because
+legitimate clients send it. protocol-http2 0.29.2's `Stream#send_reset_stream`
+writes the frame before it closes the stream, so an output task keeps sending
+while that write waits on a full socket. Phase 0a measured an upload reset while
+the server had stopped reading: a stock async-http 0.105.0 client sent 18 DATA
+frames after its RST_STREAM, and connectrpc-async 0.5.6, the latest release,
+sent one. The current client, with #352, sent none. Ending the connection would
+cost such a client every other call on it.
 
 The RFC does not settle the answer. §6.1 asks for a stream `STREAM_CLOSED` error,
 while §6.4 forbids sending frames on a stream after receiving its RST_STREAM.
@@ -721,17 +722,21 @@ drops the DATA (`handleData`); neither ends the connection. The engine sends the
 stream error, at most once per stream while it remembers the id, and drops later
 DATA ([decisions 6 and 7](#jims-decisions)). h2spec `5.1/8` accepts it.
 
-Two rules follow from [decision 7](#jims-decisions) alone. §5.1 allows a
-connection error in both, and neither Go implementation sends one:
+Two rules follow from [decision 7](#jims-decisions) alone. The RFC allows stricter
+answers in both, and neither Go implementation gives them:
 
-- **The client drops late HEADERS.** grpc-go's client ignores HEADERS on a stream
-  it no longer has, and so does x/net's. The engine decodes them, so that HPACK
-  stays in sync, and drops them, so one faulty response does not cost the
-  connection's other calls. While the stream's outcome record is held, they still
-  count there as evidence against a replay ([rule 3](#d3-the-state-model)), as in
-  today's client: a call the server refused and then answered is not sent again.
-  h2spec `5.1/9,12` test servers only. A stream that is still half-closed (remote)
-  is not closed, so HEADERS there stay a stream error.
+- **The client drops late HEADERS and DATA,** also on a stream that a GOAWAY
+  refused. grpc-go's client ignores both on a stream it no longer has, and so
+  does x/net's. The engine decodes the HEADERS, so that HPACK stays in sync, and
+  drops them, so one faulty response does not cost the connection's other calls.
+  Two limits stay, as in x/net's client: DATA on an id the client never opened
+  is a connection `PROTOCOL_ERROR`, and DATA past the connection window is a
+  connection `FLOW_CONTROL_ERROR`. While the stream's outcome record is held,
+  the HEADERS still count there as evidence against a replay ([rule
+  3](#d3-the-state-model)), as in today's client: a call the server refused and
+  then answered is not sent again. h2spec `5.1/9,12` test servers only. A stream
+  that is still half-closed (remote) is not closed, so HEADERS and DATA there
+  stay a stream error.
 - **The server keeps the connection on skipped ids.** x/net resets the stream for
   DATA and ignores WINDOW_UPDATE and RST_STREAM; grpc-go ignores all three. Both
   end the connection for HEADERS, as the engine does.
