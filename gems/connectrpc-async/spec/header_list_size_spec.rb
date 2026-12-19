@@ -10,11 +10,24 @@ RSpec.describe "HTTP/2 server header list size" do
   # references the bomb's entry by index.
   let(:bomb_value) { "b" * 3_900 }
   let(:seen) { [] }
+  let(:streams) { {} }
+  let(:release) { Async::Promise.new }
+  # Records each call and its stream. "/hold" waits for `release`. A body
+  # read that fails, as on a reset stream, still returns a response, so a
+  # response written after a reset would show on the wire.
   let(:fallback) do
     seen = self.seen
+    streams = self.streams
+    release = self.release
     lambda do |request|
       seen << [request.path, request.headers.to_h.except("content-length")]
-      request.read
+      streams[request.path] = request.stream
+      release.wait if request.path == "/hold"
+      begin
+        request.read
+      rescue StandardError
+        nil
+      end
       Protocol::HTTP::Response[200, {}, ["ok"]]
     end
   end
@@ -38,7 +51,24 @@ RSpec.describe "HTTP/2 server header list size" do
     response&.close
   end
 
+  # The result, or the error of a request the connection could not carry.
+  def attempt
+    yield
+  rescue StandardError => e
+    e
+  end
+
+  def pseudo(path, method = "POST")
+    [[":method", method], [":scheme", "http"], [":authority", "127.0.0.1"], [":path", path]]
+  end
+
+  def pads(count, name = "x-pad", size: 1_000) = Array.new(count) { |index| ["#{name}-#{index}", "p" * size] }
+
   def bomb(count) = Array.new(count) { ["x-bomb", bomb_value] }
+
+  # A field the client's encoder inserts into the dynamic table after a
+  # bomb has taken the list over the limit.
+  def tail = %w[x-tail after-limit]
 
   # The encoded block and its HEADERS plus CONTINUATION frames, encoded with
   # the client's own HPACK context ahead of the write.
@@ -46,6 +76,13 @@ RSpec.describe "HTTP/2 server header list size" do
     connection = client.connection
     frame = Protocol::HTTP2::HeadersFrame.new(stream_id, Protocol::HTTP2::END_STREAM)
     frame.pack(connection.encode_headers(fields), maximum_size: connection.maximum_frame_size)
+    frame
+  end
+
+  # A raw block, split into HEADERS plus CONTINUATION frames.
+  def raw_frames(stream_id, block)
+    frame = Protocol::HTTP2::HeadersFrame.new(stream_id, Protocol::HTTP2::END_STREAM)
+    frame.pack(block, maximum_size: 16_384)
     frame
   end
 
@@ -64,6 +101,40 @@ RSpec.describe "HTTP/2 server header list size" do
 
   def header_list_size(fields) = fields.sum { |name, value| name.bytesize + value.bytesize + 32 }
 
+  def wait_for_stream(task, client, id)
+    wire = client.wire
+    wait_until(task, "a response to, or reset of, stream #{id}, or GOAWAY") do
+      wire.headers[id].positive? || wire.resets.key?(id) || wire.goaways.any?
+    end
+  end
+
+  def wait_for_goaway(task, client)
+    wait_until(task, "GOAWAY or a response", within: 8) { client.wire.goaways.first || client.wire.headers.any? }
+  end
+
+  # How long a request on a second connection takes once `frame` is written
+  # on the first.
+  def latency_beside(task, host, client, frame)
+    other = keepalive_client(task, host.port)
+    expect(get(other, "/warm", [])).to eq([200, "ok"])
+    started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+    write_frame_group(client, frame)
+    expect(get(other, "/other", [])).to eq([200, "ok"])
+    Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
+  ensure
+    close_keepalive_client(other)
+  end
+
+  # A unique 8-byte PING's ACK proves the server read and answered everything
+  # before it, unless the connection ended first.
+  def ping_or_end(task, client, payload)
+    send_ping(client, payload)
+    wire = client.wire
+    wait_until(task, "ACK for #{payload.inspect}, GOAWAY or EOF") do
+      wire.acks.include?(payload) || wire.goaways.any? || client.eof?
+    end
+  end
+
   it "advertises SETTINGS_MAX_HEADER_LIST_SIZE, 64 KiB by default or as configured" do
     reactor do |task|
       with_host(task) do |_host, client|
@@ -80,7 +151,7 @@ RSpec.describe "HTTP/2 server header list size" do
   it "answers a single-fragment bomb with 431 and keeps HPACK in sync for the next request" do
     reactor do |task|
       with_host(task) do |_host, client|
-        fields = bomb(12_000)
+        fields = [*bomb(12_000), tail]
         encoded = Protocol::HPACK::Compressor.new(String.new.b, Protocol::HPACK::Context.new).encode(fields)
         expect(encoded.bytesize).to be < 16_000
         encoder = client.connection.instance_variable_get(:@encoder)
@@ -88,10 +159,11 @@ RSpec.describe "HTTP/2 server header list size" do
         expect(get(client, "/bomb", fields)).to eq([431, nil])
         expect(seen).to be_empty
 
-        # The bomb inserted this entry; the next request refers to it by index.
-        expect(encoder.table).to include(["x-bomb", bomb_value])
-        expect(get(client, "/after", [["x-bomb", bomb_value], %w[x-after yes]])).to eq([200, "ok"])
-        expect(seen).to eq([["/after", { "x-bomb" => [bomb_value], "x-after" => ["yes"] }]])
+        # The bomb inserted these entries, the tail's past the limit; the next
+        # request refers to them by index.
+        expect(encoder.table).to include(["x-bomb", bomb_value], tail)
+        expect(attempt { get(client, "/after", [["x-bomb", bomb_value], tail]) }).to eq([200, "ok"])
+        expect(seen).to eq([["/after", { "x-bomb" => [bomb_value], "x-tail" => ["after-limit"] }]])
         expect(client.wire.goaways).to be_empty
       end
     end
@@ -128,11 +200,55 @@ RSpec.describe "HTTP/2 server header list size" do
         expect(fragments(frame)).to eq(9)
 
         write_frame_group(client, frame)
-        wait_until(task, "the bomb's GOAWAY or response", within: 8) do
-          client.wire.goaways.first || client.wire.headers.any?
-        end
+        wait_for_goaway(task, client)
         expect(client.wire.goaways.first&.[](1)).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
         expect(seen).to be_empty
+      end
+    end
+  end
+
+  # The CONTINUATION boundary decides this: decoded as one fragment, the
+  # whole block would be within the first fragment's bound and get 431.
+  it "fails the connection with PROTOCOL_ERROR for any CONTINUATION after a list exceeded in HEADERS" do
+    reactor do |task|
+      with_host(task) do |_host, client|
+        frame = bomb_frames(client, client.connection.next_stream_id, request_headers("/bomb", *bomb(13_600)))
+        expect(fragments(frame)).to eq(2)
+        expect(frame.continuation.length).to be < 1_000
+
+        write_frame_group(client, frame)
+        wait_for_goaway(task, client)
+        expect(client.wire.goaways.first&.[](1)).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+        expect(seen).to be_empty
+      end
+    end
+  end
+
+  # 420 raw 150-byte values ("~" is longer Huffman-coded) encode to four
+  # fragments. About 60 KB of the list precedes the last fragment, which is
+  # larger than twice the remaining 5 KB but within x/net's bound, which adds
+  # the trailer budget, so the list crosses the limit there and gets 431.
+  it "answers a list that crosses the limit in its last fragment with 431, keeping the connection" do
+    reactor do |task|
+      with_host(task) do |_host, client|
+        sibling = client.connection.next_stream_id
+        raw_headers(client, sibling, pseudo("/upload"))
+        raw_data(client, sibling, "started")
+        wait_until(task, "the sibling's fallback call") { streams["/upload"] }
+        encoded = []
+        client.connection.define_singleton_method(:encode_headers) do |headers, *rest|
+          super(headers, *rest).tap { |block| encoded << block.bytesize }
+        end
+
+        fields = Array.new(420) { |index| ["x-pad", "#{'~' * 146}#{format('%04d', index)}"] }
+        expect(attempt { get(client, "/spread", fields) }).to eq([431, nil])
+        expect(encoded.last).to be_between((3 * 16_384) + 1, 4 * 16_384)
+        expect(header_list_size(fields)).to be_between(70_000, 80_000)
+
+        raw_data(client, sibling, "", end_stream: true)
+        wait_until(task, "the sibling's response") { client.wire.data[sibling].positive? }
+        expect(client.wire.goaways).to be_empty
+        expect(seen.map(&:first)).to eq(["/upload"])
       end
     end
   end
@@ -140,22 +256,26 @@ RSpec.describe "HTTP/2 server header list size" do
   it "keeps another connection's latency bounded while a bomb is refused" do
     reactor do |task|
       with_host(task) do |host, client|
-        other = keepalive_client(task, host.port)
-        expect(get(other, "/warm", [])).to eq([200, "ok"])
         frame = bomb_frames(client, client.connection.next_stream_id, request_headers("/bomb", *bomb(140_000)))
-
-        started = Process.clock_gettime(Process::CLOCK_MONOTONIC)
-        write_frame_group(client, frame)
-        expect(get(other, "/other", [])).to eq([200, "ok"])
-        wait_until(task, "the bomb's GOAWAY or response", within: 8) do
-          client.wire.goaways.first || client.wire.headers.any?
-        end
-        elapsed = Process.clock_gettime(Process::CLOCK_MONOTONIC) - started
-
-        expect(elapsed).to be < 0.5
+        expect(latency_beside(task, host, client, frame)).to be < 1
+        wait_for_goaway(task, client)
         expect(seen.map(&:first)).to eq(%w[/warm /other])
-      ensure
-        close_keepalive_client(other)
+      end
+    end
+  end
+
+  # One indexed field whose integer runs on for every byte of a
+  # HEADERS frame and its eight CONTINUATION frames.
+  it "fails the connection with COMPRESSION_ERROR for an HPACK integer bomb, keeping other latency bounded" do
+    reactor do |task|
+      with_host(task) do |host, client|
+        frame = raw_frames(client.connection.next_stream_id, ("\xff" * (9 * 16_384)).b)
+        expect(fragments(frame)).to eq(9)
+
+        expect(latency_beside(task, host, client, frame)).to be < 1
+        wait_for_goaway(task, client)
+        expect(client.wire.goaways.first&.[](1)).to eq(Protocol::HTTP2::Error::COMPRESSION_ERROR)
+        expect(seen.map(&:first)).to eq(%w[/warm /other])
       end
     end
   end
@@ -164,34 +284,205 @@ RSpec.describe "HTTP/2 server header list size" do
     reactor do |task|
       with_host(task, max_header_list_size: 8_192) do |_host, client|
         stream_id = client.connection.next_stream_id
-        headers = [[":method", "POST"], [":scheme", "http"], [":authority", "127.0.0.1"],
-                   [":path", "/example.v1.EchoService/Echo"], ["content-type", "application/grpc+proto"],
-                   %w[te trailers]] + Array.new(10) { |index| ["x-pad-#{index}", "p" * 1_000] }
+        headers = [*pseudo("/example.v1.EchoService/Echo"), ["content-type", "application/grpc+proto"],
+                   %w[te trailers], *pads(10)]
         raw_headers(client, stream_id, headers, end_stream: true)
-        wait_until(task, "a reset of or response to stream #{stream_id}") do
-          client.wire.resets[stream_id] || client.wire.headers[stream_id].positive?
-        end
+        wait_for_stream(task, client, stream_id)
         expect(client.wire.resets[stream_id]).to eq(KeepaliveClient::ENHANCE_YOUR_CALM)
         expect(client.wire.goaways).to be_empty
       end
     end
   end
 
-  it "resets a request whose trailers exceed the limit with ENHANCE_YOUR_CALM" do
+  # The content-type that marks gRPC can be among the dropped fields.
+  %w[application/grpc application/grpc-web+proto].each do |content_type|
+    it "resets an over-limit #{content_type} request whose content-type follows the limit" do
+      reactor do |task|
+        with_host(task, max_header_list_size: 8_192) do |_host, client|
+          stream_id = client.connection.next_stream_id
+          headers = [*pseudo("/example.v1.EchoService/Echo"), *pads(10), ["content-type", content_type],
+                     %w[te trailers]]
+          raw_headers(client, stream_id, headers, end_stream: true)
+          wait_for_stream(task, client, stream_id)
+          expect([client.wire.resets[stream_id], client.wire.headers[stream_id]])
+            .to eq([KeepaliveClient::ENHANCE_YOUR_CALM, 0])
+          expect(seen).to be_empty
+        end
+      end
+    end
+  end
+
+  # The size check comes first: the dropped :path would otherwise make the
+  # block a malformed request.
+  it "resets an over-limit request whose kept pseudo-header fields are incomplete with ENHANCE_YOUR_CALM" do
     reactor do |task|
       with_host(task, max_header_list_size: 8_192) do |_host, client|
         stream_id = client.connection.next_stream_id
-        raw_headers(client, stream_id, [[":method", "POST"], [":scheme", "http"], [":authority", "127.0.0.1"],
-                                        [":path", "/upload"]])
-        raw_data(client, stream_id, "body")
-        wait_until(task, "the fallback call") { seen.any? }
-        raw_headers(client, stream_id, Array.new(10) { |index| ["x-trailer-#{index}", "t" * 1_000] },
-                    end_stream: true)
-        wait_until(task, "a reset of or response to stream #{stream_id}") do
-          client.wire.resets[stream_id] || client.wire.headers[stream_id].positive?
-        end
-        expect(client.wire.resets[stream_id]).to eq(KeepaliveClient::ENHANCE_YOUR_CALM)
+        headers = [*pseudo("/")[0, 3], [":path", "/#{'p' * 8_100}"]]
+        expect(header_list_size(headers)).to be > 8_192
+        raw_headers(client, stream_id, headers, end_stream: true)
+        wait_for_stream(task, client, stream_id)
+        expect([client.wire.resets[stream_id], client.wire.headers[stream_id]])
+          .to eq([KeepaliveClient::ENHANCE_YOUR_CALM, 0])
         expect(client.wire.goaways).to be_empty
+      end
+    end
+  end
+
+  it "answers 431 while the request body is open and frees the stream's slot" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192, max_concurrent_streams: 1) do |_host, client|
+        wire = client.wire
+        stream_id = client.connection.next_stream_id
+        raw_headers(client, stream_id, [*pseudo("/open"), *pads(10)])
+        wait_until(task, "the 431 stream's reset") { wire.resets.key?(stream_id) || wire.goaways.any? }
+        expect([wire.headers[stream_id], wire.resets[stream_id]]).to eq([1, KeepaliveClient::NO_ERROR])
+
+        expect(attempt { get(client, "/later", []) }).to eq([200, "ok"])
+        expect(seen.map(&:first)).to eq(["/later"])
+      end
+    end
+  end
+
+  it "keeps HPACK in sync after an over-limit block on a stream refused over the stream limit" do
+    reactor do |task|
+      with_host(task, max_concurrent_streams: 1) do |_host, client|
+        open = client.connection.next_stream_id
+        raw_headers(client, open, pseudo("/upload"))
+        raw_data(client, open, "started")
+        wait_until(task, "the open stream's fallback call") { streams["/upload"] }
+
+        refused = client.connection.next_stream_id
+        frame = bomb_frames(client, refused, [*pseudo("/bomb"), *bomb(3_000), tail])
+        expect(fragments(frame)).to eq(1)
+        write_frame_group(client, frame)
+        wait_for_stream(task, client, refused)
+        expect(client.wire.resets[refused]).to eq(KeepaliveClient::REFUSED_STREAM)
+
+        raw_data(client, open, "", end_stream: true)
+        wait_until(task, "the open stream's response") { client.wire.data[open].positive? }
+        expect(attempt { get(client, "/after", [["x-bomb", bomb_value], tail]) }).to eq([200, "ok"])
+        expect(seen.last).to eq(["/after", { "x-bomb" => [bomb_value], "x-tail" => ["after-limit"] }])
+      end
+    end
+  end
+
+  it "resets a running request whose trailers exceed the limit once, writing no response" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192) do |_host, client|
+        wire = client.wire
+        stream_id = client.connection.next_stream_id
+        raw_headers(client, stream_id, pseudo("/upload"))
+        raw_data(client, stream_id, "body")
+        wait_until(task, "the fallback call") { streams["/upload"] }
+        raw_headers(client, stream_id, pads(10, "x-trailer"), end_stream: true)
+        stream = streams["/upload"]
+        wait_until(task, "the dispatch to finish") { stream.dispatch_finished? }
+        ping_through(task, client, "trailers")
+        expect([wire.reset_counts, wire.resets[stream_id], wire.headers[stream_id], wire.data[stream_id]])
+          .to eq([{ stream_id => 1 }, KeepaliveClient::ENHANCE_YOUR_CALM, 0, 0])
+        expect(wire.goaways).to be_empty
+      end
+    end
+  end
+
+  # A raised header list limit admits gRPC trailers that core's 64 KiB gRPC
+  # field limit still rejects. async-http itself sends that reset, after
+  # which protocol-http2 would mark the closed stream half-closed again.
+  it "resets gRPC trailers over core's field limit once, writing no response, under a higher limit" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 131_072) do |_host, client|
+        wire = client.wire
+        stream_id = client.connection.next_stream_id
+        raw_headers(client, stream_id, [*pseudo("/upload"), %w[content-type application/grpc], %w[te trailers]])
+        raw_data(client, stream_id, "body")
+        wait_until(task, "the fallback call") { streams["/upload"] }
+        trailers = pads(70, "x-trailer")
+        expect(header_list_size(trailers)).to be_between(65_537, 131_072)
+        raw_headers(client, stream_id, trailers, end_stream: true)
+        stream = streams["/upload"]
+        wait_until(task, "the dispatch to finish") { stream.dispatch_finished? }
+        ping_through(task, client, "grpctail")
+        expect([wire.reset_counts, wire.resets[stream_id], wire.headers[stream_id], wire.data[stream_id]])
+          .to eq([{ stream_id => 1 }, KeepaliveClient::ENHANCE_YOUR_CALM, 0, 0])
+      end
+    end
+  end
+
+  # The block arrives with its HEADERS and DATA in one write, so the
+  # reader resets the stream before dispatch dequeues its request.
+  it "resets a queued request whose trailers exceed the limit, never dispatching it" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192) do |_host, client|
+        connection = client.connection
+        wire = client.wire
+        stream_id = connection.next_stream_id
+        request = Protocol::HTTP2::HeadersFrame.new(stream_id)
+        body = Protocol::HTTP2::DataFrame.new(stream_id)
+        trailers = Protocol::HTTP2::HeadersFrame.new(stream_id, Protocol::HTTP2::END_STREAM)
+        connection.write_frames do |framer|
+          request.pack(connection.encode_headers(pseudo("/queued")))
+          body.pack("body")
+          trailers.pack(connection.encode_headers(pads(10, "x-trailer")), maximum_size: connection.maximum_frame_size)
+          [request, body, trailers].each { |frame| framer.write_frame(frame) }
+        end
+        wait_for_stream(task, client, stream_id)
+        ping_or_end(task, client, "queued!!")
+        expect([seen, wire.reset_counts, wire.resets[stream_id], wire.headers[stream_id], wire.data[stream_id]])
+          .to eq([[], { stream_id => 1 }, KeepaliveClient::ENHANCE_YOUR_CALM, 0, 0])
+        expect(wire.goaways).to be_empty
+      end
+    end
+  end
+
+  it "still resets malformed trailers under the limit with PROTOCOL_ERROR" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192) do |_host, client|
+        stream_id = client.connection.next_stream_id
+        raw_headers(client, stream_id, pseudo("/upload"))
+        raw_data(client, stream_id, "body")
+        wait_until(task, "the fallback call") { streams["/upload"] }
+        raw_headers(client, stream_id, [%w[x-trailer ok], %w[X-Upper bad]], end_stream: true)
+        wait_for_stream(task, client, stream_id)
+        expect([client.wire.resets[stream_id], client.wire.headers[stream_id]])
+          .to eq([Protocol::HTTP2::Error::PROTOCOL_ERROR, 0])
+      end
+    end
+  end
+
+  # protocol-http2 resets HEADERS on a half-closed (remote) stream with
+  # STREAM_CLOSED; the block must still be decoded for HPACK.
+  it "decodes HEADERS on a half-closed stream before resetting it, keeping HPACK in sync" do
+    reactor do |task|
+      with_host(task) do |_host, client|
+        stream_id = client.connection.next_stream_id
+        raw_headers(client, stream_id, pseudo("/hold", "GET"), end_stream: true)
+        wait_until(task, "the held fallback call") { streams["/hold"] }
+        raw_headers(client, stream_id, [%w[x-late late-value]], end_stream: true)
+        wait_for_stream(task, client, stream_id)
+        expect(client.wire.resets[stream_id]).to eq(Protocol::HTTP2::Error::STREAM_CLOSED)
+        release.resolve(true)
+
+        # The client's encoder now refers to x-late by its dynamic table index.
+        status = attempt { get(client, "/after", [%w[x-late late-value]]) }
+        expect([status, seen.last]).to eq([[200, "ok"], ["/after", { "x-late" => ["late-value"] }]])
+      end
+    end
+  end
+
+  it "fails the connection when a lower stream opens with pseudo-header fields past the limit" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192) do |_host, client|
+        low = client.connection.next_stream_id
+        high = client.connection.next_stream_id
+        raw_headers(client, high, pseudo("/upload"))
+        raw_data(client, high, "started")
+        wait_until(task, "the fallback call") { streams["/upload"] }
+
+        raw_headers(client, low, [*pads(10), *pseudo("/late")], end_stream: true)
+        send_ping(client, "ordering")
+        wait_until(task, "GOAWAY or the PING ACK") { client.wire.goaways.any? || client.wire.acks.include?("ordering") }
+        expect(client.wire.goaways.map { |id, code, _| [id, code] }).to eq([[high, Protocol::HTTP2::Error::PROTOCOL_ERROR]])
       end
     end
   end

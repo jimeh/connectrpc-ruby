@@ -158,13 +158,21 @@ module ConnectRPC
           end,
           # The server's bounded header decoding (HeaderList) replaces
           # decode_headers, reads each block's CONTINUATION frames and passes
-          # a collector to Decompressor#decode, whose offset it watches.
+          # a collector to Decompressor#decode, whose offset it watches. Its
+          # Decompressor subclass bounds read_integer, read_bytes and
+          # read_header, and reads bytes with read_byte.
           ["protocol-http2", "#{H2}::Server", :decode_headers, :public, "(_)", "Protocol::HTTP2::Connection"],
           ["protocol-http2", "Protocol::HTTP2::HeadersFrame", :continuation, :public, "()", "Protocol::HTTP2::Continued"],
-          ["protocol-hpack", "Protocol::HPACK::Decompressor", :decode, :public, "(_ = ?)",
-           "Protocol::HPACK::Decompressor"],
-          ["protocol-hpack", "Protocol::HPACK::Decompressor", :offset, :public, "()", "Protocol::HPACK::Decompressor"],
+          *[[:initialize, :private, "(_, _ = ?, table_size_limit: ?)"], [:decode, :public, "(_ = ?)"],
+            [:offset, :public, "()"], [:read_byte, :public, "()"], [:read_integer, :public, "(_)"],
+            [:read_bytes, :public, "(_)"], [:read_header, :public, "()"]].map do |name, visibility, shape|
+            ["protocol-hpack", "Protocol::HPACK::Decompressor", name, visibility, shape, "Protocol::HPACK::Decompressor"]
+          end,
           ["async-http", "#{H2}::Request::Stream", :receive_trailing_headers, :public, "(_, _)", "#{H2}::Stream"],
+          # RequestStream decodes HEADERS for a half-closed (remote) stream
+          # before upstream's STREAM_CLOSED reset, and restores the closed
+          # state upstream overwrites after async-http's own resets.
+          ["protocol-http2", "#{H2}::Request::Stream", :receive_headers, :public, "(_)", "Protocol::HTTP2::Stream"],
           ["protocol-http2", "Protocol::HTTP2::PendingSettings", :append, :public, "(_)",
            "Protocol::HTTP2::PendingSettings"],
           ["protocol-http2", "Protocol::HTTP2::Window", :capacity=, :public, "(_)", "Protocol::HTTP2::Window"],

@@ -220,7 +220,9 @@ over the limit gets an empty HTTP 431 before RPC routing and before the Rack
 fallback, so protocol-rack never joins thousands of repeated header values into
 one `HTTP_*` entry. A gRPC or gRPC-Web request, or request trailers, over the
 limit get `RST_STREAM(ENHANCE_YOUR_CALM)`, and an oversized header block
-fragment fails the connection. See
+fragment or HPACK string literal fails the connection. A larger setting
+admits larger Connect and Rack fallback headers only; gRPC and gRPC-Web
+requests stay bound by core's 64 KiB gRPC field limit. See
 [Header list limit](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#header-list-limit).
 
 ### Unsupported on this listener

@@ -13,27 +13,96 @@ module ConnectRPC
       #
       # protocol-http2 concatenates the HEADERS and CONTINUATION fragments
       # before decoding, so the fragment rule watches the decompressor's
-      # offset: a fragment larger than twice the budget left when the decoder
-      # enters it fails the connection with PROTOCOL_ERROR (x/net/http2's
-      # CVE-2023-45288 guard). Once the list is exceeded the budget is 0, so
-      # decoding past the limit stops within the current fragment, or at the
-      # end of one field that crosses out of it.
+      # offset and checks each fragment as the decoder enters it, following
+      # x/net/http2's CVE-2023-45288 guard. Once the list is exceeded, any
+      # later fragment fails the connection, so decoding past the limit
+      # reaches at most the end of the current fragment, plus one field that
+      # crosses out of it, whose literals the decompressor bounds.
       module HeaderList
         FIELD_OVERHEAD = 32
 
-        # An exceeded list on a stream that resets instead of answering, such
-        # as a gRPC request or a request's trailers.
-        class Exceeded < ::Protocol::HTTP2::HeaderError
-          def initialize(message = "Header list exceeds SETTINGS_MAX_HEADER_LIST_SIZE")
-            super
-            @code = ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM
+        # The fields kept within the limit, in block order, and facts about
+        # every field of the block, kept or dropped.
+        class Fields < Array
+          # The first content-type value in the block.
+          attr_reader :content_type
+
+          def exceeded? = !!@exceeded
+          def exceeded! = @exceeded = true
+
+          # Whether any field name starts with ":".
+          def pseudo_header? = !!@pseudo_header
+
+          # Names are opaque bytes: casecmp? would raise on invalid UTF-8.
+          def note(name, value)
+            @pseudo_header ||= name.start_with?(":")
+            @content_type ||= value if name.casecmp("content-type")&.zero?
           end
         end
 
-        # The fields kept within the limit, in block order.
-        class Fields < Array
-          def exceeded? = !!@exceeded
-          def exceeded! = @exceeded = true
+        # protocol-hpack's decompressor with input bounds. Each violation is a
+        # CompressionError, which protocol-http2 answers with
+        # GOAWAY(COMPRESSION_ERROR). It overrides the public read_integer,
+        # read_bytes and read_header, relying on read_header reading integers
+        # through read_integer and read_string slicing literals through
+        # read_bytes. It reads no instance variables of its superclass.
+        class Decompressor < ::Protocol::HPACK::Decompressor
+          # x/net/http2's readVarInt fails once its shift reaches 63, after
+          # nine continuation bytes, which still admits every 32-bit value
+          # with room to spare. protocol-hpack's own loop is unbounded and
+          # shifts an ever larger Integer for each byte.
+          INTEGER_CONTINUATIONS = 9
+
+          # RFC 7541 section 4.2: dynamic table size updates come only at the
+          # start of a block, at most two from an encoder. Uncounted, a block
+          # of 147 KB of one-byte updates decoded in about 95 ms locally.
+          TABLE_SIZE_UPDATES = 2
+
+          def initialize(buffer, context, string_limit:, table_size_limit:)
+            super(buffer, context, table_size_limit: table_size_limit)
+            @string_limit = string_limit
+            @table_size_updates = 0
+            @field = false
+          end
+
+          def read_integer(bits)
+            mask = (1 << bits) - 1
+            value = bits.zero? ? 0 : read_byte & mask
+            return value unless value == mask
+
+            INTEGER_CONTINUATIONS.times do |index|
+              byte = read_byte
+              return value unless byte
+
+              value += (byte & 0x7f) << (7 * index)
+              return value if byte < 0x80
+            end
+            raise ::Protocol::HPACK::CompressionError, "HPACK integer too long"
+          end
+
+          # read_string slices each literal here once its length is read. As
+          # in x/net/http2, a literal longer than the header list limit is
+          # rejected before it is sliced or Huffman-decoded.
+          def read_bytes(length)
+            if length > @string_limit
+              raise ::Protocol::HPACK::CompressionError, "HPACK string exceeds the header list limit"
+            end
+
+            super
+          end
+
+          def read_header
+            header = super
+            if header[:type] == :change_table_size
+              raise ::Protocol::HPACK::CompressionError, "HPACK table size update after a field" if @field
+              if (@table_size_updates += 1) > TABLE_SIZE_UPDATES
+                raise ::Protocol::HPACK::CompressionError, "Too many HPACK table size updates"
+              end
+            else
+              @field = true
+            end
+            header
+          end
         end
 
         # Receives each decoded field from the decompressor.
@@ -66,18 +135,22 @@ module ConnectRPC
 
           private
 
-          def remaining = @fields.exceeded? ? 0 : @limit - @size
-
+          # x/net/http2 fails a fragment larger than twice the header and
+          # trailer budgets left. This server counts no `trailer`
+          # declarations, so the trailer budget stays the whole limit until
+          # the list is exceeded, when both budgets are 0.
           def check(size)
-            return unless size > 2 * remaining
+            bound = @fields.exceeded? ? 0 : 2 * (@limit - @size + @limit)
+            return if size <= bound
 
-            raise ::Protocol::HTTP2::ProtocolError, "Header block fragment exceeds twice the remaining header list size"
+            raise ::Protocol::HTTP2::ProtocolError, "Header block fragment exceeds the remaining header list size"
           end
 
           def count(field)
+            name, value = field
+            @fields.note(name, value)
             return if @fields.exceeded?
 
-            name, value = field
             size = name.bytesize + value.bytesize + FIELD_OVERHEAD
             if @size + size > @limit
               @fields.exceeded!
@@ -107,9 +180,10 @@ module ConnectRPC
         end
 
         # Decodes `block` with `context`, the connection's HPACK decoder state,
-        # and returns its Fields.
+        # and returns its Fields. A `limit` of Float::INFINITY decodes without
+        # a header list limit, keeping the decompressor's other bounds.
         def self.decode(block, context, limit:, table_size_limit:, fragments: [block.bytesize])
-          decompressor = ::Protocol::HPACK::Decompressor.new(block, context, table_size_limit: table_size_limit)
+          decompressor = Decompressor.new(block, context, string_limit: limit, table_size_limit: table_size_limit)
           collector = Collector.new(decompressor, fragments, limit)
           decompressor.decode(collector)
           collector.fields

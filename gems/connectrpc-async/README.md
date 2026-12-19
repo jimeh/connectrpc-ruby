@@ -919,32 +919,45 @@ hundreds of megabytes of header values.
   reaches RPC routing, the `fallback:` or Falcon's Rack fallback, does not take
   a `max_requests` slot, and is not reported to metrics, traces or
   `on_request_rejected`. It still counts toward the connection's stream limit
-  until the stream closes. A request whose own required pseudo-header fields
-  were cut off gets async-http's reset for a malformed request instead,
-  `RST_STREAM(STREAM_CLOSED)` with async-http 0.105.
+  until the stream closes. The size check runs before
+  [request field validation](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/support.md#http2-request-fields),
+  so a request whose kept pseudo-header fields are incomplete or invalid, as
+  when a required one was dropped, is reset with
+  `RST_STREAM(ENHANCE_YOUR_CALM)` instead.
 - A gRPC or gRPC-Web request over the limit is reset with
   `RST_STREAM(ENHANCE_YOUR_CALM)`, which gRPC clients report as
   `resource_exhausted`. That is the reset an oversized gRPC field block
-  already gets.
+  already gets. The block's first `content-type` decides, even when it was
+  among the dropped fields.
 - Request trailers over the limit reset the stream with
   `RST_STREAM(ENHANCE_YOUR_CALM)`.
-- A HEADERS or CONTINUATION fragment larger than twice the part of the limit
-  still unused when decoding reaches it fails the whole connection with
-  `GOAWAY(PROTOCOL_ERROR)`, as `golang.org/x/net/http2` does since
-  CVE-2023-45288. Once a list is over the limit, any later fragment of the
-  block does so, so decoding past the limit stops within one 16 KiB fragment,
-  or at the end of one field that crosses out of it. protocol-hpack decodes the
-  whole block at once, so a single literal field spanning several fragments is
-  decoded before they are checked; a 137 KB Huffman-coded literal, the largest
-  a block allows, took about 40 ms to decode in a local measurement on Ruby
-  3.4.
+- A HEADERS or CONTINUATION fragment larger than twice the unused part of the
+  limit plus the whole limit fails the connection with
+  `GOAWAY(PROTOCOL_ERROR)`. This follows the guard `golang.org/x/net/http2`
+  added for CVE-2023-45288, which allows twice the remaining header budget
+  plus a trailer budget. The server keeps no separate trailer accounting, so
+  its trailer budget is the whole limit. Once a list is over the limit, both
+  budgets are 0 and any later fragment of the block fails the connection.
+- Oversized or misplaced HPACK input fails the connection with
+  `GOAWAY(COMPRESSION_ERROR)`. As x/net/http2's decoder does, the server
+  rejects an integer with more than nine continuation bytes and a string
+  literal longer than `max_header_list_size:` bytes. Following RFC 7541
+  section 4.2, it also rejects a dynamic table size update after a field, and
+  more than the two an encoder may send at the start of a block.
+
+Decoding past the limit therefore reaches at most the end of the fragment
+being decoded, 16 KiB with this server's frame size, plus one field that
+crosses out of it, whose name and value literals are each at most
+`max_header_list_size:` bytes.
 
 The default is stricter than Go's `net/http`, about 1 MiB, and grpc-go 1.85,
 16 MiB, and looser than the grpc gem (C-core), 8 KiB soft and 16 KiB hard.
 64 KiB matches core's gRPC field limit and keeps the cost of decoding a block
 small: Ruby decodes each field separately on the reactor that serves every
 connection of the process, so a large list delays all of them. Raise it for
-clients that send larger headers.
+Connect and fallback clients that send larger headers. gRPC and gRPC-Web
+requests stay bound by core's 64 KiB gRPC field limit, so a larger setting
+does not admit larger gRPC headers or trailers.
 
 ### Accept errors
 
