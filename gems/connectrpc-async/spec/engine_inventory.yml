@@ -194,6 +194,17 @@ files:
   gzip_spec.rb: { role: both, peer: own, engine: any }
   half_open_spec.rb: { role: client, peer: raw, engine: any }
   half_open_threaded_spec.rb: { role: client, peer: raw, engine: any }
+  header_list_size_spec.rb:
+    role: server
+    peer: raw
+    engine: any
+    except:
+      - { match: "advertises SETTINGS_MAX_HEADER_LIST_SIZE", peer: async-http }
+      - { match: "answers a single-fragment bomb with 431", peer: async-http }
+      - { match: "passes a list exactly at the limit", peer: async-http }
+      - { match: "reports a 431 to neither the", peer: async-http }
+      - { match: "rejects max_header_list_size", role: none, peer: none, engine: none }
+  header_list_spec.rb: { role: none, peer: none, engine: none }
   host_accept_spec.rb:
     role: none
     peer: none
@@ -374,6 +385,12 @@ files:
       - { match: "completes a surviving waiter through the", role: both, peer: own, engine: any }
       - { match: "keeps a ThreadedTransport's proxy snapshot from", role: both, peer: own, engine: any }
   read_ahead_spec.rb: { role: none, peer: none, engine: none }
+  reader_fairness_spec.rb:
+    role: both
+    peer: raw
+    engine: any
+    except:
+      - { match: "when the server reader yields after every frame", peer: own }
   receive_window_spec.rb:
     role: both
     peer: own
