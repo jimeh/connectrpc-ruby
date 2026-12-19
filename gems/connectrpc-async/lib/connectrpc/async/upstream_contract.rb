@@ -216,7 +216,8 @@ module ConnectRPC
         end
 
         # ReadAhead appends to the buffer every io-stream parser read consumes
-        # first, so a new stream must hold it, mutable, in @read_buffer.
+        # first, and the reader's yield checks for a whole frame at its front,
+        # so a new stream must hold it, mutable, in @read_buffer.
         def self.read_buffer_failures
           buffer = ::IO::Stream::Buffered.new(::StringIO.new).instance_variable_get(:@read_buffer)
           return [] if buffer.is_a?(String) && !buffer.frozen?

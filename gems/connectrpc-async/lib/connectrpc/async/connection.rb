@@ -64,6 +64,7 @@ module ConnectRPC
         # such as a PING ACK, cannot hide that the frame arrived.
         def read_frame
           super do |frame|
+            @read_budget&.arrived
             @resource&.frame_read
             yield frame if block_given?
           end
@@ -289,9 +290,8 @@ module ConnectRPC
       end
 
       # How much a connection reader reads before it yields to the reactor: a
-      # number of reads or a slice of time, whichever is spent first. The
-      # slice also counts time the reader spent waiting for input, so the
-      # first read after an idle wait can end it.
+      # number of reads, or a slice of time spent applying frames, whichever
+      # is spent first. Time waiting for input never counts.
       class ReadBudget
         def initialize(frames:, seconds:)
           @frames = frames
@@ -302,11 +302,21 @@ module ConnectRPC
         # Starts a new budget once the reader has yielded.
         def restart
           @read = 0
-          @started = Internal.now
+          @applying = 0.0
         end
 
-        # Counts one completed read; true once the budget is spent.
-        def spent? = (@read += 1) >= @frames || Internal.now - @started >= @seconds
+        # A frame has arrived in full; applying it starts now.
+        def arrived = @arrived_at = Internal.now
+
+        # Counts one completed read, and the time since its frame arrived;
+        # true once the budget is spent.
+        def spent?
+          if (arrived_at = @arrived_at)
+            @arrived_at = nil
+            @applying += Internal.now - arrived_at
+          end
+          (@read += 1) >= @frames || @applying >= @seconds
+        end
       end
 
       # Version-coupled wrappers around the selected stack, not a frame codec.
@@ -385,13 +395,14 @@ module ConnectRPC
         # the actual transient reader before EOF/error can reenter retirement.
         # With a `read_budget`, the reader yields to the reactor once it is
         # spent, after a frame was read and applied in full, so buffered input
-        # cannot keep every other fiber waiting. It never yields once the
-        # connection closed.
+        # cannot keep every other fiber waiting. It yields only while the next
+        # frame is already buffered, which is when it would otherwise go on
+        # without waiting, and never once the connection closed.
         def read_in_background(parent: ::Async::Task.current)
           raise "Connection is closed!" if closed?
           raise ::Async::Task::FinishedError if parent.finished?
 
-          budget = read_budget
+          budget = @read_budget = read_budget
           reader = @reader_task = ::Async::Task.new(parent, transient: true) do |task|
             @reader = task
             task.annotate("#{version} reading data for #{self.class}.")
@@ -399,7 +410,7 @@ module ConnectRPC
               until closed?
                 consume_window
                 read_frame
-                next unless budget&.spent?
+                next unless budget&.spent? && frame_buffered?
 
                 task.yield unless closed?
                 budget.restart
@@ -473,6 +484,19 @@ module ConnectRPC
 
         # A new ReadBudget for the reader; nil never yields.
         def read_budget = nil
+
+        # Whether io-stream already holds the whole next frame, so reading it
+        # needs no socket read. A socket read flushes output first, and a
+        # reader that resumed from a yield into that flush would wait behind
+        # a blocked response write, unable to read the peer's resets.
+        def frame_buffered?
+          buffer = @stream.instance_variable_get(:@read_buffer)
+          return false if buffer.bytesize < 9
+
+          # The 9-byte frame header starts with the 24-bit payload length.
+          length = (buffer.getbyte(0) << 16) | (buffer.getbyte(1) << 8) | buffer.getbyte(2)
+          buffer.bytesize >= 9 + length
+        end
 
         # Only server connections have a request queue.
         def close_requests = nil
@@ -1823,7 +1847,7 @@ module ConnectRPC
         REFUSAL = Object.new.freeze
 
         # The server reader yields to the reactor after this many frames, or
-        # once it has read for this many seconds, whichever comes first.
+        # once applying them took this many seconds, whichever comes first.
         READ_BATCH = 32
         READ_SLICE = 0.001
 

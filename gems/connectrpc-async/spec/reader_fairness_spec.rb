@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require_relative "support/reader_fairness"
+require_relative "support/reset_examples"
 
 RSpec.describe "HTTP/2 server reader fairness" do
   include ReaderFairness
@@ -30,5 +31,13 @@ RSpec.describe "HTTP/2 server reader fairness" do
         aggregate_failures { expect_served_during_flood(typed, flood, stopped) }
       end
     end
+  end
+
+  # A reader that resumes from its yield into a socket read waits for that
+  # read's flush, behind a held response write, and misses the peer's reset.
+  context "when the server reader yields after every frame" do
+    before { stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_BATCH", 1) }
+
+    include_examples "HTTP/2 peer reset during headers"
   end
 end

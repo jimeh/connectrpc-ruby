@@ -967,22 +967,26 @@ does not admit larger gRPC headers or trailers.
 
 One reactor thread serves every connection of a Host, or of a Falcon worker.
 Since 0.5.7, each HTTP/2 connection's reader yields to the reactor after it has
-read and applied 32 frames, or after about 1 ms of reading, whichever comes
-first. A header block counts as one frame with its CONTINUATION frames. Before,
-the reader yielded only when its socket had nothing buffered, so a client that
-kept the buffer full, for example with PRIORITY frames, a rapid reset
-(CVE-2023-44487) or large header blocks, stalled every other connection and
-handler. The yield falls between complete frames, never inside one, and neither
-bound is an option. A draining connection that discards unread input yields the
-same way. Go servers need no such rule, since each connection has its own
-goroutine.
+read and applied 32 frames, or once applying frames has taken about 1 ms,
+whichever comes first. A header block counts as one frame with its CONTINUATION
+frames, and time spent waiting for input does not count. Before, a reader whose
+socket stayed readable never yielded between frames, so a client that kept it
+full, for example with PRIORITY frames, a rapid reset (CVE-2023-44487) or large
+header blocks, stalled every other connection and handler. The yield falls
+between complete frames, never inside one, and neither bound is an option. A
+draining connection that discards unread input yields after every 32 reads. Go
+servers need no such rule, since each connection has its own goroutine.
+
+The reader yields only while its next frame is already buffered. A reader that
+resumed into a socket read would first wait for a blocked response write to
+flush, and miss the peer's resets meanwhile, so a reader that has emptied its
+buffer does not yield.
 
 The yield keeps other connections served, but one frame still runs to
 completion, so a single expensive header block delays the reactor for as long
 as it takes to apply. The yield does not limit how much CPU a flooding
 connection takes or how many reset requests reach dispatch. A client
-`Transport` connection's reader has no such periodic yield; it gives way only
-when it waits for input or for the frame guard.
+`Transport` connection's reader has no such periodic yield.
 
 ### Accept errors
 
