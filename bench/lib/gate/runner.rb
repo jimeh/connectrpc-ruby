@@ -15,6 +15,8 @@ module Bench
     class Runner
       # A tool stops its own sides on SIGTERM, and renders what it has.
       STOP_S = 60
+      # How often the runner looks whether a tool has begun its results.
+      NOTICE_S = 0.5
 
       # command: unit and results directory => [command, environment].
       # problem: unit and evidence file => why it does not count, or nil.
@@ -69,8 +71,10 @@ module Bench
       end
 
       def supervise(attempt, unit)
-        status = execute(unit, *@command.call(unit, @store.results(attempt, unit)))
         file = @store.evidence(attempt, unit)
+        status = execute(unit, *@command.call(unit, @store.results(attempt, unit))) do
+          @store.update(attempt, unit, results: true) if !attempt.state(unit)["results"] && File.exist?(file)
+        end
         problem = rejected(unit, status, file)
         problem ? { status: "failed", problem: problem } : { status: "passed" }
       end
@@ -84,6 +88,7 @@ module Bench
         changed ? "the source changed while it ran (#{changed})" : @problem.call(unit, file)
       end
 
+      # Yields now and then while the tool runs.
       def execute(unit, command, environment)
         waiter = nil
         Thread.handle_interrupt(Object => :never) do
@@ -91,6 +96,7 @@ module Bench
                                                      @store.lock => @store.lock)
           waiter = Process.detach(pid)
         end
+        yield until waiter.join(NOTICE_S)
         waiter.value
       ensure
         Thread.handle_interrupt(Object => :never) { stop(unit, waiter) } if waiter&.alive?

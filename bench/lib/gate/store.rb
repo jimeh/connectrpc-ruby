@@ -231,11 +231,12 @@ module Bench
 
       private
 
-      # A tool can outlive a killed gate run and still record a failure, so a
-      # unit that never ended owes its results too.
+      # A unit owes its results once they are sealed, or the runner saw them
+      # begin. One that never ended owes them too: its tool can outlive a killed
+      # gate run and still record a failure.
       def intact?(attempt, unit)
         state = attempt.state(unit)
-        return true unless state["sha256"] || state["status"] == "running"
+        return true unless state["sha256"] || state["results"] || state["status"] == "running"
 
         file = evidence(attempt, unit)
         File.exist?(file) && [nil, self.class.digest(file)].include?(state["sha256"])

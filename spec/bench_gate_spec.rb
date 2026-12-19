@@ -379,15 +379,16 @@ RSpec.describe Bench::Gate do
       end
     end
 
-    # Signals a gate process once the tool of the unit that holds runs, and
-    # yields the tool's pid when the gate has exited. Returns the gate's exit
+    # Signals a gate process once the tool of the unit that holds runs and ready
+    # returns true, and yields the tool's pid when the gate has exited. Returns the gate's exit
     # status, nil if it does not exit, and whether the tool is still alive.
-    def interrupt(signal)
+    def interrupt(signal, ready: -> { true })
       gate_run = Process.detach(Process.spawn(BenchGateSpec::ENV_CLEAN, RbConfig.ruby, stub("gate.rb"), gate, behavior,
                                               chdir: BenchGateSpec::ROOT, out: File::NULL))
       holding = File.join(behavior, "holding")
       expect(BenchGateSpec.poll(20) { File.exist?(holding) }).to be_truthy, "the unit to hold never started"
       tool = Integer(File.read(holding))
+      expect(BenchGateSpec.poll(20, &ready)).to be_truthy, "the gate did not get ready for the signal"
       Process.kill(signal, gate_run.pid)
       gate_run.join(20)
       yield tool if block_given?
@@ -464,6 +465,17 @@ RSpec.describe Bench::Gate do
       expect(run_gate(source: source)).to be(true)
       expect(states(blocks[0])).to eq([%w[running], %w[passed passed]])
       File.write(file, "{\n")
+      expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
+    end
+
+    it "needs the results that a tool had begun, also when they vanish before it ends" do
+      behave("hold-#{ids[0]}")
+      begun = -> { attempts(blocks[0]).to_a.dig(0, "units", ids[0], "results") }
+      file = File.join(gate, "attempts", blocks[0], "1", ids[0], "results.jsonl")
+      interrupt("INT", ready: -> { begun.call && File.delete(file) })
+      expect(states(blocks[0])).to eq([%w[interrupted]])
+      source = { "revision" => "stub", "dirty" => false, "files" => {} }
+      expect { run_gate(source: source) }.to raise_error(ArgumentError, /#{ids[0]}.results.jsonl is missing or changed/)
       expect { Bench::Gate::Store.load(gate) }.to raise_error(ArgumentError, /missing or changed/)
     end
 
