@@ -1,12 +1,15 @@
 # frozen_string_literal: true
 
-# A raw h2c client, run as its own process by reader_fairness_spec.rb, that
-# floods one connection until it is killed. Its blocking writes keep the
-# server's socket buffer full, so the server reader always finds buffered
-# input. Killing it resets the connection, so the server never reads a
-# backlog after the flood.
-# Usage: ruby frame_flood.rb PORT priority|rapid_reset|large_headers
+# A raw HTTP/2 client, run as its own process by reader_fairness_spec.rb,
+# that floods one connection until it is killed. Its blocking writes keep the
+# server's socket buffer full, so the server reader always finds input ready.
+# Killing it resets the connection, so the server never reads a backlog after
+# the flood. Over TLS each write is its own record, and a TLS read returns at
+# most one record, so a record that holds one frame, or part of one, leaves
+# the server reader's buffer without a whole frame after every read.
+# Usage: ruby frame_flood.rb PORT priority|rapid_reset|large_headers|split_frames [tls]
 require "socket"
+require "openssl"
 
 def frame(type, flags, stream_id, payload = "")
   [payload.bytesize >> 16, payload.bytesize & 0xffff, type, flags, stream_id].pack("CnCCN") + payload
@@ -26,10 +29,25 @@ PAIRS_PER_WRITE = 2048
 # each: about 2 KiB on the wire and 120 KB of decoded header list, which takes
 # the server milliseconds to apply.
 LARGE_BLOCK = HEADER_BLOCK + ([0x90].pack("C") * 2_000)
+# A frame of an unknown type, which the server reads in full and ignores, at
+# the default maximum frame size, written a few bytes per write.
+UNKNOWN = 0xfa
+SPLIT_FRAME = frame(UNKNOWN, 0, 0, "\0" * 16_384)
+SPLIT_WRITE = 4
 
-port, variant = ARGV
-socket = TCPSocket.new("127.0.0.1", Integer(port))
-socket.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack("ii"))
+port, variant, tls = ARGV
+tcp = TCPSocket.new("127.0.0.1", Integer(port))
+tcp.setsockopt(Socket::SOL_SOCKET, Socket::SO_LINGER, [1, 0].pack("ii"))
+socket = tcp
+if tls
+  context = OpenSSL::SSL::SSLContext.new
+  context.verify_mode = OpenSSL::SSL::VERIFY_NONE
+  context.alpn_protocols = ["h2"]
+  socket = OpenSSL::SSL::SSLSocket.new(tcp, context)
+  socket.sync = true
+  socket.hostname = "localhost"
+  socket.connect
+end
 socket.write("PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n", frame(SETTINGS, 0, 0))
 # Discard the server's frames, so its writes never wait on this client.
 Thread.new { loop { socket.readpartial(65_536) } }
@@ -55,6 +73,10 @@ when "large_headers"
   loop do
     socket.write(frame(HEADERS, END_STREAM_HEADERS, stream_id, LARGE_BLOCK))
     stream_id += 2
+  end
+when "split_frames"
+  loop do
+    (0...SPLIT_FRAME.bytesize).step(SPLIT_WRITE) { |offset| socket.write(SPLIT_FRAME.byteslice(offset, SPLIT_WRITE)) }
   end
 else
   abort "unknown variant #{variant.inspect}"

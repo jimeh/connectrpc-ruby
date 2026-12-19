@@ -967,26 +967,29 @@ does not admit larger gRPC headers or trailers.
 
 One reactor thread serves every connection of a Host, or of a Falcon worker.
 Since 0.5.7, each HTTP/2 connection's reader yields to the reactor after it has
-read and applied 32 frames, or once applying frames has taken about 1 ms,
-whichever comes first. A header block counts as one frame with its CONTINUATION
-frames, and time spent waiting for input does not count. Before, a reader whose
-socket stayed readable never yielded between frames, so a client that kept it
-full, for example with PRIORITY frames, a rapid reset (CVE-2023-44487) or large
-header blocks, stalled every other connection and handler. The yield falls
-between complete frames, never inside one, and neither bound is an option. A
-draining connection that discards unread input yields after every 32 reads. Go
-servers need no such rule, since each connection has its own goroutine.
+read and applied 32 frames, or about 1 ms after its last yield, whichever comes
+first. A header block counts as one frame with its CONTINUATION frames, and the
+time includes every socket read, so a frame split into many small TLS records
+still counts in full. Before, a reader whose input stayed ready never yielded
+between frames, so a client that kept it full, for example with PRIORITY
+frames, a rapid reset (CVE-2023-44487) or large header blocks, stalled every
+other connection and handler. The yield falls between complete frames, never
+inside one, and neither bound is an option. A draining connection that discards
+unread input yields after every 32 reads. Go servers need no such rule, since
+each connection has its own goroutine.
 
-The reader yields only while its next frame is already buffered. A reader that
-resumed into a socket read would first wait for a blocked response write to
-flush, and miss the peer's resets meanwhile, so a reader that has emptied its
-buffer does not yield.
+io-stream flushes buffered output before every socket read, and that flush
+waits for a response write blocked on a full socket. A reader that yields lets
+such a write start before its next read, so the server reader skips that flush
+and does not wait behind the write: it still reads the peer's resets and window
+updates. Every HTTP/2 frame write flushes its own output.
 
 The yield keeps other connections served, but one frame still runs to
 completion, so a single expensive header block delays the reactor for as long
 as it takes to apply. The yield does not limit how much CPU a flooding
 connection takes or how many reset requests reach dispatch. A client
-`Transport` connection's reader has no such periodic yield.
+`Transport` connection's reader has no such periodic yield, and its reads still
+flush first.
 
 ### Accept errors
 

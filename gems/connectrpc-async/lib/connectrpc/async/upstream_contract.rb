@@ -183,6 +183,9 @@ module ConnectRPC
           ["async-http", "#{H2}::Response::Stream", :close_if_finished, :private, "()", "#{H2}::Stream"],
           # ReadAhead reads the wrapped socket.
           ["io-stream", "IO::Stream::Buffered", :io, :public, "()", "IO::Stream::Buffered"],
+          # UnflushedRefill skips the flush a refill starts with.
+          ["io-stream", "IO::Stream::Buffered", :fill_read_buffer, :private, "(_ = ?)", "IO::Stream::Readable"],
+          ["io-stream", "IO::Stream::Buffered", :flush, :public, "()", "IO::Stream::Writable"],
           *ListContract::HOOKS
         ].freeze
 
@@ -216,8 +219,7 @@ module ConnectRPC
         end
 
         # ReadAhead appends to the buffer every io-stream parser read consumes
-        # first, and the reader's yield checks for a whole frame at its front,
-        # so a new stream must hold it, mutable, in @read_buffer.
+        # first, so a new stream must hold it, mutable, in @read_buffer.
         def self.read_buffer_failures
           buffer = ::IO::Stream::Buffered.new(::StringIO.new).instance_variable_get(:@read_buffer)
           return [] if buffer.is_a?(String) && !buffer.frozen?

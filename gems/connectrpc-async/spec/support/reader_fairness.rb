@@ -2,7 +2,7 @@
 
 # One connection floods frames from another process while a second
 # connection makes a call. The server reader finds the flood's input always
-# buffered, so without a scheduling checkpoint it never lets the reactor run
+# ready, so without a scheduling checkpoint it never lets the reactor run
 # anything else until the flood stops.
 module ReaderFairness
   # Counts the frames a server connection's reader returns from, and the
@@ -68,7 +68,7 @@ module ReaderFairness
   FLOOD_SECONDS = 3
   # Frames read from the flood before the call starts. A large header block
   # takes milliseconds to apply, so that flood needs only a few.
-  PROGRESS_FRAMES = { "priority" => 1_000, "rapid_reset" => 1_000, "large_headers" => 3 }.freeze
+  PROGRESS_FRAMES = { "priority" => 1_000, "rapid_reset" => 1_000, "large_headers" => 3, "split_frames" => 3 }.freeze
   CALL_DEADLINE = 2
 
   def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -78,9 +78,9 @@ module ReaderFairness
   class Flood
     attr_reader :stopped_at
 
-    def initialize(host, variant)
+    def initialize(host, variant, tls:)
       @pid = Process.spawn({ "RUBYOPT" => nil }, RbConfig.ruby, "--disable-gems", FLOODER, host.port.to_s, variant,
-                           in: File::NULL, out: File::NULL)
+                           *("tls" if tls), in: File::NULL, out: File::NULL)
       # A bound on the external process, not a synchronization: examples
       # observe reads, the call and the flood's state instead. The reactor
       # may be starved, so this thread watches for the first read itself,
@@ -113,16 +113,23 @@ module ReaderFairness
 
   # Starts the flood once the sibling connection has completed a call, and
   # yields the sibling's client, the flood's read counter and a proc that
-  # reports when the flood was stopped, nil while it runs.
-  def with_flood(task, variant)
-    host = ObservedHost.new(server: server).start
-    origin = "http://127.0.0.1:#{host.port}"
-    transport = ConnectRPC::Async::Transport.new(origin: origin)
+  # reports when the flood was stopped, nil while it runs. With `tls`, both
+  # connections use TLS.
+  def with_flood(task, variant, tls: false, &)
+    return with_ca { |ca_file| flood_host(task, variant, ca_file, &) } if tls
+
+    flood_host(task, variant, nil, &)
+  end
+
+  def flood_host(task, variant, ca_file)
+    host = ObservedHost.new(server: server, tls: ca_file && host_tls).start
+    origin = ca_file ? "https://localhost:#{host.port}" : "http://127.0.0.1:#{host.port}"
+    transport = ConnectRPC::Async::Transport.new(origin: origin, ca_file: ca_file)
     typed = client(transport, origin)
     expect(typed.echo(AsyncHelpers::MESSAGE.new(name: "warm")).message.name).to eq("warm")
     expect(host.counters.size).to eq(1)
 
-    flood = Flood.new(host, variant)
+    flood = Flood.new(host, variant, tls: !ca_file.nil?)
     within = (2 * FLOOD_SECONDS) + 2
     wait_until(task, "the flood connection", within: within) { host.counters.size == 2 }
     counter = host.counters.last
