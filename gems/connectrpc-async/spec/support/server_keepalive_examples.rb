@@ -205,6 +205,9 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     # The four PINGs arrive in one write, so the reader queues every ACK and
     # the GOAWAY before the writer runs, and one resume writes them all.
     it "writes the ACKs and too_many_pings GOAWAY of one read in a single control writer resume" do
+      # Pins that precondition: the reader applies the whole write before it yields.
+      stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_BATCH", 1_000)
+      stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_SLICE", 60)
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
           client = fixture.client
