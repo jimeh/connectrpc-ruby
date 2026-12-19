@@ -1,0 +1,478 @@
+# frozen_string_literal: true
+
+# What RFC 9113 and the tables in docs/plans/http2-engine.md (D3) say one
+# endpoint must do, for abstract operations rather than frames. Written from
+# those texts, not from ConnectRPC::HTTP2::Model, so that the two can disagree:
+# settle a difference from the RFC, never by copying one into the other.
+#
+# Receive windows follow the WINDOW_UPDATEs the model published, because a peer
+# may only use credit it was given; when to give it is policy, which
+# `credit` only checks for safety.
+class ReferenceModel # rubocop:disable Metrics/ClassLength
+  NO_ERROR = 0
+  PROTOCOL = 1
+  FLOW = 3
+  STREAM_CLOSED = 5
+  FRAME_SIZE = 6
+  REFUSED = 7
+  CALM = 11
+  MAX_WINDOW = (2**31) - 1
+  FRAME = 16_384
+
+  Stream = Struct.new(:id, :verb, :state, :sent, :received, :result, :code, :early, :peer_headers, :remote_ended,
+                      :send_window, :receive_window, :expected, :got, :bodiless, :handed, :by, :peer_reset, :answered,
+                      :silent, :refusal_unwritten, keyword_init: true) do
+    def live? = %i[open half_closed_local half_closed_remote].include?(state)
+
+    def unprocessed? = %i[refused unsent].include?(result) && !peer_headers
+    def facts = [id, state, result, code, !early.nil? && early, !peer_headers.nil?, !remote_ended.nil?, unprocessed?]
+  end
+
+  attr_reader :streams, :reserved, :events, :highest, :state, :code, :queue, :connection_receive, :connection_send,
+              :pending_settings, :peer_window, :next_id
+
+  def initialize(role, max_streams:, window: 65_535)
+    @role = role
+    @max_streams = max_streams
+    @window = window
+    @state = :preface
+    @streams = {}
+    @reserved = []
+    @queue = [[:settings]]
+    @highest = @processed = @pending_settings = 0
+    @next_id = 1
+    @connection_receive = @connection_send = @peer_window = 65_535
+    @events = []
+  end
+
+  def server? = @role == :server
+  def dead? = %i[failing closed].include?(@state)
+  def peer_id?(id) = id.odd? && (server? || id < @next_id)
+  def live = @streams.values.select(&:live?)
+
+  def phase
+    return @state if dead? || @state == :preface
+    return :draining if @cutoff
+
+    @goaway ? :goaway_received : :open
+  end
+
+  # Runs one operation and returns what the caller sees: a value or :raised.
+  def apply(operation)
+    @events = []
+    name, *arguments = operation
+    return if name.start_with?("receive") && dead?
+    return fail!(PROTOCOL) if name.start_with?("receive") && @state == :preface && name != :receive_settings
+
+    send(name, *arguments)
+  end
+
+  # -- Frames from the peer
+
+  def receive_settings(values)
+    @state = :open if @state == :preface
+    if values.key?(:initial_window)
+      change = values[:initial_window] - @peer_window
+      @peer_window = values[:initial_window]
+      sending = live.reject { |stream| stream.sent == :done }
+      return fail!(FLOW) if sending.any? { |stream| stream.send_window + change > MAX_WINDOW }
+
+      sending.each { |stream| stream.send_window += change }
+    end
+    @peer_streams = values[:max_streams] if values.key?(:max_streams)
+    @queue << [:settings_ack]
+  end
+
+  def receive_settings_ack
+    return fail!(PROTOCOL) if @pending_settings.zero?
+
+    @pending_settings -= 1
+  end
+
+  def receive_ping(payload)
+    @queue << [:ping_ack, payload]
+    @events << [:ping]
+  end
+
+  def receive_ping_ack(_payload) = @events << [:ping_acknowledged]
+  def receive_unknown(_id) = nil
+  def receive_push_promise(_id) = fail!(PROTOCOL)
+  def receive_continuation(_id) = fail!(PROTOCOL)
+
+  def receive_priority(id, size)
+    return fail!(PROTOCOL) if id.zero?
+    return if size == 5
+    return fail!(FRAME_SIZE) if kind(id) == :idle
+
+    stream = @streams[id]
+    reset_locally(stream, FRAME_SIZE) if stream&.live?
+  end
+
+  def receive_goaway(last, _code, id)
+    return fail!(PROTOCOL) unless id.zero?
+
+    @goaway = [last, @goaway].compact.min
+    @events << [:goaway]
+    return if server?
+
+    live.select { |stream| stream.id > @goaway }.each do |stream|
+      stream.code = REFUSED unless stream.result
+      close(stream, :refused, by: :local)
+    end
+  end
+
+  def receive_window_update(id, increment)
+    if id.zero?
+      return fail!(PROTOCOL) if increment.zero?
+      return fail!(FLOW) if @connection_send + increment > MAX_WINDOW
+
+      return @connection_send += increment
+    end
+    case kind(id)
+    when :idle then return fail!(PROTOCOL)
+    when :skipped then return fail!(STREAM_CLOSED)
+    when :live then nil
+    else return
+    end
+
+    stream = @streams.fetch(id)
+    return reset_locally(stream, PROTOCOL) if increment.zero?
+    return if stream.sent == :done
+    return reset_locally(stream, FLOW) if stream.send_window + increment > MAX_WINDOW
+
+    stream.send_window += increment
+  end
+
+  def receive_reset(id, code)
+    return fail!(PROTOCOL) if id.zero?
+
+    stream = @streams[id]
+    case kind(id)
+    when :idle then fail!(PROTOCOL)
+    when :skipped then fail!(STREAM_CLOSED)
+    when :live
+      stream.code = code unless stream.result
+      notify_reset(stream)
+      close(stream, code == REFUSED ? :refused : :peer_reset, by: :peer)
+    when :complete
+      notify_reset(stream)
+      stream.by = :peer
+    when :local
+      stream.peer_reset = true
+      drop_reset(id)
+    end
+  end
+
+  def receive_data(id, size, padding, end_stream)
+    total = size + (padding ? padding + 1 : 0)
+    return fail!(PROTOCOL) if id.zero?
+    return fail!(FLOW) if total > @connection_receive
+
+    @connection_receive -= total
+    stream = @streams[id]
+    case kind(id)
+    when :idle then return fail!(PROTOCOL)
+    when :skipped then return fail!(STREAM_CLOSED)
+    when :complete, :peer
+      return if stream.answered
+
+      stream.answered = true
+      return @queue << [:reset, id, STREAM_CLOSED]
+    when :local then return
+    end
+
+    return reset_locally(stream, STREAM_CLOSED) if stream.remote_ended
+    return reset_locally(stream, FLOW) if total > stream.receive_window
+
+    stream.receive_window -= total
+    return reset_locally(stream, PROTOCOL) if stream.received == :head || (stream.bodiless && size.positive?)
+
+    stream.got += size
+    return reset_locally(stream, PROTOCOL) if wrong_length?(stream, end_stream)
+
+    @events << [:data, id, size] if size.positive?
+    remote_end(stream) if end_stream
+  end
+
+  # `shape`: :get, :post, :connect, :malformed, :oversized, :interim, :final,
+  # :trailers. `details`: length, status, admit and reply.
+  def receive_headers(id, shape, end_stream, details = {})
+    return fail!(PROTOCOL) if id.zero?
+
+    stream = @streams[id]
+    stream.peer_headers = true if stream && !server?
+    case kind(id)
+    when :idle then server? && id.odd? ? open_remotely(id, shape, end_stream, details) : fail!(PROTOCOL)
+    when :skipped then fail!(PROTOCOL)
+    when :complete, :peer then fail!(STREAM_CLOSED)
+    when :live then next_block(stream, shape, end_stream, details)
+    end
+  end
+
+  # -- Calls from this side
+
+  def reserve
+    limit = @peer_streams && live.size + @reserved.size >= @peer_streams
+    return :raised if @state != :open || @goaway || @cutoff || limit
+
+    @reserved << Stream.new(state: :idle, sent: :head, received: :head, got: 0, handed: true)
+    :ok
+  end
+
+  def open_locally(method, end_stream)
+    stream = @reserved.shift
+    return unless stream
+
+    if dead? || @goaway || @cutoff || (@peer_streams && live.size >= @peer_streams)
+      close(stream, :unsent, by: :local) unless stream.state == :closed
+      return :raised
+    end
+
+    stream.id = @next_id
+    @next_id += 2
+    stream.verb = method
+    stream.state = :open
+    stream.sent = method == :connect ? :tunnel : :content
+    stream.send_window = @peer_window
+    stream.receive_window = @window
+    @streams[stream.id] = stream
+    local_end(stream) if end_stream
+    :ok
+  end
+
+  def respond(id, status, end_stream)
+    stream = @streams[id]
+    return unless stream&.handed
+    return :raised unless stream.live? && stream.sent == :head
+
+    unless status < 200
+      stream.sent = stream.verb == :connect && status < 300 ? :tunnel : :content
+      stream.silent = stream.verb == :head || [204, 304].include?(status)
+      local_end(stream) if end_stream
+    end
+    :ok
+  end
+
+  def send_data(id, size, end_stream)
+    stream = @streams[id]
+    return unless stream&.handed
+    return :raised unless stream.live? && %i[content tunnel].include?(stream.sent)
+    return :raised if size.positive? && stream.silent
+
+    count = [size, stream.send_window, @connection_send, FRAME].min
+    return :blocked if size.positive? && !count.positive?
+
+    if size.positive?
+      stream.send_window -= count
+      @connection_send -= count
+    end
+    local_end(stream) if end_stream && count == size
+    [size.positive? ? count : 0, end_stream && count == size]
+  end
+
+  def send_trailers(id)
+    stream = @streams[id]
+    return unless stream&.handed
+    return :raised unless stream.live? && stream.sent == :content
+
+    local_end(stream)
+    :ok
+  end
+
+  def reset(id, code)
+    stream = @streams[id]
+    return unless stream&.handed
+    return false unless stream.live?
+
+    reset_locally(stream, code)
+    true
+  end
+
+  def send_goaway(code)
+    return if dead?
+
+    @cutoff = [@cutoff, @highest].compact.min
+    @queue << [:goaway, code]
+    @cutoff
+  end
+
+  def abort(code)
+    fail!(code) unless dead?
+  end
+
+  # The next control frame other than WINDOW_UPDATE. A reset of a stream the
+  # peer reset meanwhile was already dropped.
+  def publish
+    entry = @queue.shift
+    return unless entry
+
+    case entry.first
+    when :settings then @pending_settings += 1
+    when :goaway then entry = [:goaway, entry[1], @final || @cutoff]
+    when :reset
+      @streams.fetch(entry[1]).refusal_unwritten = false
+    end
+    entry
+  end
+
+  # A WINDOW_UPDATE the model published. Returns what is wrong with it, if
+  # anything: credit beyond what was used, or on a stream that cannot receive.
+  def credit(id, increment)
+    if id.zero?
+      @connection_receive += increment
+      return "connection credit above its window" if @connection_receive > 65_535
+    else
+      stream = @streams[id]
+      return "stream credit after its end" unless stream&.live? && !stream.remote_ended
+
+      stream.receive_window += increment
+      return "stream credit above its window" if stream.receive_window > @window
+    end
+    nil
+  end
+
+  def kind(id)
+    stream = @streams[id]
+    return stream.live? ? :live : stream.by if stream
+    return id.even? || id >= @next_id ? :idle : :skipped unless server?
+
+    id.even? || id > @highest ? :idle : :skipped
+  end
+
+  private
+
+  def open_remotely(id, shape, end_stream, details)
+    @highest = id
+    stream = Stream.new(id: id, verb: shape, state: :open, sent: :head, received: :content, got: 0,
+                        send_window: @peer_window, receive_window: @window, expected: details[:length])
+    counted = live.size + @streams.values.count(&:refusal_unwritten)
+    @streams[id] = stream
+    return refuse(stream) if (@cutoff && id > @cutoff) || counted >= @max_streams
+
+    @processed = id
+    bad = %i[malformed oversized trailers interim final].include?(shape) ||
+          (shape == :post && end_stream && details[:length].to_i.positive?)
+    return reject(stream, shape, end_stream, details) if bad
+
+    stream.received = :tunnel if shape == :connect
+    @events << [:admit, id]
+    stream.handed = true
+    return refuse(stream) if details[:admit] == false
+
+    remote_end(stream) if end_stream
+  end
+
+  def refuse(stream)
+    reset_locally(stream, REFUSED, :refused)
+    stream.refusal_unwritten = true
+  end
+
+  # Section 8.1.1: a response may precede closing or resetting the stream.
+  def reject(stream, shape, end_stream, details)
+    stream.remote_ended = true if end_stream
+    code = shape == :oversized ? CALM : PROTOCOL
+    if details[:reply]
+      @queue << [:reply, stream.id]
+      code = NO_ERROR if shape == :oversized
+      return close(stream, :complete, by: :complete) if end_stream
+    end
+    reset_locally(stream, code)
+  end
+
+  def next_block(stream, shape, end_stream, details)
+    return reset_locally(stream, STREAM_CLOSED) if stream.remote_ended
+    return reset_locally(stream, CALM) if shape == :oversized
+    return response_head(stream, shape, end_stream, details) if stream.received == :head
+
+    valid = shape == :trailers && end_stream && stream.received == :content && !wrong_length?(stream, true)
+    valid ? remote_end(stream) : reset_locally(stream, PROTOCOL)
+  end
+
+  def response_head(stream, shape, end_stream, details)
+    return reset_locally(stream, PROTOCOL) unless shape == :final || (shape == :interim && !end_stream)
+    return @events << [:interim, stream.id] if shape == :interim
+
+    status = details.fetch(:status)
+    stream.received = stream.verb == :connect && status < 300 ? :tunnel : :content
+    stream.bodiless = stream.verb == :head || [204, 304].include?(status)
+    stream.expected = details[:length]
+    return reset_locally(stream, PROTOCOL) if end_stream && wrong_length?(stream, true)
+
+    @events << [:headers, stream.id]
+    remote_end(stream) if end_stream
+  end
+
+  def wrong_length?(stream, ended)
+    return false if stream.expected.nil? || stream.bodiless || stream.received == :tunnel
+
+    stream.got > stream.expected || (ended && stream.got != stream.expected)
+  end
+
+  # Both directions are tunnels after a 2xx response to CONNECT.
+  def tunnel?(stream) = server? ? stream.sent == :tunnel : stream.received == :tunnel
+
+  def remote_end(stream)
+    tunnel = tunnel?(stream)
+    stream.remote_ended = true
+    @events << [:remote_ended, stream.id]
+    decide(stream, stream.state == :open) if !server? && !tunnel
+    finish(stream, :half_closed_local, :half_closed_remote)
+  end
+
+  def local_end(stream)
+    tunnel = stream.sent == :tunnel
+    stream.sent = :done
+    decide(stream, stream.state == :open) if server? && !tunnel
+    finish(stream, :half_closed_remote, :half_closed_local)
+  end
+
+  def decide(stream, early)
+    return if stream.result
+
+    stream.result = :complete
+    stream.early = early
+  end
+
+  def finish(stream, other_ended, half)
+    return stream.state = half unless stream.state == other_ended
+
+    close(stream, :complete, by: :complete)
+  end
+
+  def reset_locally(stream, code, result = :local_reset)
+    stream.code = code unless stream.result
+    @queue << [:reset, stream.id, code]
+    close(stream, result, by: :local)
+  end
+
+  def close(stream, result, by:)
+    stream.result ||= result
+    stream.state = :closed
+    stream.by = by
+    @events << [:stream_closed, stream.id] if stream.handed
+  end
+
+  def notify_reset(stream)
+    stream.peer_reset = true
+    drop_reset(stream.id)
+    @events << [:stream_reset, stream.id] if stream.handed
+  end
+
+  # Section 6.4: no RST_STREAM in answer to one, so a queued one is obsolete,
+  # and so is a reply on a stream that is closed.
+  def drop_reset(id)
+    @queue.reject! { |entry| %i[reset reply].include?(entry.first) && entry[1] == id }
+    @streams.fetch(id).refusal_unwritten = false
+  end
+
+  def fail!(code)
+    @code = code
+    @state = :failing
+    @final = @cutoff || @processed
+    live.each { |stream| close(stream, :connection_lost, by: :local) }
+    @reserved.each { |stream| close(stream, :unsent, by: :local) }
+    @events << [:ended]
+    @queue << [:goaway, code]
+    nil
+  end
+end

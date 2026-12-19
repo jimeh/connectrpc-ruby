@@ -223,6 +223,7 @@ Metrics/CyclomaticComplexity:
     - typecheck/installed_api.rb
     - typecheck/harness.rb
     - typecheck/negative_check.rb
+    - gems/connectrpc-http2/spec/support/*.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
     - lib/connectrpc/generator/schema.rb
@@ -253,6 +254,7 @@ Metrics/PerceivedComplexity:
     - typecheck/api_check.rb
     - typecheck/surface.rb
     - typecheck/installed_api.rb
+    - gems/connectrpc-http2/spec/support/*.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
     - lib/connectrpc/generator/schema.rb
