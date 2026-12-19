@@ -810,6 +810,7 @@ RSpec.describe "Inside an Async reactor" do
     # at a time; two workers let the read and the write wait together.
     it "parks a read and a write of one bidi stream in two fibers, then stops both" do
       from = peer.mark
+      key = peer.hold_key
       output, status = reactor_child(<<~RUBY, pool: false)
         peer_client = client(#{peer['grpc_h2c'].dump}, ConnectRPC::Hyper::Transport.new)
         outcome = nil
@@ -817,7 +818,10 @@ RSpec.describe "Inside an Async reactor" do
         Async do |task|
           call = task.async do
             peer_client.bidi(timeout: 20) do |stream|
-              stream.send_message(MSG.new(value: "pause:offload"))
+              # Two local waits can run before the peer reads even the first
+              # message. Wait for its acknowledgement before starting either.
+              stream.send_message(MSG.new(value: "pause:#{key}"))
+              raise "missing pause acknowledgement" unless stream.receive.value == "pause:#{key}"
               writer = task.async { loop { stream.send_message(MSG.new(payload: "x".b * 65_536)) } }
               reader = task.async { stream.receive }
               [writer, reader].each(&:wait)
@@ -838,9 +842,9 @@ RSpec.describe "Inside an Async reactor" do
       RUBY
       expect(status).to be_success
       expect(output.lines.last.chomp).to eq(":stopped")
-      peer.wait_event(/grpc bidi-paused offload/, from: from)
-      peer.wait_event(/grpc bidi-done context canceled/, from: from)
-      peer.command("release offload")
+      peer.wait_event(/\Agrpc bidi-paused #{key}\z/, from: from)
+      peer.wait_event(/\Agrpc bidi-done #{key} context canceled\z/, from: from)
+      peer.command("release #{key}")
     end
   end
 end
