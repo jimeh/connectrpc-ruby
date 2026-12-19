@@ -74,6 +74,15 @@ module Bench
 
     module_function
 
+    # The role ("client" or "server") in which an entry's measured Ruby side
+    # runs connectrpc-async's HTTP/2 engine, or nil when it does not.
+    def engine_role(entry)
+      case entry.kind
+      when :client then "client" if VARIANTS.fetch(entry.variant).package == :async
+      when :host then "server" if HOSTS.fetch(entry.variant).http == "2"
+      end
+    end
+
     def ruby_entry(variant, tls)
       spec = VARIANTS.fetch(variant)
       Entry.new(tls ? "#{variant}+tls" : variant, :client, variant, tls, spec.http, spec.connections, false)

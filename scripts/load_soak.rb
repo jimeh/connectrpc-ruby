@@ -4,16 +4,21 @@ require "optparse"
 require_relative "../bench/lib/runner"
 require_relative "../bench/lib/load_soak/runner"
 
-settings = { seed: 342, duration: 20, roll_every: 6 }
+settings = { seed: 342, duration: 20, roll_every: 6, engine: Bench::Engine::DEFAULT }
 OptionParser.new do |parser|
   parser.on("--duration SECONDS", Integer) { |n| settings[:duration] = n }
   parser.on("--roll-every SECONDS", Integer) { |n| settings[:roll_every] = n }
   parser.on("--seed N", Integer) { |n| settings[:seed] = n }
+  parser.on("--engine NAME", Bench::Engine::NAMES) { |name| settings[:engine] = name }
 end.parse!
 abort "unexpected arguments" unless ARGV.empty?
 abort "choose a positive roll interval shorter than the duration" unless
   settings[:roll_every].positive? && settings[:duration] > settings[:roll_every]
 abort "seed must fit a uint32" unless settings[:seed].between?(0, (2**32) - 1)
+
+problems = Bench::Sides.new(ruby: RUBY_VERSION, engine: settings[:engine])
+                       .unready({ async: Bench::Engine::ROLES, falcon: %w[server] })
+abort "Cannot start:\n  #{problems.join("\n  ")}" unless problems.empty?
 
 directory = File.join(Bench::ROOT, "vendor/bench/load-soak-#{Time.now.utc.strftime('%Y%m%d-%H%M%S')}-#{Process.pid}")
 Bench::Runner.trap_term

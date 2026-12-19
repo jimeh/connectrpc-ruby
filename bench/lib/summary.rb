@@ -118,6 +118,7 @@ module Bench
            "#{Array(env['load_average']).join(' ')}")
       line("- Ruby #{@rubies.join(', ')}; YJIT #{settings['yjit'] ? 'on' : 'off'} unless a group says otherwise; " \
            "pinning #{(settings['pinning'] || {}).map { |role, cpus| "#{role} #{cpus}" }.join(', ')}")
+      line("- HTTP/2 engine of the connectrpc-async sides: #{settings['engine']}") if settings["engine"]
       line("- Warm-up #{settings['warmup_s']} s, window #{settings['window_s']} s, drain #{settings['drain_s']} s; " \
            "rounds #{settings['rounds']} (primary #{settings['primary_rounds']}); seed #{settings['seed']}")
       fleet_limits

@@ -6,9 +6,11 @@
 //	peer fleet      many connect-go Peer servers, some of them faulty (D10)
 //	peer subscribe  many connect-go clients, each holding one stream (D10)
 //	peer soak       rolling connect-go servers, TCP relay or sustained load driver
+//	peer hardening  one bounded hostile traffic pattern against a loopback host
 //
 // All speak the control protocol on stdin and stdout (control.go) under
-// scripts/bench.rb or scripts/load_soak.rb, each in its own process group.
+// scripts/bench.rb, scripts/load_soak.rb or scripts/hardening.rb, each in its
+// own process group.
 package main
 
 import (
@@ -26,7 +28,7 @@ func jsonUnmarshal(data []byte, target any) error {
 
 func main() {
 	if len(os.Args) != 2 {
-		fmt.Fprintln(os.Stderr, "usage: peer serve|load|fleet|subscribe|soak")
+		fmt.Fprintln(os.Stderr, "usage: peer serve|load|fleet|subscribe|soak|hardening")
 		os.Exit(2)
 	}
 	control := &Control{out: os.Stdout}
@@ -35,6 +37,8 @@ func main() {
 	switch os.Args[1] {
 	case "soak":
 		err = soak(control, commands)
+	case "hardening":
+		err = hardening(control, commands)
 	case "serve":
 		err = serve(control, commands)
 	case "load":
