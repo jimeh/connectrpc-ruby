@@ -472,6 +472,39 @@ RSpec.describe "HTTP/2 server header list size" do
     end
   end
 
+  # A 431 worker whose stream is still open counts once, through the open
+  # stream: with the HEAD and 431 streams open, a third stream fits a limit
+  # of three.
+  it "counts a held 431 stream once while it is still open" do
+    reactor do |task|
+      with_host(task, max_header_list_size: 8_192, max_concurrent_streams: 3) do |_host, client|
+        wire = client.wire
+        head = client.connection.next_stream_id
+        raw_headers(client, head, pseudo("/close", "HEAD"), end_stream: true)
+        wait_until(task, "the HEAD body's close") { closing.resolved? }
+        connection = streams["/close"].connection
+
+        held = client.connection.next_stream_id
+        raw_headers(client, held, [*pseudo("/held"), *pads(10)], end_stream: true)
+        wait_until(task, "the 431 worker to wait for the frame guard") { connection.guard_waiting? }
+
+        fits = client.connection.next_stream_id
+        raw_headers(client, fits, pseudo("/fits"), end_stream: true)
+        wait_until(task, "the server to read the next HEADERS") { connection.remote_stream_id == fits }
+        expect(connection.streams.keys).to include(head, held, fits)
+
+        close_release.resolve(true)
+        wait_for_stream(task, client, fits)
+        wait_until(task, "the HEAD and 431 responses") { wire.headers[head].positive? && wire.headers[held].positive? }
+        expect([wire.resets[fits], wire.headers[held]]).to eq([nil, 1])
+        expect(seen.map(&:first)).to eq(%w[/close /fits])
+        expect(attempt { get(client, "/after", []) }).to eq([200, "ok"])
+      end
+    ensure
+      close_release.resolve(true) unless close_release.resolved?
+    end
+  end
+
   # max_requests: 1 also limits each connection to one stream, so the
   # second connection carries the requests that host admission sees full.
   it "answers 431 without host admission or its hooks while every max_requests slot is held" do
