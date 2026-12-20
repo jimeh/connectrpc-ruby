@@ -67,6 +67,43 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "flow control" do
       expect(peer.describe(peer.model.commit_data(stream, "xy"))).to eq([:data, 1, "x", false])
       expect(peer.headers(3).send_window).to eq(31)
     end
+
+    describe "several SETTINGS_INITIAL_WINDOW_SIZE in one frame" do
+      max = 0x7fff_ffff
+
+      # The peer raised the window of stream 1 by 10, and spent 20 of stream 3.
+      def send_settings(*pairs)
+        peer, spent = sending
+        peer.window_update(1, 10)
+        peer.model.commit_headers(other = peer.headers(3), ModelPeer::OK)
+        peer.model.commit_data(other, "x" * 20)
+        peer.raw(0x4, 0, 0, pairs.flatten.pack("nN" * pairs.size))
+        [peer, spent, other]
+      end
+
+      it "leaves only the last, also after ones that take a window to its limit and below zero" do
+        peer, *streams = send_settings([4, max - 10], [4, 0], [4, max - 10], [4, 100])
+        expect_open(peer)
+        expect(streams.map(&:send_window)).to eq([110, 80])
+        expect(peer.model.peer_settings.initial_window_size).to eq(100)
+      end
+
+      {
+        "a value that overflows a window before a smaller one" => [[4, max - 9], [4, 100]],
+        "an overflow before another invalid value" => [[4, max], [5, 1]],
+        "a value over 2^31-1" => [[4, 100], [4, max + 1], [5, 1]]
+      }.each do |name, pairs|
+        it "ends the connection with FLOW_CONTROL_ERROR for #{name}" do
+          expect_connection_error(send_settings(*pairs).first, codes::FLOW_CONTROL_ERROR)
+        end
+      end
+
+      it "reports another invalid value that comes before an overflow" do
+        peer, = send_settings([4, 100], [5, 1], [4, max])
+        expect_connection_error(peer, codes::PROTOCOL_ERROR)
+        expect(peer.model.peer_settings.initial_window_size).to eq(100)
+      end
+    end
   end
 
   describe "receiving" do
@@ -134,6 +171,87 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "flow control" do
       peer.model.consume(stream, 100)
       expect(peer.drain).to eq([[:window_update, 1, 100]])
       expect(stream.receive_window).to eq(400)
+    end
+
+    describe "an acknowledged smaller window" do
+      # A stream that received `received` bytes of a window of 400, of which
+      # the application took `consumed`.
+      def receiving(received, consumed, **)
+        peer = server(settings: local(initial_window_size: 400), **)
+        stream = peer.headers(1)
+        peer.data(1, "x" * received)
+        peer.model.consume(stream, consumed)
+        [peer, stream]
+      end
+
+      def change(peer, *windows)
+        windows.each { |window| peer.model.change_settings(local(initial_window_size: window)) }
+        peer.drain
+      end
+
+      it "returns credit that was too little for the larger one" do
+        peer, stream = receiving(50, 50)
+        change(peer, 50)
+        expect([peer.drain, stream.receive_window]).to eq([[], 350])
+        peer.settings_ack
+        expect([peer.drain, stream.receive_window]).to eq([[[:window_update, 1, 50]], 50])
+      end
+
+      it "returns it once, whichever of several acknowledged SETTINGS lowers the window" do
+        { [100, 50] => [[[:window_update, 1, 50]], 50], [300, 60, 50] => [[[:window_update, 1, 50]], 50],
+          [50, 400] => [[], 350], [50, 400, 50] => [[[:window_update, 1, 50]], 50] }.each do |windows, expected|
+          peer, stream = receiving(50, 50)
+          change(peer, *windows)
+          windows.each { peer.settings_ack }
+          expect([windows, peer.drain, stream.receive_window]).to eq([windows, *expected])
+        end
+      end
+
+      it "returns it as soon as one ACK lowers the window" do
+        peer, stream = receiving(50, 50)
+        change(peer, 50, 30)
+        peer.settings_ack
+        expect([peer.drain, stream.receive_window]).to eq([[[:window_update, 1, 50]], 50])
+        peer.settings_ack
+        expect([peer.drain, stream.receive_window]).to eq([[], 30])
+      end
+
+      it "returns what was consumed of a negative window, and the rest when it is consumed" do
+        peer, stream = receiving(90, 50)
+        change(peer, 30)
+        peer.settings_ack
+        expect([stream.receive_window, peer.drain, stream.receive_window]).to eq([-60, [[:window_update, 1, 50]], -10])
+        peer.model.consume(stream, 40)
+        expect([peer.drain, stream.receive_window]).to eq([[[:window_update, 1, 40]], 30])
+      end
+
+      it "adds no second WINDOW_UPDATE to one that is queued, and none for a stream the peer ended" do
+        peer, stream = receiving(100, 99)
+        change(peer, 50)
+        peer.model.consume(stream, 1)
+        peer.settings_ack
+        expect([peer.drain, stream.receive_window]).to eq([[[:window_update, 1, 100]], 50])
+
+        peer, = receiving(50, 50)
+        peer.data(1, "", end_stream: true)
+        change(peer, 50)
+        peer.settings_ack
+        expect(peer.drain).to eq([])
+      end
+
+      it "fails once if the credit of many streams overflows the queue" do
+        peer, = receiving(50, 50, limits: limits.new(control_frames: 2))
+        (3..9).step(2) do |id|
+          stream = peer.headers(id)
+          peer.data(id, "x" * 50)
+          peer.model.consume(stream, 50)
+        end
+        change(peer, 50)
+        peer.take_events
+        peer.settings_ack
+        expect([peer.model.state, peer.model.error&.code]).to eq([:failing, codes::ENHANCE_YOUR_CALM])
+        expect(peer.take_events.map(&:first)).to eq([*[:stream_closed] * 5, :ended])
+      end
     end
 
     it "returns the credit of padding without the application" do

@@ -266,6 +266,11 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "publication" do
       peer.model.reset(streams.last, codes::CANCEL)
       expect(peer.events(:stream_closed)).to contain_exactly([:stream_closed, 1], [:stream_closed, 3])
       expect([peer.model.state, peer.model.stream_count]).to eq([:failing, 0])
+
+      peer = client(limits: ConnectRPC::HTTP2::Limits.new(control_frames: 1))
+      streams = [peer.request, peer.request]
+      streams.each { |stream| peer.model.reset(stream, codes::CANCEL) }
+      expect([peer.model.state, peer.model.stream_count, peer.model.settled]).to eq([:failing, 0, peer.model.queued])
     end
   end
 

@@ -10,6 +10,12 @@ module ConnectRPC
         # Applies one whole frame from Framer#read_frame.
         def receive(frame)
           return if ended?
+
+          # Evidence against a retry, also on a closed stream or in a frame that
+          # ends the connection.
+          if client? && frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+            @records[frame.stream_id]&.record&.headers_received = true
+          end
           return receive_preface(frame) unless @peer_preface
 
           code, message = FrameRules.violation(frame)
@@ -101,8 +107,6 @@ module ConnectRPC
 
           id = frame.stream_id
           stream = @records[id]
-          # Evidence against a retry, even on a closed stream.
-          stream.record.headers_received = true if stream && client?
           if stream && !stream.closed?
             receive_stream_headers(stream, frame, fields)
           elsif !client? && id.odd? && id > @highest_id
@@ -184,11 +188,10 @@ module ConnectRPC
           admit(id, head, message, fields, ended)
         end
 
-        # Our limit applies before the peer acknowledged it. Refused streams
-        # count until their reset is written, which bounds the resets owed.
+        # Our limit applies before the peer acknowledged it.
         def stream_limit_reached?
           limit = @local.stream_limit
-          limit && @open + @refused >= limit
+          limit && stream_count >= limit
         end
 
         def admit(id, head, message, fields, ended)
@@ -197,14 +200,15 @@ module ConnectRPC
           message.finish if ended
           admitted = @sink.admit(stream)
           return if stream.closed?
-          return close_with_reset(stream, ErrorCode::REFUSED_STREAM, "Stream refused", refused: true) unless admitted
+          return close_with_reset(stream, ErrorCode::REFUSED_STREAM, "Stream refused", holds_slot: true) unless admitted
 
           report_end(stream, false) if ended
         end
 
         def refuse(id)
-          @refused += 1
-          reset_unopened(id, ErrorCode::REFUSED_STREAM, refused: true)
+          closing = Closing.new(:reset)
+          @closed_streams.add(id, closing, memory_limit)
+          enqueue_reset(id, closing, ErrorCode::REFUSED_STREAM, holds_slot: true)
         end
 
         # Section 8.1.1 allows a response to a malformed request. It ends the
@@ -221,7 +225,7 @@ module ConnectRPC
 
           check_reply(reply, fields)
           closing.complete! if ended
-          enqueue { headers_frame(id, reply, true) unless closing.peer_reset? }
+          enqueue_on_closed(id, closing) { headers_frame(id, reply, true) }
           enqueue_reset(id, closing, over_limit ? ErrorCode::NO_ERROR : ErrorCode::PROTOCOL_ERROR) unless ended
         end
 
@@ -232,12 +236,6 @@ module ConnectRPC
           raise ArgumentError, "The reply to a rejected request is not a valid response without content"
         end
 
-        def reset_unopened(id, code, refused: false)
-          closing = Closing.new(:reset)
-          @closed_streams.add(id, closing, memory_limit)
-          enqueue_reset(id, closing, code, refused: refused)
-        end
-
         def malformed(stream, message) = close_with_reset(stream, ErrorCode::PROTOCOL_ERROR, message)
 
         def end_incoming(stream)
@@ -245,11 +243,12 @@ module ConnectRPC
           apply_end(stream)
         end
 
-        # After the sink saw what came with END_STREAM, when it may have reset
+        # After the sink saw what came with END_STREAM, when it may have closed
         # or released the stream. `closed` is whether END_STREAM closed it.
         def report_end(stream, closed)
-          @sink.remote_ended(stream) unless stream.released? || (stream.closed? && !closed)
-          notify_closed([stream]) if closed
+          return notify_completed(stream) if closed
+
+          report_remote_end(stream) unless stream.closed?
         end
 
         # A frame on an id without an open stream: idle, or closed. Returns

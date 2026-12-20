@@ -176,6 +176,16 @@ RSpec.describe ConnectRPC::HTTP2::HeaderList do
     expect { decode("#{get}\x20#{get}".b, 100) }.to compression_error("HPACK table size update after a field")
   end
 
+  # RFC 7541 section 4.2 asks for an update at the start of the next block,
+  # whatever else is in it.
+  it "accepts a block with only table size updates, within the same limits" do
+    decode(encode([%w[x-a b]]), 100)
+    expect([decode("\x3f\x45".b, 100), decoder.table_size, decoder.table]).to eq([[], 100, [%w[x-a b]]])
+    expect([decode("\x20\x3f\xe1\x1f".b, 100), decoder.table_size, decoder.table]).to eq([[], 4_096, []])
+    expect { decode("\x20".b * 3, 100) }.to compression_error("Too many HPACK table size updates")
+    expect { decode("\x3f\xe2\x1f".b, 100) }.to compression_error(/exceeds limit/)
+  end
+
   # Updates carry no field, so no fragment check would stop them past the
   # limit; the start-of-block rule does.
   it "fails table size updates after an exceeded list instead of decoding them" do

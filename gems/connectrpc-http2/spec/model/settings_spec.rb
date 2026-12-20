@@ -220,10 +220,63 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "settings" do
       expect(peer.model.available?).to be(true)
       peer.model.reserve
       peer.model.reset(stream, codes::CANCEL)
+      expect([peer.model.stream_count, peer.model.available?]).to eq([2, false])
+      expect_resets(peer, [1, codes::CANCEL])
       expect([peer.model.stream_count, peer.model.available?]).to eq([1, true])
     end
 
-    it "makes a reserved stream unavailable when it is lowered, until a stream closes" do
+    # Section 5.1.2: the peer counts a stream until it reads our RST_STREAM.
+    {
+      "a reset by the application" => ->(peer, stream) { peer.model.reset(stream, codes::CANCEL) },
+      "a malformed response" => ->(peer, _stream) { peer.headers(1, [%w[x-a b]]) },
+      "NO_ERROR after an early response" => lambda do |peer, stream|
+        peer.headers(1, ModelPeer::OK, end_stream: true)
+        peer.model.reset(stream, codes::NO_ERROR)
+      end
+    }.each do |name, close|
+      it "keeps the slot of #{name} until the RST_STREAM is written, then reports it" do
+        peer = client
+        peer.settings(3 => 1)
+        peer.drain
+        close.call(peer, stream = peer.request)
+        peer.model.release(stream)
+        peer.sink.events.clear
+
+        slots = -> { [peer.model.stream_count, peer.model.available?, peer.events(:writable).size] }
+        expect([stream.state, *slots.call]).to eq([:closed, 1, false, 0])
+        expect { peer.model.reserve }.to raise_error(ConnectRPC::HTTP2::UnavailableError)
+        frame = peer.model.publish
+        expect(slots.call).to eq([1, false, 0])
+        peer.model.complete(frame)
+        expect(slots.call).to eq([0, true, 1])
+        expect(peer.request.id).to eq(3)
+      end
+    end
+
+    it "frees the slot of a reset that the peer's own made obsolete when it leaves the queue" do
+      peer = client
+      peer.settings(3 => 1)
+      peer.drain
+      peer.model.reset(peer.request, codes::CANCEL)
+      peer.rst_stream(1)
+      peer.sink.events.clear
+      expect([peer.model.stream_count, peer.model.available?]).to eq([1, false])
+      expect([peer.model.publish, peer.sink.events]).to eq([nil, [[:writable]]])
+      expect([peer.model.stream_count, peer.model.available?]).to eq([0, true])
+    end
+
+    it "offers no slot once the write of a reset failed" do
+      peer = client
+      peer.settings(3 => 1)
+      peer.drain
+      peer.model.reset(peer.request, codes::CANCEL)
+      available = []
+      peer.sink.handlers[:writable] = -> { available << peer.model.available? }
+      peer.model.write_failed(peer.model.publish, Errno::EPIPE.new)
+      expect([available, peer.model.stream_count]).to eq([[false], 0])
+    end
+
+    it "makes a reserved stream unavailable when it is lowered, until a stream closes and the peer knows" do
       peer = client
       open = peer.request
       reserved = peer.model.reserve
@@ -232,6 +285,8 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "settings" do
       expect(&commit).to raise_error(ConnectRPC::HTTP2::UnavailableError)
       expect([reserved.state, reserved.outcome.result, peer.model.stream_count]).to eq([:idle, nil, 2])
       peer.model.reset(open, codes::CANCEL)
+      expect(&commit).to raise_error(ConnectRPC::HTTP2::UnavailableError)
+      expect_resets(peer, [1, codes::CANCEL])
       expect(commit.call.stream_id).to eq(3)
     end
   end

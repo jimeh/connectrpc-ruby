@@ -80,6 +80,14 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
         expect(peer.take_events).to eq([[:data, 1, "ab"], [:remote_ended, 1]])
       end
 
+      it "accepts trailers without fields, also with an HPACK table size update" do
+        ["", "\x20"].each do |block|
+          peer, stream = open_stream(role)
+          peer.raw(0x1, 0x5, 1, block)
+          expect([stream.trailers, stream.remote_ended?, peer.model.error]).to eq([[], true, nil])
+        end
+      end
+
       it "has no trailers when DATA ends the stream" do
         peer, stream = open_stream(role)
         peer.data(1, "ab", end_stream: true)
@@ -201,7 +209,9 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
 
       it "treats HEADERS in the tunnel as malformed and sends none (#{role})" do
         peer, stream = tunnel(role)
-        expect { peer.model.commit_trailers(stream, trailers) }.to raise_error(state_error)
+        [trailers, []].each do |fields|
+          expect { peer.model.commit_trailers(stream, fields) }.to raise_error(state_error)
+        end
         peer.headers(1, trailers, end_stream: true)
         expect_malformed(peer, stream)
       end
@@ -236,6 +246,23 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
         .to eq([[:headers, 1, [%w[:status 103]], false], [:headers, 1, [*ok, length[2]], false],
                 [:data, 1, "ab", false], [:headers, 1, trailers, true]])
       expect(stream.state).to eq(:half_closed_local)
+    end
+
+    # A block with only an HPACK table size update fails in protocol-hpack.
+    it "ends the stream with DATA for trailers without fields, and keeps a table size update for the next block" do
+      peer = server
+      stream = peer.headers(1)
+      peer.model.commit_headers(stream, [*ok, length[2]])
+      peer.settings(1 => 0)
+      peer.drain
+      expect { peer.model.commit_trailers(stream, []) }.to raise_error(state_error)
+      peer.model.commit_data(stream, "ab")
+      ending = peer.model.commit_trailers(stream, [])
+      expect(ending).to be_a(Protocol::HTTP2::DataFrame)
+      expect(peer.write(ending)).to eq([:data, 1, "", true])
+      expect([stream.state, stream.outcome.end_written?]).to eq([:half_closed_local, true])
+      frame = peer.model.commit_headers(peer.headers(3), ok)
+      expect(frame.unpack.getbyte(0)).to eq(0x20)
     end
 
     # Each call raises, and the stream then still takes the correct one.

@@ -139,6 +139,34 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "closed streams" do
     end
   end
 
+  # Each of these ends the connection, before or while it is decoded.
+  {
+    "a corrupt block" => [codes::COMPRESSION_ERROR, ->(peer) { peer.raw(0x1, 0x4, 1, "\xff") }],
+    "a literal over our limit" => [codes::COMPRESSION_ERROR, ->(peer) { peer.headers(1, [["x-a", "v" * 501]]) }],
+    "padding over its size" => [codes::PROTOCOL_ERROR, ->(peer) { peer.raw(0x1, 0xc, 1, "\5ab") }],
+    "a truncated priority" => [codes::FRAME_SIZE_ERROR, ->(peer) { peer.raw(0x1, 0x24, 1, "\0" * 4) }]
+  }.each do |name, (code, send)|
+    it "records HEADERS with #{name} as evidence against a retry" do
+      [[:refused, ->(peer) { peer.rst_stream(1, codes::REFUSED_STREAM) }], [:refused, ->(peer) { peer.goaway(0) }],
+       [:connection_lost, ->(_) {}]].each do |result, before|
+        peer = client(settings: local(max_header_list_size: 500))
+        stream = peer.request
+        before.call(peer)
+        send.call(peer)
+        expect([stream.outcome.result, stream.outcome.headers_received?, stream.outcome.unprocessed?])
+          .to eq([result, true, false])
+        expect_connection_error(peer, code)
+      end
+    end
+  end
+
+  it "records HEADERS that arrive before the server's SETTINGS" do
+    peer = client(handshake: false)
+    stream = peer.request
+    peer.headers(1, ok)
+    expect([stream.outcome.headers_received?, peer.model.state]).to eq([true, :failing])
+  end
+
   describe "the bounded memory" do
     # Opens and resets `ids`, then releases them.
     def use(peer, ids)
@@ -211,6 +239,95 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "closed streams" do
       expect(answers?(peer, 1)).to be(true)
       peer.headers(1)
       expect_connection_error(peer, codes::PROTOCOL_ERROR)
+    end
+
+    describe "while a frame for the id is queued" do
+      # Opens, closes and releases streams until every earlier id is forgotten.
+      def forget(peer)
+        7.step(by: 4).take(60).each do |id|
+          stream = peer.model.role == :server ? peer.headers(id) : peer.request
+          peer.rst_stream(stream.id)
+          peer.model.release(stream)
+        end
+      end
+
+      queue = {
+        "our reset" => lambda do |peer|
+          peer.model.reset(stream = peer.headers(1), ConnectRPC::HTTP2::ErrorCode::CANCEL)
+          peer.model.release(stream)
+        end,
+        "a client's reset" => lambda do |peer|
+          peer.model.reset(stream = peer.request, ConnectRPC::HTTP2::ErrorCode::CANCEL)
+          peer.model.release(stream)
+        end,
+        "a refusal" => lambda do |peer|
+          peer.model.goaway
+          peer.headers(1)
+        end,
+        "an answer to DATA after the end" => lambda do |peer|
+          peer.model.commit_headers(stream = peer.headers(1, end_stream: true), ok, end_stream: true)
+          peer.model.release(stream)
+          peer.data(1, "late")
+        end,
+        "an answer to DATA on a skipped id" => lambda do |peer|
+          peer.headers(5)
+          peer.data(1, "late")
+        end,
+        "the reset of a rejected request" => ->(peer) { peer.headers(1, [%w[:method GET]]) },
+        "the reply to a rejected request and its reset" => lambda do |peer|
+          peer.sink.handlers[:reject] = ->(_) { [%w[:status 400]] }
+          peer.headers(1, [%w[:method GET]])
+        end
+      }
+
+      def prepare(name, queue)
+        settings = local(max_concurrent_streams: 10)
+        peer = name.include?("client") ? client(settings: settings) : server(settings: settings)
+        queue.fetch(name).call(peer)
+        peer
+      end
+
+      (queue.keys - ["a refusal"]).each do |name|
+        it "drops #{name} on the peer's reset, however many streams closed since" do
+          peer = prepare(name, queue)
+          forget(peer)
+          peer.rst_stream(1)
+          expect(peer.drain).to eq([])
+          expect([peer.model.error, peer.model.settled]).to eq([nil, peer.model.queued])
+        end
+      end
+
+      it "drops a refusal on the peer's reset, however many were refused since" do
+        peer = prepare("a refusal", queue)
+        (3..121).step(2) { |id| peer.headers(id) }
+        peer.rst_stream(1)
+        expect(peer.drain.map { |name, id| [name, id] }.first(2)).to eq([[:goaway, 0], [:rst_stream, 3]])
+      end
+
+      it "drops the reset of a rejected request also after its reply was written" do
+        peer = prepare("the reply to a rejected request and its reset", queue)
+        forget(peer)
+        expect(peer.write(peer.model.publish)).to eq([:headers, 1, [%w[:status 400]], true])
+        peer.rst_stream(1)
+        expect(peer.drain).to eq([])
+      end
+
+      it "keeps every rule of a remembered id, until the frame is settled" do
+        late = "an answer to DATA after the end"
+        peer = prepare(late, queue)
+        forget(peer)
+        peer.data(1, "later")
+        expect_resets(peer, [1, codes::STREAM_CLOSED])
+        peer.headers(1)
+        peer.data(1, "latest")
+        expect(peer.drain).to eq([])
+        expect_open(peer)
+
+        peer = prepare(late, queue)
+        forget(peer)
+        peer.headers(1)
+        expect_connection_error(peer, codes::STREAM_CLOSED)
+      end
     end
 
     it "does not let WINDOW_UPDATE or RST_STREAM on skipped ids use the memory" do

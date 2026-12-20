@@ -19,6 +19,7 @@ module ConnectRPC
           @record = Record.new
           @send_window = @receive_window = @unconsumed = @credit = 0
           @headers_only = @accepted = @discarding = @released = @tunnel = @credit_queued = false
+          @end_reported = false
         end
 
         def state
@@ -67,6 +68,8 @@ module ConnectRPC
         end
 
         def send_head(message) = @outgoing = message
+        # True the first time, when the sink is told that the peer ended.
+        def report_end? = !@end_reported && (@end_reported = true)
         def tunnel! = @tunnel = true
         def accept = @accepted = true
         def close(how) = @closing = Closing.new(how)

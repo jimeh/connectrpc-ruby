@@ -59,7 +59,11 @@ RSpec.describe ConnectRPC::HTTP2::Fields do
       "extended CONNECT with an empty protocol" => [*connect, scheme, target, [":protocol", ""]],
       "extended CONNECT with an invalid protocol" => [*connect, scheme, target, %w[:protocol bad/name]],
       "a repeated TE" => [*normal, %w[te trailers], %w[te trailers]],
-      "a repeated length" => [*normal, %w[content-length 0], %w[content-length 0]]
+      "a repeated length" => [*normal, %w[content-length 0], %w[content-length 0]],
+      "a tab in the path" => [method, scheme, [":path", "/a\tb"]],
+      "a tab at the end of the path" => [method, scheme, [":path", "/a\t"]],
+      "a tab in the authority" => [method, scheme, target, [":authority", "a\tb"]],
+      "a tab in the authority of CONNECT" => [connect.first, [":authority", "a\tb"]]
     }
     invalid_fields.each { |name, field| malformed[name] = [*normal, field] }
     malformed.each do |name, fields|
@@ -81,6 +85,15 @@ RSpec.describe ConnectRPC::HTTP2::Fields do
       expect(described_class.request(fields)).to have_attributes(request_method: "M-SEARCH")
     end
 
+    # As Go does.
+    it "accepts a space in the path and authority on receipt, and refuses to send it" do
+      [[method, scheme, [":path", "/a b"]], [method, scheme, target, [":authority", "a b"]],
+       [connect.first, [":authority", "a b"]]].each do |fields|
+        expect(described_class.request(fields)).not_to be_nil
+        expect(described_class.request(fields, strict: true)).to be_nil
+      end
+    end
+
     it "accepts OPTIONS *, and CONNECT, plain and extended" do
       expect(described_class.request([%w[:method OPTIONS], scheme, %w[:path *]])).not_to be_nil
       expect(described_class.request(connect)).to have_attributes(connect?: true, protocol: nil)
@@ -95,6 +108,7 @@ RSpec.describe ConnectRPC::HTTP2::Fields do
       "a late status" => [%w[x-a b], *ok], "an empty status" => [[":status", ""]], "a short status" => [%w[:status 20]],
       "a long status" => [%w[:status 2000]], "a status under 100" => [%w[:status 099]], "101" => [%w[:status 101]],
       "a status with text" => [[":status", "200 OK"]],
+      "TE" => [*ok, %w[te trailers]], "TE in an interim response" => [%w[:status 103], %w[te trailers]],
       "two different lengths" => [*ok, %w[content-length 3], %w[content-length 4]],
       "two spellings of a length" => [*ok, %w[content-length 3], %w[content-length 03]]
     }

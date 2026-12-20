@@ -155,6 +155,15 @@ RSpec.describe "connectrpc-http2 upstream contract" do
         .to raise_error(hpack::CompressionError)
     end
 
+    # HeaderList::Decompressor#decode replaces the superclass's for this.
+    it "rejects a block with only a table size update, and decodes one command at a time" do
+      context = hpack::Context.new
+      decompressor = hpack::Decompressor.new("\x20\x82".b, context)
+      expect(Array.new(2) { context.decode(decompressor.read_header) }).to eq([nil, %w[:method GET]])
+      expect(decompressor).to be_end
+      expect { hpack::Decompressor.new("\x20".b, context).decode }.to raise_error(hpack::CompressionError, /Trailing/)
+    end
+
     # FieldEncoder writes "smallest, then final" itself.
     it "writes a table size update with write_header, and at most one from encode" do
       context = hpack::Context.new

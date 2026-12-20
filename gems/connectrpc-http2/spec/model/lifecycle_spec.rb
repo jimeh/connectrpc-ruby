@@ -276,6 +276,52 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "lifecycle" do
       end
     end
 
+    # Each callback that comes with the peer's END_STREAM ends our side, which
+    # completes the stream.
+    [%i[server admit], %i[server data], %i[client headers], %i[client data],
+     %i[server remote_ended], %i[client remote_ended]].each do |role, event|
+      finish = lambda do |peer, stream|
+        next peer.model.commit_headers(stream, ok, end_stream: true) if role == :server
+
+        peer.model.commit_data(stream, "", end_stream: true)
+      end
+      # What arrives, with END_STREAM on the frame that causes `event`.
+      arrive = lambda do |peer|
+        content = event == :data
+        peer.request if role == :client
+        peer.headers(1, role == :server ? ModelPeer::REQUEST : ok, end_stream: !content)
+        peer.data(1, "x", end_stream: true) if content
+      end
+
+      it "gets remote_ended once, before stream_closed, when it ends our side from #{event} (#{role})" do
+        peer = role == :server ? server : client
+        closed = []
+        peer.sink.handlers[event] = lambda do |stream, *|
+          finish.call(peer, stream)
+          closed << [stream.state, stream.outcome.result]
+          true
+        end
+        arrive.call(peer)
+        expect(closed).to eq([%i[closed complete]])
+        before = [role == :server ? :admit : :headers, *([:data] if event == :data)]
+        expect(peer.take_events.map(&:first)).to eq([*before, :remote_ended, :stream_closed])
+        expect(peer.model.stream_count).to eq(0)
+      end
+
+      next if event == :remote_ended
+
+      it "gets only stream_closed when it releases the stream and ends our side from #{event} (#{role})" do
+        peer = role == :server ? server : client
+        peer.sink.handlers[event] = lambda do |stream, *|
+          peer.model.release(stream)
+          finish.call(peer, stream)
+          true
+        end
+        arrive.call(peer)
+        expect(peer.take_events.map(&:first).last(2)).to eq([event, :stream_closed])
+      end
+    end
+
     it "may fail the connection from admit" do
       peer = server
       peer.sink.handlers[:admit] = ->(_) { peer.model.abort(codes::INTERNAL_ERROR) }

@@ -83,7 +83,7 @@ module ConnectRPC
         def settled = @control.settled
 
         # Streams that hold a concurrency slot.
-        def stream_count = @open + @reserved.size
+        def stream_count = @open + @reserved.size + @closed_with_slot
 
         # Whether a client can ever open another stream.
         def reusable?
@@ -204,7 +204,7 @@ module ConnectRPC
         # connection is lost.
         def write_failed(frame, error)
           lost = lost_error(error)
-          unless @control.complete(frame, written: false)
+          unless @control.writing?(frame)
             request_head = client? && frame.is_a?(::Protocol::HTTP2::HeadersFrame)
             @records[frame.stream_id]&.record&.write_failed(lost, request_head: request_head)
           end
@@ -219,8 +219,11 @@ module ConnectRPC
           @closed_streams = ClosedStreams.new
           @reserved = {}.compare_by_identity
           @open = 0
-          # Refused streams whose RST_STREAM is not written yet.
-          @refused = 0
+          # Closed streams that keep their slot until our RST_STREAM is written
+          # or dropped. A client's, because the peer counts them until it reads
+          # that frame (RFC 9113 section 5.1.2), and those a server refused,
+          # which bounds the resets it owes.
+          @closed_with_slot = 0
           # The highest stream id the peer opened, and the highest that passed
           # every check up to its header list size.
           @highest_id = @validated_id = 0
@@ -253,13 +256,14 @@ module ConnectRPC
 
         def enqueue(settled = nil, &)
           return if ended?
+
+          @control.push(settled, &)
           # Without room for the replies it owes, the connection cannot be sure
           # to write a GOAWAY either.
-          if @control.full?
+          if @control.over_limit?
             return fail_connection(ErrorCode::ENHANCE_YOUR_CALM, "Too many queued control frames", goaway: false)
           end
 
-          @control.push(settled, &)
           @sink.queued
         end
 
@@ -274,30 +278,43 @@ module ConnectRPC
 
         # A server refuses a request with REFUSED_STREAM. A client that resets
         # with that code proves nothing about what the server did.
-        def close_with_reset(stream, code, message, refused: false)
+        def close_with_reset(stream, code, message, holds_slot: client?)
           result = !client? && code == ErrorCode::REFUSED_STREAM ? :refused : :local_reset
           stream.record.decide(result, code: code, error: StreamError.new(message, code: code))
           close(stream, :reset)
-          @refused += 1 if refused
-          enqueue_reset(stream.id, stream.closing, code, refused: refused, record: stream.record)
+          enqueue_reset(stream.id, stream.closing, code, holds_slot: holds_slot, record: stream.record)
           notify_closed([stream])
         end
 
-        # RFC 9113 section 6.4: the reset is dropped if the peer's own arrives
-        # first, unless it answers a frame that came after that one.
-        def enqueue_reset(id, closing, code, refused: false, record: nil)
-          after_peer_reset = closing.peer_reset?
+        def enqueue_reset(id, closing, code, holds_slot: false, record: nil)
+          @closed_with_slot += 1 if holds_slot
           settled = lambda do |written|
-            @refused -= 1 if refused
             record.reset_written = true if record && written
+            free_slot if holds_slot
           end
-          enqueue(settled) do
-            next if closing.peer_reset? && !after_peer_reset
-
+          enqueue_on_closed(id, closing, settled) do
             frame = ::Protocol::HTTP2::ResetStreamFrame.new(id)
             frame.pack(code)
             frame
           end
+        end
+
+        def free_slot
+          @closed_with_slot -= 1
+          @sink.writable unless ended?
+        end
+
+        # Queues a frame on the closed stream `id`. RFC 9113 section 6.4: it is
+        # dropped if the peer's RST_STREAM arrives first, unless it answers a
+        # frame that came after that one.
+        def enqueue_on_closed(id, closing, settled = nil)
+          after_peer_reset = closing.peer_reset?
+          @closed_streams.hold(id, closing)
+          let_go = lambda do |written|
+            @closed_streams.let_go(id)
+            settled&.call(written)
+          end
+          enqueue(let_go) { yield if after_peer_reset || !closing.peer_reset? }
         end
 
         # Settles the outcome and state after either side's END_STREAM.
@@ -315,13 +332,24 @@ module ConnectRPC
           both
         end
 
+        def report_remote_end(stream)
+          @sink.remote_ended(stream) if !stream.released? && stream.report_end?
+        end
+
+        # Our END_STREAM can complete the stream while the sink is still told
+        # what came with the peer's.
+        def notify_completed(stream)
+          report_remote_end(stream)
+          notify_closed([stream])
+        end
+
         def notify_closed(streams)
           streams.each { |stream| @sink.stream_closed(stream) }
           @sink.writable
         end
 
         # Every other failure than a full queue ends with a GOAWAY, after the
-        # frames already queued.
+        # frames already queued. Returns nil.
         def fail_connection(code, message, debug: "", goaway: true, cause: nil)
           return if ended?
 
@@ -334,6 +362,7 @@ module ConnectRPC
             @control.clear
           end
           end_streams(@error, goaway: goaway)
+          nil
         end
 
         def close_connection(error)
@@ -400,12 +429,13 @@ module ConnectRPC
         end
 
         # RFC 9113 section 6.9.2, for our own window: it can become negative.
+        # Returns the difference.
         def adjust_receive_windows
           before = @local.enforced(:initial_window_size)
-          result = yield
+          yield
           change = @local.enforced(:initial_window_size) - before
           live_streams.each { |stream| stream.adjust_receive_window(change) } unless change.zero?
-          result
+          change
         end
       end
     end

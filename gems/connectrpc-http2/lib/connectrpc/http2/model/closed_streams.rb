@@ -13,7 +13,11 @@ module ConnectRPC
           @how = how
           @peer_reset = how == :peer_reset
           @answered = false
+          @queued = 0
         end
+
+        # How many queued frames become obsolete if the peer resets the stream.
+        attr_accessor :queued
 
         # Whether the peer's own RST_STREAM arrived.
         def peer_reset? = @peer_reset
@@ -34,7 +38,8 @@ module ConnectRPC
 
       # What the connection remembers about ids the peer may still use after
       # they closed, and what it does with their frames. Both memories hold at
-      # most `limit` entries; the oldest is forgotten first.
+      # most `limit` entries; the oldest is forgotten first. Ids that queued
+      # frames depend on are held besides, so the control queue bounds those.
       class ClosedStreams
         # What a frame on a closed id does, by how the id closed, and by role
         # where the roles differ. Only clients can skip ids.
@@ -74,12 +79,23 @@ module ConnectRPC
 
         def initialize
           @closed = {}
+          @held = {}
           @skipped = []
         end
 
         def add(id, closing, limit)
           @closed[id] = closing
           @closed.shift while @closed.size > limit
+        end
+
+        # A queued frame depends on how `id` closed, until `let_go`.
+        def hold(id, closing)
+          closing.queued += 1
+          @held[id] = closing
+        end
+
+        def let_go(id)
+          @held.delete(id) if (@held.fetch(id).queued -= 1).zero?
         end
 
         # The peer opened a stream above the ids `first` to `last`, which
@@ -93,7 +109,7 @@ module ConnectRPC
 
         # The Closing of `id`, or nil when it is forgotten.
         def fetch(id)
-          @closed[id] || (Closing.new(:skipped) if @skipped.any? { |range| range.cover?(id) })
+          @closed[id] || @held[id] || (Closing.new(:skipped) if @skipped.any? { |range| range.cover?(id) })
         end
 
         # Whether to answer DATA on `id`: once while it is remembered. An

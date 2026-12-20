@@ -45,10 +45,13 @@ module ConnectRPC
           frame
         end
 
-        # The HEADERS frame that ends our side with trailers.
+        # The HEADERS frame that ends our side with trailers. Without fields it
+        # is an empty DATA frame: the block could contain only an HPACK table
+        # size update, which peers built on protocol-hpack reject.
         def commit_trailers(stream, fields)
           check_sending(stream, 0, true)
           raise StateError, "A CONNECT tunnel has no trailers" if stream.outgoing.phase == :tunnel
+          return commit_data(stream, "", end_stream: true) if fields.empty?
           raise ArgumentError, "Invalid trailers" unless Fields.trailers?(fields, strict: true)
 
           frame = headers_frame(stream.id, fields, true)
@@ -100,7 +103,7 @@ module ConnectRPC
 
         # A reserved stream already holds a slot, but the peer may have lowered
         # its limit or sent GOAWAY since.
-        def can_open? = reusable? && @open < peer_stream_limit
+        def can_open? = reusable? && stream_count - @reserved.size < peer_stream_limit
 
         # As Go's clients do, refuse a request that the server
         # said it would not accept.
@@ -140,7 +143,7 @@ module ConnectRPC
 
         def end_outgoing(stream)
           stream.outgoing.finish
-          notify_closed([stream]) if apply_end(stream)
+          notify_completed(stream) if apply_end(stream)
         end
 
         # A large block continues in CONTINUATION frames, which the frame

@@ -19,10 +19,13 @@ module ConnectRPC
           @queued = @settled = 0
         end
 
-        def full? = @entries.size >= @limit
+        def over_limit? = @entries.size > @limit
+
+        # Whether `frame` came from `take` and is not settled yet.
+        def writing?(frame) = @writing.key?(frame)
 
         # `build` returns the frame, or nil when it is obsolete. `settled` is
-        # called with whether it was written.
+        # called once, with whether it was written.
         def push(settled = nil, &build)
           @entries << Entry.new(build: build, settled: settled)
           @queued += 1
@@ -39,18 +42,20 @@ module ConnectRPC
           end
         end
 
-        # Whether `frame` came from `take` and was not settled before.
-        def complete(frame, written: true) # rubocop:disable Naming/PredicateMethod -- an action that reports its effect
+        # `frame` was written. Returns what `writing?` did before.
+        def complete(frame) # rubocop:disable Naming/PredicateMethod -- an action that reports its effect
           entry = @writing.delete(frame) or return false
 
-          settle(entry, written)
+          settle(entry, true)
           true
         end
 
+        # Drops every entry that is not settled yet.
         def clear
-          @entries.clear
+          dropped = @writing.values.concat(@entries)
           @writing.clear
-          @settled = @queued
+          @entries.clear
+          dropped.each { |entry| settle(entry, false) }
         end
 
         private

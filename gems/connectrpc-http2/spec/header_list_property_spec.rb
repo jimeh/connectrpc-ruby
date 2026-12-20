@@ -21,7 +21,7 @@ RSpec.describe ConnectRPC::HTTP2::HeaderList, "with random lists and limits" do
 
   it "keeps the same prefix and HPACK context as an unbounded decoder" do
     seed = Integer(ENV.fetch("HEADER_LIST_SEED", Random.new_seed % 1_000_000))
-    exceeded = 0
+    exceeded = only_updates = 0
     40.times do |connection|
       random = Random.new(seed + connection)
       encoder = Protocol::HPACK::Context.new(huffman: %i[never always shorter].sample(random: random))
@@ -33,22 +33,29 @@ RSpec.describe ConnectRPC::HTTP2::HeaderList, "with random lists and limits" do
         fields = random_fields(random, names)
         compressor = Protocol::HPACK::Compressor.new(String.new.b, encoder)
         size = [nil, nil, 0, 100, 4_096].sample(random: random)
-        compressor.write_header(encoder.change_table_size(size)) if size && fields.any?
+        compressor.write_header(encoder.change_table_size(size)) if size
         block = compressor.encode(fields)
         # A first fragment over that fails the connection instead.
         break if block.bytesize > 4 * limit
 
         context = "HEADER_LIST_SEED=#{seed}, connection #{connection}, block #{index}, limit #{limit}"
         kept = described_class.decode(block, bounded, limit: limit, table_size_limit: 4_096)
-        all = Protocol::HPACK::Decompressor.new(block, unbounded, table_size_limit: 4_096).decode([])
-        expect(all).to eq(fields), context
+        if fields.any?
+          all = Protocol::HPACK::Decompressor.new(block, unbounded, table_size_limit: 4_096).decode([])
+          expect(all).to eq(fields), context
+        elsif size
+          # protocol-hpack's own decoder rejects a block with only an update.
+          unbounded.table_size = size
+          only_updates += 1
+        end
         expect(kept).to eq(within(fields, limit)), context
         expect(kept.exceeded?).to eq(kept.size < fields.size), context
         expect([bounded.table, bounded.table_size]).to eq([unbounded.table, unbounded.table_size]), context
         exceeded += 1 if kept.exceeded?
       end
     end
-    # Both outcomes were exercised.
+    # Each kind of block was exercised.
+    expect(only_updates).to be_positive, "HEADER_LIST_SEED=#{seed}: no block had only an update"
     expect(exceeded).to be_between(10, 250), "HEADER_LIST_SEED=#{seed}: #{exceeded} lists exceeded their limit"
   end
 end

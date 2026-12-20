@@ -40,13 +40,13 @@ module ConnectRPC
         def receive_settings(frame)
           return receive_settings_ack if frame.acknowledgement?
 
-          table_sizes = []
-          frame.unpack.each do |identifier, value|
-            code, message = apply_setting(identifier, value)
-            return fail_connection(code, message) if code
+          changes, table_sizes, error = read_settings(frame.unpack)
+          window = @peer_settings.initial_window_size
+          @peer_settings = @peer_settings.with(**changes)
+          change = @peer_settings.initial_window_size - window
+          live_streams.each { |stream| stream.adjust_send_window(change) } unless change.zero?
+          return fail_connection(*error) if error
 
-            table_sizes << value if identifier == LocalSettings::IDENTIFIERS[:header_table_size]
-          end
           # The peer expects our encoder to change after the ACK.
           enqueue do
             table_sizes.each { |size| @encoder.resize(size) }
@@ -56,47 +56,58 @@ module ConnectRPC
         end
 
         def receive_settings_ack
-          settings = adjust_receive_windows { @local.acknowledge }
-          return @decoder.acknowledge(settings.header_table_size) if settings
+          settings = nil
+          change = adjust_receive_windows { settings = @local.acknowledge }
+          return fail_connection(ErrorCode::PROTOCOL_ERROR, "SETTINGS ACK without SETTINGS") unless settings
 
-          fail_connection(ErrorCode::PROTOCOL_ERROR, "SETTINGS ACK without SETTINGS")
+          @decoder.acknowledge(settings.header_table_size)
+          # Credit that was too little to return may be all of a smaller window.
+          live_streams.each { |stream| return_stream_credit(stream) } if change.negative?
         end
 
-        # Returns the connection error of an invalid value (section 6.5.2).
-        def apply_setting(identifier, value)
-          case name = LocalSettings::IDENTIFIERS.key(identifier)
-          when nil then return
+        # The last value of each setting, every HPACK table size, and the
+        # connection error of the first invalid value, which ends the reading.
+        def read_settings(pairs)
+          changes = {}
+          table_sizes = []
+          window_limit = nil
+          pairs.each do |identifier, value|
+            name = LocalSettings::IDENTIFIERS.key(identifier) or next
+            window_limit ||= initial_window_limit if name == :initial_window_size
+            error = setting_error(name, value, window_limit)
+            return [changes, table_sizes, error] if error
+
+            changes[name] = name == :enable_push ? value == 1 : value
+            table_sizes << value if name == :header_table_size
+          end
+          [changes, table_sizes]
+        end
+
+        # Section 6.5.2.
+        def setting_error(name, value, window_limit)
+          case name
           when :enable_push
             # A server must not enable it (section 8.4).
-            invalid = value > (client? ? 0 : 1)
-            return [ErrorCode::PROTOCOL_ERROR, "Invalid SETTINGS_ENABLE_PUSH"] if invalid
-
-            value = value == 1
+            [ErrorCode::PROTOCOL_ERROR, "Invalid SETTINGS_ENABLE_PUSH"] if value > (client? ? 0 : 1)
           when :initial_window_size
-            error = apply_initial_window(value)
-            return error if error
-          when :max_frame_size
-            unless value.between?(16_384, 16_777_215)
-              return [ErrorCode::PROTOCOL_ERROR, "Invalid SETTINGS_MAX_FRAME_SIZE"]
+            if value > MAX_WINDOW
+              [ErrorCode::FLOW_CONTROL_ERROR, "Invalid SETTINGS_INITIAL_WINDOW_SIZE"]
+            elsif value > window_limit
+              [ErrorCode::FLOW_CONTROL_ERROR, "SETTINGS overflow a stream window"]
             end
+          when :max_frame_size
+            return if value.between?(16_384, 16_777_215)
+
+            [ErrorCode::PROTOCOL_ERROR, "Invalid SETTINGS_MAX_FRAME_SIZE"]
           end
-          @peer_settings = @peer_settings.with(name => value)
-          nil
         end
 
         # Section 6.9.2: open streams change by the difference, below zero if
-        # they spent more than the new value.
-        def apply_initial_window(value)
-          return [ErrorCode::FLOW_CONTROL_ERROR, "Invalid SETTINGS_INITIAL_WINDOW_SIZE"] if value > MAX_WINDOW
-
-          change = value - @peer_settings.initial_window_size
-          streams = live_streams
-          if streams.any? { |stream| stream.send_window + change > MAX_WINDOW }
-            return [ErrorCode::FLOW_CONTROL_ERROR, "SETTINGS overflow a stream window"]
-          end
-
-          streams.each { |stream| stream.adjust_send_window(change) }
-          nil
+        # they spent more than the new value. The largest value that overflows
+        # none of them does not depend on the values before it.
+        def initial_window_limit
+          largest = live_streams.map(&:send_window).max || 0
+          MAX_WINDOW - largest + @peer_settings.initial_window_size
         end
 
         def receive_ping(frame)

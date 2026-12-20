@@ -11,8 +11,12 @@ class ModelPeer
   CONNECT = [%w[:method CONNECT], %w[:authority example.test:443]].freeze
   OK = [%w[:status 200]].freeze
 
-  # Records each sink call. A handler replaces the return value of a call.
+  # Records each sink call, then runs its handler. Only what `admit` and
+  # `reject` return means something to the model, so the others return an
+  # object that breaks whatever uses it.
   class Sink
+    USELESS = Object.new.freeze
+
     attr_reader :events, :handlers
 
     def initialize
@@ -24,7 +28,8 @@ class ModelPeer
        writable queued ended].each do |name|
       define_method(name) do |*arguments|
         @events << [name, *arguments.map { |value| value.is_a?(H2::Model::Stream) ? value.id : value }]
-        @handlers[name]&.call(*arguments)
+        result = @handlers[name]&.call(*arguments)
+        %i[admit reject].include?(name) ? result : USELESS
       end
     end
   end

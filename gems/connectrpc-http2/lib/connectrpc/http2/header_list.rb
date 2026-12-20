@@ -49,7 +49,7 @@ module ConnectRPC
       # reading integers through read_integer and literals through
       # read_string, and on read_string reading its length through
       # read_integer and slicing the literal through read_bytes. It reads no
-      # instance variables of its superclass.
+      # instance variables of its superclass, and replaces its decode.
       class Decompressor < ::Protocol::HPACK::Decompressor
         # x/net/http2's readVarInt fails once its shift reaches 63, after
         # nine continuation bytes, which still admits every 32-bit value
@@ -117,6 +117,16 @@ module ConnectRPC
           end
 
           string
+        end
+
+        # RFC 7541 allows a block with only table size updates, which the
+        # superclass rejects. read_header rejects one after a field.
+        def decode(list)
+          until end?
+            field = context.decode(read_header)
+            list << field if field
+          end
+          list
         end
 
         def read_header

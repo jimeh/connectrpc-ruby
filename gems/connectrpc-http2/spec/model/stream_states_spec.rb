@@ -209,7 +209,7 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "stream states" do
       peer.headers(3)
       peer.model.reset(first, codes::CANCEL)
       peer.headers(5)
-      expect(peer.streams.keys).to eq([1])
+      expect([peer.streams.keys, peer.model.stream_count]).to eq([[1], 2])
 
       peer.model.complete(peer.model.publish)
       peer.headers(7)

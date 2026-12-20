@@ -11,7 +11,8 @@ module ConnectRPC
     #
     # Field values are octets. Like Go's httpguts, and unlike section 8.2.1,
     # received values may have SP and HTAB at either edge. `strict: true`, for
-    # fields about to be sent, refuses those values.
+    # fields about to be sent, refuses those values. A pseudo-header value never
+    # has HTAB, which Go's URL parser rejects, and SP only on receipt.
     module Fields
       NAME = /\A[!#$%&'*+.^_`|~0-9a-z-]+\z/
       TOKEN = /\A[!#$%&'*+.^_`|~0-9A-Za-z-]+\z/
@@ -73,6 +74,7 @@ module ConnectRPC
 
           if name.start_with?(":")
             return nil if regular || !pseudos.include?(name) || pseudo.key?(name)
+            return nil if value.include?("\t") || (strict && value.include?(" "))
 
             pseudo[name] = value
             next
@@ -84,7 +86,8 @@ module ConnectRPC
 
           case name
           when "te"
-            return nil if trailers || te || !value.b.casecmp?("trailers")
+            # Section 8.2.2 allows it only in a request.
+            return nil if te || !pseudos.equal?(REQUEST) || !value.b.casecmp?("trailers")
 
             te = true
           when "content-length"
