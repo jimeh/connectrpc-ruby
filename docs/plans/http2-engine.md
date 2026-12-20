@@ -1535,8 +1535,9 @@ ended, is dropped and counts as written
 `TimeoutError`; the frames stay queued.
 
 When the peer ends its side of the socket while a stream is open, the connection
-is lost, as in x/net. When only the last frame of the last stream is still being
-written, the engine finishes that first, because the peer may still read it.
+is lost, as in x/net. With no stream open, the engine first finishes the streams'
+last frames, with resets and replies to rejected requests, because the peer may
+still read them.
 
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is

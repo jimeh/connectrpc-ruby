@@ -109,9 +109,9 @@ module ConnectRPC
           return lose(EOFError.new("The peer closed the connection")) if busy?
 
           # The peer may have ended only its own side, and still read the last frame
-          # of the last stream.
-          @changes.wait { ended? || !@model.writing? }
-          lose(nil)
+          # of a stream.
+          @changes.wait { ended? || !@model.delivering? }
+          lose(nil) unless ended?
         end
 
         def busy? = @model.state == :preface || @model.stream_count.positive?

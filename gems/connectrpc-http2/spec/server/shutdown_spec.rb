@@ -554,6 +554,38 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
       end
     end
 
+    it "is delivered by #run in the same way when it is the reply to a rejected request, or a reset" do
+      fields = [%w[:status 431], *large]
+      { fields => [:headers, 1, fields, true], nil => [:rst_stream, 1, codes::PROTOCOL_ERROR] }.each do |reply, last|
+        reactor do
+          pair = connect(peer_settings: peer_settings, buffer: 4_096, reject: ->(_) { reply }) { nil }
+          pair.peer.headers(1, [%w[:method GET]], end_stream: true)
+          pair.peer.leave
+          expect(pair.peer.rest).to eq([last])
+          expect([pair.running.wait, pair.connection.error]).to eq([nil, nil])
+        end
+      end
+    end
+
+    it "is delivered with the GOAWAY of an error that comes after the peer ended its side" do
+      [0, 10].each do |turns|
+        reactor do |task|
+          pair = connect(peer_settings: peer_settings, buffer: 4_096) do |stream|
+            stream.write_headers([*PeerFrames::OK, *large], end_stream: true)
+          end
+          pair.peer.headers(1, end_stream: true)
+          await_blocked_write(pair)
+          pair.peer.leave
+          # The reader sees that, and waits for the frame.
+          turns.times { task.yield }
+          pair.connection.abort(codes::INTERNAL_ERROR)
+          expect(pair.peer.rest).to eq([[:headers, 1, [*PeerFrames::OK, *large], true],
+                                        [:goaway, 1, codes::INTERNAL_ERROR, ""]])
+          expect(pair.running.wait).to have_attributes(code: codes::INTERNAL_ERROR)
+        end
+      end
+    end
+
     it "is delivered before #run closes, also when the block left it to another task" do
       clock = ManualClock.new
       reactor do

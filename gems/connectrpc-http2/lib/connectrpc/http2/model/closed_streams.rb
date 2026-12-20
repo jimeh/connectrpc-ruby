@@ -98,6 +98,8 @@ module ConnectRPC
           @held.delete(id) if (@held.fetch(id).queued -= 1).zero?
         end
 
+        def held? = !@held.empty?
+
         # The peer opened a stream above the ids `first` to `last`, which
         # closes them (RFC 9113 section 5.1.1).
         def skip(first, last, limit)
