@@ -1418,7 +1418,9 @@ Connection and stream classes are specified only, without stubs.
   whole message, whichever side resets afterwards. A reset before it discards
   buffered content, and `read` raises `StreamError`.
 - A stream that is reserved or unfinished holds a concurrency slot until
-  `close`, so `close` belongs in an `ensure`.
+  `close`, so `close` belongs in an `ensure`. A client stream that we reset
+  holds its slot until the RST_STREAM is written, because the server counts it
+  until then (§5.1.2).
 
 #### API: outcomes
 
@@ -1456,7 +1458,7 @@ the failed write, so the adapter can keep today's narrower rule.
 | `run { \|stream\| }` (server) | yes | `handshake`, `start`, a task per stream, then cancel and join those tasks and `close`. nil, or the `ConnectionError` |
 | `handshake(timeout:)`, `start(parent:)`, `accept` | yes | The parts of `run` |
 | `reserve` (client) | no | A stream with no id; takes a slot, writes nothing. Raises `UnavailableError`; never waits |
-| `goaway(code = NO_ERROR, debug: "")` | no | Freezes and returns the cutoff, queues GOAWAY. Never raises a cutoff |
+| `goaway(code = NO_ERROR, debug: "")` | no | Freezes and returns the cutoff, queues GOAWAY. Never raises a cutoff. The connection goes on, whatever the code; `abort` is the way to fail it |
 | `goaway_notice(debug: "")` | no | GOAWAY at 2^31-1; freezes nothing |
 | `ping(payload)` | no | Queues a PING; the ACK reaches the observer |
 | `flush(timeout: nil)` | yes | True once every frame queued so far is written, false if any was dropped |
@@ -1705,6 +1707,21 @@ cover production code and are inferred unless marked measured.
     seen them, as in x/net. Other settings wait for publication or the ACK.
   - An error GOAWAY names the last stream that passed the header list limit, so
     a request turned away for its size stays safe to retry.
+  - A HEADERS frame counts as evidence against a retry when it arrives, also if
+    its block cannot be decoded or its padding is wrong.
+  - `remote_ended` is reported before `stream_closed`, also when a callback ends
+    our side first. `ended` is reported once, but events that the same step
+    caused can follow it.
+  - Our decoder accepts a table up to the largest size we published, before the
+    ACK, as x/net does.
+  - The queue's limit does not count the initial SETTINGS and WINDOW_UPDATE.
+  - The engine checks `:authority` only for being present on CONNECT, and leaves
+    its syntax, and a `host` field that differs from it, to the application.
+    x/net does the same. Phase 2's adapter must take the authority from
+    `:authority`.
+  - On sending, the engine refuses malformed HTTP/2, not every misuse of HTTP: a
+    `content-length` on a 204, content on a 205 or a status of 600 pass, as in
+    x/net.
   - The sink must not raise: an exception from inside a `commit_*` call loses a
     frame that HPACK has already encoded. Phase 1b isolates every callback.
 

@@ -34,9 +34,16 @@ where those matter for interoperability:
   itself.
 - DATA that a client sends after its own reset gets one `STREAM_CLOSED` reset,
   although section 6.4 forbids answering a reset. The connection stays open.
+- HPACK table sizes we announced apply before the peer acknowledges them.
+- A space inside `:path` or another pseudo-header field is accepted on receipt.
+  The engine never sends one.
 
 Where the RFC allows either, a server ends the connection for HEADERS on a stream
 the client already ended or reset, and a client drops such a frame.
+
+It leaves these to the application, as Go does: the syntax of `:authority`, a
+`host` field that differs from `:authority`, and HTTP rules about what a status
+allows, such as no `content-length` on a 204.
 
 A response may repeat `content-length` if every value is identical, as RFC 9110
 section 8.6 allows and Go's client does. `headers` keeps the fields as received.
