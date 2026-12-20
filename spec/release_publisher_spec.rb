@@ -4,13 +4,15 @@ require "digest"
 require "json"
 require "tmpdir"
 require_relative "../scripts/release_publisher"
+require_relative "../scripts/release_train"
 require_relative "../gems/connectrpc-hyper/scripts/platforms"
+require_relative "support/release_tree"
 
 module ReleasePublisherFakes
   # GitHub, RubyGems.org and Sigstore are external boundaries. The fakes record
   # one shared event log so ordering across them is observable.
   class FakeGitHub
-    attr_reader :release_record
+    attr_reader :release_record, :latest
 
     def initialize(events, draft:, assets:)
       @events = events
@@ -32,37 +34,47 @@ module ReleasePublisherFakes
       release.assets[File.basename(path)] = File.binread(path)
     end
 
-    def publish(release)
+    def publish(release, latest:)
+      @latest = latest
       @events << [:publish, release.id]
       release.draft = false
     end
   end
 
   # published maps archive files to SHA256; versions serves them as
-  # RubyGems.org version rows.
+  # RubyGems.org version rows. listed holds the rows of other units' gems.
   class FakeRegistry
     attr_reader :lookups
 
-    def initialize(events, published, foreign: [])
+    def initialize(events, published, foreign: [], unit: ReleaseTrain.new, listed: {})
       @events = events
       @published = published
       @foreign = foreign
       @lookups = []
-      @archives = ReleaseTrain.new.archives.to_h { |archive| [archive.file, archive] }
+      @listed = listed
+      @version = unit.version
+      @archives = unit.archives.to_h { |archive| [archive.file, archive] }
     end
 
     def versions(name)
       @lookups << name
+      rows = @listed[name]
+      return rows.respond_to?(:call) ? rows.call : rows if rows
+
       @published.filter_map do |file, sha|
         archive = @archives.fetch(file)
         next unless archive.name == name
 
-        { "number" => ReleaseTrain.new.version, "platform" => archive.platform, "sha" => sha }
+        { "number" => @version, "platform" => archive.platform, "sha" => sha }
       end
     end
 
-    def claimable?(name)
-      !@foreign.include?(name)
+    def claimable?(name) = ownership(name) != :foreign
+
+    def ownership(name)
+      return :foreign if @foreign.include?(name)
+
+      @listed.key?(name) ? :ours : :missing
     end
 
     def push(path, attestation)
@@ -98,27 +110,33 @@ module ReleasePublisherFakes
 end
 
 RSpec.describe ReleasePublisher do
-  let(:train) { ReleaseTrain.new }
+  attr_reader :train
+
   let(:version) { train.version }
   let(:events) { [] }
   let(:files) { train.archives.map(&:file) }
   let(:hyper_platform_files) { HyperPlatforms::NATIVE.map { |platform| "connectrpc-hyper-#{version}-#{platform}.gem" } }
 
   around do |example|
-    Dir.mktmpdir("connectrpc-publish-spec-") do |candidate|
-      @candidate = candidate
+    ReleaseTree.unreleased do |tree|
+      @train = tree.unit("connectrpc")
+      @candidate = File.join(tree.root, "candidate")
       example.run
     end
   end
 
-  before do
-    artifacts = train.archives.map do |archive|
-      File.binwrite(File.join(@candidate, archive.file), "archive #{archive.file}")
+  before { write_candidate(train, @candidate) }
+
+  def write_candidate(unit, directory, **overrides)
+    FileUtils.mkdir_p(directory)
+    artifacts = unit.archives.map do |archive|
+      File.binwrite(File.join(directory, archive.file), "archive #{archive.file}")
       { "file" => archive.file, "platform" => archive.platform,
         "sha256" => Digest::SHA256.hexdigest("archive #{archive.file}") }
     end
-    record = { "version" => version, "revision" => "abc123", "artifacts" => artifacts }
-    File.write(File.join(@candidate, "candidate.json"), "#{JSON.generate(record)}\n")
+    record = { "unit" => unit.name, "version" => unit.version, "revision" => "abc123", "artifacts" => artifacts,
+               **overrides }
+    File.write(File.join(directory, "candidate.json"), "#{JSON.generate(record)}\n")
   end
 
   def bytes(file)
@@ -130,7 +148,7 @@ RSpec.describe ReleasePublisher do
   end
 
   def publisher(github, registry: ReleasePublisherFakes::FakeRegistry.new(events, {}), tag: "v#{version}")
-    described_class.new(train: train, candidate: @candidate, revision: "abc123", tag: tag, github: github,
+    described_class.new(unit: train, candidate: @candidate, revision: "abc123", tag: tag, github: github,
                         registry: registry, signer: ReleasePublisherFakes::FakeSigner.new(events), log: StringIO.new)
   end
 
@@ -155,6 +173,7 @@ RSpec.describe ReleasePublisher do
     expect(pushes.map(&:last)).to eq(files.map { |file| "#{file}.sigstore.json" })
     expect(events.index([:sign, files.first])).to be > events.rindex { |event| event.first == :upload }
     expect(events.last).to eq([:publish, 1])
+    expect(github.latest).to be(true)
     expect(github.release_record.assets.transform_values { |content| Digest::SHA256.hexdigest(content) })
       .to eq([*files, "candidate.json"].to_h { |file| [file, sha(file)] })
   end
@@ -273,6 +292,176 @@ RSpec.describe ReleasePublisher do
   end
 end
 
+RSpec.describe ReleasePublisher, "with two release units" do
+  let(:events) { [] }
+  let(:row) { { "number" => "0.1.0", "platform" => "ruby", "sha" => "a" * 64 } }
+  let(:drafts) { Hash.new { |all, name| all[name] = github } }
+
+  def github(draft: true, assets: {}) = ReleasePublisherFakes::FakeGitHub.new(events, draft: draft, assets: assets)
+
+  def registry(unit, published = {}, **)
+    ReleasePublisherFakes::FakeRegistry.new(events, published, unit: unit, **)
+  end
+
+  # A tree with the engine's releases on, at the train's version unless given.
+  def units(version = ReleaseTrain.new.version)
+    ReleaseTree.unreleased do |tree|
+      tree.enable_engine
+      tree.release(ReleaseTree::ENGINE, version) if version
+      yield tree.unit("connectrpc"), tree.engine, tree
+    end
+  end
+
+  def write_candidate(unit, **overrides)
+    directory = unit.candidate_directory("abc123")
+    FileUtils.mkdir_p(directory)
+    artifacts = unit.archives.map do |archive|
+      File.binwrite(File.join(directory, archive.file), archive.file)
+      { "file" => archive.file, "platform" => archive.platform, "sha256" => Digest::SHA256.hexdigest(archive.file) }
+    end
+    record = { "unit" => unit.name, "version" => unit.version, "revision" => "abc123", "artifacts" => artifacts }
+    File.write(File.join(directory, "candidate.json"), JSON.generate(record.merge(overrides.transform_keys(&:to_s))))
+  end
+
+  def publish(unit, github: drafts[unit.name], registry: registry(unit), tag: unit.tag)
+    described_class.new(unit: unit, candidate: unit.candidate_directory("abc123"), revision: "abc123", tag: tag,
+                        github: github, registry: registry, signer: ReleasePublisherFakes::FakeSigner.new(events),
+                        log: StringIO.new).publish!
+  end
+
+  def names(event) = events.select { |entry| entry.first == event }.map { |entry| entry[1] }
+
+  it "publishes the engine alone, and not as the latest release" do
+    units("0.1.0") do |_train, engine|
+      write_candidate(engine)
+      publish(engine)
+
+      archive = "connectrpc-http2-0.1.0.gem"
+      expect(events).to eq([[:lookup, "connectrpc-http2-v0.1.0"], [:upload, archive], [:upload, "candidate.json"],
+                            [:sign, archive], [:push, archive, "#{archive}.sigstore.json"], [:publish, 1]])
+      expect(drafts["connectrpc-http2"].latest).to be(false)
+    end
+  end
+
+  # Release Please can tag both units on one commit, and nothing orders the runs.
+  it "publishes both units at one version and commit, in either order, each from its own candidate" do
+    %i[itself reverse].each do |order|
+      units do |*both, _tree|
+        events.clear
+        drafts.clear
+        both.each { |unit| write_candidate(unit) }
+        both.public_send(order).each { |unit| publish(unit) }
+
+        expect(names(:push)).to eq(both.public_send(order).flat_map { |unit| unit.archives.map(&:file) })
+        both.each do |unit|
+          expect(drafts[unit.name].release_record).to have_attributes(
+            draft: false, tag: unit.tag, assets: include("candidate.json", *unit.archives.map(&:file))
+          )
+          expect(drafts[unit.name].release_record.assets.size).to eq(unit.archives.size + 1)
+        end
+      end
+    end
+  end
+
+  it "resumes a partly published unit without touching the other one's release" do
+    units do |train, engine|
+      [train, engine].each do |unit|
+        write_candidate(unit)
+        done, *rest = unit.archives.map(&:file)
+        events.clear
+        publish(unit, github: github(assets: { done => done }),
+                      registry: registry(unit, { done => Digest::SHA256.hexdigest(done) }))
+        expect(names(:upload)).to eq([*rest, "candidate.json"])
+        expect(names(:push)).to eq(rest)
+        expect(events.last).to eq([:publish, 1])
+      end
+    end
+  end
+
+  it "refuses the other unit's tag and any candidate but its own, before contacting GitHub" do
+    units do |train, engine|
+      [[train, engine], [engine, train]].each do |unit, other|
+        write_candidate(unit)
+        expect { publish(unit, tag: other.tag) }.to raise_error(/Tag #{other.tag} does not match release unit/)
+        { unit: other.name, version: "0.0.1", revision: "def456" }.each do |field, value|
+          write_candidate(unit, field => value)
+          expect { publish(unit) }.to raise_error(/Candidate .* is not #{unit.name} #{unit.version} at abc123/)
+        end
+      end
+      expect(events).to be_empty
+    end
+  end
+
+  it "refuses an engine that has no release version, whatever its manifest says" do
+    units(nil) do |_train, engine, tree|
+      write_candidate(engine)
+      [nil, "0.0.0"].each do |recorded|
+        tree.record(engine.name, recorded)
+        expect { publish(engine) }.to raise_error(/0.0.0 is the unreleased placeholder/)
+      end
+      tree.reset_engine
+      expect { publish(engine) }.to raise_error(/Releases of connectrpc-http2 are off/)
+      expect(events).to be_empty
+    end
+  end
+
+  it "stops for a maintainer when another owner has the engine's name" do
+    units("0.1.0") do |_train, engine|
+      write_candidate(engine)
+      expect { publish(engine, registry: registry(engine, foreign: ["connectrpc-http2"])) }
+        .to raise_error(/connectrpc-http2 on RubyGems.org has other owners/)
+      expect(names(:upload) + names(:push)).to be_empty
+    end
+  end
+
+  describe "a train that needs the engine" do
+    def needing_train
+      units("0.1.0") do |train, _engine, tree|
+        tree.need_engine("~> 0.1.0")
+        write_candidate(train)
+        yield train
+      end
+    end
+
+    it "publishes once the version it needs is listed, and checks nothing again when already published" do
+      needing_train do |train|
+        publish(train, registry: registry(train, listed: { "connectrpc-http2" => [row] }))
+        expect(names(:push)).to eq(train.archives.map(&:file))
+
+        files = train.archives.map(&:file)
+        assets = [*files, "candidate.json"].to_h do |file|
+          [file, File.binread(File.join(train.candidate_directory("abc123"), file))]
+        end
+        published = registry(train, files.to_h { |file| [file, Digest::SHA256.hexdigest(file)] })
+        publish(train, github: github(draft: false, assets: assets), registry: published)
+        expect(published.lookups).not_to include("connectrpc-http2")
+      end
+    end
+
+    first = /async needs connectrpc-http2 0\.1\.0, which is not on RubyGems\.org; publish connectrpc-http2 first/
+    {
+      "a missing gem" => [->(_row) { {} }, first],
+      "another owner's gem" => [->(row) { { foreign: ["connectrpc-http2"], listed: { "connectrpc-http2" => [row] } } },
+                                /connectrpc-http2 on RubyGems.org has other owners/],
+      "another version only" => [->(row) { { listed: { "connectrpc-http2" => [row.merge("number" => "0.1.1")] } } },
+                                 first],
+      "another platform only" => [lambda do |row|
+        { listed: { "connectrpc-http2" => [row.merge("platform" => "java")] } }
+      end, first],
+      "two rows for the version" => [->(row) { { listed: { "connectrpc-http2" => [row, row] } } }, /more than once/],
+      "no SHA256" => [->(row) { { listed: { "connectrpc-http2" => [row.except("sha")] } } }, /without a SHA256/],
+      "a failing API" => [->(_row) { { listed: { "connectrpc-http2" => -> { raise "HTTP 503" } } } }, /HTTP 503/]
+    }.each do |label, (state, failure)|
+      it "uploads and pushes nothing when RubyGems.org has #{label}" do
+        needing_train do |train|
+          expect { publish(train, registry: registry(train, **state.call(row))) }.to raise_error(failure)
+          expect(events).to eq([[:lookup, train.tag]])
+        end
+      end
+    end
+  end
+end
+
 RSpec.describe ReleasePublisher::RubyGems do
   def http_response(klass, code, body)
     klass.new("1.1", code, "").tap do |response|
@@ -368,10 +557,22 @@ RSpec.describe ReleasePublisher::RubyGems do
     registry = described_class.new(owner: "jimeh", environment: environment, log: log)
 
     expect(%w[new-gem ours theirs].map { |name| registry.claimable?(name) }).to eq([true, true, false])
+    expect(%w[new-gem ours theirs].map { |name| registry.ownership(name) }).to eq(%i[missing ours foreign])
   end
 end
 
 RSpec.describe ReleasePublisher::GitHub do
+  it "publishes a draft as the latest release only when asked" do
+    release = ReleasePublisher::Release.new(id: 9, tag: "v0.1.0", draft: true, assets: {})
+    allow(Open3).to receive(:capture3).and_return(["", "", instance_double(Process::Status, success?: true)])
+    [true, false].each do |latest|
+      described_class.new(repository: "owner/repo").publish(release, latest: latest)
+      expect(Open3).to have_received(:capture3)
+        .with("gh", "api", "--method", "PATCH", "repos/owner/repo/releases/9", "-F", "draft=false",
+              "-f", "make_latest=#{latest}", binmode: true)
+    end
+  end
+
   it "uses uploaded asset digests and rejects an interrupted upload without calling gh" do
     assets = { "a.gem" => { "id" => 1, "state" => "uploaded", "digest" => "sha256:#{'a' * 64}" },
                "b.gem" => { "id" => 2, "state" => "starter", "digest" => nil } }

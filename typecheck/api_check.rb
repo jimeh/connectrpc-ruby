@@ -4,6 +4,8 @@ require_relative "harness"
 
 module APICheck
   PACKAGES = %w[rack testing on-rails async falcon otel prometheus yabeda health sentry hyper].freeze
+  # Released on its own and without core, so it is in no other package's closure.
+  HTTP2 = "connectrpc-http2"
   # Opt-in signature directories outside each package's discovered sig/.
   BRIDGES = { "on-rails" => "rbs/action_controller_8", "falcon" => "rbs/async_service_0_25",
               "health" => "rbs/grpc_health_v1" }.freeze
@@ -84,24 +86,33 @@ module APICheck
     puts "Public API consumers: #{count} positive files, #{cases.size} exact negative diagnostics " \
          "(Ruby #{RUBY_VERSION})"
     falcon_only(root: root, working: working, installed: installed, tools: tools)
-    http2_only(root: root, working: working, tools: tools) unless installed
+    http2_only(root: root, working: working, installed: installed, tools: tools)
   end
 
-  # The HTTP/2 engine is unreleased and independent of core, so its signatures
-  # are checked from source and alone.
-  def self.http2_only(root:, working:, tools:)
-    FileUtils.cp_r(File.join(root, "typecheck/http2"), working)
+  # The HTTP/2 engine is independent of core, so its signatures are checked alone.
+  def self.http2_only(root:, working:, installed:, tools:)
+    sources = File.join(root, "typecheck/http2")
+    FileUtils.cp_r(sources, working)
     signatures = File.join(root, "gems/connectrpc-http2/sig")
-    RBSHarness.capture!([*tools, "rbs", "-I", signatures, "validate"], working: working)
+    options = installed ? ["-r", HTTP2] : ["-I", signatures]
+    RBSHarness.capture!([*tools, "rbs", *options, "validate"], working: working)
+    configuration = if installed
+                      "library #{HTTP2.dump}"
+                    else
+                      "signature #{Pathname(signatures).relative_path_from(Pathname(working)).to_s.dump}"
+                    end
     File.write(File.join(working, "Steepfile.http2"), <<~STEEP)
       target :http2 do
-        signature #{Pathname(signatures).relative_path_from(Pathname(working)).to_s.dump}
+        #{configuration}
         check 'http2'
         configure_code_diagnostics(Steep::Diagnostic::Ruby.strict)
       end
     STEEP
     command = [*tools, "steep", "check", "--jobs=1", "--no-daemon", "--steepfile=Steepfile.http2"]
-    positive = RBSHarness.capture!([*command, "http2/positive.rb"], working: working)
+    consumers = Dir.glob("*.rb", base: sources) - ["negative.rb"]
+    raise "No HTTP/2 engine consumers" if consumers.empty?
+
+    positive = RBSHarness.capture!([*command, *consumers.map { |file| "http2/#{file}" }], working: working)
     File.write(File.join(working, "http2-only-positive.log"), positive)
     output, status = Open3.capture2e(*command, "http2/negative.rb", chdir: working)
     File.write(File.join(working, "http2-only-negative.log"), output)
@@ -110,7 +121,8 @@ module APICheck
       raise "Wrong HTTP/2 engine diagnostic: #{status.exitstatus}, #{actual.inspect}\n#{output}"
     end
 
-    puts "HTTP/2 engine value types passed alone; a mistyped setting rejected exactly once"
+    puts "#{installed ? 'Installed' : 'Source'} HTTP/2 engine signatures passed alone; " \
+         "a mistyped setting rejected exactly once"
   end
 
   def self.falcon_only(root:, working:, installed:, tools:)

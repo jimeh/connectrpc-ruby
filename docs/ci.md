@@ -99,10 +99,11 @@ Each changed path selects jobs by the first matching class:
 
 | Paths | Jobs |
 | --- | --- |
-| Added or modified `docs/**`, root `*.md`, `img/**` and `gems/<package>/README.md` | Static; also Specs for the installation guides in `ReleaseTrain::GUIDES`, which root specs read |
+| Added or modified `docs/**`, root `*.md`, `img/**` and `gems/<package>/README.md` | Static; also Specs for the installation guides of every [release unit](releasing.md#release-units), which root specs read |
 | Top-level `spec/*_spec.rb` | Static, Specs |
 | `typecheck/**` other than `archive.rb` | Static, Specs, RBS; `typecheck/cache_platform.rb` also Runnable examples, whose cache key uses it |
 | `browser/**` | Static, Specs, Browser gRPC-Web |
+| `.github/.release-please-manifest.connectrpc-http2.json` | Static, Specs |
 | `bench/**` | Static, Specs (the harness self-test), Go interoperability (`bench:peer`) |
 | `gems/<package>/**` | Static, Specs, RBS and every job that exercises an affected package |
 | Everything else, including `lib/`, `sig/`, `exe/`, gemspecs, Gemfiles, Mise configuration, `Rakefile`, `scripts/`, `.github/`, `conformance/`, `interop/`, `rbs/`, `third_party/`, `examples/`, spec support and fixtures, `typecheck/archive.rb`, `gems/connectrpc-hyper/scripts/platforms.rb` (ReleaseTrain loads it), deleted docs, and any `gems/` path outside a package directory (an unknown directory, its README, or `gems/connectrpc/`) | Every job |
@@ -127,12 +128,17 @@ A release PR that bumps at least one version file and changes only
 `CHANGELOG.md`, `.github/.release-please-manifest.json` and version files,
 where each version file changes only its numeric `VERSION = "x.y.z"` literal, runs Static,
 Package, Rails, RBS and Hyper gems. Those cover the train agreement (`release:check`), the core and
-Rails package checks, `rbs:package` (all twelve archives offline) and the hyper
+Rails package checks, `rbs:package` (every gem's archive offline) and the hyper
 archive builds and release candidate. Any other file in the diff classifies
 every file by the rules above, so a minor release PR, which also prepares the
 installation guides, runs everything. Without a version file the normal rules
 apply too: `CHANGELOG.md` alone runs Static, and the manifest runs everything
 as a `.github/` path.
+
+The HTTP/2 engine's release PR needs no such set. It changes the engine's own
+manifest, which has a path rule, and its changelog and version file, which are
+package files. Together they run Static, Specs, RBS, HTTP/2 engine and the jobs
+of every package that bundles the engine (none today).
 
 `CI result` runs with `if: always()` after every job and is the check to
 require. It runs `mise run ci:result`
@@ -185,7 +191,9 @@ The lowest-allowed matrix runs `floors:async`, `floors:falcon`, `floors:rack`,
 `CONNECTRPC_DEPENDENCY_FLOORS=1`, generates its ignored wrapper Gemfile,
 installs it, asserts every runtime dependency resolved exactly at its declared
 floor, then runs
-that package's specs and installed-package check. Because the
+that package's specs and installed-package check. `floors:async` ends with
+`release:compatibility`, which has
+[nothing to check yet](releasing.md#order-between-units). Because the
 wrapper does not exist before the task runs, these jobs disable the setup-ruby
 bundle cache and install from the registry each time. The hyper leaf alone adds
 libclang, a C compiler and setup-go (steps gated on the leaf) and installs the
@@ -634,8 +642,9 @@ workspace cleanliness.
 The `http2` job runs `http2:verify` once per pinned Ruby with its own
 `gems/connectrpc-http2/Gemfile`, `vendor/http2/bundle` and
 `vendor/http2/bundler`, validated through `http2:tools` like the metrics lanes.
-The gem is unreleased, so it has no `floors` leaf, and neither the release
-train nor the installed RBS checks include it.
+The gem is unreleased, so it has no `floors` leaf. It is a
+[release unit](releasing.md#release-units) of its own whose releases are off, and
+`rbs:package` checks its installed signatures without core.
 
 ## Optional Sentry lane
 
@@ -726,7 +735,7 @@ off Linux, excluding the tags `fork`, `dns_shim` (the `LD_PRELOAD` shim) and
 The two RBS jobs run strict implementation checks for the core files and private
 state listed in `typecheck/source.rb`. They validate that source list, enforce
 the reviewed source/signature inventory, and check application callers for all
-twelve packages. `rbs:package` compiles the hyper source gem offline from a
+twelve packages of the train and for the HTTP/2 engine. `rbs:package` compiles the hyper source gem offline from a
 locked crate cache fetched in the same run, so the job installs libclang and a
 C compiler first and `hyper:toolchain` (through `hyper:tools`) installs the pinned Rust. Generated positive, exact per-file negative and nominal/bridge
 checks remain.
@@ -801,14 +810,17 @@ tasks keep their current jobs.
 ## Release workflows
 
 The separate `release-please.yml` workflow runs on pushes to main and manual dispatch.
-It opens or updates the release PR using an existing GitHub App from the
+It runs one job per [release unit](releasing.md#release-units), which opens or
+updates that unit's release PR using an existing GitHub App from the
 `release-please` environment. After a release PR merges, it tags the commit and
-creates a draft GitHub release. The tag starts `release.yml`, which publishes
-from the `release` environment.
+creates a draft GitHub release. The tag starts `release.yml`, whose `tag` job
+checks the tag and finds its unit before anything is built or approved, and which
+publishes from the `release` environment.
 The CI checks above retain their mapping; a patch release PR runs the
 [release set](#scoped-jobs). `check:static` also runs the offline
-`release:check` invariant for all twelve gems, release configuration and
-installation guides. `release.yml` calls the same hyper-gems workflow as CI and
+`release:check` invariant for every release unit: gem versions, release
+configuration and installation guides. For the train, `release.yml` calls the
+same hyper-gems workflow as CI and
 publishes only after its `verified` output is `true`. See [release preparation](releasing.md) for the candidate procedure and
 remaining App/account setup.
 

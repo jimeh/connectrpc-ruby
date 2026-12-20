@@ -10,12 +10,12 @@ require_relative "../gems/connectrpc-hyper/scripts/bindgen"
 
 module InstalledAPI
   def self.archives(root:, output:)
-    APICheck::PACKAGES.map do |name|
-      directory = File.join(root, "gems/connectrpc-#{name}")
+    [*APICheck::PACKAGES.map { |name| "connectrpc-#{name}" }, APICheck::HTTP2].map do |name|
+      directory = File.join(root, "gems", name)
       archive = PackageBuild.build(directory: directory, output: output)
       SignatureArchive.check(archive, root: root)
       package = Gem::Package.new(archive)
-      signatures = ["sig/connectrpc-#{name}.rbs", "sig/manifest.yaml"]
+      signatures = ["sig/#{name}.rbs", "sig/manifest.yaml"]
       raise "Missing owned signature manifest: #{name}" unless package.contents.grep(%r{\Asig/}).sort == signatures.sort
       raise "Push host changed: #{name}" unless package.spec.metadata["allowed_push_host"] == "https://rubygems.org"
 
@@ -110,8 +110,9 @@ module InstalledAPI
       APICheck.check(root: Dir.pwd, working: File.join(Dir.pwd, 'installed-api'), installed: true)
     CODE
     FileUtils.mkdir_p(File.join(working, "typecheck"))
-    FileUtils.cp_r(File.join(root, "typecheck/api"), File.join(working, "typecheck"))
-    FileUtils.cp_r(File.join(root, "typecheck/falcon"), File.join(working, "typecheck"))
+    %w[api falcon http2].each do |name|
+      FileUtils.cp_r(File.join(root, "typecheck", name), File.join(working, "typecheck"))
+    end
     File.write(File.join(working, "installed_api_check.rb"), runner)
     puts RBSHarness.capture!([RbConfig.ruby, "installed_api_check.rb"], working: working)
     %w[forward reverse].each do |order|

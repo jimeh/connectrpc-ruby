@@ -7,6 +7,7 @@ require "rbconfig"
 require "stringio"
 require "tmpdir"
 require_relative "../scripts/release_preparation"
+require_relative "support/release_tree"
 
 module ReleasePreparationFakes
   # GitHub is the external boundary; the fake records each commit input.
@@ -43,51 +44,34 @@ RSpec.describe ReleasePreparation do
     git(root, "rev-parse", "HEAD")
   end
 
-  # A Release Please branch at a proposed version: the same inputs as the
-  # captured release train, committed in a throwaway repository.
-  def release_branch(bump)
-    Dir.mktmpdir("connectrpc-preparation-spec-") do |root|
-      source = File.expand_path("..", __dir__)
-      owners = ReleaseTrain::NAMES.map do |name|
-        name == "connectrpc" ? "connectrpc.gemspec" : "gems/#{name}/#{name}.gemspec"
-      end
-      [*owners, *ReleaseTrain::VERSION_FILES.values, *ReleaseTrain::GUIDES,
-       ".github/release-please-config.json", ".github/.release-please-manifest.json"].each do |file|
-        FileUtils.mkdir_p(File.dirname(File.join(root, file)))
-        FileUtils.cp(File.join(source, file), File.join(root, file))
-      end
-      git(root, "init", "--quiet")
-      commit_all(root, "chore: base")
-      train = ReleaseTrain.new(root)
-      version = propose_version(train, bump)
-      yield train, commit_all(root, "chore(main): release #{version}"), version
+  # A Release Please branch at a proposed version, committed in a throwaway
+  # repository. Yields the unit, its head and its version.
+  def release_branch(bump, name: "connectrpc")
+    ReleaseTree.unreleased do |tree|
+      tree.release(ReleaseTree::ENGINE, "0.1.0")
+      tree.edit("gems/connectrpc-http2/README.md") { |text| "#{text}gem \"connectrpc-http2\", \"~> 0.1.0\"\n" }
+      git(tree.root, "init", "--quiet")
+      commit_all(tree.root, "chore: base")
+      unit = tree.unit(name)
+      major, minor, patch = unit.version.split(".").map(&:to_i)
+      version = bump == :patch ? "#{major}.#{minor}.#{patch + 1}" : "#{major}.#{minor + 1}.0"
+      tree.propose(name, version)
+      yield unit, commit_all(tree.root, "chore(main): release #{version}"), version
     end
-  end
-
-  def propose_version(train, bump)
-    major, minor, patch = train.version.split(".").map(&:to_i)
-    version = bump == :patch ? "#{major}.#{minor}.#{patch + 1}" : "#{major}.#{minor + 1}.0"
-    config = JSON.parse(train.read(".github/release-please-config.json")).fetch("packages").fetch(".")
-    [config.fetch("version-file"), *config.fetch("extra-files")].each do |file|
-      path = File.join(train.root, file)
-      File.write(path, File.read(path).sub(/((?:VERSION|spec.version) = ")[^"]+/, "\\1#{version}"))
-    end
-    File.write(File.join(train.root, ".github/.release-please-manifest.json"), JSON.generate({ "." => version }))
-    version
   end
 
   # The local release:prepare result for the same tree, from a separate copy.
-  def locally_prepared(train)
+  def locally_prepared(unit)
     Dir.mktmpdir("connectrpc-preparation-reference-") do |copy|
-      FileUtils.cp_r("#{train.root}/.", copy)
-      ReleaseTrain.new(copy).prepare!
-      ReleaseTrain::GUIDES.to_h { |file| [file, File.read(File.join(copy, file))] }
-                          .reject { |file, text| File.exist?(File.join(train.root, file)) && text == train.read(file) }
+      FileUtils.cp_r("#{unit.root}/.", copy)
+      ReleaseUnit.named(unit.name, copy).prepare!
+      unit.guides.to_h { |file| [file, File.read(File.join(copy, file))] }
+          .reject { |file, text| File.exist?(File.join(unit.root, file)) && text == unit.read(file) }
     end
   end
 
-  def preparation(train, head)
-    described_class.new(train: train, repository: "owner/repo", head: head, github: github, log: log)
+  def preparation(unit, head)
+    described_class.new(unit: unit, repository: "owner/repo", head: head, github: github, log: log)
   end
 
   def decoded_additions(input)
@@ -97,14 +81,14 @@ RSpec.describe ReleasePreparation do
   end
 
   it "commits exactly the guides release:prepare would change for a minor release, against the checked-out head" do
-    release_branch(:minor) do |train, _head, version|
-      expected = locally_prepared(train)
+    release_branch(:minor) do |unit, _head, version|
+      expected = locally_prepared(unit)
       # A guide that already quotes the new requirement is left out of the commit.
-      File.write(File.join(train.root, "docs/design.md"), expected.delete("docs/design.md"))
-      head = commit_all(train.root, "docs: prepare one guide by hand")
+      File.write(File.join(unit.root, "docs/design.md"), expected.delete("docs/design.md"))
+      head = commit_all(unit.root, "docs: prepare one guide by hand")
       allow(Gem::Specification).to receive(:load).and_call_original
 
-      expect(preparation(train, head).commit!).to eq("c" * 40)
+      expect(preparation(unit, head).commit!).to eq("c" * 40)
 
       expect(github.inputs.size).to eq(1)
       input = github.inputs.first
@@ -112,40 +96,40 @@ RSpec.describe ReleasePreparation do
                                          branchName: "release-please--branches--main--components--connectrpc")
       expect(input.fetch(:expectedHeadOid)).to eq(head)
       expect(input.dig(:message, :headline)).to eq("chore: prepare installation guides for #{version}")
-      expect(expected.size).to eq(ReleaseTrain::GUIDES.size - 1)
+      expect(expected.size).to eq(unit.guides.size - 1)
       expect(decoded_additions(input)).to eq(expected)
       expect(input.dig(:fileChanges, :additions).map { |addition| addition.fetch(:path) }).to eq(expected.keys.sort)
       # Nothing from the release tree is evaluated or written.
       expect(Gem::Specification).not_to have_received(:load)
-      expect(git(train.root, "status", "--porcelain")).to be_empty
-      expect(git(train.root, "rev-parse", "HEAD")).to eq(head)
+      expect(git(unit.root, "status", "--porcelain")).to be_empty
+      expect(git(unit.root, "rev-parse", "HEAD")).to eq(head)
     end
   end
 
   it "makes no API call for a patch release" do
-    release_branch(:patch) do |train, head, _version|
-      expect(preparation(train, head).commit!).to be_nil
+    release_branch(:patch) do |unit, head, _version|
+      expect(preparation(unit, head).commit!).to be_nil
       expect(github.inputs).to be_empty
       expect(log.string).to include("nothing to commit")
     end
   end
 
   it "refuses a checkout that is not the expected head before calling GitHub" do
-    release_branch(:minor) do |train, _head, _version|
-      expect { preparation(train, "0" * 40).commit! }.to raise_error(/Release checkout is at \h{40}, expected 0{40}/)
+    release_branch(:minor) do |unit, _head, _version|
+      expect { preparation(unit, "0" * 40).commit! }.to raise_error(/Release checkout is at \h{40}, expected 0{40}/)
       expect(github.inputs).to be_empty
     end
   end
 
   it "skips a guide that main lists but the release branch lacks" do
-    release_branch(:minor) do |train, _head, _version|
+    release_branch(:minor) do |unit, _head, _version|
       missing = "gems/connectrpc-sentry/README.md"
-      expected = locally_prepared(train)
+      expected = locally_prepared(unit)
       expect(expected).to include(missing)
-      git(train.root, "rm", "--quiet", missing)
-      head = commit_all(train.root, "chore: drop a guide")
+      git(unit.root, "rm", "--quiet", missing)
+      head = commit_all(unit.root, "chore: drop a guide")
 
-      preparation(train, head).commit!
+      preparation(unit, head).commit!
 
       expect(decoded_additions(github.inputs.first)).to eq(expected.except(missing))
       expect(log.string).to include("Skipping #{missing}: not in the release tree")
@@ -153,16 +137,40 @@ RSpec.describe ReleasePreparation do
   end
 
   it "refuses a guide symlinked outside the release tree before calling GitHub" do
-    release_branch(:minor) do |train, _head, _version|
+    release_branch(:minor) do |unit, _head, _version|
       Dir.mktmpdir("connectrpc-preparation-outside-") do |runner|
         outside = File.join(runner, "secret.md")
         File.write(outside, "gem \"connectrpc\", \"~> 0.0.1\"\n")
-        FileUtils.rm(File.join(train.root, "docs/unary.md"))
-        File.symlink(outside, File.join(train.root, "docs/unary.md"))
-        head = commit_all(train.root, "chore: link a guide")
+        FileUtils.rm(File.join(unit.root, "docs/unary.md"))
+        File.symlink(outside, File.join(unit.root, "docs/unary.md"))
+        head = commit_all(unit.root, "chore: link a guide")
 
-        expect { preparation(train, head).commit! }.to raise_error(%r{Refusing docs/unary.md: not a regular file})
+        expect { preparation(unit, head).commit! }.to raise_error(%r{Refusing docs/unary.md: not a regular file})
         expect(github.inputs).to be_empty
+      end
+    end
+  end
+
+  # The tooling comes from this checkout, the release tree is only data: every
+  # Ruby file in it would end the run if it were loaded.
+  it "commits through gh for either unit without running anything from the release tree" do
+    %w[connectrpc connectrpc-http2].each do |name|
+      release_branch(:minor, name: name) do |unit, _head, version|
+        expected = locally_prepared(unit)
+        expect(expected.keys).to eq(unit.guides)
+        Dir.glob(File.join(unit.root, "**/*.{rb,gemspec}")) do |file|
+          File.write(file, "abort \"ran code from the release tree\"\n#{File.read(file)}")
+        end
+        head = commit_all(unit.root, "chore: refuse to run")
+
+        input = prepare_through_gh(unit, head)
+
+        expect(input.fetch("branch")).to eq("repositoryNameWithOwner" => "o/r",
+                                            "branchName" => "release-please--branches--main--components--#{name}")
+        expect(input.fetch("expectedHeadOid")).to eq(head)
+        expect(input.dig("message", "headline")).to eq("chore: prepare installation guides for #{version}")
+        additions = input.dig("fileChanges", "additions").to_h { |file| [file["path"], file["contents"].unpack1("m0")] }
+        expect(additions).to eq(expected)
       end
     end
   end
@@ -170,30 +178,26 @@ RSpec.describe ReleasePreparation do
   let(:script) { File.expand_path("../scripts/release.rb", __dir__) }
   let(:workflow_ref) { "o/r/.github/workflows/release-please.yml@refs/heads/main" }
 
-  it "commits through gh when run from the Release Please workflow on main" do
-    release_branch(:minor) do |train, head, _version|
-      Dir.mktmpdir("connectrpc-preparation-gh-") do |bin|
-        body = File.join(bin, "body.json")
-        File.write(File.join(bin, "gh"), <<~SH)
-          #!/bin/sh
-          cat > "#{body}"
-          echo '{"data":{"createCommitOnBranch":{"commit":{"oid":"#{'d' * 40}"}}}}'
-        SH
-        File.chmod(0o755, File.join(bin, "gh"))
-        environment = { "GITHUB_ACTIONS" => "true", "GITHUB_REPOSITORY" => "o/r", "GITHUB_WORKFLOW_REF" => workflow_ref,
-                        "RELEASE_ROOT" => train.root, "RELEASE_HEAD" => head,
-                        "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }
+  # Runs release:prepare:pr as the workflow does, with a gh that records its
+  # input, and returns the mutation's input.
+  def prepare_through_gh(unit, head)
+    Dir.mktmpdir("connectrpc-preparation-gh-") do |bin|
+      body = File.join(bin, "body.json")
+      File.write(File.join(bin, "gh"), <<~SH)
+        #!/bin/sh
+        cat > "#{body}"
+        echo '{"data":{"createCommitOnBranch":{"commit":{"oid":"#{'d' * 40}"}}}}'
+      SH
+      File.chmod(0o755, File.join(bin, "gh"))
+      environment = { "GITHUB_ACTIONS" => "true", "GITHUB_REPOSITORY" => "o/r", "GITHUB_WORKFLOW_REF" => workflow_ref,
+                      "RELEASE_UNIT" => unit.name, "RELEASE_ROOT" => unit.root, "RELEASE_HEAD" => head,
+                      "PATH" => "#{bin}:#{ENV.fetch('PATH')}" }
 
-        stdout, stderr, status = Open3.capture3(environment, RbConfig.ruby, script, "prepare-pr")
+      stdout, stderr, status = Open3.capture3(environment, RbConfig.ruby, script, "prepare-pr")
 
-        expect(status.success?).to be(true), stderr
-        expect(stdout).to include("d" * 40)
-        input = JSON.parse(File.read(body)).dig("variables", "input")
-        expect(input.fetch("branch")).to eq("repositoryNameWithOwner" => "o/r", "branchName" => described_class::BRANCH)
-        expect(input.fetch("expectedHeadOid")).to eq(head)
-        expect(input.dig("fileChanges", "additions").map { |addition| addition.fetch("path") })
-          .to eq(locally_prepared(train).keys.sort)
-      end
+      expect(status.success?).to be(true), stderr
+      expect(stdout).to include("d" * 40)
+      JSON.parse(File.read(body)).dig("variables", "input")
     end
   end
 

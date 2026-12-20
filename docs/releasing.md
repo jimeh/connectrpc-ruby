@@ -2,26 +2,30 @@
 
 The first release, **0.1.0**, shipped nine gems with alpha maturity;
 `connectrpc-health` and `connectrpc-sentry` joined the train later, and
-`connectrpc-hyper` joins it in 0.3.0. Every release now includes all twelve gems
-at one version, as twenty archives: one `.gem` per gem, plus eight prebuilt
+`connectrpc-hyper` joins it in 0.3.0. Every train release now includes all twelve
+gems at one version, as twenty archives: one `.gem` per gem, plus eight prebuilt
 platform gems for `connectrpc-hyper` (see [connectrpc-hyper archives](#connectrpc-hyper-archives)).
 Versions are numeric, such as `0.1.0`, not RubyGems prereleases such as `0.1.0.alpha`.
 Release 0.4.0 adopts the [supported 0.x contract](support.md); earlier
 releases were experimental and did not adopt it.
 
+The HTTP/2 engine, `connectrpc-http2`, is a separate [release unit](#release-units)
+with its own version. Its releases are off, and it has never been released.
+
 The pipeline has three stages:
 
-1. Every push to main runs Release Please, which opens or updates one release
-   PR for the whole train. For a minor release, the same run then commits the
-   prepared installation guides to that PR.
-2. Merging that PR makes Release Please push a `vX.Y.Z` tag and create a draft
-   GitHub release with the changelog.
+1. Every push to main runs Release Please once per release unit, which opens or
+   updates one release PR for that unit. For a minor release, the same run then
+   commits the prepared installation guides to that PR.
+2. Merging that PR makes Release Please push the unit's tag, `vX.Y.Z` for the
+   train, and create a draft GitHub release with the changelog.
 3. The tag starts the [release workflow](../.github/workflows/release.yml). It
-   builds and tests the nine connectrpc-hyper archives on native runners,
-   then builds the canonical candidate, checks the tested archives against it,
-   uploads the twenty `.gem` files and `candidate.json` to the draft, pushes
-   each archive to RubyGems.org with a Sigstore attestation using trusted
-   publishing, and publishes the GitHub release last.
+   checks the tag and, for the train, builds and tests the nine connectrpc-hyper
+   archives on native runners. It then builds the unit's canonical candidate,
+   checks the tested archives against it, uploads the `.gem` files and
+   `candidate.json` to the draft, pushes each archive to RubyGems.org with a
+   Sigstore attestation using trusted publishing, and publishes the GitHub
+   release last.
 
 Merging a release PR is the release decision. Every gemspec pins
 `allowed_push_host` to `https://rubygems.org` and sets `rubygems_mfa_required`,
@@ -29,20 +33,160 @@ so a manual push needs the owner's MFA. Trusted-publisher keys are exempt from
 that requirement. The strict package checks enforce both. A successful build
 or verify command grants no release authority.
 
+## Release units
+
+A release unit is a set of gems that share one version, changelog, tag and
+release PR. `ReleaseUnit::DEFINITIONS` in
+[`scripts/release_unit.rb`](../scripts/release_unit.rb) is the one table that
+describes them, and every release script takes a unit from it:
+
+| | `connectrpc` (the train) | `connectrpc-http2` (the engine) |
+| --- | --- | --- |
+| Gems | Twelve, as twenty archives | One, as one source archive |
+| Tag | `v0.x.y` | `connectrpc-http2-v0.x.y` |
+| Changelog | `CHANGELOG.md` | `gems/connectrpc-http2/CHANGELOG.md`, which Release Please creates with the first release |
+| Release Please files in `.github/` | `release-please-config.json`, `.release-please-manifest.json` | `release-please-config.connectrpc-http2.json`, `.release-please-manifest.connectrpc-http2.json` |
+| Release PR branch | `release-please--branches--main--components--connectrpc` | `release-please--branches--main--components--connectrpc-http2` |
+| GitHub release | Marked latest | Never marked latest |
+| Releases | On | Off until [the switch](#turn-the-engines-releases-on) |
+
+Each unit has its own config and manifest. With one shared manifest, both
+release PRs edit the same file, so merging one leaves the other in conflict, and
+Release Please does not rebuild a release PR whose body is unchanged. The
+engine also has its own pull request labels, because Release Please updates no
+release PR while a merged one still has its pending label. It uses the `simple`
+release type, because the `ruby` type always separates a component from its
+version with `/` in the tag.
+
+### Which commits release a unit
+
+Release Please assigns a commit to a unit by the files it touches:
+
+- A commit releases the engine if it touches `gems/connectrpc-http2/`.
+- A commit releases the train unless every file it touches is under
+  `gems/connectrpc-http2/`, `typecheck/` or `docs/plans/`, the train's
+  `exclude-paths`. A commit confined to `typecheck/` or `docs/plans/` therefore
+  no longer releases the train.
+- A commit that touches the engine and any other file, such as `mise.toml` or
+  `docs/ci.md`, counts for both units and appears in both changelogs. Split it
+  when that is wrong.
+- A commit that touches no file never releases the train, because of its
+  `exclude-paths`, and does release the engine once its releases are on. So an
+  empty commit with a `Release-As:` footer cannot set the train's version. Put the
+  footer, or any other releasing message, on a commit that changes a file of the
+  unit it is meant for.
+
+### Order between units
+
+When a train gem depends on `connectrpc-http2`, the engine version it needs must
+be on RubyGems.org before the train release that introduces or raises it. None
+does today. Nothing orders the two release runs, so these checks do:
+
+- `release:check` runs offline. It requires one `~> 0.x.y` requirement per
+  dependency on another unit, a recorded release of that unit, and a floor no
+  newer than its version in the checkout. The unit's releases may be off.
+- The publisher requires each floor version on RubyGems.org, in a gem `jimeh`
+  owns, before it uploads or pushes anything. Otherwise it fails with "publish
+  connectrpc-http2 first". Publish the engine, then re-run the train's failed
+  `publish` job.
+- `mise run release:compatibility` runs the dependent package, installed outside
+  the checkout, against the lowest and the newest published version its
+  requirement admits. It is the last step of `floors:async` and passes with
+  "nothing to check" until a dependency exists.
+
+An engine minor release also needs a higher range in the gem that depends on
+it, because `~> 0.1.x` does not admit 0.2.0. Repository bundles use
+the engine by path, so no order of two PRs keeps them resolvable: raising the
+range first fails while the checkout has 0.1.x, and the engine's release PR fails
+the same bundles once it sets 0.2.0. The procedure for now is:
+
+1. Merge the engine's release PR although the jobs that bundle connectrpc-async
+   cannot resolve, and publish the engine.
+2. At once, merge a PR that sets the range to `~> 0.2.0` and adapts the code.
+   Those jobs fail on main until then.
+3. Release the train.
+
+Phase 4 of [the engine plan](plans/http2-engine.md) must settle whether to keep
+this procedure, before connectrpc-async declares the dependency.
+
+### Turn the engine's releases on
+
+The switch is one line in `.github/release-please-config.connectrpc-http2.json`:
+
+```diff
+-  "packages": {}
++  "packages": { "gems/connectrpc-http2": { "component": "connectrpc-http2" } }
+```
+
+While it is off, Release Please opens no release PR for the engine, and
+`release:tag`, `release:build` with `RELEASE_TAG`, and `release:publish` refuse
+its tags. They also refuse version 0.0.0, the placeholder of a unit that was
+never released. Reverting the line turns releases off again.
+
+Once it is on, the next run opens a release PR if main has a releasing commit
+(`feat:`, `fix:` or a breaking change) that touches `gems/connectrpc-http2/`, or
+a commit there with a `Release-As: 0.1.0` footer. An [empty
+commit](#which-commits-release-a-unit) with such a message counts too. Otherwise
+it waits for one. Commits from before the switch count as well; none of them is a
+releasing one at the time of writing.
+
+For the first release, in this order:
+
+1. Finish the gem. Remove the "not released" wording from its `README.md`,
+   gemspec description and `sig/connectrpc-http2.rbs` comment, and from
+   [development](development.md#http2-engine-development) and
+   [CI](ci.md#http2-engine-lane).
+2. Add a `floors:http2` task with its CI leaf. The gem has third-party runtime
+   dependencies, and an unreleased gem needed no check of their lowest versions.
+3. Jim adds a `connectrpc-http2-v*` tag pattern to the deployment policy of the
+   GitHub `release` environment. It allows only `v*` today, so GitHub would
+   reject the engine's `publish` job. Only Jim can change it.
+4. Merge the switch, with or before a commit that releases the engine.
+5. Check the release PR: version 0.1.0, the tag format
+   `connectrpc-http2-v0.1.0`, the new `gems/connectrpc-http2/CHANGELOG.md`, and
+   no train file. The first changelog can reach back over the gem's whole
+   history. Run `mise run release:check` and
+   `mise run release:build -- connectrpc-http2` at its final head.
+6. Confirm that `https://rubygems.org/api/v1/gems/connectrpc-http2.json` still
+   returns 404. Within 12 hours before the release, create the pending trusted
+   publisher for `connectrpc-http2` with the values in
+   [the account setup](#one-time-account-setup).
+7. Merge the release PR, approve the `release` deployment, and check the gem on
+   RubyGems.org.
+8. Only then merge a PR in which connectrpc-async depends on
+   `connectrpc-http2 ~> 0.1.0`, and release the train after it.
+
+### What only a real release tests
+
+The specs cover the scripts and evaluate the workflow's conditions, but not
+GitHub, RubyGems.org or the App. Watch these in the first run of each:
+
+- The first train release after this change: the `tag` job outputs `connectrpc`,
+  the Hyper matrix runs, and the release is marked latest.
+- Release Please's engine run: the App creates its two labels and its release PR
+  on the branch in the table above, while the train's release PR stays open and
+  mergeable.
+- The engine's first tag: it starts one release run, `hyper_gems` is skipped,
+  and `publish` still starts and asks for approval. A deployment rejected for its
+  tag means step 3 above is missing.
+- The trusted publisher exchange for a new gem name, and the GitHub release of
+  the engine, which must not take the latest mark from the train.
+
 ## One version train
 
-One root Release Please Ruby component covers the whole repository, including
-changes confined to one optional gem. It updates the core version and uses
+The train is the release unit of every gem that shares core's version. One root
+Release Please Ruby component covers the repository except the paths above,
+including changes confined to one optional gem. It updates the core version and uses
 explicit annotated extra files for the eleven optional `version.rb` files,
 including connectrpc-hyper's. Each
 gemspec reads its owning static version without requiring runtime code. OTel uses
 its same owning constant for instrumentation. The root `CHANGELOG.md` describes the entire train.
 The tag convention is one `v0.x.y` tag, not twelve component tags.
-`ReleaseTrain::NAMES` lists the twelve gems in publication order and drives the
+The unit's `gems` entry lists the twelve gems in publication order and drives the
 version files, version and dependency checks, the Release Please `extra-files`
-inventory, the candidate and the publisher. `ReleaseTrain::PLATFORMS` names the
+inventory, the candidate and the publisher. Its `platforms` entry names the
 gems that also publish platform archives: `connectrpc-hyper`, with
-`HyperPlatforms::NATIVE`.
+`HyperPlatforms::NATIVE`. `ReleaseTrain` exposes both as `NAMES` and `PLATFORMS`.
 
 `.github/.release-please-manifest.json` records the last released version, and
 each release PR updates it. The config's `initial-version` of `0.1.0` only
@@ -67,24 +211,24 @@ requires matching versions, but adds no runtime enforcement mechanism.
 ## Prepare a release PR
 
 The [Release Please workflow](../.github/workflows/release-please.yml) runs on
-every push to main, and on manual dispatch from main. It opens or updates the
-release PR, ready for review rather than as a draft PR. After a release PR
-merges, the next run pushes its tag and creates a draft GitHub release. The
-configuration sets `draft` and `force-tag-creation`: GitHub creates no tag for a
-draft release until it is published, and without the tag Release Please cannot
-find the previous release.
+every push to main, and on manual dispatch from main, with one job per release
+unit. A failure in one unit's job does not stop the other's. Each opens or
+updates its unit's release PR, ready for review rather than as a draft PR. After
+a release PR merges, the next run pushes its tag and creates a draft GitHub
+release. The configuration sets `draft` and `force-tag-creation`: GitHub creates
+no tag for a draft release until it is published, and without the tag Release
+Please cannot find the previous release.
 This workflow has no publishing job or OIDC permission.
 
 After Release Please, the same job prepares the open release PR:
 
-1. It looks up the open PR from the
-   `release-please--branches--main--components--connectrpc` branch of this
-   repository into main. Release Please reports no PR when the body is
+1. It looks up the open PR from the unit's `release-please--branches--main--components--<unit>`
+   branch of this repository into main. Release Please reports no PR when the body is
    unchanged, so the lookup does not depend on its output. Forks are excluded.
 2. It checks out main for tooling, then the PR head SHA into `release-pr` as
    data. Nothing from the release branch runs: `mise run release:prepare:pr`
-   reads only the release tree's core version file and installation guides as
-   text, and applies the same transformation as `release:prepare`.
+   reads only the release tree's version file and the unit's installation guides
+   as text, and applies the same transformation as `release:prepare`.
 3. If any guide changes, it commits exactly those guides to the release branch
    through the GraphQL `createCommitOnBranch` mutation with the App token, so
    GitHub signs the commit as the App. `expectedHeadOid` is the checked-out
@@ -126,8 +270,9 @@ release-please 17.6.0. Review new pins and their embedded behavior before update
 
 For each release PR:
 
-1. Inspect the generated release PR. For the first release, verify that the
-   proposed version is exactly `0.1.0`; every release includes all twelve gems.
+1. Inspect the generated release PR. For a unit's first release, verify that the
+   proposed version is exactly `0.1.0`. Every train release includes all twelve
+   gems.
 2. A patch release needs no preparation: the bot's version files, manifest and
    changelog are the whole change, and `release:check` accepts them. A minor
    (breaking) release changes the internal `~> M.m.0` requirement that the
@@ -155,20 +300,22 @@ Use `mise tasks` for the task index:
 
 | Task | Evidence and writes |
 | --- | --- |
-| `release:check` | Offline version, configuration, guard and installation-guide checks. No writes or setup dependencies. |
-| `release:prepare` | Deterministic installation-guide requirement updates, needed only for a minor release. No registry resolution. Local fallback for the workflow. |
+| `release:check` | Offline version, dependency, configuration, guard and installation-guide checks for every release unit. No writes or setup dependencies. |
+| `release:tag` | Checks that the tag in `RELEASE_TAG` may be released from this checkout and prints its unit. First job of `release.yml`. |
+| `release:compatibility` | Runs packages that need a gem of another unit against its lowest and newest allowed published versions. Reads RubyGems.org; nothing to check today. |
+| `release:prepare` | Deterministic installation-guide requirement updates for every unit, needed only for a minor release. No registry resolution. Local fallback for the workflow. |
 | `release:prepare:pr` | CI only. Refuses to run outside `release-please.yml` on main. Commits the prepared guides of the checked-out release PR as the App. |
-| `release:build` | Twelve canonical archives with a two-build hash comparison, the eight tested connectrpc-hyper platform archives and their smoke evidence (`RELEASE_HYPER_ARTIFACTS`, `RELEASE_HYPER_EVIDENCE`), and `candidate.json`. No installation or publication. |
+| `release:build` | A unit's canonical archives with a two-build hash comparison. `-- connectrpc-http2` selects the engine; the default is the train, which also needs the eight tested connectrpc-hyper platform archives and their smoke evidence (`RELEASE_HYPER_ARTIFACTS`, `RELEASE_HYPER_EVIDENCE`), and `candidate.json`. No installation or publication. |
 | `release:hyper:collect` | Copies connectrpc-hyper archives and smoke evidence into the flat `vendor/hyper/release-artifacts` and `vendor/hyper/release-evidence` directories that `release:build` reads. |
-| `release:candidate` | Existing installed-package/generation/RBS checks followed by the canonical archive build. Uses normal scoped setup prerequisites. |
+| `release:candidate` | For the train: existing installed-package/generation/RBS checks followed by the canonical archive build. Uses normal scoped setup prerequisites. |
 | `release:tools` | Installs the frozen Sigstore signing bundle (`release/Gemfile`) into `vendor/sigstore`. |
-| `release:publish` | CI only. Refuses to run outside `release.yml` on a `v*` tag. |
+| `release:publish` | CI only. Refuses to run outside `release.yml` on a release tag. |
 
 Run the focused release specs and workflow checks first:
 
 ```sh
 mise run release:check
-mise run test -- spec/release_train_spec.rb spec/release_preparation_spec.rb spec/release_publisher_spec.rb spec/release_candidate_spec.rb spec/hyper_cross_spec.rb spec/package_build_spec.rb spec/ci_runtime_spec.rb
+mise run test -- spec/release_unit_spec.rb spec/release_train_spec.rb spec/release_compatibility_spec.rb spec/release_preparation_spec.rb spec/release_publisher_spec.rb spec/release_candidate_spec.rb spec/hyper_cross_spec.rb spec/package_build_spec.rb spec/ci_runtime_spec.rb
 mise run lint:workflows
 ```
 
@@ -208,7 +355,7 @@ MISE_RUBY_VERSION=4.0.9 mise run rbs:package
 MISE_RUBY_VERSION=4.0.9 mise run grpc:status:check
 ```
 
-`release:build` (and so `release:candidate`) also needs the tested
+`release:build` for the train (and so `release:candidate`) also needs the tested
 connectrpc-hyper archives and one smoke evidence record per archive and Ruby
 minor, in two flat directories named by `RELEASE_HYPER_ARTIFACTS` and
 `RELEASE_HYPER_EVIDENCE`. Without them it stops and names both variables. The
@@ -259,7 +406,8 @@ They install archives offline into fresh `GEM_HOME`/`GEM_PATH` outside the
 checkout. Their generated consumers cover core alone, Rack, Rails with Rack,
 Async, Falcon with Async, testing, API-only OTel, Prometheus, Yabeda, Sentry and
 the health service with its Apache-2.0 schema notice.
-Installed RBS checks cover all eleven gem-discovered signature libraries,
+Installed RBS checks cover all gem-discovered signature libraries, the
+engine's without core,
 composed framework opt-ins and
 real generated runtime consumers. Here "signatures" means RBS, not cryptographic
 gem signing; published gems carry Sigstore attestations instead. Generator checks reproduce fixtures; never hand-edit generated
@@ -270,45 +418,59 @@ The canonical build requires a clean Git checkout and Ruby 3.4.12. It derives
 versions, and uses the existing private staging builder. Executables have mode
 0755 and ordinary files 0644; checkout modes remain untouched. Every archive's
 manifest, bytes, notices and modes are checked against its owning source, and
-a second temporary build must produce all twelve identical SHA256 hashes.
+a second temporary build must produce identical SHA256 hashes for all of them.
 This proves repeatability in the recorded lane, not cross-Ruby bit identity.
 
-Output is `vendor/release/<version>/<commit>/`: exactly twenty `.gem` files and
-`candidate.json`, which records source revision, epoch, tool versions, and each
-archive's file, platform, member inventory and hash. The directory must be
-missing or empty. The candidate is assembled in a private sibling directory and
-moved into place only after every check passes, so a failed build leaves the
-output untouched. Smoke evidence is attempt-specific, so `candidate.json` leaves
-it out and stays deterministic for a revision. Preserve an
-existing candidate; use a new reviewed commit for a changed candidate instead
-of mixing or overwriting artifacts. Local lane builds retain their established
-isolated package directories. Stale older archives are not selected by glob.
+Output is `vendor/release/<unit>/<version>/<commit>/`, so two units at the same
+version and commit stay apart. It holds exactly the unit's `.gem` files, twenty
+for the train, and `candidate.json`, which records the unit, source revision,
+epoch, tool versions, and each archive's file, platform, member inventory and
+hash. The directory must be missing or empty. The candidate is assembled in a
+private sibling directory and moved into place only after every check passes, so
+a failed build leaves the output untouched. Smoke evidence is attempt-specific,
+so `candidate.json` leaves it out and stays deterministic for a revision.
+Preserve an existing candidate; use a new reviewed commit for a changed
+candidate instead of mixing or overwriting artifacts. Local lane builds retain
+their established isolated package directories. Stale older archives are not
+selected by glob.
 
 ## Publish a release
 
-The release workflow runs only on `v*` tags, in the `release` environment, with
-job-scoped `contents: write` and `id-token: write`. It uses no dependency
-caches. RubyGems trusted publishers match its filename and environment, so
-renaming either breaks publication. `release:publish` runs these steps:
+The release workflow runs only on `v*` and `connectrpc-http2-v*` tags. Its first
+job, `tag`, has only `contents: read` and runs `release:tag`: the tag must be the
+exact tag of one unit at the checkout's version, that unit's releases must be on,
+and its manifest must record the version. So a wrong tag fails before anything is
+built or approved. `hyper_gems` runs only for the train. `publish` runs for the
+train only after `hyper_gems` succeeded and verified its archives, and for the
+engine only when `hyper_gems` was skipped.
 
-1. It checks that the tag is `v<version>` for the train and that the checkout
-   is the tagged commit. It then verifies that `candidate.json` records each of
-   the twenty expected archives exactly once with its platform and hash, and
-   that each gem's internal dependencies precede it in publication order.
+`publish` runs in the `release` environment, with job-scoped `contents: write`
+and `id-token: write`. It uses no dependency caches. RubyGems trusted publishers
+match its filename and environment, so renaming either breaks publication.
+`release:publish` runs these steps:
+
+1. It repeats the tag check and requires the checkout to be the tagged commit. It
+   then verifies that `candidate.json` is for this unit, version and commit, that
+   it records each of the unit's expected archives exactly once with its platform
+   and hash, and that each gem's internal dependencies precede it in publication
+   order.
 2. It finds the GitHub release for the tag, polling for up to five minutes
-   because Release Please creates the draft just after the tag.
-3. It checks all twenty archives on RubyGems.org before uploading or pushing
-   anything. A gem name that already exists must be owned by `jimeh`, even
-   when its bytes match (checked once per name), and an archive that already
-   exists must have the candidate's SHA256. One versions snapshot per gem name
-   is matched by version and platform; more than one matching row, or one
-   without a SHA256, stops the run. Pending publishers do not reserve names.
-   RubyGems.org does not list yanked versions, and pushing a yanked version
-   fails, which stops the run for a maintainer decision.
+   because Release Please creates the draft just after the tag. If that release
+   is already published, it only verifies its assets and archives.
+3. It checks that RubyGems.org has every version the unit needs from [another
+   unit](#order-between-units), and then checks all of the unit's archives on
+   RubyGems.org before uploading or pushing anything. A gem name that already
+   exists must be owned by `jimeh`, even when its bytes match (checked once per
+   name), and an archive that already exists must have the candidate's SHA256.
+   One versions snapshot per gem name is matched by version and platform; more
+   than one matching row, or one without a SHA256, stops the run. Pending
+   publishers do not reserve names. RubyGems.org does not list yanked versions,
+   and pushing a yanked version fails, which stops the run for a maintainer
+   decision.
 4. It uploads any missing assets to the draft. An existing asset must be fully
    uploaded and match the candidate's SHA256, and an unexpected asset stops
    the run.
-5. It pushes the archives in dependency order:
+5. It pushes the archives in dependency order. For the train:
    1. `connectrpc`.
    2. `connectrpc-rack`, `connectrpc-async`, `connectrpc-testing` and
       `connectrpc-otel`.
@@ -325,8 +487,9 @@ renaming either breaks publication. `release:publish` runs these steps:
    15-minute RubyGems key. The exchange asserts owner `jimeh`, which RubyGems
    requires before a pending publisher can create a new gem. Each archive gets
    its own Sigstore bundle and push. Archives found in step 3 are skipped.
-6. It publishes the draft and marks it latest. With immutable releases enabled,
-   GitHub then locks the tag and assets and adds its release attestation.
+6. It publishes the draft, and marks it latest for the train only. With
+   immutable releases enabled, GitHub then locks the tag and assets and adds its
+   release attestation.
 
 RubyGems' own action, `configure-rubygems-credentials` v2.1.0, cannot assert an
 owner, so the script performs the exchange itself. `sigstore-cli` is pinned to
@@ -398,11 +561,13 @@ runs, so a release builds and tests exactly what CI does:
   failing build leg skips every smoke leg and `candidate`, and `verified`
   fails.
 
-`publish` needs `hyper_gems` and runs only when its result is `success` and its
-`verified` output is `true`. A failed or skipped job skips every job that needs
-it unless that job sets a conditional such as `always()`
-([`jobs.<job_id>.needs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds));
-`publish` sets none that bypasses the result. It never runs Docker. It downloads
+For the train, `publish` runs only when the result of `hyper_gems` is `success`
+and its `verified` output is `true`. A failed or skipped job skips every job that
+needs it unless that job sets a conditional such as `always()` or `!cancelled()`
+([`jobs.<job_id>.needs`](https://docs.github.com/en/actions/reference/workflows-and-actions/workflow-syntax#jobsjob_idneeds)).
+`publish` needs `!cancelled()` to run for the engine after a skipped
+`hyper_gems`, so its condition names every accepted result for each unit, and a
+spec evaluates that condition for all of them. It never runs Docker. It downloads
 the nine archives and eighteen evidence records into separate flat directories,
 and `release:build`:
 
@@ -433,19 +598,19 @@ These settings live outside the repository. They are not verified by CI.
 | Where | Setting |
 | --- | --- |
 | RubyGems.org, `jimeh` account | One pending trusted publisher per gem name (one covers all of a gem's platform archives): repository owner `jimeh`, repository `connectrpc-ruby`, workflow `release.yml`, environment `release`. |
-| GitHub `release` environment | Deployment policy allowing only `v*` tags; add `jimeh` as a required reviewer. |
-| GitHub repository settings | Enable immutable releases. Optionally add a tag ruleset that lets only the release App create `v*` tags. It restricts tag creation only: anyone with write access can still dispatch the workflow on an existing tag, so the environment reviewer remains the approval checkpoint. |
+| GitHub `release` environment | Deployment policy allowing only `v*` tags, plus `connectrpc-http2-v*` before the [engine's first release](#turn-the-engines-releases-on); add `jimeh` as a required reviewer. |
+| GitHub repository settings | Enable immutable releases. Optionally add a tag ruleset that lets only the release App create `v*` and `connectrpc-http2-v*` tags. It restricts tag creation only: anyone with write access can still dispatch the workflow on an existing tag, so the environment reviewer remains the approval checkpoint. |
 
 **Pending publishers expire 12 hours after creation**, and a pending publisher
 does not reserve a gem name. Create each one shortly before merging the release
-PR that first ships its gem, or before approving its waiting release job. After the first
-publication each one becomes a normal trusted publisher on its gem. On
+PR that first ships its gem, or before approving its waiting release job. After
+the first publication each one becomes a normal trusted publisher on its gem. On
 2026-11-14 the original seven gem names returned 404 from the RubyGems.org API,
 on 2026-11-15 so did `connectrpc-prometheus` and `connectrpc-yabeda`, and on
 2026-11-16 so did `connectrpc-health`, and on 2026-11-19 so did
-`connectrpc-hyper`. `connectrpc-sentry` is already published. A release that
-first ships a gem needs its pending publisher created within 12 hours before
-that release.
+`connectrpc-hyper`. On 2026-12-20 so did `connectrpc-http2`. `connectrpc-sentry`
+is already published. A release that first ships a gem needs its pending
+publisher created within 12 hours before that release.
 
 ### Before 0.3.0
 
@@ -482,8 +647,13 @@ cause, then resume in one of two ways:
   so `publish` reuses the run's tested archives and evidence and rebuilds only
   the canonical source archives. A re-run of the whole workflow, or a failed
   `hyper_gems` job, rebuilds and retests the hyper archives first.
-- Dispatch the release workflow on the same tag. That is a new run: it rebuilds
-  and retests all nine hyper archives before `publish`.
+- Dispatch the release workflow on the same tag. That is a new run: for the
+  train, it rebuilds and retests all nine hyper archives before `publish`.
+
+Each unit recovers on its own: its tag selects its candidate, draft release and
+archives, so a partly published engine does not affect a train release, and the
+reverse. The only link is a train gem that needs an engine version. Finish that
+engine release first, then re-run the train's `publish` job.
 
 The hyper-gems artifacts are kept for 14 days. A publish-only re-run more than
 14 days after the build, for example after a long approval wait, fails at the
@@ -505,14 +675,14 @@ or incomplete draft asset, and a rebuild that no longer matches retained bytes.
 It requires a maintainer decision. Do not automatically yank, retag or replace
 versions.
 
-The draft's assets may be deleted only while none of the twenty archives exists
+The draft's assets may be deleted only while none of the unit's archives exists
 on RubyGems.org at the tagged version, for example when a later runner image
 rebuilds different bytes before any push. A draft release is not public, so
 that version has not been released yet. Once any archive at that version is
 published, including a single platform gem with the source gem still absent,
 the retained bytes are the only valid candidate. An interrupted upload leaves an incomplete asset, which is always
-safe to delete. When repair requires a new version, release a new whole-train
-version and document the partial train and migration implications.
+safe to delete. When repair requires a new version, release a new version of
+the whole unit and document the partial release and its migration implications.
 
 Release Please creates its commits and tags, and the workflow creates the
 guide preparation commit, through the GitHub API as the App, not with a local

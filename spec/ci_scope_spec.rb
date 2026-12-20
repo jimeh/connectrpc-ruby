@@ -39,7 +39,9 @@ RSpec.describe CIScope do
                     change("gems/connectrpc-async/README.md", status: "A")))
         .to have_attributes(mode: "scoped", jobs: %w[static specs], floors: [])
       expect(select(change("docs/streaming.md"), change("docs/plans/hyper.md")).jobs).to eq(["static"])
-      ReleaseTrain::GUIDES.each { |guide| expect(select(change(guide)).jobs).to eq(%w[static specs]), guide }
+      ReleaseUnit.all.flat_map(&:guides).each do |guide|
+        expect(select(change(guide)).jobs).to eq(%w[static specs]), guide
+      end
     end
 
     it "runs everything when a doc is deleted or renamed away, or is not a regular file" do
@@ -79,7 +81,7 @@ RSpec.describe CIScope do
     it "runs everything for the hyper platform list that ReleaseTrain loads" do
       expect(select(change("gems/connectrpc-hyper/scripts/platforms.rb")))
         .to have_attributes(mode: "full", reason: include("loaded by ReleaseTrain"))
-      requires = File.read(File.join(root, "scripts/release_train.rb")).scan(%r{require_relative "\.\./(gems/[^"]+)"})
+      requires = File.read(File.join(root, "scripts/release_unit.rb")).scan(%r{require_relative "\.\./(gems/[^"]+)"})
       expect(requires.flatten.map { |path| "#{path}.rb" }).to match_array(described_class::FULL_GEM_FILES)
     end
 
@@ -142,6 +144,20 @@ RSpec.describe CIScope do
     it "runs the release set when every file is release-owned and versions change only their literal" do
       expect(described_class.select(release_files, graph))
         .to have_attributes(mode: "scoped", jobs: %w[static package rails rbs hyper_gems], floors: [])
+    end
+
+    # Release Please creates the changelog with the first release.
+    it "scopes an independent unit's release PR to its gem, its specs and the static checks" do
+      unit = ReleaseUnit.named("connectrpc-http2")
+      %w[A M].each do |changelog|
+        files = [change(unit.changelog, status: changelog), change(unit.manifest_file),
+                 version_bump(unit.version_files.first)]
+        expect(described_class.select(files, graph))
+          .to have_attributes(mode: "scoped", jobs: %w[static specs rbs http2], floors: [])
+      end
+      expect(select(change(unit.manifest_file)).jobs).to eq(%w[static specs])
+      # The edit that turns its releases on is not a release PR.
+      expect(select(change(unit.config_file)).mode).to eq("full")
     end
 
     it "needs a version file in the diff for the release set" do

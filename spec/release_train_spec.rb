@@ -8,39 +8,20 @@ require "tmpdir"
 require "yaml"
 require_relative "../scripts/release_train"
 require_relative "../scripts/release_candidate"
-require_relative "../scripts/release_preparation"
 require_relative "../gems/connectrpc-hyper/scripts/platforms"
+require_relative "support/release_tree"
 
 RSpec.describe ReleaseTrain do
   def captured_train
-    Dir.mktmpdir("connectrpc-release-spec-") do |temporary|
-      root = File.expand_path("..", __dir__)
-      owners = described_class::NAMES.map do |name|
-        name == "connectrpc" ? "connectrpc.gemspec" : "gems/#{name}/#{name}.gemspec"
-      end
-      inputs = [*owners, *described_class::VERSION_FILES.values, *described_class::GUIDES,
-                ".github/release-please-config.json", ".github/.release-please-manifest.json"]
-      inputs.each do |file|
-        destination = File.join(temporary, file)
-        FileUtils.mkdir_p(File.dirname(destination))
-        FileUtils.cp(File.join(root, file), destination)
-      end
-      yield described_class.new(temporary)
-    end
+    ReleaseTree.capture { |tree| yield described_class.new(tree.root) }
   end
 
   def edit(train, file)
     File.write(File.join(train.root, file), yield(train.read(file)))
   end
 
-  # Input to our preparation is a Release Please version edit, not a replacement
-  # implementation of its updater. The real pinned updater is probed separately.
   def propose_version(train, version)
-    config = JSON.parse(train.read(".github/release-please-config.json")).fetch("packages").fetch(".")
-    [config.fetch("version-file"), *config.fetch("extra-files")].each do |file|
-      edit(train, file) { |content| content.sub(/((?:VERSION|spec.version) = ")[^"]+/, "\\1#{version}") }
-    end
-    File.write(File.join(train.root, ".github/.release-please-manifest.json"), JSON.generate({ "." => version }))
+    ReleaseTree.new(train.root).propose("connectrpc", version)
   end
 
   def next_version(train, bump = :patch)
@@ -232,8 +213,16 @@ RSpec.describe "Release workflow boundaries" do
     expect(job).not_to have_key("permissions")
     expect(job.fetch("environment")).to eq("release-please")
     expect(job.fetch("if")).to eq("github.ref == 'refs/heads/main'")
+    # One leg per unit, so that one unit's failure or conflict leaves the other alone.
+    expect(job.fetch("strategy")).to eq(
+      "fail-fast" => false, "matrix" => { "include" => ReleaseUnit.all.map do |unit|
+        { "unit" => unit.name, "config" => unit.config_file, "manifest" => unit.manifest_file }
+      end }
+    )
     release = job.fetch("steps").find { |step| step.fetch("uses", "").start_with?("googleapis/release-please-action@") }
     expect(release.fetch("with").keys).to match_array(%w[token config-file manifest-file])
+    expect(release.fetch("with")).to include("config-file" => "${{ matrix.config }}",
+                                             "manifest-file" => "${{ matrix.manifest }}")
     token = job.fetch("steps").find { |step| step.fetch("uses", "").start_with?("actions/create-github-app-token@") }
     expect(token.fetch("with")).to include("client-id" => "${{ vars.RELEASE_BOT_CLIENT_ID }}",
                                            "private-key" => "${{ secrets.RELEASE_BOT_PRIVATE_KEY }}")
@@ -255,7 +244,9 @@ RSpec.describe "Release workflow boundaries" do
     head = "${{ steps.release-pr.outputs.sha }}"
     expect(find).to include("id" => "release-pr")
     expect(find).not_to have_key("if")
-    expect(find.fetch("env")).to eq("GH_TOKEN" => token, "RELEASE_BRANCH" => ReleasePreparation::BRANCH)
+    branch = "release-please--branches--main--components--${{ matrix.unit }}"
+    expect(find.fetch("env")).to eq("GH_TOKEN" => token, "RELEASE_BRANCH" => branch)
+    ReleaseUnit.all.each { |unit| expect(unit.branch).to eq(branch.sub("${{ matrix.unit }}", unit.name)) }
     expect(find.fetch("run")).to include("pulls?state=open&base=main&head=$GITHUB_REPOSITORY_OWNER:$RELEASE_BRANCH")
       .and include("git/ref/heads/$RELEASE_BRANCH\" --jq '.object.sha'")
       .and include('"sha=$sha" >> "$GITHUB_OUTPUT"')
@@ -273,7 +264,8 @@ RSpec.describe "Release workflow boundaries" do
       expect(published).to include(step.except("if"))
     end
     expect(prepare.fetch("run")).to eq("mise run release:prepare:pr")
-    expect(prepare.fetch("env")).to eq("GH_TOKEN" => token, "RELEASE_HEAD" => head, "RELEASE_ROOT" => "release-pr")
+    expect(prepare.fetch("env")).to eq("GH_TOKEN" => token, "RELEASE_UNIT" => "${{ matrix.unit }}",
+                                       "RELEASE_HEAD" => head, "RELEASE_ROOT" => "release-pr")
 
     expect(steps.filter_map { |step| step["run"] && step.fetch("name") })
       .to eq(["Check App references", find.fetch("name"), prepare.fetch("name")])
@@ -282,19 +274,82 @@ RSpec.describe "Release workflow boundaries" do
   end
 
   # RubyGems.org trusted publishers match this exact filename and environment.
-  it "publishes only from v* tags in the release environment with job-scoped OIDC" do
+  it "publishes only from each unit's tags in the release environment with job-scoped OIDC" do
     workflow, triggers = load_workflow("release.yml")
-    expect(triggers).to eq("push" => { "tags" => ["v*"] }, "workflow_dispatch" => nil)
+    tags = ReleaseUnit.all.map { |unit| "#{unit.tag.delete_suffix(unit.version)}*" }
+    expect(tags).to eq(["v*", "connectrpc-http2-v*"])
+    expect(triggers).to eq("push" => { "tags" => tags }, "workflow_dispatch" => nil)
     expect(workflow.fetch("permissions")).to eq({})
-    expect(workflow.fetch("jobs").keys).to eq(%w[hyper_gems publish])
+    expect(workflow.fetch("jobs").keys).to eq(%w[tag hyper_gems publish])
     job = workflow.fetch("jobs").fetch("publish")
     expect(job.fetch("environment")).to eq("release")
     expect(job.fetch("permissions")).to eq("contents" => "write", "id-token" => "write")
     expect(job.fetch("steps").filter_map { |step| step["run"] })
       .to eq(["mise run release:tools", "mise run release:build", "mise run release:publish"])
     expect(job.fetch("steps").last.fetch("env")).to include("RUBYGEMS_OWNER" => "jimeh")
+    expect(job.fetch("steps")[-2].fetch("env")).to include("RELEASE_TAG" => "${{ github.ref_name }}")
     caches = job.fetch("steps").filter_map { |step| step["with"]&.slice("bundler-cache", "cache") }.reject(&:empty?)
     expect(caches).to eq([{ "cache" => false }])
+  end
+
+  it "finds the unit in a first, unprivileged job, so a wrong tag or disabled unit stops before any other work" do
+    workflow, = load_workflow("release.yml")
+    tag, publish = workflow.fetch("jobs").values_at("tag", "publish")
+    expect(tag.keys).not_to include("needs", "environment")
+    expect(tag.fetch("permissions")).to eq("contents" => "read")
+    expect(tag.fetch("if")).to eq("${{ startsWith(github.ref, 'refs/tags/') }}")
+    expect(tag.fetch("outputs")).to eq("unit" => "${{ steps.unit.outputs.unit }}")
+    expect(tag.fetch("steps")[..-2]).to eq(publish.fetch("steps").first(3))
+    expect(tag.fetch("steps").last).to include("id" => "unit", "run" => "mise run release:tag",
+                                               "env" => { "RELEASE_TAG" => "${{ github.ref_name }}" })
+  end
+
+  # Evaluates a job condition of the operators this workflow uses; anything else fails.
+  # Without a status function, GitHub adds success(): every needed job succeeded.
+  def condition(expression, context, cancelled: false)
+    text = expression[/\A\$\{\{(.*)\}\}\s*\z/m, 1]
+    unless text.include?("cancelled()")
+      results = context.select { |name, _value| name.end_with?(".result") }.values.uniq
+      return false unless !cancelled && results == ["success"]
+    end
+
+    evaluate(text, context, cancelled)
+  end
+
+  def evaluate(text, context, cancelled)
+    text = text.gsub("!cancelled()", (!cancelled).to_s).gsub(/startsWith\((\S+), '([^']*)'\)/) do
+      context.fetch(Regexp.last_match(1)).start_with?(Regexp.last_match(2)).to_s
+    end
+    text = text.gsub(/([a-z_.]+) == '([^']*)'/) { (context.fetch(Regexp.last_match(1)) == Regexp.last_match(2)).to_s }
+    flat = lambda do |terms|
+      literals = { "true" => true, "false" => false }
+      terms.split("||").any? { |all| all.split("&&").all? { |term| literals.fetch(term.strip) } }
+    end
+    text = text.gsub(/\(([^()]*)\)/) { flat.call(Regexp.last_match(1)).to_s } while text.include?("(")
+    flat.call(text)
+  end
+
+  it "publishes the train only with tested hyper archives, and another unit only without them" do
+    jobs = load_workflow("release.yml").first.fetch("jobs")
+    unit = "needs.tag.outputs.unit"
+    results = %w[success failure cancelled skipped]
+    units = [*ReleaseUnit.all.map(&:name), ""]
+    built = results.product(units).select do |result, name|
+      condition(jobs.dig("hyper_gems", "if"), { "needs.tag.result" => result, unit => name })
+    end
+    expect(built).to eq([%w[success connectrpc]])
+
+    accepted = [[false, true], %w[refs/tags/x refs/heads/v0.5.8], results, units, results, ["true", ""]]
+               .reduce(&:product).map(&:flatten).select do |cancelled, *values|
+      names = ["github.ref", "needs.tag.result", unit, "needs.hyper_gems.result", "needs.hyper_gems.outputs.verified"]
+      condition(jobs.dig("publish", "if"), names.zip(values).to_h, cancelled: cancelled)
+    end
+    expected = ReleaseUnit.all.flat_map do |release|
+      # A skipped job has no outputs, so only the empty one can happen.
+      hyper = release.platforms.empty? ? [%w[skipped true], ["skipped", ""]] : [%w[success true]]
+      hyper.map { |state| [false, "refs/tags/x", "success", release.name, *state] }
+    end
+    expect(accepted).to match_array(expected)
   end
 
   # Platform archives come from unprivileged jobs in the same run; publish
@@ -302,12 +357,11 @@ RSpec.describe "Release workflow boundaries" do
   it "builds and tests the connectrpc-hyper archives without privileges before publish can run" do
     workflow, = load_workflow("release.yml")
     hyper = workflow.dig("jobs", "hyper_gems")
-    expect(hyper).to eq("name" => "Hyper gems", "if" => "startsWith(github.ref, 'refs/tags/v')",
+    expect(hyper).to eq("name" => "Hyper gems", "needs" => "tag",
+                        "if" => "${{ needs.tag.outputs.unit == 'connectrpc' }}",
                         "uses" => "./.github/workflows/hyper-gems.yml", "permissions" => { "contents" => "read" })
     job = workflow.dig("jobs", "publish")
-    expect(job.fetch("needs")).to eq("hyper_gems")
-    expect(job.fetch("if")).to eq("startsWith(github.ref, 'refs/tags/v') && needs.hyper_gems.result == 'success' && " \
-                                  "needs.hyper_gems.outputs.verified == 'true'")
+    expect(job.fetch("needs")).to eq(%w[tag hyper_gems])
     expect(job.fetch("steps").to_s).not_to include("docker")
 
     steps = job.fetch("steps")
@@ -316,8 +370,11 @@ RSpec.describe "Release workflow boundaries" do
       [{ "pattern" => "connectrpc-hyper-*", "path" => "vendor/hyper/release-artifacts", "merge-multiple" => true },
        { "pattern" => "hyper-smoke-*", "path" => "vendor/hyper/release-evidence", "merge-multiple" => true }]
     )
+    expect(downloads.map { |step| step.fetch("if") }).to all(eq("${{ needs.tag.outputs.unit == 'connectrpc' }}"))
+    expect((steps - downloads).filter_map { |step| step["if"] }).to be_empty
     build = steps.find { |step| step["run"] == "mise run release:build" }
-    expect(build.fetch("env")).to eq("RELEASE_HYPER_ARTIFACTS" => "vendor/hyper/release-artifacts",
+    expect(build.fetch("env")).to eq("RELEASE_TAG" => "${{ github.ref_name }}",
+                                     "RELEASE_HYPER_ARTIFACTS" => "vendor/hyper/release-artifacts",
                                      "RELEASE_HYPER_EVIDENCE" => "vendor/hyper/release-evidence")
     expect(steps.index(downloads.last)).to be < steps.index(build)
     # Evidence artifacts must not match the archive download pattern.

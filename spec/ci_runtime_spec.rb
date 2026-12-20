@@ -637,7 +637,11 @@ RSpec.describe "Hyper CI mapping" do
         step.fetch("uses", "").start_with?("actions/download-artifact@") || step["run"] == "mise run release:build"
       end
     end
-    expect(from_publish.call(job.fetch("steps"))).to eq(from_publish.call(publish)).and have_attributes(size: 3)
+    # publish downloads only for the train, and names the tag it builds; the rest is verbatim.
+    inputs = from_publish.call(publish).map do |step|
+      step["env"] ? step.merge("env" => step.fetch("env").except("RELEASE_TAG")) : step.except("if")
+    end
+    expect(from_publish.call(job.fetch("steps"))).to eq(inputs).and have_attributes(size: 3)
     expect(job.fetch("steps").last.fetch("run")).to include("git status --porcelain")
   end
 

@@ -69,6 +69,10 @@ module CIScope # rubocop:disable Metrics/ModuleLength
   # ReleaseTrain requires this file, and Static, Package, Rails and every
   # package check load ReleaseTrain.
   FULL_GEM_FILES = %w[gems/connectrpc-hyper/scripts/platforms.rb].freeze
+  # The Release Please manifests of the units that release on their own.
+  INDEPENDENT_MANIFESTS = (ReleaseUnit.all.map(&:manifest_file) - RELEASE_FILES).freeze
+  # Installation guides that release:check and two root specs read.
+  GUIDES = ReleaseUnit.all.flat_map(&:guides).freeze
   # Paths outside docs and gems, in order: the first match decides. A nil job
   # list selects every job.
   PATH_RULES = [
@@ -85,6 +89,8 @@ module CIScope # rubocop:disable Metrics/ModuleLength
     # The benchmark harness: rake syntax and its self-test in specs, and
     # bench:peer's Go tests in interop. Measurements never run in CI.
     [%r{\Abench/}, "benchmark harness", %w[static specs interop]],
+    # Such a unit's release PR also changes files in its gem, which select the rest.
+    *INDEPENDENT_MANIFESTS.map { |path| [/\A#{Regexp.escape(path)}\z/, "release manifest", %w[static specs]] },
     *FULL_GEM_FILES.map { |path| [/\A#{Regexp.escape(path)}\z/, "loaded by ReleaseTrain", nil] }
   ].freeze
   REGULAR_MODES = %w[100644 100755].freeze
@@ -206,7 +212,7 @@ module CIScope # rubocop:disable Metrics/ModuleLength
     return full_rule("docs deletion: gemspecs list docs by name") if change.status == "D"
     return full_rule("docs with mode #{change.new_mode}") unless REGULAR_MODES.include?(change.new_mode)
 
-    ReleaseTrain::GUIDES.include?(change.path) ? rule("installation guide", %w[static specs]) : rule("docs", %w[static])
+    GUIDES.include?(change.path) ? rule("installation guide", %w[static specs]) : rule("docs", %w[static])
   end
 
   # outside_package has already checked any gems/ path.

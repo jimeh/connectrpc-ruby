@@ -5,6 +5,7 @@ require "rubygems/package"
 require "stringio"
 require "uri"
 require "zlib"
+require_relative "../scripts/release_unit"
 
 module SignatureArchive
   # An installed gem holds only its archive members, so each relative link in
@@ -110,13 +111,17 @@ module SignatureArchive
   HEALTH_SCHEMA_SHA256 = "164b670058855c6277a0511a14e2a302dd5a8ff899853ca6851b6b201a413d28"
   HEALTH_NOTICES = %w[proto/LICENSE proto/README.md].freeze
   LICENSES = { "connectrpc-health" => %w[MIT Apache-2.0].freeze }.freeze
-  # Every package of the synchronized release train shares one repository,
-  # changelog and issue tracker.
   PROJECT = "https://github.com/jimeh/connectrpc-ruby"
-  PROJECT_URIS = { "source_code_uri" => PROJECT, "changelog_uri" => "#{PROJECT}/blob/main/CHANGELOG.md",
-                   "bug_tracker_uri" => "#{PROJECT}/issues" }.freeze
 
   def self.licenses(name) = LICENSES.fetch(name, %w[MIT])
+
+  # Every package shares one repository and issue tracker, and the changelog of
+  # its release unit.
+  def self.project_uris(name)
+    unit = ReleaseUnit.owning(name) || raise("No release unit owns #{name}")
+    { "source_code_uri" => PROJECT, "changelog_uri" => "#{PROJECT}/blob/main/#{unit.changelog}",
+      "bug_tracker_uri" => "#{PROJECT}/issues" }
+  end
 
   def self.documentation_uri(name)
     name == "connectrpc" ? "#{PROJECT}/tree/main/docs" : "#{PROJECT}/blob/main/gems/#{name}/README.md"
@@ -137,7 +142,9 @@ module SignatureArchive
     raise "Push host changed: #{spec.name}" unless spec.metadata["allowed_push_host"] == "https://rubygems.org"
     raise "MFA requirement lost: #{spec.name}" unless spec.metadata["rubygems_mfa_required"] == "true"
     raise "License metadata changed: #{spec.name}" unless spec.licenses == licenses(spec.name)
-    raise "Project URI metadata changed: #{spec.name}" unless spec.metadata.slice(*PROJECT_URIS.keys) == PROJECT_URIS
+
+    uris = project_uris(spec.name)
+    raise "Project URI metadata changed: #{spec.name}" unless spec.metadata.slice(*uris.keys) == uris
     unless spec.metadata["documentation_uri"] == documentation_uri(spec.name)
       raise "Documentation URI metadata changed: #{spec.name}"
     end

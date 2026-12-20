@@ -53,6 +53,10 @@ ConnectRPC gem used by the application: `connectrpc-rack`, `connectrpc-on-rails`
 `connectrpc-sentry` and, since 0.3.0, `connectrpc-hyper`.
 Only the packages actually used need to be installed.
 
+`connectrpc-http2`, the HTTP/2 engine, is not part of this rule. It has its own
+version, and its supported versions are the range in the gemspec of the gem that
+depends on it. It is not released yet, and no ConnectRPC gem depends on it.
+
 Existing gemspec ranges of the form `~> M.m.0` allow patch versions to differ.
 An installable combination is not necessarily supported. This policy adds no
 runtime version guard and does not itself change gemspec dependency ranges;
