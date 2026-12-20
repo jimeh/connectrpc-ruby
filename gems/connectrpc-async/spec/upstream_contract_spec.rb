@@ -221,6 +221,7 @@ RSpec.describe "connectrpc-async upstream contract" do
         sent = []
         connection = Mutex.new
         connection.define_singleton_method(:retiring?) { false }
+        connection.define_singleton_method(:observer) { nil }
         stream = Object.new
         stream.define_singleton_method(:connection) { connection }
         stream.define_singleton_method(:closed?) { false }

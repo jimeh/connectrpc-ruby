@@ -56,7 +56,9 @@ only. Record the seed, settings, revision and environment.
 Use one bench-only Ruby file for private probes. Install them only in the
 soak and its checks. Validate targets before installation and keep reader
 callbacks nonblocking. Use public connection observers, completion callbacks
-and error causes where sufficient. No gem changes or production switches.
+and error causes where sufficient. What only the HTTP/2 engine knows comes from
+the Async gem's private `Internal::EngineObserver`, which the probes set before
+any connection exists. No production switches.
 
 Report each count with its opportunities. Distinguish zero observations
 among eligible events from no opportunities or missing instrumentation.
