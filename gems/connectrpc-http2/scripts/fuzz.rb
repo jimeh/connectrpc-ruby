@@ -5,7 +5,7 @@
 # aborts, resets and disconnects. When `run` returns, no block may still wait
 # for its second cancel, and in the end no block, task, writer or open socket may
 # be left. Not a gate: timing varies, so a seed repeats the calls but not always
-# their interleaving.
+# their interleaving. A run that hangs ends the script.
 #
 #   ruby scripts/fuzz.rb [SECONDS] [SEED] [RUNS]
 
@@ -23,6 +23,13 @@ class FuzzRun
   KINDS = %i[idle write defer read echo child].freeze
   CALLS = %i[cancel cancel cancel close stop close_task task_cancel drain goaway abort yield yield
              peer_reset peer_abort peer_goaway timeout_close].freeze
+
+  # Seconds after which a run counts as hung: its own 8, the 3 that `left`
+  # waits, and time for the cleanup.
+  HANG = 20
+
+  # What was left, once known. The cleanup comes after it and can hang.
+  attr_reader :found
 
   def initialize(seed)
     @random = Random.new(seed)
@@ -61,7 +68,7 @@ class FuzzRun
       task.yield if @random.rand < 0.5
     end
     pair.running.cancel
-    left(pair, blocks, others)&.merge(kinds: kinds, calls: calls)
+    @found = left(pair, blocks, others)&.merge(kinds: kinds, calls: calls)
   end
 
   def handle(kind, stream)
@@ -139,10 +146,18 @@ runs = failures = 0
 while runs < limit && Process.clock_gettime(Process::CLOCK_MONOTONIC) < stop
   seed = first + runs
   runs += 1
+  run = FuzzRun.new(seed)
+  watchdog = Thread.new do
+    sleep FuzzRun::HANG
+    puts "Seed #{seed} hung#{" after it left #{run.found.inspect}" if run.found}"
+    exit!(1)
+  end
   begin
-    left = FuzzRun.new(seed).call
+    left = run.call
   rescue StandardError => e
     left = "#{e.class}: #{e.message}"
+  ensure
+    watchdog.kill
   end
   next unless left
 
