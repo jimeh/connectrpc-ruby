@@ -21,10 +21,21 @@ module ConnectRPC
       MAX_STREAM_ID = 0x7fff_ffff
       MAX_WINDOW = 0x7fff_ffff
 
-      # A request head the server will not deliver. `reason` is `:malformed`,
-      # `:header_list_size` or `:extended_connect`. `headers` holds the fields
-      # as received, up to the header list limit.
-      Rejection = Data.define(:reason, :headers)
+      # An error code is 32 bits on the wire.
+      def self.check_code(code)
+        return if code.is_a?(Integer) && code.between?(0, 0xffff_ffff)
+
+        raise ArgumentError, "An error code must be an integer from 0 to 4294967295"
+      end
+
+      # A reply to a rejected request is a whole response. `fields` are the
+      # request's.
+      def self.check_reply(reply, fields)
+        head = Fields.response(reply, strict: true)
+        return if head && !head.interim? && Message.start(head, fields.assoc(":method")&.last).accepts?(0, true)
+
+        raise ArgumentError, "The reply to a rejected request is not a valid response without content"
+      end
 
       # One HTTP/2 connection in either role.
       #
@@ -52,6 +63,9 @@ module ConnectRPC
           @peer_settings = Settings.new
           @peer_preface = @failing = @closed = false
           @error = @cutoff = @peer_cutoff = @peer_error_code = nil
+          # The frame from a `commit_*` method that is being written, and its
+          # stream. The stream can be released before the write ends.
+          @committed = @committing = nil
           initialize_streams
           initialize_windows
           # The sink may not be ready yet, so it is not told about these.
@@ -81,6 +95,18 @@ module ConnectRPC
 
         def queued = @control.queued
         def settled = @control.settled
+        def queued? = queued > settled
+        # What is queued and not settled, in order. See ControlQueue::Entry.
+        def pending = @control.pending
+        def frames_lost? = @control.lost?
+        # Whether a frame from a `commit_*` method is being written.
+        def writing? = !@committed.nil?
+        # Whether a peer that leaves now misses something: the rest of a stream, or
+        # the reply to a rejected request. It needs no reset any more.
+        def unfinished? = @open.positive? || writing? || @replies.each_key.any? { |closing| !closing.peer_reset? }
+        # Whether the connection ended, by an error (its GOAWAY may still be
+        # queued) or with its transport.
+        def ended? = @failing || @closed
 
         # Streams that hold a concurrency slot.
         def stream_count = @open + @reserved.size + @closed_with_slot
@@ -111,6 +137,7 @@ module ConnectRPC
         # Closes `stream` now and queues RST_STREAM. Returns whether this call
         # closed it.
         def reset(stream, code) # rubocop:disable Naming/PredicateMethod -- an action that reports its effect
+          Model.check_code(code)
           if code == ErrorCode::REFUSED_STREAM && stream.accepted?
             raise ArgumentError, "An accepted stream cannot be refused"
           end
@@ -148,23 +175,29 @@ module ConnectRPC
         end
 
         # Stops taking streams and queues a GOAWAY. Returns the last stream id,
-        # which the first call decides. A client's is 0, as servers open none.
+        # which the first call decides, or the end of the connection. A client's
+        # is 0, as servers open none.
         def goaway(code = ErrorCode::NO_ERROR, debug = "")
-          return @cutoff if ended?
+          Model.check_code(code)
+          return @cutoff || @highest_id if ended?
 
           @cutoff ||= @highest_id
+          debug = debug.b.freeze
           enqueue { goaway_frame(code, debug) }
           @cutoff
         end
 
         # Announces a shutdown without deciding the last stream id.
         def goaway_notice(debug = "")
+          debug = debug.b.freeze
           enqueue { goaway_frame(ErrorCode::NO_ERROR, debug) }
         end
 
         def ping(payload)
-          raise ArgumentError, "A PING payload has 8 bytes" unless payload.bytesize == 8
+          raise ArgumentError, "A PING payload is a String of 8 bytes" unless payload.is_a?(String) &&
+                                                                              payload.bytesize == 8
 
+          payload = payload.b.freeze
           enqueue do
             frame = ::Protocol::HTTP2::PingFrame.new
             frame.pack(payload)
@@ -180,11 +213,13 @@ module ConnectRPC
         end
 
         # Fails the connection by our decision.
-        def abort(code, debug = "")
-          fail_connection(code, "Connection aborted", debug: debug)
+        def abort(code, debug = "", message: "Connection aborted", cause: nil)
+          Model.check_code(code)
+          fail_connection(code, message, debug: debug.b.freeze, cause: cause)
         end
 
-        # The transport is gone, or was closed if `error` is nil.
+        # The transport is gone, or was closed if `error` is nil. Then `error`
+        # becomes the one that the peer gave with GOAWAY, if it gave one.
         def lose(error) = close_connection(error && lost_error(error))
 
         # The next control frame to write, or nil. Its effects that follow wire
@@ -197,21 +232,23 @@ module ConnectRPC
         def complete(frame)
           return if !frame.is_a?(::Protocol::HTTP2::DataFrame) && @control.complete(frame)
 
-          record = @records[frame.stream_id]&.record or return
-          record.head_written = true if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
-          record.end_written = true if frame.flag_set?(::Protocol::HTTP2::END_STREAM)
+          stream = take_committed(frame) or return
+          stream.record.head_written = true if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+          stream.record.end_written = true if frame.flag_set?(::Protocol::HTTP2::END_STREAM)
+          settle_frame(stream)
         end
 
         # Writing `frame` raised `error`. It may be partly on the wire, so the
         # connection is lost.
         def write_failed(frame, error)
           lost = lost_error(error)
-          unless @control.writing?(frame)
+          if !@control.writing?(frame) && (stream = take_committed(frame))
             request_head = client? && frame.is_a?(::Protocol::HTTP2::HeadersFrame)
-            @records[frame.stream_id]&.record&.write_failed(lost, request_head: request_head)
+            stream.record.write_failed(lost, request_head: request_head)
           end
           close_connection(lost)
           @control.complete(frame, written: false)
+          settle_frame(stream) if stream
         end
 
         private
@@ -222,6 +259,8 @@ module ConnectRPC
           @closed_streams = ClosedStreams.new
           @reserved = {}.compare_by_identity
           @open = 0
+          # How the streams closed whose rejection has a reply to be written.
+          @replies = {}.compare_by_identity
           # Closed streams that keep their slot until our RST_STREAM is written
           # or dropped. A client's, because the peer counts them until it reads
           # that frame (RFC 9113 section 5.1.2), and those a server refused,
@@ -240,8 +279,26 @@ module ConnectRPC
           @decoder = FieldDecoder.new
         end
 
+        # Remembers which stream `frame` is for until it is written.
+        def committed(stream, frame)
+          stream.record.add_frame
+          @committing = stream
+          @committed = frame
+        end
+
+        def take_committed(frame)
+          return unless @committed.equal?(frame)
+
+          stream = @committing
+          @committed = @committing = nil
+          stream
+        end
+
+        def settle_frame(stream)
+          @sink.stream_settled if stream.record.settle_frame && stream.closed?
+        end
+
         def client? = @role == :client
-        def ended? = @failing || @closed
         def peer_stream_limit = @peer_settings.max_concurrent_streams || Float::INFINITY
         def live_streams = @records.each_value.reject(&:closed?)
 
@@ -258,7 +315,7 @@ module ConnectRPC
         end
 
         def enqueue(settled = nil, &)
-          return if ended?
+          return @control.lost! if ended?
 
           @control.push(settled, &)
           # Without room for the replies it owes, the connection cannot be sure
@@ -270,8 +327,8 @@ module ConnectRPC
           @sink.queued
         end
 
-        def close(stream, how)
-          closing = stream.close(how)
+        def close(stream, how, error = nil)
+          closing = stream.close(how, error)
           return @reserved.delete(stream) unless stream.id
 
           @open -= 1
@@ -283,18 +340,23 @@ module ConnectRPC
         # with that code proves nothing about what the server did.
         def close_with_reset(stream, code, message)
           result = !client? && code == ErrorCode::REFUSED_STREAM ? :refused : :local_reset
-          stream.record.decide(result, code: code, error: StreamError.new(message, code: code))
-          close(stream, :reset)
+          error = StreamError.new(message, code: code)
+          stream.record.decide(result, code: code, error: error)
+          close(stream, :reset, error)
           holds_slot = client? || result == :refused
           enqueue_reset(stream.id, stream.closing, code, holds_slot: holds_slot, record: stream.record)
           notify_closed([stream])
         end
 
+        # `record` is that of a stream that someone may still hold. The frame can
+        # wait for long, so it does not keep the stream, with its headers.
         def enqueue_reset(id, closing, code, holds_slot: false, record: nil)
           @closed_with_slot += 1 if holds_slot
+          record&.add_frame
           settled = lambda do |written|
             record.reset_written = true if record && written
             free_slot if holds_slot
+            @sink.stream_settled if record&.settle_frame
           end
           enqueue_on_closed(id, closing, settled) do
             frame = ::Protocol::HTTP2::ResetStreamFrame.new(id)
@@ -377,8 +439,10 @@ module ConnectRPC
           @control.clear
           return if failed
 
-          @error = error
-          end_streams(error || lost_error(nil))
+          lost = error || lost_error(nil)
+          # Without an error of ours, the peer's still stands.
+          @error = error || (lost if @peer_error_code)
+          end_streams(lost)
         end
 
         # A stream without an id never reached the peer, so it stays unsent.
@@ -386,8 +450,10 @@ module ConnectRPC
           streams = live_streams.concat(@reserved.keys)
           streams.each do |stream|
             stream.record.decide(stream.id ? :connection_lost : :unsent, error: error)
-            close(stream, :reset)
+            close(stream, :reset, error)
           end
+          # Also those that closed before and that nobody released.
+          @records.clear
           @sink.queued if goaway
           streams.each { |stream| @sink.stream_closed(stream) }
           @sink.ended(@error)

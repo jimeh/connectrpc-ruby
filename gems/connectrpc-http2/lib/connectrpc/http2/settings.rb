@@ -44,8 +44,12 @@ module ConnectRPC
     #   be below the initial 65,535.
     # - `control_frames`: how many frames the engine may owe the peer (SETTINGS
     #   and PING replies, resets, window updates) before the connection fails.
-    Limits = Data.define(:connection_window, :control_frames) do
-      def initialize(connection_window: 65_535, control_frames: 1_024)
+    # - `frame_write_timeout`: how many seconds one frame may take to reach the
+    #   socket before the connection fails, or nil. On Linux a TCP peer that
+    #   still takes bytes gets the same time again. Queued control frames have
+    #   to be written within it as well.
+    Limits = Data.define(:connection_window, :control_frames, :frame_write_timeout) do
+      def initialize(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60)
         unless connection_window.is_a?(Integer) && connection_window.between?(65_535, 0x7fff_ffff)
           raise ArgumentError, "connection_window must be an integer from 65535 to 2147483647"
         end
@@ -53,6 +57,7 @@ module ConnectRPC
           raise ArgumentError, "control_frames must be a positive integer"
         end
 
+        Timing.check(frame_write_timeout, :frame_write_timeout)
         super
       end
     end

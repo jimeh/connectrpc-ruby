@@ -220,24 +220,23 @@ module ConnectRPC
         def reject(id, ended, reason, fields)
           closing = Closing.new(:reset)
           @closed_streams.add(id, closing, memory_limit)
-          reply = @sink.reject(Rejection.new(reason: reason, headers: fields))
+          reply = @sink.reject(Rejection.new(reason: reason, headers: fields.freeze))
           over_limit = reason == :header_list_size
           unless reply
             code = over_limit ? ErrorCode::ENHANCE_YOUR_CALM : ErrorCode::PROTOCOL_ERROR
             return enqueue_reset(id, closing, code)
           end
 
-          check_reply(reply, fields)
+          Model.check_reply(reply, fields)
           closing.complete! if ended
-          enqueue_on_closed(id, closing) { headers_frame(id, reply, true) }
+          enqueue_reply(id, closing, reply)
           enqueue_reset(id, closing, over_limit ? ErrorCode::NO_ERROR : ErrorCode::PROTOCOL_ERROR) unless ended
         end
 
-        def check_reply(reply, fields)
-          head = Fields.response(reply, strict: true)
-          return if head && !head.interim? && Message.start(head, fields.assoc(":method")&.last).accepts?(0, true)
-
-          raise ArgumentError, "The reply to a rejected request is not a valid response without content"
+        # Apart from `reject`, so that the queued block does not keep `fields`.
+        def enqueue_reply(id, closing, reply)
+          @replies[closing] = true
+          enqueue_on_closed(id, closing, ->(_) { @replies.delete(closing) }) { headers_frame(id, reply, true) }
         end
 
         def malformed(stream, message) = close_with_reset(stream, ErrorCode::PROTOCOL_ERROR, message)
@@ -281,7 +280,7 @@ module ConnectRPC
           refused = client? && code == ErrorCode::REFUSED_STREAM
           error = StreamError.new("Stream reset by the peer with code #{code}", code: code, remote: true)
           stream.record.peer_reset(refused ? :refused : :peer_reset, code, error)
-          close(stream, :peer_reset)
+          close(stream, :peer_reset, error)
           @sink.stream_reset(stream, code) unless stream.released?
           notify_closed([stream])
         end

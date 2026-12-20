@@ -46,6 +46,8 @@ module ConnectRPC
 
         # nil is unlimited.
         def enforced(name)
+          return @acknowledged.public_send(name) if @published.empty?
+
           values = [@acknowledged, *@published].map { |settings| settings.public_send(name) }
           values.max unless values.include?(nil)
         end

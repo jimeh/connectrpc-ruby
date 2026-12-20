@@ -132,6 +132,14 @@ RSpec.describe H2Spec do
     expect { described_class.target_baseline(data, "falcon-h2c") }.to raise_error(/duplicate/)
   end
 
+  it "takes a package's own entry instead of the common one" do
+    data = { "common" => { "pass" => [passed], "fail" => [failed] },
+             "http2" => { "pass" => [passed, failed], "fail" => [] } }
+    %w[http2-h2c http2-tls].each do |target|
+      expect(described_class.target_baseline(data, target)).to eq(passed => "pass", failed => "pass")
+    end
+  end
+
   it "rejects duplicate or malformed IDs in the shared baseline" do
     expect { described_class.baseline("pass" => [passed], "fail" => [passed]) }.to raise_error(/duplicate/)
     expect { described_class.baseline("pass" => ["generic/1"], "fail" => []) }.to raise_error(/invalid/)

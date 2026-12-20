@@ -47,12 +47,18 @@ module ConnectRPC
           live_streams.each { |stream| stream.adjust_send_window(change) } unless change.zero?
           return fail_connection(*error) if error
 
-          # The peer expects our encoder to change after the ACK.
+          enqueue_settings_ack([table_sizes.min, table_sizes.last].compact)
+          @sink.writable
+        end
+
+        # The peer expects our encoder to change after the ACK, which depends
+        # only on the smallest and the last size. Apart from `receive_settings`,
+        # so that the queued block does not keep the frame.
+        def enqueue_settings_ack(table_sizes)
           enqueue do
             table_sizes.each { |size| @encoder.resize(size) }
             ::Protocol::HTTP2::SettingsFrame.new.acknowledge
           end
-          @sink.writable
         end
 
         def receive_settings_ack
@@ -125,12 +131,11 @@ module ConnectRPC
           @peer_error_code = code unless code == ErrorCode::NO_ERROR
           refused = client? ? live_streams.select { |stream| stream.id > last_id } : []
           refused.each do |stream|
-            stream.record.refused_by_goaway(
-              StreamError.new("Refused by GOAWAY", code: ErrorCode::REFUSED_STREAM, remote: true)
-            )
+            error = StreamError.new("Refused by GOAWAY", code: ErrorCode::REFUSED_STREAM, remote: true)
+            stream.record.refused_by_goaway(error)
             # The peer may have sent frames before it decided, as with a
             # stream we reset.
-            close(stream, :reset)
+            close(stream, :reset, error)
           end
           notify_closed(refused)
           @sink.goaway(last_id, code, debug)
@@ -143,9 +148,15 @@ module ConnectRPC
           return if stream.credit < @local.latest.initial_window_size / 4
 
           stream.credit_queued = true
+          enqueue_stream_credit(stream.id)
+        end
+
+        # The frame can outlast its stream, so it keeps only the id.
+        def enqueue_stream_credit(id)
           enqueue do
-            stream.credit_queued = false
-            window_update_frame(stream.id, stream.take_credit) if stream.receiving?
+            stream = @records[id]
+            stream&.credit_queued = false
+            window_update_frame(id, stream.take_credit) if stream&.receiving?
           end
         end
 

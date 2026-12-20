@@ -14,7 +14,14 @@ module ConnectRPC
           @early = @headers_received = @head_written = @end_written = @reset_written = false
           # A peer reset that a failed head write still replaces.
           @provisional = @refused_by_goaway = false
+          @frames = 0
         end
+
+        # A frame of the stream was committed or queued, and then written or
+        # dropped. `settle_frame` returns `settled?`.
+        def add_frame = @frames += 1
+        def settle_frame = (@frames -= 1).zero? # rubocop:disable Naming/PredicateMethod
+        def settled? = @frames.zero?
 
         def decide(result, code: nil, error: nil)
           return if @result

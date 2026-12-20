@@ -3,6 +3,10 @@ module ConnectRPC
   module HTTP2
     VERSION: String
 
+    # Field names and values, with the pseudo-header fields first.
+    type fields = Array[[String, String]]
+    # What ServerConnection#goaway_received returns: last stream id, code, debug.
+    type goaway = [Integer, Integer, String]
     type result = :complete | :peer_reset | :local_reset | :refused | :unsent | :connection_lost
 
     class Error < StandardError
@@ -69,9 +73,11 @@ module ConnectRPC
     class Limits < Data
       attr_reader connection_window: Integer
       attr_reader control_frames: Integer
+      attr_reader frame_write_timeout: Numeric?
 
-      def self.new: (?connection_window: Integer, ?control_frames: Integer) -> instance
-      def with: (?connection_window: Integer, ?control_frames: Integer) -> self
+      def self.new: (?connection_window: Integer, ?control_frames: Integer,
+                     ?frame_write_timeout: Numeric?) -> instance
+      def with: (?connection_window: Integer, ?control_frames: Integer, ?frame_write_timeout: Numeric?) -> self
     end
 
     # How a stream ended. The engine builds it; `result` is nil while undecided.
@@ -85,6 +91,77 @@ module ConnectRPC
       def end_written?: () -> bool
       def reset_written?: () -> bool
       def unprocessed?: () -> bool
+    end
+
+    # A request that `accept` never returns.
+    class Rejection < Data
+      attr_reader reason: :malformed | :header_list_size | :extended_connect
+      attr_reader headers: fields
+    end
+
+    interface _Clock
+      def now: () -> Numeric
+      def sleep: (Numeric seconds) -> void
+    end
+
+    # Override the events you need. The methods must not yield, sleep or do IO.
+    class Observer
+      def frame_received: (Integer type, Integer stream_id, Integer length) -> void
+      def ping_received: (String payload) -> void
+      def ping_acknowledged: (String payload) -> void
+      def goaway_received: (Integer last_stream_id, Integer code, String debug) -> void
+      def stream_opened: (ServerStream stream) -> void
+      def stream_writing: (ServerStream stream, Integer type, Integer length) -> void
+      def capacity_changed: (Integer stream_count) -> void
+      def ended: (ConnectionError? error) -> void
+    end
+
+    # The server's end of a connection. `io` is a connected socket, an SSLSocket
+    # or an IO::Stream. Tasks are Async::Task objects.
+    class ServerConnection
+      def initialize: (untyped io, ?settings: Settings, ?limits: Limits, ?admit: ^(ServerStream) -> boolish | nil,
+                       ?reject: ^(Rejection) -> fields? | nil, ?observer: Observer?, ?clock: _Clock) -> void
+      def run: () { (ServerStream) -> void } -> ConnectionError?
+      def handshake: (?timeout: Numeric?) -> void
+      def start: (?parent: untyped) -> void
+      def accept: () -> ServerStream?
+      def goaway: (?Integer code, ?debug: String) -> Integer
+      def goaway_notice: (?debug: String) -> void
+      def ping: (String payload) -> void
+      def flush: (?timeout: Numeric?) -> bool
+      def abort: (Integer code, ?debug: String) -> void
+      def drain: (timeout: Numeric?, ?debug: String) -> void
+      def close: (?Exception? error, ?timeout: Numeric?) -> void
+      def stop: (?Exception? error) -> void
+      def reader: () -> untyped
+      def tasks: () -> Array[untyped]
+      def writers: () -> Array[untyped]
+      def open?: () -> bool
+      def error: () -> ConnectionError?
+      def goaway_received: () -> goaway?
+      def peer_settings: () -> Settings
+      def stream_count: () -> Integer
+    end
+
+    # One request and its response, from ServerConnection#accept or #run.
+    class ServerStream
+      def id: () -> Integer
+      def headers: () -> fields
+      def headers_only?: () -> bool
+      def read: (?timeout: Numeric?) -> String?
+      def trailers: () -> fields?
+      def write_headers: (fields headers, ?end_stream: bool) -> void
+      def write: (String bytes, ?end_stream: bool, ?timeout: Numeric?) -> void
+      def write_trailers: (fields trailers) -> void
+      def close_write: () -> void
+      def close_read: () -> void
+      def reset: (?Integer code) -> bool
+      def close: () -> void
+      def wait: (?timeout: Numeric?) -> Outcome
+      def outcome: () -> Outcome
+      def on_end: () { () -> void } -> void
+      def on_reset: () { (Integer code) -> void } -> void
+      def on_close: () { (Outcome outcome) -> void } -> void
     end
   end
 end

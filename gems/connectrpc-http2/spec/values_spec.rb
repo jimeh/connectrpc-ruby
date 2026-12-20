@@ -29,14 +29,20 @@ RSpec.describe ConnectRPC::HTTP2 do
   end
 
   describe ConnectRPC::HTTP2::Limits do
-    it "defaults to the initial window and 1,024 control frames, and checks its ranges" do
-      expect(described_class.new.to_h).to eq(connection_window: 65_535, control_frames: 1_024)
+    it "defaults to the initial window, 1,024 control frames and 60 seconds, and checks its ranges" do
+      expect(described_class.new.to_h).to eq(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60)
       expect(described_class.new(connection_window: 0x7fff_ffff, control_frames: 1).control_frames).to eq(1)
       [65_534, 0x8000_0000, nil].each do |value|
         expect { described_class.new(connection_window: value) }.to raise_error(ArgumentError, /connection_window/)
       end
       [0, nil].each do |value|
         expect { described_class.new(control_frames: value) }.to raise_error(ArgumentError, /control_frames/)
+      end
+      [0, 1.5, nil].each do |value|
+        expect(described_class.new(frame_write_timeout: value).frame_write_timeout).to eq(value)
+      end
+      [-1, Float::INFINITY, Float::NAN, "1"].each do |value|
+        expect { described_class.new(frame_write_timeout: value) }.to raise_error(ArgumentError, /frame_write_timeout/)
       end
     end
   end

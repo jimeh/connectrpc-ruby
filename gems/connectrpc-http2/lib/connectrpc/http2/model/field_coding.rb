@@ -19,10 +19,12 @@ module ConnectRPC
           @smallest = [@smallest || @final, @final].min
         end
 
+        # The dynamic table keeps what it is given, so the caller's strings are
+        # copied unless they cannot change.
         def encode(fields)
           compressor = ::Protocol::HPACK::Compressor.new(String.new(encoding: Encoding::BINARY), @context)
           update_table(compressor) if @final
-          compressor.encode(fields)
+          compressor.encode(fields.map { |field| field.map { |text| text.frozen? ? text : text.dup.freeze } })
         end
 
         private

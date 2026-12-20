@@ -17,9 +17,13 @@ command = ARGV.shift
 arguments = case command
             when "setup" then ["install"]
             when "test" then ["exec", "rspec", *ARGV]
-            when "check", "build", "package" then ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
-            else abort "Usage: run.rb setup|test|check|build|package"
+            when "exec" then ["exec", *ARGV]
+            when "check", "build", "package", "interop" then ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
+            else abort "Usage: run.rb setup|test|check|build|package|interop|exec"
             end
-puts "HTTP/2 engine package; Ruby #{RUBY_VERSION}; Bundler 4.0.23; Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
+# `exec` leaves stdout to the command.
+output = command == "exec" ? $stderr : $stdout
+output.puts "HTTP/2 engine package; Ruby #{RUBY_VERSION}; Bundler 4.0.23; " \
+            "Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
 $stdout.flush
 exec(environment, RbConfig.ruby, "-S", "bundle", "_4.0.23_", *arguments, chdir: package)

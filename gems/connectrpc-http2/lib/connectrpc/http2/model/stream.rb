@@ -12,6 +12,8 @@ module ConnectRPC
         attr_reader :headers
         # The peer's trailers, once they arrived.
         attr_accessor :trailers
+        # What stands for the stream outside the model, which does not use it.
+        attr_accessor :handle
 
         def initialize(outgoing: Message.new)
           @incoming = Message.new
@@ -38,6 +40,9 @@ module ConnectRPC
 
         # How the id closed, nil while it has not.
         attr_reader :closing
+        # What closed the stream, or nil: also after the outcome was decided
+        # otherwise, such as by an early response.
+        attr_reader :error
         attr_reader :incoming, :outgoing, :record, :request_method, :send_window, :receive_window
         # Receive credit to return to the peer, and whether a WINDOW_UPDATE
         # that takes it is queued.
@@ -50,6 +55,9 @@ module ConnectRPC
         def accepted? = @accepted
         def discarding? = @discarding
         def released? = @released
+        # Whether it is closed and none of its frames is still to be written or
+        # dropped.
+        def settled? = closed? && @record.settled?
         # A successful CONNECT: an ended direction does not end the other.
         def tunnel? = @tunnel
 
@@ -72,7 +80,11 @@ module ConnectRPC
         def report_end? = !@end_reported && (@end_reported = true)
         def tunnel! = @tunnel = true
         def accept = @accepted = true
-        def close(how) = @closing = Closing.new(how)
+
+        def close(how, error = nil)
+          @error = error
+          @closing = Closing.new(how)
+        end
 
         def adjust_send_window(bytes) = @send_window += bytes
         def adjust_receive_window(bytes) = @receive_window += bytes

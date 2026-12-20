@@ -634,6 +634,19 @@ description = "Install the HTTP/2 engine archive offline and load it alone"
 depends = ["http2:build"]
 run = "mise exec -- ruby gems/connectrpc-http2/scripts/run.rb package"
 
+[tasks."http2:interop"]
+description = "Run x/net's HTTP/2 client against the HTTP/2 engine's echo server and its README example"
+depends = ["http2:setup", "setup:interop"]
+tools.go = "1.27.3"
+env = { GOTOOLCHAIN = "local", GOWORK = "off", GOFLAGS = "-mod=readonly", GOMODCACHE = "{{config_root}}/vendor/interop/mod", GOCACHE = "{{config_root}}/vendor/interop/build" }
+run = "ruby gems/connectrpc-http2/scripts/run.rb interop"
+
+[tasks."http2:h2spec"]
+description = "Compare the HTTP/2 engine's h2c and TLS against the strict h2spec baseline"
+depends = ["http2:setup", "setup:h2spec"]
+tools."github:summerwind/h2spec" = "2.6.0"
+run = "ruby scripts/h2spec.rb http2"
+
 [tasks."http2:verify"]
 description = "Verify HTTP/2 engine specs, source and package"
 depends = ["http2:test", "http2:check", "http2:package"]
