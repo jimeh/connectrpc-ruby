@@ -151,6 +151,7 @@ files:
     peer: none
     engine: none
     except:
+      - { match: "counts a connection made late", role: server }
       - { match: "records a host's connection before", role: server }
   fallback_close_retirement_spec.rb:
     role: server

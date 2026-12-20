@@ -229,6 +229,9 @@ module EngineProbe
       # Marks the call as gRPC, which checks each field block we send.
       def grpc! = @stream.grpc_mark!
 
+      # The gRPC failure the stream's own checks recorded, or nil.
+      def grpc_error = @stream.grpc_error
+
       # Checks and sends one block of header or trailer fields.
       def send_fields(fields, end_stream: false)
         @stream.send_headers(fields, end_stream ? ::Protocol::HTTP2::END_STREAM : 0)
