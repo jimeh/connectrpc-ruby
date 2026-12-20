@@ -19,8 +19,8 @@ host's resident services did. The load average was 0.23 to 3.39. Everything ran 
 loopback, so absolute figures say little about a real network.
 
 It measured the whole matrix, 26 server and 26 client groups. Jim later reduced the
-gate to [12 of each](../../../docs/plans/http2-engine.md#compared-groups). He chose them
-before these results arrived, so they played no part in the choice.
+gate to [12 of each](../../../docs/plans/http2-engine.md#compared-groups). These were
+chosen before the results arrived, which therefore played no part in the choice.
 
 ## Outcome
 
