@@ -125,9 +125,10 @@ never released. Reverting the line turns releases off again.
 
 Once it is on, the next run opens a release PR if main has a releasing commit
 (`feat:`, `fix:` or a breaking change) that touches `gems/connectrpc-http2/`, or
-a commit there with a `Release-As: 0.1.0` footer. Otherwise it waits for one. The
-engine's commits on main so far are not releasing ones, but any earlier commit
-counts, not only those after the switch.
+a commit there with a `Release-As: 0.1.0` footer. An [empty
+commit](#which-commits-release-a-unit) with such a message counts too. Otherwise
+it waits for one. Commits from before the switch count as well; none of them is a
+releasing one at the time of writing.
 
 For the first release, in this order:
 

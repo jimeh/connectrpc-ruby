@@ -99,15 +99,19 @@ class ReleaseTree
 
   def gemspec(gem) = gem == "connectrpc" ? "#{gem}.gemspec" : "gems/#{gem}/#{gem}.gemspec"
 
+  # However the gemspec declares it.
   def drop_engine(gem)
-    edit(gemspec(gem)) { |text| text.gsub(/^ *spec\.add_(?:runtime_)?dependency\W+#{ENGINE}["'].*\n/, "") }
+    append(gemspec(gem), "spec.dependencies.reject! { |dependency| dependency.name == #{ENGINE.dump} }")
   end
 
   # Declares a dependency of connectrpc-async on the engine.
   def need_engine(*requirements)
-    edit(gemspec("connectrpc-async")) do |text|
-      text.sub(/^end\n\z/, "  spec.add_dependency #{[ENGINE, *requirements].map(&:dump).join(', ')}\nend\n")
-    end
+    append(gemspec("connectrpc-async"), "spec.add_dependency #{[ENGINE, *requirements].map(&:dump).join(', ')}")
+  end
+
+  # Adds a last line to a gemspec's block.
+  def append(gemspec, line)
+    edit(gemspec) { |text| text.sub(/^end\n\z/) { "  #{line}\nend\n" } }
   end
 
   # Runs scripts/release.rb from the tree, or another copy of the script.
