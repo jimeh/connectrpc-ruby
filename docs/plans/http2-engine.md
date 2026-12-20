@@ -467,9 +467,12 @@ Three consequences for the adapter:
 default until the flip) or `owned`. Any other value, the empty string included,
 raises `ArgumentError` from the require. A role without an owned implementation
 always uses `upstream`; when `owned` was requested, the process then warns once
-on stderr and names those roles, so a conformance, interop or soak run shows
-that it did not get what it asked for. The bench harness refuses such a run and
-the spec suites fail it. The variable is development and CI tooling, documented
+on stderr and names those roles. A tool may send stderr to a file, so the
+warning alone is not enough: the Async and Falcon `scripts/run.rb`, which start
+every spec, conformance, interop, h2spec and lifecycle campaign run, refuse when
+no role has the requested engine and otherwise print each role's
+(`scripts/h2_engine.rb`). The bench harness refuses a run whose measured side
+uses another engine, and the dual-engine specs fail on one. The variable is development and CI tooling, documented
 in [development](../development.md#http2-engine-probes-and-selections) like the
 `CONNECTRPC_FUZZ_*` variables, and not part of the [supported
 contract](../support.md#application-apis-extension-spis-and-internals). No
@@ -1740,7 +1743,7 @@ cover production code and are inferred unless marked measured.
   `ServerUpkeep`, `KeepaliveMonitor` and `Application` calling only those.
   `Ingress` and `RackGuard` already did. The control writer and the write
   watchdog now belong to `ServerConnection`, and `ServerUpkeep` keeps policy
-  only. The library diff is 339 added and 196 removed lines; about 50 of the
+  only. The library diff is 345 added and 196 removed lines; about 50 of the
   added ones are the contract's comment, and 40 moved within a file.
 - **Cost,** counted from the code:
   - Per connection: no new object that stays. The control writer and the

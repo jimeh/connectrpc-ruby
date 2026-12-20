@@ -912,8 +912,9 @@ engine served every server connection it made.
 once, when it is required, and raises `ArgumentError` for any other value, the
 empty string included. A role without the requested engine uses upstream, and
 the process warns once on stderr with the roles that do. No role has an owned
-engine yet, so `owned` always warns, the dual-engine server set fails, and the
-benchmark harness refuses the run.
+engine yet, so `owned` always warns, and the Async and Falcon spec, conformance,
+interop, h2spec and lifecycle campaign tasks and the benchmark harness refuse
+the run.
 
 ### Async property tests
 

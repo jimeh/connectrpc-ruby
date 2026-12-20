@@ -46,7 +46,8 @@ module ConnectRPC
       #   tasks; `stream_opened`, `changed`, `frame_read` (before the frame is
       #   applied) and `ping_acknowledged`; `abort` when a write or the reader
       #   fails, unless `outlives_peer?` or `peer_departed?` leaves the end to a
-      #   drain; and the state it reads, such as `finished?`, `finishing?` and
+      #   drain, when a failed reader calls `peer_departed!` instead; and the
+      #   state it reads, such as `finished?`, `finishing?` and
       #   `retirement_error`.
       # - ServerUpkeep: `stream_written` before a HEADERS or DATA frame is
       #   encoded, and `answers_pings?`. For a PING, in this order:
@@ -55,7 +56,9 @@ module ConnectRPC
       #   observers must not yield calls it from a task of its own.
       # - ServerSession: `reserve_admission(stream)`, which never yields,
       #   `refuse_admission(request, written)`, which may, and
-      #   `complete_admission(stream)` as a dispatch worker ends.
+      #   `complete_admission(stream)` as a dispatch worker ends. `written` is
+      #   the refusal's handle, whose `value` is also what `wait` returned, or
+      #   nil until then.
       module H2
         # Development tooling; see docs/development.md.
         VARIABLE = "CONNECTRPC_ASYNC_H2_ENGINE"
@@ -76,6 +79,9 @@ module ConnectRPC
           def self.server(io, **) = ServerConnection.new(io).configure(**)
         end
 
+        # What builds a server connection of each engine.
+        SERVERS = { upstream: Upstream }.freeze
+
         class << self
           # Each role's engine when `name` is requested.
           def select(name)
@@ -95,7 +101,7 @@ module ConnectRPC
           def engine(role) = ENGINES.fetch(role)
 
           # A server connection of the selected engine on `io`.
-          def server(io, **) = Upstream.server(io, **)
+          def server(io, **) = SERVERS.fetch(engine(:server)).server(io, **)
         end
 
         requested = ENV.fetch(VARIABLE, "upstream")

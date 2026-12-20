@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "open3"
 require_relative "support/perturbed_require"
 
 RSpec.describe "HTTP/2 engine selector" do
@@ -37,6 +38,19 @@ RSpec.describe "HTTP/2 engine selector" do
       output = require_with(value)
       expect(output.scan(upstream.inspect).size).to eq(2), output
       expect(output.scan("connectrpc-async: #{h2::VARIABLE}").size).to eq(warnings), output
+    end
+  end
+
+  # scripts/run.rb starts every suite, and some send the gem's warning to a file.
+  { "upstream" => "HTTP/2 engines: client upstream, server upstream",
+    "owned" => "Refused: no HTTP/2 role has the requested owned engine" }.each do |value, message|
+    it "#{value == 'owned' ? 'refuses' : 'runs'} a command of run.rb with #{value} requested" do
+      run = File.expand_path("../scripts/run.rb", __dir__)
+      output, status = Bundler.with_original_env do
+        Open3.capture2e({ h2::VARIABLE => value }, RbConfig.ruby, run, "exec", "ruby", "-e", "puts :ran")
+      end
+      expect(output).to include(message)
+      expect([status.success?, output.lines(chomp: true).include?("ran")]).to eq([value != "owned"] * 2), output
     end
   end
 
