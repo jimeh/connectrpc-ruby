@@ -951,30 +951,32 @@ RSpec.describe Bench::Gate do
       expect(report).not_to include("| rapid-reset | async | default | control queue |")
     end
 
-    it "shows both engines' sibling p99s side by side and judges none, except where too few calls make one" do
-      window = ->(p99, ok = 100) { { "ok" => ok, "latency_ms" => { "p99" => p99 } } }
+    it "shows both engines' sibling p99s side by side with a small count of calls, and judges none" do
+      window = ->(p99, ok = 100) { { "ok" => ok, "latency_ms" => { "p99" => p99 }.compact } }
       rendered = render(compared(items: %w[hardening])) do |unit|
         attack = unit.engine == "owned" ? window.call(900.04) : window.call(8.25, 99)
+        none = unit.engine == "owned" ? nil : { "baseline" => window.call(4.0), "attack" => window.call(nil, 0) }
         BenchGateSpec.probe_records(unit, { %w[stalled-bodies async default] =>
-                                              { "windows" => { "baseline" => window.call(4.0), "attack" => attack } } })
+                                              { "windows" => { "baseline" => window.call(4.0), "attack" => attack } },
+                                            %w[ping-flood async default] => { "windows" => none } })
       end
       expect(rendered).to include(
         "| Process | upstream, before | upstream, attack | owned, before | owned, attack |",
-        "| stalled-bodies | async | default | server | 4.0 | - | 4.0 | 900.0 |",
+        "| stalled-bodies | async | default | server | 4.0 | 8.2 (99 calls) | 4.0 | 900.0 |",
+        "| ping-flood | async | default | server | 4.0 | - | not measured | not measured |",
         "| stalled-bodies | async | default | pass | pass |"
       )
     end
 
     it "reads a gate from before --full as the whole matrix that it measured" do
-      render(plan(full: true, items: %w[server], groups: %w[host-connect-16b-c8])) do |unit|
-        BenchGateSpec.records(unit)
-      end
+      settings = { full: true, items: %w[server client], groups: %w[host-connect-16b-c8] }
+      render(plan(**settings)) { |unit| BenchGateSpec.records(unit) }
       file = File.join(gate, "gate.json")
       data = JSON.parse(File.read(file))
       data["settings"].delete("full")
       File.write(file, JSON.generate(data))
-      expect(report.render).to include("- Server and client groups: every group of the matrix",
-                                       "Units measured: 4 of 4")
+      expect(report.render).to include("- Speed groups: 1 of the matrix's 26 server groups, 0 of the matrix's 26 " \
+                                       "client groups; the gate compares `*-16b-c1`", "Units measured: 4 of 4")
     end
 
     it "shows each engine's own limit of a differing condition where the limits differ" do

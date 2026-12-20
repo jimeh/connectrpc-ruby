@@ -6,7 +6,7 @@ Limits and method: `docs/plans/http2-engine.md`, D8. This report is an upstream 
 - Machine: ryzen5-5600gt-kvm; AMD Ryzen 5 5600GT with Radeon Graphics, 6 logical CPUs; kernel 6.8.0-147-generic
 - CPU pinning: client 0-1, server 2-3, driver 4-5; the soak is unpinned
 - Rubies: 3.4.12, 4.0.9; items: server, client, memory, soak, hardening
-- Server and client groups: every group of the matrix, also those that the gate does not need
+- Speed groups: 26 of the matrix's 26 server groups, 26 of the matrix's 26 client groups; the gate compares `*-16b-c1`, `*-1k-c1`, `*-1k-c64`, `*-64k-c8`, `*-1m-c8`
 - Passes: upstream, upstream; rounds 3, groups extended to 5: 3
 - Load average (1 min) at the units' starts and ends: 0.23 to 3.39
 - Units measured: 280 of 280
@@ -385,7 +385,7 @@ The probes' own verdicts (`docs/plans/hardening-probes.md`), from one pass per e
 | idle-sockets | falcon | recommended-mtls | pass |
 | http1-head-flood | falcon | recommended-mtls | pass |
 
-Sibling p99 latency in ms, before the attack and during it. It is for information and decides nothing: the limit is among the probes' conditions, and `stalled-bodies` has none. A window with fewer than 100 successful calls shows `-`.
+Sibling p99 latency in ms, before the attack and during it. It is for information and decides nothing: the limit is among the probes' conditions, and `stalled-bodies` has none. A window with fewer than 100 successful calls has their number beside it, since its p99 is little more than the slowest call. `-` means that no call succeeded.
 
 | Probe | Host | Configuration | Process | upstream, before | upstream, attack |
 | --- | --- | --- | --- | --- | --- |
@@ -398,7 +398,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb | async | default | attacked | 2.8 | 5.4 |
 | hpack-bomb-frame | async | default | attacked | 3.6 | 5.7 |
 | hpack-integer | async | default | attacked | 3.6 | 2.9 |
-| stalled-bodies | async | default | attacked | 4.0 | - |
+| stalled-bodies | async | default | attacked | 4.0 | 13.3 (10 calls) |
 | idle-sockets | async | default | attacked | 4.4 | 2.6 |
 | rapid-reset | async | recommended-tls | attacked | 4.9 | 8.8 |
 | rapid-reset | async | recommended-tls | other | 3.6 | 3.0 |
@@ -418,7 +418,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | async | recommended-tls | other | 3.7 | 2.7 |
 | hpack-integer | async | recommended-tls | attacked | 4.2 | 3.1 |
 | hpack-integer | async | recommended-tls | other | 3.4 | 2.8 |
-| stalled-bodies | async | recommended-tls | attacked | 4.2 | - |
+| stalled-bodies | async | recommended-tls | attacked | 4.2 | 17.4 (27 calls) |
 | stalled-bodies | async | recommended-tls | other | 3.2 | 2.5 |
 | idle-sockets | async | recommended-tls | attacked | 4.1 | 3.1 |
 | idle-sockets | async | recommended-tls | other | 4.8 | 2.8 |
@@ -440,7 +440,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | async | recommended-mtls | other | 4.2 | 3.2 |
 | hpack-integer | async | recommended-mtls | attacked | 4.1 | 3.6 |
 | hpack-integer | async | recommended-mtls | other | 4.1 | 3.2 |
-| stalled-bodies | async | recommended-mtls | attacked | 3.4 | - |
+| stalled-bodies | async | recommended-mtls | attacked | 3.4 | 22.2 (27 calls) |
 | stalled-bodies | async | recommended-mtls | other | 4.0 | 2.9 |
 | idle-sockets | async | recommended-mtls | attacked | 5.3 | 3.3 |
 | idle-sockets | async | recommended-mtls | other | 5.3 | 3.2 |
@@ -453,7 +453,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb | falcon | default | attacked | 3.6 | 9.4 |
 | hpack-bomb-frame | falcon | default | attacked | 3.9 | 6.9 |
 | hpack-integer | falcon | default | attacked | 3.6 | 2.8 |
-| stalled-bodies | falcon | default | attacked | 3.1 | - |
+| stalled-bodies | falcon | default | attacked | 3.1 | 12.7 (10 calls) |
 | idle-sockets | falcon | default | attacked | 3.3 | 2.9 |
 | http1-head-flood | falcon | default | attacked | 3.0 | 10.7 |
 | rapid-reset | falcon | recommended-tls | attacked | 4.0 | 9.4 |
@@ -474,7 +474,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | falcon | recommended-tls | other | 3.3 | 2.4 |
 | hpack-integer | falcon | recommended-tls | attacked | 4.0 | 2.9 |
 | hpack-integer | falcon | recommended-tls | other | 3.7 | 2.6 |
-| stalled-bodies | falcon | recommended-tls | attacked | 3.7 | - |
+| stalled-bodies | falcon | recommended-tls | attacked | 3.7 | 18.9 (62 calls) |
 | stalled-bodies | falcon | recommended-tls | other | 3.4 | 2.4 |
 | idle-sockets | falcon | recommended-tls | attacked | 3.4 | 3.0 |
 | idle-sockets | falcon | recommended-tls | other | 3.6 | 2.9 |
@@ -498,7 +498,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | falcon | recommended-mtls | other | 4.3 | 3.8 |
 | hpack-integer | falcon | recommended-mtls | attacked | 3.2 | 3.5 |
 | hpack-integer | falcon | recommended-mtls | other | 4.2 | 3.4 |
-| stalled-bodies | falcon | recommended-mtls | attacked | 3.7 | - |
+| stalled-bodies | falcon | recommended-mtls | attacked | 3.7 | 29.3 (34 calls) |
 | stalled-bodies | falcon | recommended-mtls | other | 3.9 | 2.9 |
 | idle-sockets | falcon | recommended-mtls | attacked | 3.9 | 3.3 |
 | idle-sockets | falcon | recommended-mtls | other | 4.5 | 3.5 |
@@ -847,7 +847,7 @@ The probes' own verdicts (`docs/plans/hardening-probes.md`), from one pass per e
 | idle-sockets | falcon | recommended-mtls | pass |
 | http1-head-flood | falcon | recommended-mtls | pass |
 
-Sibling p99 latency in ms, before the attack and during it. It is for information and decides nothing: the limit is among the probes' conditions, and `stalled-bodies` has none. A window with fewer than 100 successful calls shows `-`.
+Sibling p99 latency in ms, before the attack and during it. It is for information and decides nothing: the limit is among the probes' conditions, and `stalled-bodies` has none. A window with fewer than 100 successful calls has their number beside it, since its p99 is little more than the slowest call. `-` means that no call succeeded.
 
 | Probe | Host | Configuration | Process | upstream, before | upstream, attack |
 | --- | --- | --- | --- | --- | --- |
@@ -860,7 +860,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb | async | default | attacked | 3.6 | 5.5 |
 | hpack-bomb-frame | async | default | attacked | 2.8 | 4.1 |
 | hpack-integer | async | default | attacked | 3.4 | 2.3 |
-| stalled-bodies | async | default | attacked | 3.4 | - |
+| stalled-bodies | async | default | attacked | 3.4 | 10.7 (10 calls) |
 | idle-sockets | async | default | attacked | 3.1 | 2.5 |
 | rapid-reset | async | recommended-tls | attacked | 3.3 | 8.8 |
 | rapid-reset | async | recommended-tls | other | 3.5 | 2.6 |
@@ -880,7 +880,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | async | recommended-tls | other | 3.8 | 2.6 |
 | hpack-integer | async | recommended-tls | attacked | 4.4 | 2.9 |
 | hpack-integer | async | recommended-tls | other | 2.4 | 3.4 |
-| stalled-bodies | async | recommended-tls | attacked | 3.2 | - |
+| stalled-bodies | async | recommended-tls | attacked | 3.2 | 14.7 (28 calls) |
 | stalled-bodies | async | recommended-tls | other | 3.0 | 2.2 |
 | idle-sockets | async | recommended-tls | attacked | 3.5 | 2.7 |
 | idle-sockets | async | recommended-tls | other | 3.8 | 2.5 |
@@ -902,7 +902,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | async | recommended-mtls | other | 4.3 | 3.4 |
 | hpack-integer | async | recommended-mtls | attacked | 3.8 | 3.2 |
 | hpack-integer | async | recommended-mtls | other | 4.4 | 3.5 |
-| stalled-bodies | async | recommended-mtls | attacked | 4.7 | - |
+| stalled-bodies | async | recommended-mtls | attacked | 4.7 | 23.6 (27 calls) |
 | stalled-bodies | async | recommended-mtls | other | 3.4 | 2.7 |
 | idle-sockets | async | recommended-mtls | attacked | 4.2 | 3.0 |
 | idle-sockets | async | recommended-mtls | other | 4.2 | 3.0 |
@@ -915,7 +915,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb | falcon | default | attacked | 3.6 | 4.3 |
 | hpack-bomb-frame | falcon | default | attacked | 3.9 | 5.6 |
 | hpack-integer | falcon | default | attacked | 4.3 | 2.6 |
-| stalled-bodies | falcon | default | attacked | 3.1 | - |
+| stalled-bodies | falcon | default | attacked | 3.1 | 12.0 (10 calls) |
 | idle-sockets | falcon | default | attacked | 3.6 | 2.5 |
 | http1-head-flood | falcon | default | attacked | 4.0 | 10.6 |
 | rapid-reset | falcon | recommended-tls | attacked | 4.2 | 9.0 |
@@ -936,7 +936,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | falcon | recommended-tls | other | 3.6 | 3.5 |
 | hpack-integer | falcon | recommended-tls | attacked | 4.0 | 3.3 |
 | hpack-integer | falcon | recommended-tls | other | 4.0 | 2.8 |
-| stalled-bodies | falcon | recommended-tls | attacked | 4.1 | - |
+| stalled-bodies | falcon | recommended-tls | attacked | 4.1 | 17.4 (36 calls) |
 | stalled-bodies | falcon | recommended-tls | other | 3.6 | 2.5 |
 | idle-sockets | falcon | recommended-tls | attacked | 3.9 | 2.8 |
 | idle-sockets | falcon | recommended-tls | other | 3.7 | 2.6 |
@@ -960,7 +960,7 @@ Sibling p99 latency in ms, before the attack and during it. It is for informatio
 | hpack-bomb-frame | falcon | recommended-mtls | other | 4.1 | 2.9 |
 | hpack-integer | falcon | recommended-mtls | attacked | 3.8 | 3.4 |
 | hpack-integer | falcon | recommended-mtls | other | 4.2 | 3.4 |
-| stalled-bodies | falcon | recommended-mtls | attacked | 4.9 | - |
+| stalled-bodies | falcon | recommended-mtls | attacked | 4.9 | 24.4 (43 calls) |
 | stalled-bodies | falcon | recommended-mtls | other | 4.7 | 3.3 |
 | idle-sockets | falcon | recommended-mtls | attacked | 7.1 | 3.4 |
 | idle-sockets | falcon | recommended-mtls | other | 8.6 | 3.2 |

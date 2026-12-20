@@ -150,7 +150,7 @@ module Bench
           "- CPU pinning: #{pinning}",
           "- Rubies: #{@plan.rubies.join(', ')}; items: #{@plan.items.join(', ')}" \
           "#{"; groups: #{@plan.settings['groups'].join(', ')}" if @plan.settings['groups']}",
-          *("- Server and client groups: #{speed_groups}" if @plan.items.intersect?(Plan::SPEED_ITEMS)),
+          *("- Speed groups: #{speed_groups}" if @plan.items.intersect?(Plan::SPEED_ITEMS)),
           "- Passes: #{@plan.engines.join(', ')}; rounds #{rounds}",
           "- Load average (1 min) at the units' starts and ends: " \
           "#{loads.empty? ? 'unknown' : loads.minmax.join(' to ')}",
@@ -169,9 +169,11 @@ module Bench
       end
 
       def speed_groups
-        return "every group of the matrix, also those that the gate does not need" if @plan.settings["full"]
-
-        "those that the gate compares (`#{Plan::GATE_SPEED_GROUPS.join('`, `')}`)"
+        counts = (@plan.items & Plan::SPEED_ITEMS).map do |item|
+          matrix = Plan.new({ "items" => [item], "full" => true })
+          "#{@plan.groups(item).size} of the matrix's #{matrix.groups(item).size} #{item} groups"
+        end
+        "#{counts.join(', ')}; the gate compares `#{Plan::GATE_SPEED_GROUPS.join('`, `')}`"
       end
 
       # The soak takes no CPU sets.
@@ -369,11 +371,12 @@ module Bench
       def latencies(keys, passes, names)
         line("Sibling p99 latency in ms, before the attack and during it. It is for information and decides nothing: " \
              "the limit is among the probes' conditions, and `stalled-bodies` has none. A window with fewer than " \
-             "#{Hardening::Verdict::P99_CALLS} successful calls shows `-`.")
+             "#{Hardening::Verdict::P99_CALLS} successful calls has their number beside it, since its p99 is little " \
+             "more than the slowest call. `-` means that no call succeeded.")
         rows = keys.flat_map do |key|
           measured = passes.map { |probes| sibling_p99(probes[key]) }
           measured.flat_map(&:keys).uniq.map do |role|
-            [*key, role, *measured.flat_map { |processes| processes.fetch(role, ["-", "-"]) }]
+            [*key, role, *measured.flat_map { |processes| processes.fetch(role, [Verdict::NOT_MEASURED] * 2) }]
           end
         end
         table(["Probe", "Host", "Configuration", "Process",
@@ -384,11 +387,17 @@ module Bench
       def sibling_p99(probe)
         probe.to_h.dig("report", "processes").to_a.to_h do |process|
           [process["role"], %w[baseline attack].map do |window|
-            tally = process.dig("sibling", "windows", window).to_h
-            enough = tally["ok"].to_i >= Hardening::Verdict::P99_CALLS
-            enough ? format("%.1f", tally.dig("latency_ms", "p99")) : "-"
+            p99_cell(process.dig("sibling", "windows", window))
           end]
         end
+      end
+
+      def p99_cell(tally)
+        return Verdict::NOT_MEASURED unless tally
+        return "-" unless (p99 = tally.dig("latency_ms", "p99"))
+
+        few = " (#{tally['ok']} calls)" if tally["ok"] < Hardening::Verdict::P99_CALLS
+        "#{format('%.1f', p99)}#{few}"
       end
 
       # Only passes that measured the probe can differ from each other.

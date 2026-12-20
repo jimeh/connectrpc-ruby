@@ -12,7 +12,7 @@ mise run bench:gate:report -- bench/results/2026-12-20-h2-engine-baseline
 ```
 
 The run used revision `8002f1bf`, on Ruby 3.4.12 and 4.0.9, from 00:01 to 09:40 UTC
-on 2026-12-20. The machine was the 6-vCPU KVM guest on a Ryzen 5 5600GT that earlier
+on 2026-12-20, with the first unit at 00:02. The machine was the 6-vCPU KVM guest on a Ryzen 5 5600GT that earlier
 baselines used. The client had CPUs 0-1, the server 2-3 and the load driver 4-5; the
 soak was unpinned. No other build, test or benchmark ran in that time, but the
 host's resident services did. The load average was 0.23 to 3.39. Everything ran on
@@ -66,7 +66,8 @@ Before an attack, sibling calls had a p99 of 2.4 to 8.8 ms, 3.9 ms in the median
 230 measurements. Where the 25 ms floor applies, the highest p99 during an attack was
 14.2 ms, in `window-update-flood` on 3.4.12, in the process that was not attacked.
 No probe was near the floor, and Jim confirmed it as final. Stalled bodies have no such
-limit and reached 29.3 ms.
+limit. Under them the attacked process served only a few sibling calls, so it has no
+meaningful p99: the highest, 29.3 ms, is that of 34 calls.
 
 ## What it does not show
 

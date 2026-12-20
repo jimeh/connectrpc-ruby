@@ -1117,6 +1117,7 @@ set counts as an incomplete gate.
 The server and the client comparison run separately, each before its own flip. The
 server's has the `host-*` and `push-*` groups, the soak and the probes, about 9.2
 hours. The client's has the `warm-*`, `fresh-*` and `fleet-*` groups, about 3.3.
+The report of each names the other role's items as left out, which is expected.
 **To do before the server comparison:** `bench:load-soak` takes one engine for both
 roles and refuses `owned` while the client has no owned engine, although the gate
 judges only its servers. The soak has to accept an upstream client there.
@@ -1663,7 +1664,7 @@ or to notify. The deleted adapter stays recoverable from the phase 5 and phase
   `max_concurrent_streams`, several processes).
 - **Parity drift.** Behaviour the specs do not pin can change silently. The
   phase 0b spec move and running every suite on both engines limit that, and
-  the gate needs the full matrix.
+  the gate needs every suite to pass on the owned engine.
 - **Estimates.** The size ranges are inferences; the phase 1b stop point exists
   so the prototype tests them early.
 - **Two engines in CI** cost about 46 extra runner-minutes per affected run
@@ -1782,7 +1783,8 @@ Adopted:
   not 502, and #352 added 53 lines to `connection.rb`, not 29.
 
 No finding was rejected. The thresholds in the gate and the small-DATA
-decision stay provisional until phases 0a and 3 measure them. The reviewer ran
+decision were provisional until phases 0a and 3 measure them; phase 0a has since
+made the thresholds [final](#gono-go-gate-for-flipping-the-default). The reviewer ran
 no tests and did not check upstream activity, CI timings or the grpc-go and
 C-core figures beyond the issues and the report.
 
