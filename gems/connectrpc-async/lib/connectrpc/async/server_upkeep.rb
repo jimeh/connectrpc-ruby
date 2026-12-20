@@ -90,7 +90,25 @@ module ConnectRPC
         # writer never restarts.
         def stopped? = @stopped
 
+        # The reader already decoded the refused stream's header block, and
+        # created no stream for it; only its reset is sent.
+        def refuse(stream_id) = write_reset(stream_id, ::Protocol::HTTP2::Error::REFUSED_STREAM)
+
+        # Resets an open stream without yielding: the stream closes at once
+        # and its reset is queued. The promise resolves once it is written.
+        def reset(stream, code)
+          written = write_reset(stream.id, code)
+          stream.close!(code)
+          written
+        end
+
         private
+
+        def write_reset(stream_id, code)
+          frame = ::Protocol::HTTP2::ResetStreamFrame.new(stream_id)
+          frame.pack(code)
+          write(frame)
+        end
 
         # Once the peer left a drain, the drain alone ends the connection, so a
         # failed write stops only this writer. Such a write can still run: a
@@ -372,10 +390,10 @@ module ConnectRPC
         end
       end
 
-      # Server-side upkeep of one HTTP/2 connection: its control frames and
-      # stream refusals, the frame write bound, answering and policing client
-      # PINGs, server keepalive PINGs, and the graceful idle, age and close
-      # drains. Every timer uses the session's clock.
+      # Server-side upkeep of one HTTP/2 connection: policing client PINGs,
+      # server keepalive PINGs, and the graceful idle, age and close drains. It
+      # decides, and the connection writes the frames (see H2). Every timer uses
+      # the session's clock.
       #
       # A drain mirrors grpc-go: a heads-up GOAWAY(2^31-1) and a drain PING,
       # then, on that PING's ACK or after 5 seconds, a cutoff GOAWAY naming the
@@ -385,31 +403,24 @@ module ConnectRPC
       # Session close and TLS retirement take over once the cutoff is written.
       class ServerUpkeep
         DRAIN_PING = [1, 6, 1, 8, 0, 3, 3, 9].pack("C*").freeze
-        MAX_STREAM_ID = 0x7fff_ffff
         ACK_SECONDS = 5
         EOF_SECONDS = 1
         # ServerKeepalive's default timeout, bounding control frames without
         # server keepalive.
         CONTROL_SECONDS = 20
 
-        attr_reader :cutoff
-
-        def initialize(resource, parent:, clock:, random:, keepalive:, idle_timeout:, write_timeout: nil)
+        def initialize(resource, parent:, clock:, random:, keepalive:, idle_timeout:)
           @resource = resource
           @parent = parent
           @clock = clock
           @random = random
           @keepalive = keepalive
           @idle_timeout = idle_timeout
-          @watchdog = WriteWatchdog.new(resource, clock: clock, timeout: write_timeout, progress: true) if write_timeout
-          @writer = ControlWriter.new(resource, clock: clock, timeout: keepalive&.timeout || CONTROL_SECONDS,
-                                                writes: @watchdog)
           if keepalive&.min_time
             @strikes = PingStrikes.new(clock: clock, min_time: keepalive.min_time,
                                        permit_without_calls: keepalive.permit_without_calls)
           end
           @idle_since = clock.now
-          @cutoff = nil
           # Resolves true once a cutoff GOAWAY is written, by a drain or a
           # too_many_pings decision, or false if neither can write one.
           @cutoff_written = ::Async::Promise.new
@@ -421,8 +432,7 @@ module ConnectRPC
         # Starting each task can yield. A connection that starts retiring or
         # draining meanwhile, after its upkeep was stopped, gets no more.
         def start
-          @writer.start(@parent)
-          @watchdog.start(@parent) if @watchdog && !@resource.finished?
+          @resource.connection.start_control(@parent)
           if (time = @keepalive&.time) && upkeep?
             @resource.keep_alive(@parent, clock: @clock, time: time, timeout: @keepalive.timeout, always: true)
           end
@@ -438,12 +448,10 @@ module ConnectRPC
         # Whether a too_many_pings decision is ending the connection.
         def violated? = @violated
 
-        # A client PING, decided before anything can yield; the reader never
-        # writes its ACK or the GOAWAY itself.
-        def ping(frame)
-          violation = !@violated && @strikes&.violation?(calls: !@resource.connection.streams.empty?)
-          @writer.write(frame.acknowledge)
-          violate if violation
+        # Whether a client PING is one too many, decided without yielding. The
+        # connection queues the PING's ACK before it reports the violation.
+        def ping_violation?
+          !@violated && !!@strikes&.violation?(calls: @resource.connection.open_stream_count.positive?)
         end
 
         def acknowledged(payload)
@@ -452,33 +460,9 @@ module ConnectRPC
 
         def stream_written = @strikes&.reset
 
-        # Connection credit and the receive-window estimator's WINDOW_UPDATE,
-        # SETTINGS and PING frames, queued in order without yielding.
-        def send_receive_window(frames) = frames.each { |frame| @writer.write(frame) }
-
-        # Whether the control writer stopped. Frames queued to it are dropped.
-        def writer_stopped? = @writer.stopped?
-
-        def write_started = @watchdog&.write_started
-        def write_finished = @watchdog&.write_finished
-
         # Idle time counts from when the last stream and handler finished, not
         # from other frames, so PINGs cannot extend it.
         def stream_opened = @idle_since = nil
-
-        def refuse?(stream_id) = !@cutoff.nil? && stream_id > @cutoff
-
-        # The reader already decoded the refused stream's header block, and
-        # created no stream for it; only its reset is sent.
-        def refuse(stream_id) = write_reset(stream_id, ::Protocol::HTTP2::Error::REFUSED_STREAM)
-
-        # Resets an open stream without yielding: the stream closes at once
-        # and its reset is queued. The promise resolves once it is written.
-        def reset(stream, code)
-          written = write_reset(stream.id, code)
-          stream.close!(code)
-          written
-        end
 
         # Starts a drain unless one is running or the connection is already
         # ending. Returns the cutoff promise; a drain that cannot start leaves
@@ -492,6 +476,46 @@ module ConnectRPC
             end
           end
           @cutoff_written
+        end
+
+        # Like grpc-go, the GOAWAY ends the connection even while streams run.
+        # It must be written within CONTROL_WRITE_SECONDS of this decision.
+        # Its supervisor keeps that bound and the EOF bound below even when a
+        # session drain takes over and stops ordinary upkeep.
+        def violate
+          @violated = true
+          # The decision ends every running call, as grpc-go closes the
+          # transport after this GOAWAY.
+          escapes = @resource.cancel_processing
+          written = @resource.connection.goaway("too_many_pings", code: ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
+          maintain(supervisor: true) do |task|
+            timer = ::Async::Task.new(task, finished: false) do
+              @clock.sleep(CONTROL_WRITE_SECONDS)
+              @resource.abort(IOError.new("HTTP/2 too_many_pings GOAWAY was not written"))
+            end
+            timer.run
+            sent = written.wait
+            @cutoff_written.resolve(sent)
+            # A GOAWAY a stopped writer refused or dropped still ends the
+            # connection at this bound, unless a drain already wrote its final
+            # GOAWAY and owns the connection; then the EOF bound below applies.
+            next timer.wait unless sent || @resource.finishing?
+
+            Internal.cancel(timer)
+            next if @resource.quiesce(@parent, clock: @clock, within: EOF_SECONDS)
+
+            # An existing drain owns the connection under its own grace; the
+            # violation still ends it within the EOF bound.
+            @clock.sleep(EOF_SECONDS)
+            @resource.abort(IOError.new("HTTP/2 connection ended after too_many_pings"))
+          ensure
+            Internal.cancel(timer)
+            @cutoff_written.resolve(false)
+          end
+        ensure
+          # A listener's escape skips none of the decision above, and is
+          # raised even when a later step of it failed.
+          Internal::Teardown.finish(escapes) if escapes
         end
 
         private
@@ -537,12 +561,11 @@ module ConnectRPC
 
         def run_drain(reason)
           acknowledged = @acknowledged = ::Async::Promise.new
-          @writer.write(goaway(MAX_STREAM_ID, ::Protocol::HTTP2::Error::NO_ERROR, reason))
-          ping = ::Protocol::HTTP2::PingFrame.new
-          ping.pack(DRAIN_PING)
+          connection = @resource.connection
+          connection.goaway_notice(reason)
           # The ACK fallback counts from the PING reaching the wire, so the
           # peer always sees the heads-up before the cutoff is frozen.
-          return unless @writer.write(ping).wait
+          return unless connection.queue_ping(DRAIN_PING).wait
 
           timer = ::Async::Task.new(::Async::Task.current, finished: false) do
             @clock.sleep(ACK_SECONDS)
@@ -551,8 +574,7 @@ module ConnectRPC
           timer.run
           acknowledged.wait
           Internal.cancel(timer)
-          @cutoff ||= @resource.connection.remote_stream_id
-          written = @writer.write(goaway(@cutoff, ::Protocol::HTTP2::Error::NO_ERROR, reason)).wait
+          written = connection.goaway(reason).wait
           @cutoff_written.resolve(written)
           return unless written
 
@@ -561,59 +583,6 @@ module ConnectRPC
         ensure
           Internal.cancel(timer)
           @cutoff_written.resolve(false)
-        end
-
-        # Like grpc-go, the GOAWAY ends the connection even while streams run.
-        # It must be written within CONTROL_WRITE_SECONDS of this decision.
-        # Its supervisor keeps that bound and the EOF bound below even when a
-        # session drain takes over and stops ordinary upkeep.
-        def violate
-          @violated = true
-          # The decision ends every running call, as grpc-go closes the
-          # transport after this GOAWAY.
-          escapes = @resource.cancel_processing
-          @cutoff ||= @resource.connection.remote_stream_id
-          written = @writer.write(goaway(@cutoff, ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM, "too_many_pings"))
-          maintain(supervisor: true) do |task|
-            timer = ::Async::Task.new(task, finished: false) do
-              @clock.sleep(CONTROL_WRITE_SECONDS)
-              @resource.abort(IOError.new("HTTP/2 too_many_pings GOAWAY was not written"))
-            end
-            timer.run
-            sent = written.wait
-            @cutoff_written.resolve(sent)
-            # A GOAWAY a stopped writer refused or dropped still ends the
-            # connection at this bound, unless a drain already wrote its final
-            # GOAWAY and owns the connection; then the EOF bound below applies.
-            next timer.wait unless sent || @resource.finishing?
-
-            Internal.cancel(timer)
-            next if @resource.quiesce(@parent, clock: @clock, within: EOF_SECONDS)
-
-            # An existing drain owns the connection under its own grace; the
-            # violation still ends it within the EOF bound.
-            @clock.sleep(EOF_SECONDS)
-            @resource.abort(IOError.new("HTTP/2 connection ended after too_many_pings"))
-          ensure
-            Internal.cancel(timer)
-            @cutoff_written.resolve(false)
-          end
-        ensure
-          # A listener's escape skips none of the decision above, and is
-          # raised even when a later step of it failed.
-          Internal::Teardown.finish(escapes) if escapes
-        end
-
-        def write_reset(stream_id, code)
-          frame = ::Protocol::HTTP2::ResetStreamFrame.new(stream_id)
-          frame.pack(code)
-          @writer.write(frame)
-        end
-
-        def goaway(last_stream_id, code, debug)
-          frame = ::Protocol::HTTP2::GoawayFrame.new
-          frame.pack(last_stream_id, code, debug)
-          frame
         end
       end
     end

@@ -326,40 +326,70 @@ cargo registry, read for this plan:
 
 ### D1. The engine seam
 
-The seam is the set of calls in [the seam today](#the-seam-today), reduced to
-named methods on two internal objects, an engine connection and an engine
-stream, plus a factory. Every consumer calls only these. Both engines implement
-them: `Upstream`, a thin adapter over today's `ServerConnection` and
-`ClientConnection`, and `Owned`, a thin adapter over the engine gem in
-[D9](#d9-a-standalone-engine-gem). The seam keeps RPC-specific methods such as
-`grpc?` and `exchange=`; the adapter implements them, and the engine below it
-does not have them. Nothing in the seam is public API or SPI; it
+The seam is the set of calls in [the seam today](#the-seam-today), which
+describes the code before phase 0c, reduced to named methods on two internal
+objects, an engine connection and an engine stream, plus a factory. Every
+consumer calls only these. Both engines implement them: `Upstream`, which is
+today's `ServerConnection` and `ClientConnection` themselves, without a wrapper
+object, and `Owned`, a thin adapter over the engine gem in
+[D9](#d9-a-standalone-engine-gem). The RPC-specific parts, such as
+`exchange=`, belong to the adapter, and the engine below it does not have them.
+Nothing in the seam is public API or SPI; it
 lives under `ConnectRPC::Async::Internal` and its signatures follow the
-private inventory rules in [RBS guidance](../rbs.md).
+private inventory rules in [RBS guidance](../rbs.md). The comment on
+`Internal::H2` (`lib/connectrpc/async/h2.rb`) is the contract an engine
+implements.
 
-Server side:
+Server side, as phase 0c built it. The last column is the
+[D9](#api-the-d1-seam-on-it) call, or the adapter's own work:
 
-| Seam method | Used by | `Upstream` today | `Owned` |
-| --- | --- | --- | --- |
-| `Engine.server(io_stream, resource:, admission:, stream_limit:, windows:)` | `ServerSession#setup_connection` | `ServerConnection.new` plus the four setters (`server_session.rb:358-364`) | Builds an engine connection and the adapter around it |
-| `setup(settings)` | same | `read_connection_preface`, `grow_connection_window` (`server_session.rb:365-368`) | Reads the preface and the first SETTINGS and writes ours and the connection WINDOW_UPDATE directly, bounded by `handshake_timeout`. No control writer exists yet: `ServerSession#serve` starts upkeep after setup (`server_session.rb:314-322, 376-387`) |
-| `start_reading` then `each { \|request\| ... }` returning a response or `REFUSAL` | `ServerSession#serve`, after `keep_up` | `start_connection`, `ServerConnection#each` (`connection.rb:1730`) | Starts the reader task once the control writer exists, then runs the dispatch loop over admitted streams |
-| `http2?` predicate on the connection and the request | `ServerSession#serve`, `Application#call` | `is_a?` checks (`server_session.rb:316`, `application.rb:214`) | Same predicate |
-| Stream handle: `closed?`, `exchange=`, `bound_input`, `bound_output`, `processing_cancellation`, `detach_cancellation`, `dispatch_finished?`, `grpc?` | `ServerSession`, `Application` | `RequestStream` (`connection.rb:1006-1181`) | Owned stream |
-| Admission callbacks `reserve_admission`, `refuse_admission`, `complete_admission` | engine → `ServerSession` | `ServerConnection#admit`, `#finish_request` (`connection.rb:1878-1914`) | Unchanged contract |
-| Control path: `queue_control(frame)`, `reset(stream, code)`, `last_peer_stream_id`, `open_stream_count` | `ServerUpkeep`, `ControlWriter` | `synchronize { write_frame }`, `close!`, `remote_stream_id`, `streams` (`server_upkeep.rb`) | Transition decided when queued; see [D3](#d3-the-state-model) |
-| Retirement view: `processing_cancellations`, `output_tasks`, `retirement_roots`, `guard_waiting?`, `outputs_pending?`, `reader_task`, `defer_close=`, `final_goaway`, `goaway_received?`, `close!`, `finish_close(error)` | `Resource` | `Liveness`, `Connection` (`connection.rb:41-466`); `Resource` walks the mutable `streams` and `writers` hashes today (`connection.rb:2120-2126, 2327-2335`) | Read-only views that include streams already removed from the table but whose cancellation or output task is still live |
-| Input: `reclaim_input`, `finish_input`, `input_stalled` | `Ingress` | `Stream` (`connection.rb:819-901`) | Same |
-| Observation hooks for the load soak | `bench/lib/load_soak/probes.rb` | prepends on connection internals | Named hook points on the seam |
-
-Four operations consumers use today also need a place on the seam:
-
-| Operation | Used by | Today |
+| Seam method | Used by | `Owned` |
 | --- | --- | --- |
-| Registered writers, including ones that are not stream outputs | `Resource#busy?` and retirement | `connection.rb:2025-2044, 2327-2334` |
-| Observations: frame received, PING ACK, stream opened, and HEADERS or DATA about to be encoded | Keepalive and PING enforcement | `connection.rb:41-74, 1765-1779` |
-| `connection.resource` and `connection.retiring?` from a stream | Admission, `Application` | `server_session.rb:543-633` |
-| Completion of a refused stream's queued reset | Stream limit accounting | `connection.rb:1677-1919` |
+| `H2.server(io, resource:, admission:, stream_limit:, max_header_list_size:, windows:, clock:, control_timeout:, write_timeout:)` | `ServerSession#setup_connection` | `ServerConnection.new` with `Settings`, `Limits` and callbacks |
+| `setup` | same, bounded by `handshake_timeout` | `handshake` |
+| `start_control(parent)` | `ServerUpkeep#start`, before its timers | Nothing: queued frames wait for `start` |
+| `start_reading` | `ServerSession#serve`, after `keep_up` | `start` |
+| `each { \|request\| ... }` returning a response or `H2::REFUSAL` | same | `accept`, with a task per stream |
+| `goaway_notice(debug)`, `queue_ping(payload)`, `goaway(debug, code:)`, each returning a handle to wait on | `ServerUpkeep` | `goaway_notice`, `ping`, then `goaway`, or `abort` for a code other than `NO_ERROR`; `flush` for the handle |
+| `send_ping(payload)`, both roles | `KeepaliveMonitor` | `ping`, `flush` |
+| `open_stream_count`, `busy?`, `writer_tasks`, both roles | `Resource` | `stream_count`, `writers`, and the adapter's output tasks |
+| `cancel_processing`, `output_tasks`, both roles | `Resource` | The adapter's, over streams whose cancellation or output task is still live, including ones the engine already removed |
+| `reader_task`, both roles | `Resource` | `tasks` does not say which one it is; see [phase 0c](#phase-0c-the-seam-and-the-upstream-adapter) |
+| `final_goaway`, `goaway_received?`, both roles | `Resource` | `goaway` and `flush`; `goaway_received` |
+| `defer_close=`, `close!`, `finish_close(error)`, `read_budget`, both roles | `Resource` | `stop(error)` for `close!`; the rest is the adapter's |
+| `engine`, `resource`, `retiring?`, both roles | Spec probe, admission, `Application` | The adapter's |
+| Stream: `connection`, `closed?`, `declared_length`, `exchange=`, `bound_input`, `bound_output`, `processing_cancellation`, `detach_cancellation`, `dispatch_finished?`, and the marker module `H2::ServerStream` | `ServerSession`, `Application`, `Internal.headers`, `RackGuard` | `read(timeout:)`, `write(timeout:)`, `on_close`, `on_reset`, and the adapter's |
+| Stream: `reclaim_input`, `finish_input`, `input_stalled` | `Ingress` | `read`, `close_read`, `reset` |
+| Request: `stream`, `interim_response` | `ServerSession`, `Application`, `RackGuard` | The adapter's; `write_headers` with an interim head |
+
+What an engine calls back:
+
+| Callback | On | From `Owned` |
+| --- | --- | --- |
+| `reserve_admission`, `refuse_admission`, `complete_admission` | `ServerSession` | `admit`; `on_close` and `wait.reset_written?`; the end of a dispatch task |
+| `stream_written`, `answers_pings?`, then for a PING `ping_violation?`, the ACK and `violate` | `ServerUpkeep` | `Observer#stream_writing`, `#ping_received` |
+| `stream_opened`, `frame_read`, `ping_acknowledged`, `changed` | `Resource` | `Observer#stream_opened`, `#frame_received`, `#ping_acknowledged`, `#capacity_changed` |
+| `track`, `maintain`, `abort`, and its retirement state | `Resource` | Dispatch tasks, `tasks`, `Observer#ended` |
+| `Internal::EngineObserver` | The load soak | The same seven points (phase 0b) |
+
+The first version of these tables differed where the code showed it was wrong:
+
+- The factory takes the whole configuration and `setup` takes nothing. D9 wants
+  settings and limits at construction, and the keys of a SETTINGS hash are
+  protocol-http2 constants.
+- There is no `http2?` predicate. A connection from a hosting `http1:` callable
+  need not have one, and async-http builds the request object, so a predicate
+  there would need a subclass. The session asks whether the resource is an
+  `Internal::Resource`, and `Application` tests for the marker module, because
+  it must ignore foreign streams of any shape.
+- There is no `queue_control(frame)`, `reset(stream, code)` or
+  `last_peer_stream_id`. The control writer, the write watchdog and the cutoff
+  belong to the engine, so only the engine handles frames and stream resets, and
+  the host names what it wants sent.
+- `retirement_roots` stays in `Resource`, which orders the tasks.
+  `processing_cancellations` became `cancel_processing`, because each listener's
+  escape has to be kept apart. The host only asks `guard_waiting?` and
+  `outputs_pending?` together, as `busy?`.
 
 Client side (#352 merged as `e97c34c`): the same factory and retirement view,
 plus opening a stream in two steps. `reserve_stream` returns a stream with no
@@ -430,17 +460,21 @@ Three consequences for the adapter:
 
 ### D2. The selector
 
-`ServerSession` (and, from phase 6, `Transport` and `ConnectionManager`) pick
-an engine when they build a connection, from
-`ConnectRPC::Async::Internal::H2.engine(role)`. It reads
-`CONNECTRPC_ASYNC_H2_ENGINE` once per process: `upstream` (the default until
-the flip) or `owned`. A role without an owned implementation always uses
-`upstream`. The variable is development and CI tooling, documented in
-[development](../development.md) like the `CONNECTRPC_FUZZ_*` variables, and
-not part of the [supported
+`ConnectRPC::Async::Internal::H2.engine(role)` names the engine of `:client` or
+`:server`, and `ServerSession` (and, from phase 6, `Transport` and
+`ConnectionManager`) builds its connections with it. The selector reads
+`CONNECTRPC_ASYNC_H2_ENGINE` once, when the gem is required: `upstream` (the
+default until the flip) or `owned`. Any other value, the empty string included,
+raises `ArgumentError` from the require. A role without an owned implementation
+always uses `upstream`; when `owned` was requested, the process then warns once
+on stderr and names those roles, so a conformance, interop or soak run shows
+that it did not get what it asked for. The bench harness refuses such a run and
+the spec suites fail it. The variable is development and CI tooling, documented
+in [development](../development.md#http2-engine-probes-and-selections) like the
+`CONNECTRPC_FUZZ_*` variables, and not part of the [supported
 contract](../support.md#application-apis-extension-spis-and-internals). No
-constructor option, so no public signature changes. Specs that must run on one
-engine set it through a helper that restores it.
+constructor option, so no public signature changes. A spec that needs another
+value requires the gem in a fresh process.
 
 ### D3. The state model
 
@@ -1700,6 +1734,51 @@ cover production code and are inferred unless marked measured.
 - **Size:** 150 to 300 lines. Basis (inferred): the D1 server table has
   about 40 seam methods; the adapter delegates each in 3 to 6 lines, plus the
   selector and the retirement views.
+- **Built:** the selector, the factory and the seam's contract in
+  `lib/connectrpc/async/h2.rb`; the seam methods of
+  [D1](#d1-the-engine-seam) on today's classes; `Resource`, `ServerSession`,
+  `ServerUpkeep`, `KeepaliveMonitor` and `Application` calling only those.
+  `Ingress` and `RackGuard` already did. The control writer and the write
+  watchdog now belong to `ServerConnection`, and `ServerUpkeep` keeps policy
+  only. The library diff is 339 added and 196 removed lines; about 50 of the
+  added ones are the contract's comment, and 40 moved within a file.
+- **Cost,** counted from the code:
+  - Per connection: no new object that stays. The control writer and the
+    watchdogs are built before the preface instead of after it, so a connection
+    that fails its setup now builds them too.
+  - Per request: the same calls, apart from a marker module in place of a class
+    in one type check.
+  - Per DATA frame written: two calls to time the write instead of five, because
+    they no longer pass through `ServerUpkeep`. A received frame that returns
+    connection credit saves two forwarding calls and an array.
+- **Still naming upstream outside the adapter,** which is `connection.rb`,
+  `h2.rb` and the control writer and watchdog in `server_upkeep.rb`:
+  - `upstream_contract.rb`, whose job it is. `header_list.rb` raises
+    protocol-http2's `ProtocolError`, and belongs to the engine
+    ([D6](#d6-what-is-reused-and-what-it-needs)).
+  - `ServerUpkeep#violate` takes the ENHANCE_YOUR_CALM code from protocol-http2,
+    whose value is the RFC's.
+  - The client until phase 6: `transport.rb`, and `internal.rb`, which maps
+    `Protocol::HTTP2::Error` to a failure reason.
+  - Test tools. `conformance/native_observation.rb` prepends to `RequestStream`
+    and `scripts/window_benchmark.rb` to `ServerConnection`, so both observe
+    nothing on the owned server. `bench/lib/hardening/stats.rb` prepends to
+    `ControlWriter`, and the lifecycle campaign's sampler reads `streams` and
+    `writers`.
+- **For phase 1b:**
+  - D9's `tasks` does not say which task is the reader. `Resource` needs
+    `reader_task` to tell the peer's own close from a local abort, and to stop
+    reading before a drain discards input.
+  - `violate` and `refuse_admission` may yield, and D9's callbacks must not, so
+    the adapter calls them from a task of its own. `ping_violation?` and
+    `reserve_admission` never yield.
+  - Dispatch returns `REFUSAL` only on a connection or session that is already
+    retiring, because admission refuses at HEADERS. D9 raises `ArgumentError`
+    for REFUSED_STREAM after `accept`, so the adapter ends such a stream with
+    another code. Its socket has failed, so the peer sees neither.
+  - A GOAWAY or PING handle covers the frames queued up to that call.
+    `violate` waits on it from a later task, where a bare `flush` would also
+    wait for frames queued in between.
 
 ### Phase 1a: the engine gem and its pure model
 

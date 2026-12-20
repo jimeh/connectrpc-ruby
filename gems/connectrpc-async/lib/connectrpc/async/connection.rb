@@ -348,7 +348,12 @@ module ConnectRPC
           @frame_guard = ::Async::Semaphore.new(1)
           @writers = {}
           @writer = nil
+          # Only a hosted server connection bounds its frame writes.
+          @write_watchdog = nil
         end
+
+        # The HTTP/2 engine behind the seam H2 describes.
+        def engine = :upstream
 
         # A dispatcher has allocated and written nothing while it waits, so it
         # is not a retirement writer until it holds the guard. It then rechecks
@@ -461,6 +466,30 @@ module ConnectRPC
 
         def open_stream_count = streams.size
 
+        # Work that a dead peer would leave stuck: open streams, frame writers
+        # and guard waiters, or stream output still finishing a frame.
+        def busy? = !streams.empty? || !writers.empty? || guard_waiting? || outputs_pending?
+
+        # Signals each open stream separately, so one listener's escape skips
+        # no sibling, and returns the escapes. Never yields itself.
+        def cancel_processing
+          streams.values.filter_map { |stream| Internal::Teardown.capture { stream.cancel_processing } }
+        end
+
+        # The output tasks of the open streams.
+        def output_tasks
+          streams.values.flat_map do |stream|
+            [stream.respond_to?(:response_task) ? stream.response_task : nil,
+             stream.respond_to?(:output_task) ? stream.output_task : nil]
+          end.compact
+        end
+
+        # The tasks writing a frame or waiting to, except unsent dispatchers.
+        def writer_tasks = writers.keys
+
+        # Writes the GOAWAY that ends a drain, and closes the connection state.
+        def final_goaway = send_goaway
+
         def receive_reset_stream(frame)
           if @observer
             stream = streams[frame.stream_id]
@@ -506,10 +535,10 @@ module ConnectRPC
         # connection only closed by protocol state.
         def retirement_started? = !!@resource&.finished? || !!@resource&.send(:raw_failed?)
 
-        private
-
         # A new ReadBudget for the reader; nil never yields.
         def read_budget = nil
+
+        private
 
         # Only server connections have a request queue.
         def close_requests = nil
@@ -524,19 +553,19 @@ module ConnectRPC
         def encoding(frame) = publish_receive_window(frame)
         def encoding_frames = nil
 
-        # Server upkeep times each outermost frame write, from holding the
-        # guard to its flush, so its watchdog never counts guard waits or
-        # application cleanup that runs under the guard.
+        # Times each outermost frame write, from holding the guard to its
+        # flush, so the watchdog never counts guard waits or application
+        # cleanup that runs under the guard.
         def timed_write
-          upkeep = @resource&.upkeep
-          return yield if @timing || !upkeep
+          watchdog = @write_watchdog
+          return yield if @timing || !watchdog
 
           @timing = true
-          upkeep.write_started
+          watchdog.write_started
           begin
             yield
           ensure
-            upkeep.write_finished
+            watchdog.write_finished
             @timing = false
           end
         end
@@ -1083,6 +1112,7 @@ module ConnectRPC
 
       class RequestStream < ::Async::HTTP::Protocol::HTTP2::Request::Stream
         include Stream
+        include H2::ServerStream
 
         attr_accessor :exchange
         attr_reader :response_task
@@ -1106,20 +1136,20 @@ module ConnectRPC
         end
 
         # A rejected block unwinds past protocol-http2's post-processing of
-        # END_STREAM before closing. Otherwise it can reopen the reset stream
-        # as half-closed. Upkeep closes with the error's code so a blocked
-        # read fails too. async-http's own resets, for a HeaderError or an
-        # InvalidTrailerError, return normally, so a stream the connection no
+        # END_STREAM before closing. Otherwise it can reopen the reset stream as
+        # half-closed. The control writer closes with the error's code so a
+        # blocked read fails too. async-http's own resets, for a HeaderError or
+        # an InvalidTrailerError, return normally, so a stream the connection no
         # longer maps is closed again after that post-processing, as
         # ResponseStream does. protocol-http2 resets HEADERS on a half-closed
-        # (remote) stream with STREAM_CLOSED without decoding them; the block
-        # is decoded and dropped first to keep HPACK in sync.
+        # (remote) stream with STREAM_CLOSED without decoding them; the block is
+        # decoded and dropped first to keep HPACK in sync.
         def receive_headers(frame)
           connection.decode_headers(frame.unpack) if state == :half_closed_remote
           super
           @state = :closed unless connection.streams[id].equal?(self)
         rescue RejectedFields => e
-          connection.upkeep.reset(self, e.code)
+          connection.control_writer.reset(self, e.code)
         end
 
         # Upstream enqueues a valid request for dispatch at the end of this
@@ -1184,7 +1214,7 @@ module ConnectRPC
         # The handler waited too long for request body progress. The control
         # writer sends CANCEL and the stream closes without yielding.
         def input_stalled
-          connection.upkeep&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
+          connection.control_writer&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
         end
 
         # Bounds each wait of the response body for flow-control credit.
@@ -1197,7 +1227,7 @@ module ConnectRPC
         # stopping that task; the control writer sends CANCEL.
         def output_stalled
           @output = nil
-          connection.upkeep&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
+          connection.control_writer&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
         end
 
         def response_written? = end_stream_sent? && (!@grpc || @grpc_terminal_written)
@@ -1873,27 +1903,59 @@ module ConnectRPC
       class ServerConnection < ::Async::HTTP::Protocol::HTTP2::Server
         include Connection
 
-        # Returned by the session's dispatch instead of a response: the
-        # stream is reset with REFUSED_STREAM, which a client may retry.
-        REFUSAL = Object.new.freeze
-
         # The server reader yields to the reactor after this many frames, or
         # once it has read for this many seconds, whichever comes first.
         READ_BATCH = 32
         READ_SLICE = 0.001
+        MAX_STREAM_ID = 0x7fff_ffff
 
         # The advertised SETTINGS_MAX_CONCURRENT_STREAMS, enforced whether or
         # not the client has acknowledged it.
-        attr_accessor :stream_limit
+        attr_reader :stream_limit
 
         # The advertised SETTINGS_MAX_HEADER_LIST_SIZE, enforced on every
         # decoded header block whether or not the client has acknowledged it.
         # Nil decodes without a header list limit.
-        attr_accessor :max_header_list_size
+        attr_reader :max_header_list_size
 
         # The session that reserves host admission for each new stream while
         # its HEADERS are read. Nil skips HEADERS-time admission.
-        attr_accessor :admission
+        attr_reader :admission
+
+        # Writes control frames off the reader. Nil on a connection without a
+        # host, which writes its own.
+        attr_reader :control_writer
+
+        # Makes this a host's connection, before it reads or writes; see H2.
+        def configure(resource:, admission:, stream_limit:, max_header_list_size:, windows:, clock:,
+                      control_timeout:, write_timeout:)
+          self.resource = resource
+          @admission = admission
+          @stream_limit = stream_limit
+          @max_header_list_size = max_header_list_size
+          receive_windows(**windows)
+          if write_timeout
+            @write_watchdog = WriteWatchdog.new(resource, clock: clock, timeout: write_timeout, progress: true)
+          end
+          @control_writer = ControlWriter.new(resource, clock: clock, timeout: control_timeout,
+                                                        writes: @write_watchdog)
+          self
+        end
+
+        def setup
+          read_connection_preface(Internal.settings(stream_limit, stream_window: stream_receive_window,
+                                                                  max_header_list_size: max_header_list_size))
+          grow_connection_window
+        end
+
+        # Starting each task can yield. A connection that starts retiring
+        # meanwhile gets no more tasks.
+        def start_control(parent)
+          control_writer.start(parent)
+          @write_watchdog.start(parent) if @write_watchdog && !@resource.finished?
+        end
+
+        def start_reading = start_connection
 
         def accept_stream(stream_id)
           super
@@ -1938,15 +2000,14 @@ module ConnectRPC
             return
           end
 
-          upkeep = self.upkeep
-          unless upkeep && (upkeep.refuse?(stream_id) || (stream_limit && streams_toward_limit >= stream_limit))
+          unless control_writer && (above_cutoff?(stream_id) || (stream_limit && streams_toward_limit >= stream_limit))
             super
-            return admit(streams[stream_id], upkeep)
+            return admit(streams[stream_id])
           end
 
           decode_headers(frame.unpack)
           @remote_stream_id = stream_id
-          upkeep.refuse(stream_id)
+          control_writer.refuse(stream_id)
         ensure
           @header_frame = nil
         end
@@ -1975,17 +2036,35 @@ module ConnectRPC
             @resource.ping_acknowledged(payload)
             bandwidth_acknowledged(payload)
           else
-            upkeep.ping(frame)
+            violation = upkeep.ping_violation?
+            control_writer.write(frame.acknowledge)
+            upkeep.violate if violation
           end
         end
 
         # Never raises a drain's frozen cutoff to the highest stream seen.
         def send_goaway(error_code = 0, message = "")
-          frame = ::Protocol::HTTP2::GoawayFrame.new
-          frame.pack(upkeep&.cutoff || remote_stream_id, error_code, message)
-          write_frame(frame)
+          write_frame(goaway_frame(@cutoff || remote_stream_id, error_code, message))
         ensure
           close!
+        end
+
+        # Each queues a frame on the control writer without yielding, and
+        # returns its promise; see ControlWriter#write.
+        def goaway_notice(debug)
+          control_writer.write(goaway_frame(MAX_STREAM_ID, ::Protocol::HTTP2::Error::NO_ERROR, debug))
+        end
+
+        def queue_ping(payload)
+          frame = ::Protocol::HTTP2::PingFrame.new
+          frame.pack(payload)
+          control_writer.write(frame)
+        end
+
+        # The first one freezes the cutoff at the highest stream the peer opened.
+        def goaway(debug, code: ::Protocol::HTTP2::Error::NO_ERROR)
+          @cutoff ||= remote_stream_id
+          control_writer.write(goaway_frame(@cutoff, code, debug))
         end
 
         def upkeep = @resource&.upkeep
@@ -2005,7 +2084,7 @@ module ConnectRPC
                            else
                              yield(incoming)
                            end
-                if (refused = response.equal?(REFUSAL))
+                if (refused = response.equal?(H2::REFUSAL))
                   response = nil
                   next written = refuse(incoming.stream)
                 end
@@ -2030,14 +2109,22 @@ module ConnectRPC
           end
         end
 
-        private
-
         # One reactor serves every connection, and buffered input never makes
         # the reader wait, so a client flooding frames would otherwise starve
         # every other connection and handler in the process. The time slice
         # bounds frames that are expensive to apply, such as large header
         # blocks.
         def read_budget = ReadBudget.new(frames: READ_BATCH, seconds: READ_SLICE)
+
+        private
+
+        def above_cutoff?(stream_id) = !@cutoff.nil? && stream_id > @cutoff
+
+        def goaway_frame(last_stream_id, code, debug)
+          frame = ::Protocol::HTTP2::GoawayFrame.new
+          frame.pack(last_stream_id, code, debug)
+          frame
+        end
 
         # A HEADERS or DATA write forgives the next client PING. As in
         # grpc-go's loopy writer, that happens before the frame is encoded,
@@ -2059,15 +2146,15 @@ module ConnectRPC
         # retiring connection, or one whose drain is finishing or whose peer
         # left, sends none: its control writer may already have stopped.
         def receive_window_writer?
-          upkeep = self.upkeep
-          !!upkeep && !retiring? && !@resource.finishing? && !@resource.peer_departed? && !upkeep.writer_stopped?
+          !control_writer.nil? && !retiring? && !@resource.finishing? && !@resource.peer_departed? &&
+            !control_writer.stopped?
         end
 
         # Credit joins the WINDOW_UPDATE still queued on the control writer,
         # or queues a new one, without yielding.
         def queue_credit(amount)
           frame = pending_credit_frame(amount) or return
-          upkeep.send_receive_window([frame])
+          control_writer.write(frame)
         end
 
         # Queued on the control writer without yielding. Without a control
@@ -2079,7 +2166,7 @@ module ConnectRPC
             return
           end
 
-          upkeep.send_receive_window(bandwidth_frames(probe, window))
+          bandwidth_frames(probe, window).each { |frame| control_writer.write(frame) }
         end
 
         # Hands the response to its stream, returning whether it was sent.
@@ -2179,15 +2266,15 @@ module ConnectRPC
         # upstream detaches it from the closed stream. A retiring connection's
         # control writer may already have stopped, so its streams are left to
         # dispatch, which refuses them.
-        def admit(stream, upkeep)
+        def admit(stream)
           admission = self.admission
-          return if !admission || !upkeep || retiring?
+          return if !admission || !control_writer || retiring?
           return unless stream.is_a?(RequestStream) && stream.enqueued? && !stream.closed?
           return if stream.header_list_exceeded?
           return if admission.send(:reserve_admission, stream)
 
           request = stream.request
-          written = upkeep.reset(stream, ::Protocol::HTTP2::Error::REFUSED_STREAM)
+          written = control_writer.reset(stream, ::Protocol::HTTP2::Error::REFUSED_STREAM)
           (@refusals ||= []) << written
           admission.send(:refuse_admission, request, written)
         end
@@ -2311,15 +2398,7 @@ module ConnectRPC
           @keepalive.start(parent)
         end
 
-        # Work that a dead peer would leave stuck: open streams, frame writers
-        # and guard waiters, or stream output still finishing a frame.
-        def busy?
-          connection = @connection
-          return false unless connection
-
-          !connection.streams.empty? || !connection.writers.empty? || connection.guard_waiting? ||
-            connection.outputs_pending?
-        end
+        def busy? = !!@connection&.busy?
 
         def stream_opened
           @keepalive&.wake
@@ -2355,7 +2434,7 @@ module ConnectRPC
         end
 
         def empty?
-          (!@connection || @connection.streams.empty?) && @tasks.all?(&:finished?)
+          (!@connection || @connection.open_stream_count.zero?) && @tasks.all?(&:finished?)
         end
 
         def finished? = @aborted
@@ -2380,7 +2459,7 @@ module ConnectRPC
         # which the reader decides before anything else runs.
         def outlives_peer?(error)
           return false if @raw_failed
-          return false unless @drain_running && !@finishing && !@aborted && @connection.streams.empty?
+          return false unless @drain_running && !@finishing && !@aborted && @connection.open_stream_count.zero?
           return false if @upkeep&.violated?
 
           case error
@@ -2402,15 +2481,11 @@ module ConnectRPC
         end
 
         # Signals the processing Context of every open request stream, as
-        # grpc-go's transport Close cancels every active stream. Each stream
-        # is signalled separately, so one listener's escape skips no sibling;
-        # the escapes are returned for the caller's Teardown.finish. Never
-        # yields itself. A graceful drain never calls it; only its expiry into
-        # an abort does.
-        def cancel_processing
-          streams = @connection ? @connection.streams.values : []
-          streams.filter_map { |stream| Internal::Teardown.capture { stream.cancel_processing } }
-        end
+        # grpc-go's transport Close cancels every active stream. The listeners'
+        # escapes are returned for the caller's Teardown.finish. Never yields
+        # itself. A graceful drain never calls it; only its expiry into an
+        # abort does.
+        def cancel_processing = @connection ? @connection.cancel_processing : []
 
         # An interruptible caller raises an interruption at once and leaves
         # retirement to the cleanup task.
@@ -2477,7 +2552,7 @@ module ConnectRPC
             # The peer is gone, so nothing more is sent.
             next @drained = true if @peer_departed
 
-            finish_drain { @connection.send_goaway }
+            finish_drain { @connection.final_goaway }
           rescue EOFError, *PEER_LEFT
             next true if @streams_finished_at
             # A local raw failure also surfaces as EOF or EPIPE.
@@ -2559,7 +2634,7 @@ module ConnectRPC
           # the peer receives the complete response/GOAWAY rather than RST.
           # Retirement closes raw only after this read has left it.
           @discarding = true
-          budget = @connection.send(:read_budget)
+          budget = @connection.read_budget
           begin
             loop do
               @raw.readpartial(16_384)
@@ -2622,12 +2697,8 @@ module ConnectRPC
         end
 
         def retirement_roots
-          outputs = (@connection ? @connection.streams.values : []).flat_map do |stream|
-            [stream.respond_to?(:response_task) ? stream.response_task : nil,
-             stream.respond_to?(:output_task) ? stream.output_task : nil]
-          end
-          [*@connection&.writers&.keys, @connection&.reader_task, *@tasks, *@maintenance, *@controls, *@supervisors,
-           @task, *outputs].compact.uniq
+          [*@connection&.writer_tasks, @connection&.reader_task, *@tasks, *@maintenance, *@controls, *@supervisors,
+           @task, *@connection&.output_tasks].compact.uniq
         end
 
         def capture_retirement
@@ -2693,7 +2764,7 @@ module ConnectRPC
           escapes << Internal::Teardown.capture { @connection&.close! }
           loop do
             capture_retirement
-            writers = @connection&.writers&.keys || []
+            writers = @connection&.writer_tasks || []
             roots = retirement_roots
             roots.reject! do |task|
               ancestor = task

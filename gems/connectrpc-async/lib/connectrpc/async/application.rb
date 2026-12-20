@@ -211,7 +211,7 @@ module ConnectRPC
 
       def call(request, lifecycle: nil)
         stream = request.stream if request.respond_to?(:stream)
-        stream = nil unless stream.is_a?(Internal::RequestStream)
+        stream = nil unless stream.is_a?(Internal::H2::ServerStream)
         path, query = request.path.split("?", 2)
         unless @server.handles?(path)
           return @fallback ? @fallback.call(request) : ::Protocol::HTTP::Response[404, {}, nil]
