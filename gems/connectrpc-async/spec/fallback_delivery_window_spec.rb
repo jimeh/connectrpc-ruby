@@ -66,38 +66,30 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
   def hold_guard(parent, stream, entered, closed_with = [], output_cancelled: nil)
     closed = Async::Promise.new
     holder = nil
-    hook = Module.new do
-      define_method(:closed) do |error|
-        super(error).tap do
-          closed_with << error
-          closed.resolve(true)
-        end
-      end
-      define_method(:write_data) do |data, flags = 0, **options|
-        super(data, flags, **options).tap do
-          next if holder || flags.anybits?(Protocol::HTTP2::END_STREAM)
+    probe = stream_probe(stream)
+    probe.on_closed do |error|
+      closed_with << error
+      closed.resolve(true)
+    end
+    probe.after_data do
+      holder ||= parent.async do
+        engine_probe(stream.connection).hold_writes do
+          entered.enqueue(:guard_held)
+          closed.wait
+        rescue Async::Cancel
+          raise unless output_cancelled
 
-          holder = parent.async do
-            connection.synchronize do
-              entered.enqueue(:guard_held)
-              closed.wait
-            rescue Async::Cancel
-              raise unless output_cancelled
-
-              output_cancelled.wait
-            end
-          end
+          output_cancelled.wait
         end
-      end
-      define_method(:finish_output) do |*args|
-        entered.enqueue(:finishing)
-        super(*args)
-      rescue Async::Cancel
-        output_cancelled&.resolve(true)
-        raise
       end
     end
-    stream.singleton_class.prepend(hook)
+    probe.around_finish do |finish|
+      entered.enqueue(:finishing)
+      finish.call
+    rescue Async::Cancel
+      output_cancelled&.resolve(true)
+      raise
+    end
   end
 
   it "closes a fallback body with no error once the client has read END_STREAM" do
@@ -239,10 +231,7 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
       body.define_singleton_method(:read) { raise "body read failed" }
     }],
     "write" => [IOError, "body write failed", lambda { |_body, stream|
-      stream.singleton_class.prepend(Module.new do
-        # Fail in Output#write before DATA admission waits for the guard.
-        define_method(:available_frame_size) { |*| raise IOError, "body write failed" }
-      end)
+      EngineProbe.for_stream(stream).fail_write(IOError.new("body write failed"))
     }]
   }
   failures.each do |name, (error_class, message, fail_on)|
@@ -485,9 +474,7 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           next Protocol::HTTP::Response[200, {}, ["next"]] if request.path == "/next"
 
           resources << request.stream.connection.resource
-          request.stream.singleton_class.prepend(Module.new do
-            define_method(:dispatched!) { super().tap { dispatched.resolve(true) } }
-          end)
+          stream_probe(request.stream).on_dispatched { dispatched.resolve(true) }
           Protocol::HTTP::Response[200, {}, stalled.call]
         end
         with_host(fallback, max_requests: 1) do |_, connect|

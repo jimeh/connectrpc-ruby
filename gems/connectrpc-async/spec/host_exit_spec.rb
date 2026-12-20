@@ -8,8 +8,9 @@ RSpec.describe ConnectRPC::Async::Host, "exit ownership" do
   def exit_owned_tasks(resources, *extra)
     resources.flat_map do |resource|
       members = resource.instance_variable_get(:@retirement_members) || {}
-      [resource.task, *resource.tasks, resource.connection&.reader_task,
-       *(resource.connection&.writers&.keys || []), *members.keys]
+      connection = resource.connection
+      [resource.task, *resource.tasks, connection&.reader_task,
+       *(engine_probe(connection).writer_tasks if connection), *members.keys]
     end.concat(extra.flatten).compact.uniq
   end
 

@@ -30,26 +30,20 @@ RSpec.describe "Rack fallback delivery between the last body chunk and END_STREA
   def hold_guard(probe, stream)
     closed = Async::Promise.new
     holder = nil
-    hook = Module.new do
-      define_method(:closed) { |error| super(error).tap { closed.resolve(true) } }
-      define_method(:write_data) do |data, flags = 0, **options|
-        super(data, flags, **options).tap do
-          next if holder || flags.anybits?(Protocol::HTTP2::END_STREAM)
-
-          holder = probe[:parent].async do
-            connection.synchronize do
-              probe[:entered].enqueue(:guard_held)
-              closed.wait
-            end
-          end
+    output = stream_probe(stream)
+    output.on_closed { closed.resolve(true) }
+    output.after_data do
+      holder ||= probe[:parent].async do
+        engine_probe(stream.connection).hold_writes do
+          probe[:entered].enqueue(:guard_held)
+          closed.wait
         end
       end
-      define_method(:finish_output) do |*args|
-        probe[:entered].enqueue(:finishing)
-        super(*args)
-      end
     end
-    stream.singleton_class.prepend(hook)
+    output.around_finish do |finish|
+      probe[:entered].enqueue(:finishing)
+      finish.call
+    end
   end
 
   def falcon_host(probe, finished, &)

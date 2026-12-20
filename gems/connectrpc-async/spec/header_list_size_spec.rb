@@ -443,13 +443,15 @@ RSpec.describe "HTTP/2 server header list size" do
         held = client.connection.next_stream_id
         raw_headers(client, held, [*pseudo("/held"), *pads(10)], end_stream: true)
         wait_until(task, "the 431 worker to wait for the frame guard") { connection.guard_waiting? }
-        stream = connection.streams.fetch(held)
+        stream = engine_probe(connection).stream(held)
         raw_reset(client, held)
-        wait_until(task, "the 431 stream's reset") { !connection.streams.key?(held) }
+        wait_until(task, "the 431 stream's reset") { !engine_probe(connection).stream_ids.include?(held) }
 
         refused = client.connection.next_stream_id
         raw_headers(client, refused, [*pseudo("/refused"), *pads(10)], end_stream: true)
-        wait_until(task, "the server to read the next HEADERS") { connection.remote_stream_id == refused }
+        wait_until(task, "the server to read the next HEADERS") do
+          engine_probe(connection).highest_peer_stream_id == refused
+        end
         close_release.resolve(true)
         wait_for_stream(task, client, refused)
         wait_until(task, "the 431 worker to finish") { stream.dispatch_finished? }
@@ -490,8 +492,10 @@ RSpec.describe "HTTP/2 server header list size" do
 
         fits = client.connection.next_stream_id
         raw_headers(client, fits, pseudo("/fits"), end_stream: true)
-        wait_until(task, "the server to read the next HEADERS") { connection.remote_stream_id == fits }
-        expect(connection.streams.keys).to include(head, held, fits)
+        wait_until(task, "the server to read the next HEADERS") do
+          engine_probe(connection).highest_peer_stream_id == fits
+        end
+        expect(engine_probe(connection).stream_ids).to include(head, held, fits)
 
         close_release.resolve(true)
         wait_for_stream(task, client, fits)
@@ -609,8 +613,8 @@ RSpec.describe "HTTP/2 server header list size" do
   # reader resets the stream before dispatch dequeues its request.
   it "resets a queued request whose trailers exceed the limit, never dispatching it" do
     # Pins that precondition: the reader applies the whole write before it yields.
-    stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_BATCH", 1_000)
-    stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_SLICE", 60)
+    stub_engine_bound(:read_batch, 1_000)
+    stub_engine_bound(:read_slice, 60)
     reactor do |task|
       with_host(task, max_header_list_size: 8_192) do |_host, client|
         connection = client.connection

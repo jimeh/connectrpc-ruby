@@ -363,9 +363,7 @@ RSpec.shared_examples "response start and request end over native h2c" do
         serving(target(collect: reading)) do |origin, _, task|
           uri = URI(origin)
           socket = IO::Endpoint.tcp(uri.hostname, uri.port).connect
-          connection = AsyncHelpers::INTERNAL::ClientConnection.new(IO::Stream(socket))
-          connection.send_connection_preface(AsyncHelpers::INTERNAL.settings(128))
-          connection.read_in_background(parent: task)
+          connection = engine_client(socket, AsyncHelpers::INTERNAL.settings(128), parent: task)
           body = Protocol::HTTP::Body::Writable.new
           response = connection.create_response
           connection.write_request(response, Protocol::HTTP::Request[

@@ -8,4 +8,9 @@ RSpec.describe EngineInventory do
     subject = described_class.new(File.join(__dir__, "engine_inventory.yml"))
     expect(subject.problems(described_class.loaded_examples)).to be_empty
   end
+
+  it "tags every loaded example with its classification" do
+    subject = described_class.new(File.join(__dir__, "engine_inventory.yml"))
+    expect(subject.untagged(RSpec.world.all_examples)).to be_empty
+  end
 end

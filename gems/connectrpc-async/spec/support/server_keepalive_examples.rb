@@ -126,7 +126,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
 
   def hold_frames(resource, frame_type, **)
     gate = FrameGate.new(resource.socket, frame_type: frame_type, **)
-    resource.connection.stream.instance_variable_set(:@io, gate)
+    engine_probe(resource.connection).socket = gate
     gate.armed = true
     gate
   end
@@ -137,13 +137,13 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
   def hold_control_frame(resource, frame_type, stream_id:)
     gate = Data.define(:started, :release).new(Async::Queue.new, Async::Queue.new)
     armed = true
-    resource.connection.define_singleton_method(:write_frame) do |frame|
+    engine_probe(resource.connection).around_control_frame do |frame, write|
       if armed && frame.type == frame_type && frame.stream_id == stream_id
         armed = false
         gate.started.enqueue(true)
         gate.release.dequeue
       end
-      super(frame)
+      write.call
     end
     gate
   end
@@ -206,18 +206,17 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     # the GOAWAY before the writer runs, and one resume writes them all.
     it "writes the ACKs and too_many_pings GOAWAY of one read in a single control writer resume" do
       # Pins that precondition: the reader applies the whole write before it yields.
-      stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_BATCH", 1_000)
-      stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_SLICE", 60)
+      stub_engine_bound(:read_batch, 1_000)
+      stub_engine_bound(:read_slice, 60)
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
           client = fixture.client
-          connection = fixture.resource.connection
           writer = nil
           resumes = nil
           switches = []
-          connection.define_singleton_method(:write_frame) do |frame|
+          engine_probe(fixture.resource.connection).around_control_frame do |frame, write|
             writer ||= Fiber.current if frame.type == Protocol::HTTP2::PingFrame::TYPE
-            super(frame)
+            write.call
           ensure
             resumes ||= switches.count(writer) if frame.type == Protocol::HTTP2::GoawayFrame::TYPE
           end
@@ -272,8 +271,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           client = fixture.client
           connection = fixture.resource.connection
           read = []
-          connection.define_singleton_method(:receive_ping) do |frame|
-            super(frame)
+          engine_probe(connection).around_ping do |frame, apply|
+            apply.call
             read << frame.unpack unless frame.acknowledgement?
           end
           response = watch(fixture, "sibling", "one")
@@ -362,7 +361,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     end
 
     it "fails the connection when queued control frames outrun a held writer with enforcement off" do
-      stub_const("ConnectRPC::Async::Internal::ControlWriter::MAX_PENDING", 8)
+      stub_engine_bound(:queued_control_frames, 8)
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil, min_time: nil)) do |fixture|
           client = fixture.client
@@ -418,20 +417,20 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
           client = fixture.client
-          connection = fixture.resource.connection
+          probe = engine_probe(fixture.resource.connection)
           closed = Async::Promise.new
           held = Async::Promise.new
-          connection.define_singleton_method(:send_goaway) do |*arguments|
-            super(*arguments)
+          probe.around_goaway do |send|
+            send.call
           ensure
             closed.resolve(true)
           end
-          connection.define_singleton_method(:receive_ping) do |frame|
+          probe.around_ping do |frame, apply|
             if frame.unpack == "late-001"
               held.resolve(true)
               Async::Task.current.defer_cancel { closed.wait }
             end
-            super(frame)
+            apply.call
           end
           send_ping(client, "late-001")
           held.wait
@@ -827,7 +826,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           release = Async::Promise.new
           holding = Async::Promise.new
           holder = task.async do
-            fixture.resource.connection.synchronize do
+            engine_probe(fixture.resource.connection).hold_writes do
               holding.resolve(true)
               release.wait
             end
@@ -981,11 +980,11 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     def hold_post_delivery(fixture)
       held = Async::Queue.new
       release = Async::Queue.new
-      allow(fixture.resource.connection).to receive(:finish_request).and_wrap_original do |original, *args, **options|
+      engine_probe(fixture.resource.connection).around_request_cleanup do |cleanup|
         held.enqueue(true)
         release.dequeue
       ensure
-        original.call(*args, **options)
+        cleanup.call
       end
       expect(unary(fixture, "done")).to eq([200, encoded("done")])
       held.dequeue
@@ -1037,8 +1036,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           await_due(task, fixture.clock, 5)
           started = Async::Promise.new
           failing = Async::Promise.new
-          connection.define_singleton_method(:write_frame) do |frame|
-            return super(frame) unless frame.type == Protocol::HTTP2::ResetStreamFrame::TYPE
+          engine_probe(connection).around_control_frame do |frame, write|
+            next write.call unless frame.type == Protocol::HTTP2::ResetStreamFrame::TYPE
 
             started.resolve(true)
             begin
@@ -1075,13 +1074,13 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
           kept = fixture.client.raw.dup
           resource = fixture.resource
-          connection = resource.connection
+          probe = engine_probe(resource.connection)
           finishing = Async::Promise.new
           final = Async::Promise.new
-          connection.define_singleton_method(:send_goaway) do |*arguments|
+          probe.around_goaway do |send|
             finishing.resolve(true)
             final.wait
-            super(*arguments)
+            send.call
           end
           release = hold_post_delivery(fixture)
           closing = task.async { fixture.host.close(grace: 5) }
@@ -1089,10 +1088,10 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           release.enqueue(true)
           finishing.wait
           expect(resource).to be_finishing
-          connection.define_singleton_method(:write_frame) do |frame|
+          probe.around_control_frame do |frame, write|
             raise Errno::EPIPE if frame.type == Protocol::HTTP2::ResetStreamFrame::TYPE
 
-            super(frame)
+            write.call
           end
           written = resource.upkeep.refuse(99)
           expect(written.wait).to be(false)
@@ -1114,13 +1113,13 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       parked = Async::Promise.new
       resume = Async::Promise.new
       parking = true
-      fixture.resource.connection.define_singleton_method(:read_frame) do
+      engine_probe(fixture.resource.connection).around_read do |read|
         if parking
           parking = false
           parked.resolve(true)
           resume.wait
         end
-        super()
+        read.call
       end
       raw_window_update(fixture.client, 0, 1)
       parked.wait
@@ -1157,8 +1156,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
             await_due(task, fixture.clock, 5)
             resume = park_reader(fixture)
             failures = []
-            connection.define_singleton_method(:write_frame) do |frame|
-              super(frame)
+            engine_probe(connection).around_control_frame do |frame, write|
+              write.call
             rescue StandardError => e
               failures << e if frame.type == Protocol::HTTP2::GoawayFrame::TYPE
               raise
@@ -1226,8 +1225,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           await_due(task, fixture.clock, 1)
           resume = park_reader(fixture)
           failures = []
-          connection.define_singleton_method(:send_ping) do |*arguments|
-            super(*arguments)
+          engine_probe(connection).around_keepalive_ping do |send|
+            send.call
           rescue StandardError => e
             failures << e
             raise
@@ -1272,7 +1271,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           expect(resource).not_to be_finished
           resume.resolve(true)
           expect(closing.wait).to be(false)
-          expect(resource.connection.remote_stream_id).to eq(late)
+          expect(engine_probe(resource.connection).highest_peer_stream_id).to eq(late)
           expect(resource.peer_departed?).to be(false)
           expect(retired?(resource)).to be(true)
         ensure
@@ -1448,7 +1447,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           read_until(response, "two")
           fixture.log[:feeds]["sibling"].enqueue(nil)
           nil while response.body.read
-          wait_until(task, "sibling closed") { fixture.resource.connection.streams.empty? }
+          wait_until(task, "sibling closed") { fixture.resource.connection.open_stream_count.zero? }
           expect(unary(fixture, "after")).to eq([200, encoded("after")])
           expect(wire.goaways).to eq([])
           expect(fixture.log[:invoked]).to eq(["after"])
@@ -1524,14 +1523,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     # Counts the DATA bytes each later stream of `connection` takes as body.
     def body_bytes(connection)
       received = Hash.new(0)
-      spy = Module.new do
-        define_method(:process_data) do |frame|
-          received[id] += frame.length
-          super(frame)
-        end
-      end
-      connection.define_singleton_method(:create_stream) do |*arguments, &block|
-        super(*arguments, &block).tap { |stream| stream.extend(spy) }
+      engine_probe(connection).on_stream_created do |stream|
+        stream_probe(stream).on_body_data { |bytes| received[stream.id] += bytes }
       end
       received
     end
@@ -1582,7 +1575,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           expect(gate[:held]).to eq([refused])
           expect(fixture.log[:completions]).to eq([])
           expect(received).to eq({})
-          expect(connection.streams).to be_empty
+          expect(connection.open_stream_count).to eq(0)
           # Connection credit for the ignored DATA returns in quarters of the
           # 65,535-byte window: once per 16,384-byte frame, while the last
           # 7,232 bytes stay below a quarter.
@@ -1627,9 +1620,9 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           wait_until(task, "growth SETTINGS; settings #{other.wire.settings}") do
             other.wire.settings.include?(growth)
           end
-          expect(other.wire.pings).to eq([AsyncHelpers::INTERNAL::BDPEstimator::PING])
+          expect(other.wire.pings).to eq([bandwidth_ping])
           expect(other.wire.resets).to eq(refused => KeepaliveClient::REFUSED_STREAM)
-          expect([received, connection.streams]).to eq([{}, {}])
+          expect([received, connection.open_stream_count]).to eq([{}, 0])
           fixture.log[:holds]["hold-admission"].enqueue(true)
           expect(held.wait).to eq([200, encoded("hold-admission")])
           expect(other.wire.goaways).to eq([])
@@ -1832,8 +1825,9 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           wait_until(task, "refusal counted") { rejections.size == 1 }
 
           raw_requests(other, [[over, request_headers(echo_path), encoded("over")]])
-          queue = resource.upkeep.instance_variable_get(:@writer).instance_variable_get(:@queue)
-          wait_until(task, "over-limit reset queued behind the held reset") { queue.size == 1 }
+          wait_until(task, "over-limit reset queued behind the held reset") do
+            engine_probe(resource.connection).queued_control_frames == 1
+          end
           gate.release.enqueue(true)
           ping_through(task, other, "limit001")
           expect(other.wire.resets).to eq(refused => KeepaliveClient::REFUSED_STREAM,
@@ -2203,7 +2197,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           expect(credit_waits(fixture)).to eq([60])
           raw_reset(client, stream)
           wait_until(task, "credit wait ended") { credit_waits(fixture).empty? }
-          wait_until(task, "stream closed") { fixture.resource.connection.streams.empty? }
+          wait_until(task, "stream closed") { fixture.resource.connection.open_stream_count.zero? }
           expect(client.wire.resets).to eq({})
         end
       end
@@ -2356,8 +2350,9 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
               framer.write_frame(frame)
             end
           end
-          queue = fixture.resource.upkeep.instance_variable_get(:@writer).instance_variable_get(:@queue)
-          wait_until(task, "the second ACK queued behind the first") { queue.size == 1 }
+          wait_until(task, "the second ACK queued behind the first") do
+            engine_probe(fixture.resource.connection).queued_control_frames == 1
+          end
           await_due(task, fixture.clock, 20)
           fixture.clock.advance(20)
           await_behind_write(task, fixture.clock)
@@ -2398,13 +2393,14 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           release = Async::Promise.new
           holding = Async::Promise.new
           holder = task.async do
-            connection.synchronize do
+            engine_probe(connection).hold_writes do
               holding.resolve(true)
               release.wait
             end
           end
-          waiting = connection.instance_variable_get(:@frame_guard).waiting
-          wait_until(task, "the guard holder queued behind the first ACK") { waiting.size == 2 }
+          wait_until(task, "the guard holder queued behind the first ACK") do
+            engine_probe(connection).waiting_writers == 2
+          end
           await_due(task, fixture.clock, 20)
           fixture.clock.advance(20)
           await_behind_write(task, fixture.clock)
@@ -2445,13 +2441,12 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           release = Async::Promise.new
           holding = Async::Promise.new
           holder = task.async do
-            connection.synchronize do
+            engine_probe(connection).hold_writes do
               holding.resolve(true)
               release.wait
             end
           end
-          waiting = connection.instance_variable_get(:@frame_guard).waiting
-          wait_until(task, "the guard holder queued behind the ACK") { waiting.size == 2 }
+          wait_until(task, "the guard holder queued behind the ACK") { engine_probe(connection).waiting_writers == 2 }
           await_due(task, fixture.clock, 20)
           fixture.clock.advance(5)
           refused = fixture.resource.upkeep.refuse(99)
@@ -2489,20 +2484,20 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           fixture.log[:feeds]["sibling"].enqueue("two")
           gate.started.dequeue
           send_ping(client, "bdp00001")
-          waiting = connection.instance_variable_get(:@frame_guard).waiting
-          wait_until(task, "the ACK waits for the frame guard") { waiting.size == 1 }
+          probe = engine_probe(connection)
+          wait_until(task, "the ACK waits for the frame guard") { probe.waiting_writers == 1 }
           refused = fixture.resource.upkeep.refuse(99)
           fixture.log[:feeds]["other"].enqueue("dos")
-          wait_until(task, "the second stream's DATA queued behind the ACK") { waiting.size == 2 }
+          wait_until(task, "the second stream's DATA queued behind the ACK") { probe.waiting_writers == 2 }
           release = Async::Promise.new
           holding = Async::Promise.new
           holder = task.async do
-            connection.synchronize do
+            engine_probe(connection).hold_writes do
               holding.resolve(true)
               release.wait
             end
           end
-          wait_until(task, "the guard holder queued behind that DATA") { waiting.size == 3 }
+          wait_until(task, "the guard holder queued behind that DATA") { probe.waiting_writers == 3 }
           gate.armed = true
           await_due(task, fixture.clock, 20)
           fixture.clock.advance(20)
@@ -2706,7 +2701,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           client = fixture.client
           raw_window_update(client, 0, KeepaliveClient::MAXIMUM_WINDOW - 65_535)
           probe = WriteProbe.new(fixture.resource.socket)
-          fixture.resource.connection.stream.instance_variable_set(:@io, probe)
+          engine_probe(fixture.resource.connection).socket = probe
           chunk = "f" * 65_536
           256.times { fixture.log[:feeds]["flood"].enqueue(chunk) }
           start_call(client, watch_method.path, "flood", content_type: "application/connect+proto")
@@ -2725,8 +2720,6 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       end
     end
 
-    def write_watchdog = AsyncHelpers::INTERNAL::WriteWatchdog
-
     # Whether this platform gives the watchdog Linux TCP_INFO samples, even
     # where an example stubs them out.
     def linux_tcp_info? = RUBY_PLATFORM.include?("linux") && defined?(Socket::TCP_INFO)
@@ -2744,7 +2737,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       client = fixture.client
       raw_window_update(client, 0, KeepaliveClient::MAXIMUM_WINDOW - 65_535)
       probe = WriteProbe.new(fixture.resource.socket)
-      fixture.resource.connection.stream.instance_variable_set(:@io, probe)
+      engine_probe(fixture.resource.connection).socket = probe
       chunk = "f" * 65_536
       256.times { fixture.log[:feeds]["flood"].enqueue(chunk) }
       start_call(client, watch_method.path, "flood", content_type: "application/connect+proto")
@@ -2774,7 +2767,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     # The peer then stops; the sample at 180 saw its last progress, so the
     # next deadline, 240, finds none and aborts.
     it "keeps a connection whose peer reads a flooding server stream slowly" do
-      skip "no Linux TCP_INFO progress samples on this platform" unless write_watchdog::TCP_INFO
+      skip "no Linux TCP_INFO progress samples on this platform" unless engine_bound(:write_progress)
 
       reactor do |task|
         client_options = { read: false, receive_buffer: 4096, settings: open_window }
@@ -2804,7 +2797,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     # The same reader as above, where the watchdog gets no samples: the
     # write blocked at 0 keeps its fixed deadline, 60.
     it "retires a slowly reading peer at the write's first deadline without progress samples" do
-      stub_const("#{write_watchdog.name}::TCP_INFO", nil)
+      stub_engine_bound(:write_progress, nil)
       reactor do |task|
         client_options = { read: false, receive_buffer: 4096, settings: open_window }
         with_keepalive_host(task, keepalive: nil, max_requests: 1, client_options: client_options) do |fixture|
@@ -2831,7 +2824,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     # failing the connection. Reads at 0, 30, 60 and 90 renew the write at
     # 60 and 120; the samples at 180 find no progress since 120.
     it "keeps a control frame queued behind a renewed write past the write's first deadline" do
-      skip "no Linux TCP_INFO progress samples on this platform" unless write_watchdog::TCP_INFO
+      skip "no Linux TCP_INFO progress samples on this platform" unless engine_bound(:write_progress)
 
       reactor do |task|
         client_options = { read: false, receive_buffer: 4096, settings: open_window }

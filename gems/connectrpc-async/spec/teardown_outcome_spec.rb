@@ -91,7 +91,7 @@ RSpec.describe "Teardown failure outcomes" do
         session, resource, gate, handler = state.values_at(:session, :resource, :gate, :handler)
         raw = resource.raw
         closed_after_handler = observe_raw_close(raw, handler)
-        resource.connection.define_singleton_method(:close!) { raise IOError, "protocol close failed" }
+        engine_probe(resource.connection).fail_close(IOError.new("protocol close failed"))
         expect do
           aborter = task.async(finished: false) { session.abort }
           waiter = task.async(finished: false) { state.fetch(:accepted).wait_closed }
@@ -127,7 +127,7 @@ RSpec.describe "Teardown failure outcomes" do
         session, resource, gate, handler = state.values_at(:session, :resource, :gate, :handler)
         raw = resource.raw
         closed_after_handler = observe_raw_close(raw, handler)
-        resource.connection.define_singleton_method(:finish_close) { |*| raise IOError, "protocol finish failed" }
+        engine_probe(resource.connection).fail_disposal(IOError.new("protocol finish failed"))
         resource.socket.define_singleton_method(:close) { raise OpenSSL::SSL::SSLError, "TLS close failed" }
         expect do
           aborter = task.async(finished: false) { session.abort }
@@ -152,7 +152,7 @@ RSpec.describe "Teardown failure outcomes" do
         session, resource, gate, handler = state.values_at(:session, :resource, :gate, :handler)
         raw = resource.raw
         closed_after_handler = fail_first_raw_close(raw, handler)
-        resource.connection.define_singleton_method(:finish_close) { |*| raise IOError, "protocol finish failed" }
+        engine_probe(resource.connection).fail_disposal(IOError.new("protocol finish failed"))
         resource.socket.define_singleton_method(:close) { raise OpenSSL::SSL::SSLError, "TLS close failed" }
         expect do
           aborter = task.async(finished: false) { session.abort }

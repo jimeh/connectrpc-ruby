@@ -56,7 +56,7 @@ RSpec.describe "HTTP/2 half-open client streams" do
   def wrap_client(transport, wrapper = FrameGate, **)
     resource = transport.instance_variable_get(:@resources).first
     wrapped = wrapper.new(resource.socket, **)
-    resource.connection.stream.instance_variable_set(:@io, wrapped)
+    engine_probe(resource.connection).socket = wrapped
     wrapped
   end
 
@@ -420,7 +420,7 @@ RSpec.describe "HTTP/2 half-open client streams" do
       io = HalfOpenPeer::ResetFailure.new(gate)
       io.armed = true
     end
-    resource.connection.stream.instance_variable_set(:@io, io)
+    engine_probe(resource.connection).socket = io
     gate.armed = true
     gate
   end

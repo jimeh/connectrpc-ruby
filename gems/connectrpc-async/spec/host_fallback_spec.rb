@@ -176,8 +176,7 @@ RSpec.describe "Host native fallback" do
         closes = []
         fallback = lambda do |request|
           closed = Async::Promise.new
-          hook = Module.new { define_method(:closed) { |error| super(error).tap { closed.resolve(true) } } }
-          request.stream.singleton_class.prepend(hook)
+          stream_probe(request.stream).on_closed { closed.resolve(true) }
           entered.enqueue(true)
           closed.wait
           body = Protocol::HTTP::Body::Buffered.wrap(["unsent"])

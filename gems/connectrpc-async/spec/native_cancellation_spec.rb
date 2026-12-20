@@ -34,9 +34,7 @@ RSpec.describe "Native HTTP/2 cancellation boundaries" do
       host = ConnectRPC::Async::Host.new(server: target).start
       origin = "http://127.0.0.1:#{host.port}"
       raw = IO::Endpoint.tcp("127.0.0.1", host.port).connect
-      connection = AsyncHelpers::INTERNAL::ClientConnection.new(IO::Stream(raw))
-      connection.send_connection_preface(AsyncHelpers::INTERNAL.settings(128))
-      connection.read_in_background(parent: task)
+      connection = engine_client(raw, AsyncHelpers::INTERNAL.settings(128), parent: task)
       body = Protocol::HTTP::Body::Writable.new
       response = connection.create_response
       outgoing = Protocol::HTTP::Request["POST", AsyncHelpers::ECHO::ECHO.path,

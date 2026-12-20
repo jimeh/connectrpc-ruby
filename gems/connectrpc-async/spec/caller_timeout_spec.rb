@@ -348,7 +348,7 @@ RSpec.describe "Caller Async timeouts around client calls" do
   def gate_data(transport)
     resource = transport.instance_variable_get(:@resources).first
     gate = FrameGate.new(resource.socket, frame_type: Protocol::HTTP2::DataFrame::TYPE)
-    resource.connection.stream.instance_variable_set(:@io, gate)
+    engine_probe(resource.connection).socket = gate
     gate.armed = true
     [resource, gate]
   end

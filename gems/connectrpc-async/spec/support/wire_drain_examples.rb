@@ -15,13 +15,13 @@ RSpec.shared_examples "HTTP/2 wire drain ownership" do
         typed.echo(AsyncHelpers::MESSAGE.new(name: "warm"))
         record = wire_session(host).instance_variable_get(:@resources).first
         gate = FrameGate.new(record.socket, frame_type: 0)
-        record.connection.stream.instance_variable_set(:@io, gate)
+        engine_probe(record.connection).socket = gate
         gate.armed = true
         message = AsyncHelpers::MESSAGE.new(name: "x" * 200_000)
         response = task.async { typed.echo(message, timeout: nil) }
         handler_done.dequeue
         gate.started.dequeue
-        expect(record.connection.streams).not_to be_empty
+        expect(record.connection.open_stream_count).to be_positive
         host.reload_tls(**host_tls)
         drain = task.async { host.drain_tls(grace: 1) }
         wait_until(task, "draining after handler") { record.draining }
@@ -99,10 +99,10 @@ RSpec.shared_examples "HTTP/2 wire drain ownership" do
         held_drain_call(task, tls: tls, finished: (settle if point == :observer)) do |held|
           record = held.fetch(:record)
           if point == :cleanup
-            allow(record.connection).to receive(:finish_request).and_wrap_original do |original, *args, **options|
+            engine_probe(record.connection).around_request_cleanup do |cleanup|
               settle.call
             ensure
-              original.call(*args, **options)
+              cleanup.call
             end
           end
           closing = task.async { held.fetch(:host).close(grace: 5) }

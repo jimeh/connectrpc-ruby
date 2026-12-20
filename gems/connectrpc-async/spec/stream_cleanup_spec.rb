@@ -64,7 +64,7 @@ RSpec.describe "HTTP/2 stream and pool cleanup" do
       locked = Async::Queue.new
       release = Async::Queue.new
       holder = task.async do
-        connection.synchronize do
+        engine_probe(connection).hold_writes do
           locked.enqueue(true)
           release.dequeue
         end

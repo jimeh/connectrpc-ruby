@@ -14,15 +14,13 @@ module ReaderFairness
       @connection = connection
       @frames = 0
       @peak_requests = 0
-      counter = self
-      connection.define_singleton_method(:read_frame) do |*args, &block|
-        super(*args, &block).tap { counter.read }
-      end
+      @probe = EngineProbe.for_connection(connection)
+      @probe.around_read { |read| read.call.tap { self.read } }
     end
 
     def read
       @frames += 1
-      depth = @connection.requests.size
+      depth = @probe.queued_requests
       @peak_requests = depth if depth > @peak_requests
     end
   end
@@ -42,8 +40,7 @@ module ReaderFairness
       def setup_connection(resource, &)
         super.tap do
           resource.socket.setsockopt(Socket::SOL_SOCKET, Socket::SO_RCVBUF, 64 * 1024)
-          connection = resource.connection
-          @counters << ReadCounter.new(connection) if connection.is_a?(AsyncHelpers::INTERNAL::ServerConnection)
+          @counters << ReadCounter.new(resource.connection)
         end
       end
     end

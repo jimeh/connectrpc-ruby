@@ -8,13 +8,7 @@ RSpec.describe "Complete outgoing gRPC field blocks" do
       it "checks #{direction} pseudoheaders before serialization at limit #{'+' if delta >= 0}#{delta}" do
         reactor do
           bytes = StringIO.new("".b)
-          type = direction == :request ? AsyncHelpers::INTERNAL::ClientConnection : AsyncHelpers::INTERNAL::ServerConnection
-          connection = type.new(IO::Stream(bytes))
-          stream = if direction == :request
-                     connection.create_response.stream
-                   else
-                     AsyncHelpers::INTERNAL::RequestStream.create(connection, 1)
-                   end
+          stream = direction == :request ? engine_client_stream(bytes) : engine_server_stream(bytes)
           stream.grpc_mark!
           fields = if direction == :request
                      [[":scheme", "https"], [":method", "POST"], [":path", "/#{'long' * 1000}"],
@@ -29,11 +23,7 @@ RSpec.describe "Complete outgoing gRPC field blocks" do
                    end
           size = fields.sum { |key, value| key.bytesize + value.bytesize + 32 }
           fields << ["x-pad", "x" * (65_536 + delta - size - 37)]
-          serialized = []
-          allow(stream).to receive(:write_headers) do |*arguments|
-            serialized << arguments.first
-            Protocol::HTTP2::HeadersFrame.new(1)
-          end
+          serialized = stream_probe(stream).capture_header_blocks
           if direction == :terminal
             stream.send_headers([[":status", "200"], ["content-type", "application/grpc"]])
             serialized.clear

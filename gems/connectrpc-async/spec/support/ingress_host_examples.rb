@@ -72,9 +72,9 @@ RSpec.shared_examples "hosted HTTP/2 ingress backpressure" do
             expect(completed).to eq([131_072])
             session = host.instance_variable_get(:@session)
             resource = session.instance_variable_get(:@resources).first
-            state = -> { [resource.connection.streams.keys, resource.tasks.map(&:finished?), body.inspect] }
+            state = -> { [engine_probe(resource.connection).stream_ids, resource.tasks.map(&:finished?), body.inspect] }
             ingress_wait(task, "host stream/task retirement", state: state) { resource.empty? }
-            expect(body.instance_variable_get(:@stream)).to be_nil
+            expect(ingress_detached?(body)).to be(true)
             expect(ingress_backlog(body)).to eq([0, 0])
           end
         end

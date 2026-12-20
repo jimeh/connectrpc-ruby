@@ -128,10 +128,7 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
   # never returns credit unless its response body is read.
   def raw_client(task, host, stream_window: 65_536)
     raw = IO::Endpoint.tcp("127.0.0.1", host.port).connect
-    connection = AsyncHelpers::INTERNAL::ClientConnection.new(IO::Stream(raw))
-    connection.send_connection_preface(AsyncHelpers::INTERNAL.settings(128, stream_window: stream_window))
-    connection.read_in_background(parent: task)
-    [raw, connection]
+    [raw, engine_client(raw, AsyncHelpers::INTERNAL.settings(128, stream_window: stream_window), parent: task)]
   end
 
   def raw_call(connection, host, path, body, content_type: "application/connect+proto")
@@ -162,7 +159,7 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
         operation = transport.instance_variable_get(:@calls).keys.first
         operation.fetch(:response).stream.send_reset_stream(code)
         resource = served(host).first
-        wait_until(task, "server reset stream closure") { resource.connection.streams.empty? }
+        wait_until(task, "server reset stream closure") { resource.connection.open_stream_count.zero? }
         expect(call_trace(probe, "hold")).to eq([[:listener, "hold"]])
         expect(probe[:contexts]["hold"].cancellation_reason).to eq(:canceled)
         expect { call.wait }.to raise_error(ConnectRPC::Error)
@@ -184,15 +181,14 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
       host = cancellation_host(server: cancellation_server(probe))
       raw, connection = raw_client(task, host)
       resets = []
-      connection.define_singleton_method(:receive_reset_stream) do |frame|
-        resets << frame.unpack
-        super(frame)
+      engine_probe(connection).on_frame_read do |frame|
+        resets << frame.unpack if frame.is_a?(Protocol::HTTP2::ResetStreamFrame)
       end
       body = Protocol::HTTP::Body::Writable.new
       response = raw_call(connection, host, cancellation_stall.path, body)
       expect(probe[:entered].dequeue).to eq("stall")
-      stream = served(host).first.connection.streams.values.first
-      window = stream.local_window.available
+      stream = engine_probe(served(host).first.connection).streams.first
+      window = stream_probe(stream).receive_window
       # DATA written past the client's own flow control, beyond the stream's
       # whole receive window while the handler reads nothing.
       chunk = "x" * 16_384
@@ -318,8 +314,8 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
       body.write(envelope("one"))
       body.close_write
       expect(probe[:entered].dequeue).to eq("collect")
-      stream = served(host).first.connection.streams.values.first
-      wait_until(task, "request END_STREAM") { stream.state == :half_closed_remote }
+      stream = engine_probe(served(host).first.connection).streams.first
+      wait_until(task, "request END_STREAM") { stream_probe(stream).peer_ended? }
       expect(probe[:contexts]["collect"]).not_to be_cancelled
       probe[:release]["collect"].enqueue(true)
       connection.read_response(response)
@@ -360,12 +356,12 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
       expect(response.status).to eq(200)
       expect(response.read).to include("first")
       expect(response.headers["grpc-status"]).to eq(["0"])
-      stream = served(host).first.connection.streams.values.first
-      expect(stream.state).not_to eq(:half_closed_remote) if stream
+      stream = engine_probe(served(host).first.connection).streams.first
+      expect(stream_probe(stream).peer_ended?).to be(false) if stream
       wait_until(task, "early processing finished") { probe[:outcomes].size == 1 }
       expect(probe[:outcomes].first.code).to eq("OK")
       body.close_write
-      wait_until(task, "early stream closed") { served(host).first.connection.streams.empty? }
+      wait_until(task, "early stream closed") { served(host).first.connection.open_stream_count.zero? }
       expect(contexts.first).not_to be_cancelled
     ensure
       body&.close
@@ -389,7 +385,7 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
         call
       end
       resource = served(host).first
-      expect(resource.connection.streams.size).to eq(2)
+      expect(resource.connection.open_stream_count).to eq(2)
       expect(host.close(grace: 0)).to be(false)
       expect(call_trace(probe, "hold-escape")).to eq(cancelled_first("hold-escape"))
       expect(call_trace(probe, "hold-sibling")).to eq(cancelled_first("hold-sibling"))

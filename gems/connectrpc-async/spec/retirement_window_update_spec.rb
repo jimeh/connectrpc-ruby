@@ -10,15 +10,15 @@ RSpec.describe "Input reclaim inside the retirement window" do
 
   # Records [connection closed, resource finished, raw failed] when the
   # stream first reclaims input credit, proving which window the read hit.
-  def reclaim_states(stream, &)
+  def reclaim_states(stream)
     states = []
-    trace = TracePoint.new(:call) do |event|
-      next unless event.method_id == :reclaim_input && event.self.equal?(stream) && states.empty?
+    stream_probe(stream).on_credit_returned do
+      next if states.any?
 
       connection = stream.connection
       states << [connection.closed?, connection.resource.finished?, connection.resource.send(:raw_failed?)]
     end
-    trace.enable { yield states }
+    yield states
     states
   end
 
@@ -55,10 +55,9 @@ RSpec.describe "Input reclaim inside the retirement window" do
         operation = exchange.instance_variable_get(:@operation)
         resource = operation.fetch(:resource)
         stream = operation.fetch(:response).stream
-        window = stream.instance_variable_get(:@local_window)
         # Unread input has spent enough stream credit that a read would ask
         # the peer for more.
-        wait_until(task, "buffered input limits the stream window") { window.limited? }
+        wait_until(task, "buffered input limits the stream window") { stream_probe(stream).receive_credit_due? }
         wake = Async::Condition.new
         result = nil
         reader = task.async do
@@ -125,9 +124,8 @@ RSpec.describe "Input reclaim inside the retirement window" do
         message = [0, 40_000].pack("CN") + ("x" * 40_000)
         message.bytes.each_slice(16_384) { |slice| exchange.write(slice.pack("C*")) }
         resource = session.instance_variable_get(:@resources).first
-        stream = resource.connection.streams.values.first
-        window = stream.instance_variable_get(:@local_window)
-        wait_until(task, "buffered request limits the stream window") { window.limited? }
+        stream = engine_probe(resource.connection).streams.first
+        wait_until(task, "buffered request limits the stream window") { stream_probe(stream).receive_credit_due? }
         states = reclaim_states(stream) do |seen|
           hold_abort(resource, seen)
           # Wake the handler, then retire the session before it can run.

@@ -18,7 +18,9 @@ module FalconProcessFixtures
       super(utilization_registry: @metrics, **)
     end
 
+    # The engine of each HTTP/2 connection reaches the spec's own record.
     def run
+      EngineProbe.served.forward { |engine| emit(:engine, name: engine) }
       super
       Thread.current.thread_variable_set(:falcon_observed_worker, self)
       emit(:running, generation: tls_generation)
@@ -74,7 +76,7 @@ module FalconProcessFixtures
           line = @reader.gets
           raise "Worker event pipe closed; last events #{@events.last(8)}" unless line
 
-          @events << JSON.parse(line)
+          record(line)
         end
         matches.last
       end
@@ -93,8 +95,17 @@ module FalconProcessFixtures
       stop
       @monitor.wait
       @service.stop
-      @reader.close
       @writer.close
+      @reader.each_line { |line| record(line) }
+      @reader.close
+    end
+
+    private
+
+    def record(line)
+      event = JSON.parse(line)
+      @events << event
+      EngineProbe.served.record(event.fetch("name")) if event.fetch("kind") == "engine"
     end
   end
 end

@@ -25,7 +25,7 @@ RSpec.describe "ThreadedTransport streams with stalled consumers, owners and clo
     on_owner(transport) do
       engine_of(transport).inner.instance_variable_get(:@calls).keys.filter_map do |operation|
         response = operation[:response]
-        response.stream.local_window.available if response
+        stream_probe(response.stream).receive_window if response
       end
     end.last
   end

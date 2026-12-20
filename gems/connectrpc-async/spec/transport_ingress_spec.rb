@@ -76,9 +76,9 @@ RSpec.describe "Transport native response ingress" do
       expect(call.wait.body).to eq("a" * 131_072)
       expect(lease_usage(transport)).to eq(0)
       expect(transport.instance_variable_get(:@resources).size).to eq(1)
-      expect(transport.instance_variable_get(:@resources).first.connection.streams).to be_empty
+      expect(transport.instance_variable_get(:@resources).first.connection.open_stream_count).to eq(0)
       expect(ingress_backlog(body)).to eq([0, 0])
-      expect(body.instance_variable_get(:@stream)).to be_nil
+      expect(ingress_detached?(body)).to be(true)
     ensure
       release&.enqueue(true)
       transport&.close(grace: 0)

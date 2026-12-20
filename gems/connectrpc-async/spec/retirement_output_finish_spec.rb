@@ -46,25 +46,25 @@ RSpec.describe "Output finishing inside the retirement window" do
 
   # Records [connection closed, resource finished, raw failed] when the
   # stream's output first finishes, proving which retirement window it hit.
-  def finish_states(stream, &)
+  def finish_states(stream)
     states = []
-    trace = TracePoint.new(:call) do |event|
-      next unless event.method_id == :finish_output && event.self.equal?(stream) && states.empty?
-
+    stream_probe(stream).around_finish do |finish|
       connection = stream.connection
-      states << [connection.closed?, connection.resource.finished?, connection.resource.send(:raw_failed?)]
+      retirement = [connection.closed?, connection.resource.finished?, connection.resource.send(:raw_failed?)]
+      states << retirement if states.empty?
+      finish.call
     end
-    trace.enable { yield states }
+    yield states
     states
   end
 
   def server_output(host, failure)
     resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
-    stream = resource.connection.streams.values.first
-    output = stream.response_task
+    stream = engine_probe(resource.connection).streams.first
+    output = stream_probe(stream).output_task
     expect(output).not_to be_finished
     # Wake the output task with a body failure; it runs once the caller yields.
-    stream.instance_variable_get(:@output).instance_variable_get(:@body).body.close(failure)
+    stream_probe(stream).output_body.body.close(failure)
     [resource, stream, output]
   end
 
@@ -74,7 +74,7 @@ RSpec.describe "Output finishing inside the retirement window" do
         operation = exchange.instance_variable_get(:@operation)
         resource = operation.fetch(:resource)
         stream = operation.fetch(:response).stream
-        output = stream.output_task
+        output = stream_probe(stream).output_task
         expect(output).not_to be_finished
         states = finish_states(stream) do
           # Wake the output task, then start retirement before it can run.

@@ -72,7 +72,7 @@ RSpec.describe "HTTP/2 cancellation before dispatch and during cleanup" do
       entered = Async::Queue.new
       release = Async::Queue.new
       holder = task.async do
-        connection.synchronize do
+        engine_probe(connection).hold_writes do
           entered.enqueue(true)
           release.dequeue
         end
@@ -170,7 +170,7 @@ RSpec.describe "HTTP/2 cancellation before dispatch and during cleanup" do
       entered.dequeue
       resource = transport.instance_variable_get(:@resources).first
       gate = FrameGate.new(resource.socket)
-      resource.connection.stream.instance_variable_set(:@io, gate)
+      engine_probe(resource.connection).socket = gate
       gate.armed = true
       source = ConnectRPC::CancellationSource.new
       partial = task.async(finished: false) do
@@ -339,7 +339,7 @@ RSpec.describe "HTTP/2 unary upload cancellation" do
         operation = transport.instance_variable_get(:@calls).keys.first
         stream = operation.fetch(:response).stream
         wait_until(task, "upload blocked on peer credit") do
-          stream.remote_window.available <= 0 && received[id] == 65_535
+          stream_probe(stream).send_window <= 0 && received[id] == 65_535
         end
         expect(call).not_to be_finished
         expect(operation.fetch(:request).deadline).not_to be_expired if reason == :deadline

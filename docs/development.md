@@ -883,6 +883,28 @@ is ignored. SimpleCov starts before backend/core requires, includes every
 backend library file and writes `coverage/async/<Ruby>/`. Green coverage does
 not establish interoperability or hosted clean-environment success.
 
+### HTTP/2 engine probes and selections
+
+Async and Falcon specs reach an HTTP/2 engine's internals only through
+`gems/connectrpc-async/spec/support/engine_probe.rb`, so that they can run on
+more than one engine. `engine_probe/upstream.rb` there knows today's engine and
+documents each probe. Add a probe to it rather than reading an engine's
+instance variable or stubbing its method in a spec.
+
+`spec/engine_inventory.yml` in each gem classifies every example, and a new
+spec file needs an entry. The classification also sets RSpec tags:
+
+```sh
+mise run async:test -- --tag h2_prototype                       # the server prototype's set
+mise run async:test -- --tag h2_engine:any --tag '~h2_role:client'  # the dual-engine server set
+mise run async:test -- --tag h2_engine:upstream                 # today's engine only
+```
+
+Combine one selecting tag with excluding ones: RSpec runs an example that has
+any of several selecting tags, and keeps only the last of two filters on the
+same tag. An example in the dual-engine server set fails unless the selected
+engine served every server connection it made.
+
 ### Async property tests
 
 `gems/connectrpc-async/spec/*_fuzz_spec.rb` holds the package's property tests,

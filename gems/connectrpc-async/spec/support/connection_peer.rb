@@ -221,7 +221,7 @@ module ConnectionPeer
 
   # Tasks blocked on a connection's frame guard, including unsent dispatchers
   # that are deliberately not registered as retirement writers.
-  def guard_waiters(connection) = connection.instance_variable_get(:@frame_guard).waiting.size
+  def guard_waiters(connection) = engine_probe(connection).waiting_writers
 
   # Binding without listening reserves a port while TCP connect is refused.
   def refusing_socket

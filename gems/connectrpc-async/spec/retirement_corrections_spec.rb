@@ -31,13 +31,13 @@ RSpec.describe "Shared retirement first review corrections" do
         with_retirement_connection(task) do |state|
           resource = state.fetch(:resource)
           gate = FrameGate.new(resource.socket, frame_type: frame_type)
-          resource.connection.stream.instance_variable_set(:@io, gate)
+          engine_probe(resource.connection).socket = gate
           gate.armed = true
           state.fetch(:commands).enqueue(->(_) {})
           state.fetch(:gate).entered.dequeue
           state.fetch(:gate).release
           gate.started.dequeue
-          writer = resource.connection.writers.keys.first
+          writer = engine_probe(resource.connection).writer_tasks.first
           expect(writer).to be_alive
           expect(writer.parent).not_to be_nil
           aborter = task.async(finished: false) { resource.abort }

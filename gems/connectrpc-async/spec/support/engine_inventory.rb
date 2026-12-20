@@ -36,6 +36,27 @@ class EngineInventory
     DEFAULTS.merge(entry.slice(*FIELDS), rule.to_h.slice(*FIELDS))
   end
 
+  # The RSpec metadata that selects an example by its classification.
+  def self.tags(fields)
+    { h2_engine: fields.fetch("engine").to_sym, h2_role: fields.fetch("role").to_sym,
+      h2_prototype: fields.fetch("prototype") }
+  end
+
+  # The classification of an RSpec example, given its metadata.
+  def classify_example(metadata)
+    classify(File.basename(metadata.fetch(:rerun_file_path)), metadata.fetch(:full_description))
+  end
+
+  # The examples whose metadata disagrees with their classification, which
+  # a `--tag` run would wrongly select or leave out.
+  def untagged(examples)
+    examples.reject do |example|
+      fields = classify_example(example.metadata)
+      tags = fields && self.class.tags(fields)
+      tags && example.metadata.slice(*tags.keys) == tags
+    end.map(&:full_description)
+  end
+
   # What is wrong with the inventory for the loaded examples, as
   # [file, full description] pairs. A focused run loads only some files, so
   # rules are checked against examples only for those.

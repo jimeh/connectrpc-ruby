@@ -1458,6 +1458,34 @@ cover production code and are inferred unless marked measured.
 - **Size:** about 100 lines of library hooks plus spec edits across the
   roughly 40 files in [specs below the seam](#specs-that-reach-below-the-seam)
   (inferred).
+- **Probes.** `spec/support/engine_probe.rb` in the Async gem is the only way
+  a spec reaches an engine's internals, for both suites.
+  `spec/support/engine_probe/upstream.rb` is the only file that knows today's,
+  and documents what each probe promises. Phase 1b adds one such file for the
+  owned engine and lists it in `EngineProbe::ENGINES`. Specs may call the D1
+  seam methods directly.
+- **Engine assertion.** The probe records every server connection a Host,
+  ServerSession or Falcon worker process makes, when its `Resource` takes it.
+  After each example whose inventory entry says `engine: any` and a server
+  role, the suite fails the example unless the engine named by
+  `CONNECTRPC_ASYNC_H2_ENGINE`, by default `upstream`, served all of them and
+  there was at least one.
+- **Observation hooks.** `Internal::EngineObserver`
+  (`lib/connectrpc/async/engine_observer.rb`) has the seven points the load
+  soak counted by prepending to engine classes. A connection keeps the
+  observer it was built with. Without one, each point costs a nil check, and
+  none is on the path of a DATA frame.
+- **Left for phase 6.** These specs still reach into our client's connection,
+  because a probe for it would design the client seam: `client_send_spec.rb`,
+  `connect_reset_spec.rb`, `refused_retry_spec.rb`,
+  `connection_admission_spec.rb`, `connection_reroute_spec.rb`,
+  `half_open_spec.rb`, `grpc_frames_spec.rb` (crossed responses),
+  `soak_harness_spec.rb` (undelivered input), and the client half of one
+  example each in `get_spec.rb`, `grpc_outgoing_fields_spec.rb`,
+  `stream_cleanup_spec.rb` and `teardown_outcome_spec.rb`. The unit
+  examples of `BDPEstimator`, `WriteWatchdog` and the pinned reader lifecycle,
+  and `upstream_contract_spec.rb`, test today's engine only and stay
+  `engine: upstream`.
 
 ### Phase 0c: the seam and the `Upstream` adapter
 

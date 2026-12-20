@@ -56,7 +56,7 @@ RSpec.describe "HTTP/2 client keepalive" do
   # Holds the next client frame of `frame_type` on the wire; see FrameGate.
   def gate(resource, frame_type, whole: false)
     gate = FrameGate.new(resource.socket, frame_type: frame_type, whole: whole)
-    resource.connection.stream.instance_variable_set(:@io, gate)
+    engine_probe(resource.connection).socket = gate
     gate.armed = true
     gate
   end
@@ -181,7 +181,7 @@ RSpec.describe "HTTP/2 client keepalive" do
       wait_until(task, "peer reset observed while DATA is held") { stream.closed? }
       proceed.enqueue(true)
       call.wait
-      expect([resource.connection.streams.size, lease_usage(transport), resource.finished?]).to eq([0, 0, false])
+      expect([resource.connection.open_stream_count, lease_usage(transport), resource.finished?]).to eq([0, 0, false])
       sibling = task.async(finished: false) { transport.call(request("#{origin}/after")).body }
       wait_until(task, "sibling waits behind the held frame") { guard_waiters(resource.connection) == 1 }
       await_due(task, clock, 10)

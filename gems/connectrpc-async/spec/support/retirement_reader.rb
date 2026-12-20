@@ -40,31 +40,28 @@ module RetirementReader
     private
 
     def observe(event)
-      if event.method_id == :read_in_background
-        observe_startup(event)
-      elsif event.self.equal?(@resource)
-        observe_resource(event)
-      elsif event.self.equal?(@resource&.connection)
-        if event.event == :call && event.method_id == :finish_close
-          @disposals << event.binding.local_variable_get(:error)
-        end
+      return observe_resource(event) if @resource && event.self.equal?(@resource)
+
+      observe_lifecycle(EngineProbe.lifecycle(event))
+    end
+
+    def observe_lifecycle(point)
+      case point
+      in [:reader_starting, connection] then reader_starting(connection)
+      in [:reader_started, _, reader]
+        @returned = reader
+      in [:disposing, connection, error]
+        @disposals << error if connection.equal?(@resource&.connection)
+      in nil
+        nil
       end
     end
 
-    def observe_startup(event)
-      return unless event.defined_class == AsyncHelpers::INTERNAL::Connection
-
-      if event.event == :call
-        @resource ||= event.self.resource
-        @expected_parent = if event.self.is_a?(AsyncHelpers::INTERNAL::ClientConnection)
-                             @resource.instance_variable_get(:@lifetime)
-                           else
-                             @resource.task
-                           end
-        @ready&.wait
-      else
-        @returned = event.return_value
-      end
+    def reader_starting(connection)
+      @resource ||= connection.resource
+      client = EngineProbe.for_connection(connection).client?
+      @expected_parent = client ? @resource.instance_variable_get(:@lifetime) : @resource.task
+      @ready&.wait
     end
 
     def observe_resource(event)

@@ -8,7 +8,7 @@ require_relative "support/ingress_peer"
 RSpec.describe "HTTP/2 connection credit" do
   include IngressPeer
 
-  let(:bdp_ping) { AsyncHelpers::INTERNAL::BDPEstimator::PING }
+  let(:bdp_ping) { bandwidth_ping }
 
   # Holds `connection`'s frame guard, as a stuck frame write would, until
   # the returned promise resolves.
@@ -16,7 +16,7 @@ RSpec.describe "HTTP/2 connection credit" do
     holding = Async::Promise.new
     release = Async::Promise.new
     task.async do
-      connection.synchronize do
+      engine_probe(connection).hold_writes do
         holding.resolve(true)
         release.wait
       end
@@ -50,7 +50,7 @@ RSpec.describe "HTTP/2 connection credit" do
           response.stream.id
         end
         server = host_session(host).instance_variable_get(:@resources).first.connection
-        backlog = -> { ids.map { |id| ingress_backlog(server.streams.fetch(id).instance_variable_get(:@input)).first } }
+        backlog = -> { ids.map { |id| ingress_backlog(stream_probe(engine_probe(server).stream(id)).input).first } }
         release = hold_guard(task, server)
         # The first frame reaches the quarter; the sibling's adds as much.
         ingress_data(connection, ids.first, "a" * 16_384)
@@ -59,7 +59,7 @@ RSpec.describe "HTTP/2 connection credit" do
           backlog.call == [16_384, 16_384]
         end
         # Both increments are reserved; neither is written yet.
-        expect([server.local_window.available, wire[:control].drop(1)]).to eq([65_535, []])
+        expect([engine_probe(server).receive_window, wire[:control].drop(1)]).to eq([65_535, []])
         release.resolve(true)
         ingress_wait(task, "the connection credit", state: -> { wire[:control] }) { wire[:credit][0] == 32_768 }
         ingress_barrier(task, connection, wire)
@@ -102,7 +102,7 @@ RSpec.describe "HTTP/2 connection credit" do
                                                      connection_receive_window: 65_535, **variant[:options])
         outgoing = ConnectRPC::StreamRequest.new(url: URI("#{origin}/stream"), http_method: "POST", headers: {})
         input = lambda do |exchange|
-          exchange.instance_variable_get(:@operation).fetch(:response).stream.instance_variable_get(:@input)
+          stream_probe(exchange.instance_variable_get(:@operation).fetch(:response).stream).input
         end
         transport.open_stream(outgoing) do |first|
           first.close_send
@@ -120,7 +120,7 @@ RSpec.describe "HTTP/2 connection credit" do
             ingress_wait(task, "the reader to apply both streams' DATA while the guard is held", state: backlog) do
               backlog.call == [16_384, 16_384]
             end
-            expect([client.local_window.available, wire[:control].drop(1)]).to eq([65_535, []])
+            expect([engine_probe(client).receive_window, wire[:control].drop(1)]).to eq([65_535, []])
             release.resolve(true)
             frames = variant[:frames].call(bdp_ping)
             ingress_wait(task, "the connection credit", state: -> { wire[:control] }) do

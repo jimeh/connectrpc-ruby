@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
+require_relative "ingress_client"
+
 RSpec.shared_examples "native streaming bounds and cancellation" do |protocol = :connect|
+  include IngressClient
+
   # A real wire deadline starts with the call and the transport arms real
   # timers, so no controllable clock can hold it. It must outlast the setup
   # that each example establishes first: wire saturation and a sibling RPC, or
@@ -89,15 +93,16 @@ RSpec.shared_examples "native streaming bounds and cancellation" do |protocol = 
         rpc_request = outgoing.fetch(:request)
         client_stream = outgoing.fetch(:response).stream
         receiver = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
-        server_stream = receiver.connection.streams.fetch(client_stream.id)
+        server_stream = engine_probe(receiver.connection).stream(client_stream.id)
         sender, receiving = direction == :request ? [client_stream, server_stream] : [server_stream, client_stream]
-        input = receiving.instance_variable_get(:@input)
-        chunks = input.instance_variable_get(:@queue).instance_variable_get(:@chunks)
+        sent = stream_probe(sender)
+        received = stream_probe(receiving)
+        chunks = ingress_chunks(received.input)
         state = nil
         begin
           task.with_timeout(2) do
             loop do
-              state = { sent_credit: sender.remote_window.available, receive_credit: receiving.local_window.available,
+              state = { sent_credit: sent.send_window, receive_credit: received.receive_window,
                         retained: chunks.sum(&:bytesize), queued: bodies.map(&:queued_bytes) }
               break if state[:sent_credit].zero? && state[:receive_credit].zero? && state[:retained] == 65_536 &&
                        state[:queued].include?(16_384)
@@ -111,18 +116,15 @@ RSpec.shared_examples "native streaming bounds and cancellation" do |protocol = 
         expect(call).not_to be_finished
         expect(rpc_request.deadline).not_to be_expired if reason == :deadline
         expect(bodies.map(&:maximum_queued_bytes)).to all(be <= 16_384)
-        queues = [input]
-        retained = queues.map { |queue| queue.instance_variable_get(:@queue).instance_variable_get(:@chunks) }
-        expect(retained).not_to be_empty
-        expect(retained.map { |chunks| chunks.sum(&:bytesize) }).to all(be <= 65_536)
-        expect(retained.map(&:size)).to all(be <= 5)
-        expect(retained.flatten.map(&:bytesize)).to all(be <= 16_384)
+        expect(chunks.sum(&:bytesize)).to be <= 65_536
+        expect(chunks.size).to be <= 5
+        expect(chunks.map(&:bytesize)).to all(be <= 16_384)
         expect(core.client_stream(cs, timeout: nil) { nil }.message.name).to eq("healthy")
         expect(resources.size).to eq(1)
         # The healthy sibling must finish while this stream still has no wire
         # credit. This also orders the bound checks after actual saturation.
-        expect(sender.remote_window.available).to eq(0)
-        expect(receiving.local_window.available).to eq(0)
+        expect(sent.send_window).to eq(0)
+        expect(received.receive_window).to eq(0)
         expect(chunks.sum(&:bytesize)).to eq(65_536)
         expect(chunks.size).to be <= 5
         expect(chunks.map(&:bytesize)).to all(be <= 16_384)

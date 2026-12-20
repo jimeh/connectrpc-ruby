@@ -59,7 +59,7 @@ RSpec.describe "HTTP/2 resource retirement completion" do
                   worker: resource.tasks.find { |entry| entry.parent.equal?(resource.task) },
                   reader: resource.connection.reader_task }
         tracked = resource.tasks.dup
-        writers = resource.connection.writers.keys
+        writers = engine_probe(resource.connection).writer_tasks
         expect(owned.values).to all(be_a(Async::Task))
         expect(owned.values).not_to include(nil)
         expect(owned.values).to all(be_alive)

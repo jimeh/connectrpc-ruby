@@ -174,8 +174,8 @@ RSpec.describe "HTTP/2 receive windows" do
     hosts = []
     # The handler runs on the host's reactor thread, which owns the connection.
     peer = threaded_host(server: server(echo: lambda { |message, _context|
-      connection = host_session(hosts.first).instance_variable_get(:@resources).first.connection
-      observed << [connection.remote_settings.initial_window_size, connection.remote_window.available]
+      probe = engine_probe(host_session(hosts.first).instance_variable_get(:@resources).first.connection)
+      observed << [probe.peer_stream_window, probe.send_window]
       message
     }))
     hosts << peer.peer
@@ -188,18 +188,18 @@ RSpec.describe "HTTP/2 receive windows" do
     expect(pop_within(observed, "the handler's view of the client windows")).to eq([131_072, 262_144])
     _, limits = on_owner(transport) do
       engine_of(transport).inner.instance_variable_get(:@resources).map do |resource|
-        resource.connection.instance_variable_get(:@bandwidth).instance_variable_get(:@limit)
+        engine_probe(resource.connection).receive_window_limit
       end
     end
     expect(limits).to eq([196_608])
     static = threaded(origin: origin, dynamic_receive_windows: false)
     expect(client(static, origin).echo(AsyncHelpers::MESSAGE.new(name: "s")).message.name).to eq("s")
-    _, estimators = on_owner(static) do
+    _, growing = on_owner(static) do
       engine_of(static).inner.instance_variable_get(:@resources).map do |resource|
-        resource.connection.instance_variable_get(:@bandwidth)
+        engine_probe(resource.connection).grows_windows?
       end
     end
-    expect(estimators).to eq([nil])
+    expect(growing).to eq([false])
   ensure
     transport&.close(grace: 0)
     static&.close(grace: 0)
@@ -227,10 +227,9 @@ RSpec.describe "HTTP/2 receive windows" do
       observed = Thread::Queue.new
       hosts = []
       peer = threaded_host(server: server(echo: lambda { |message, _context|
-        connection = host_session(hosts.first).instance_variable_get(:@resources).first.connection
+        probe = engine_probe(host_session(hosts.first).instance_variable_get(:@resources).first.connection)
         # The client's advertised window and the host's own, as sent.
-        observed << [connection.remote_settings.initial_window_size,
-                     connection.local_settings.pending.initial_window_size]
+        observed << [probe.peer_stream_window, probe.announced_stream_window]
         message
       }))
       hosts << peer.peer
@@ -269,7 +268,7 @@ RSpec.describe "HTTP/2 receive windows" do
         exchange.close_send
         exchange.response_head
         connection, wire, stream = peers.dequeue
-        body = exchange.instance_variable_get(:@operation).fetch(:response).stream.instance_variable_get(:@input)
+        body = stream_probe(exchange.instance_variable_get(:@operation).fetch(:response).stream).input
         # Raw frames spend the whole default window while nothing reads.
         256.times { ingress_data(connection, stream.id, "a" * 16_384) }
         ingress_barrier(task, connection, wire)
