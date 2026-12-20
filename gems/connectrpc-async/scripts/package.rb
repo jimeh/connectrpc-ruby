@@ -48,7 +48,7 @@ expected = %w[LICENSE README.md lib/connectrpc/async.rb lib/connectrpc/async/ver
               lib/connectrpc/async/internal.rb lib/connectrpc/async/read_ahead.rb
               lib/connectrpc/async/ingress.rb lib/connectrpc/async/tls.rb
               lib/connectrpc/async/bdp_estimator.rb lib/connectrpc/async/request_fields.rb
-              lib/connectrpc/async/header_list.rb
+              lib/connectrpc/async/header_list.rb lib/connectrpc/async/h2.rb
               lib/connectrpc/async/connection.rb lib/connectrpc/async/application.rb
               lib/connectrpc/async/connection_manager.rb lib/connectrpc/async/connection_policy.rb
               lib/connectrpc/async/keepalive_monitor.rb lib/connectrpc/async/server_keepalive.rb

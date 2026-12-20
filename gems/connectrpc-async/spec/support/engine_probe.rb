@@ -12,8 +12,8 @@ require_relative "engine_probe/upstream"
 # that knows its internals; Upstream's documents what each method promises.
 module EngineProbe
   ENGINES = [Upstream].freeze
-  # The variable that selects the server's engine, from phase 0c on.
-  VARIABLE = "CONNECTRPC_ASYNC_H2_ENGINE"
+  # The variable that selects the engine.
+  VARIABLE = AsyncHelpers::INTERNAL::H2::VARIABLE
 
   # The server engine of every connection one example made, in this process and
   # the worker processes it started. Each example has its own record in fiber
@@ -62,7 +62,11 @@ module EngineProbe
     def served = Fiber[:connectrpc_engines_served]
     def start_record = Fiber[:connectrpc_engines_served] = Served.new
 
-    def engine_of(connection) = ENGINES.find { |engine| engine.connection?(connection) }
+    # The engine a connection says it is, or nil for one no engine made.
+    def engine_of(connection)
+      name = connection.engine.name if connection.respond_to?(:engine)
+      ENGINES.find { |candidate| name == candidate::NAME }
+    end
 
     def for_connection(connection)
       engine = engine_of(connection) or raise ArgumentError, "no HTTP/2 engine of ours made #{connection.class}"

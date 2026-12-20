@@ -907,6 +907,12 @@ any of several selecting tags, and keeps only the last of two filters on the
 same tag. An example in the dual-engine server set fails unless the selected
 engine served every server connection it made.
 
+`CONNECTRPC_ASYNC_H2_ENGINE` requests the engine. It is development tooling, not
+a supported setting. The gem reads it once, when it is required, and raises
+`ArgumentError` for a name it has no engine for. Only `upstream`, the default,
+exists so far: `owned` is the planned engine's name and fails every run that
+loads the gem.
+
 ### Async property tests
 
 `gems/connectrpc-async/spec/*_fuzz_spec.rb` holds the package's property tests,

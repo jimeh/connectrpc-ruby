@@ -314,12 +314,12 @@ module ConnectRPC
 
         resource.ready = true
         resource.changed
-        if resource.connection.is_a?(Internal::ServerConnection)
+        if resource.is_a?(Internal::Resource)
           keep_up(resource)
+          resource.connection.start_reading
         elsif @idle_timeout
           idle = @lifetime.async(finished: false) { watch_idle(resource) }
         end
-        resource.connection.start_connection if resource.connection.respond_to?(:start_connection)
         resource.connection.each { |request| dispatch(resource, request) }
       rescue StandardError
         # Socket/setup/protocol failures terminate only this owned connection.
@@ -356,19 +356,16 @@ module ConnectRPC
           raise OpenSSL::SSL::SSLError, "HTTP/2 ALPN is required"
         end
 
-        connection = Internal::ServerConnection.new(stream)
+        connection = Internal::H2.server(
+          stream, resource: resource, admission: self, stream_limit: @max_concurrent_streams,
+                  max_header_list_size: @max_header_list_size,
+                  windows: { stream: @stream_receive_window, connection: @connection_receive_window,
+                             limit: @receive_window_limit },
+                  clock: @clock, control_timeout: @keepalive&.timeout || Internal::ServerUpkeep::CONTROL_SECONDS,
+                  write_timeout: @frame_write_timeout
+        )
         resource.connection = connection
-        connection.resource = resource
-        connection.stream_limit = @max_concurrent_streams
-        connection.max_header_list_size = @max_header_list_size
-        connection.admission = self
-        connection.receive_windows(stream: @stream_receive_window, connection: @connection_receive_window,
-                                   limit: @receive_window_limit)
-        connection.read_connection_preface(Internal.settings(@max_requests,
-                                                             max_concurrent_streams: @max_concurrent_streams,
-                                                             stream_window: @stream_receive_window,
-                                                             max_header_list_size: @max_header_list_size))
-        connection.grow_connection_window
+        connection.setup
         resource
       end
 
@@ -377,13 +374,11 @@ module ConnectRPC
           !(tls_generation && resource.generation < @retirement_floor)
       end
 
-      # Every HTTP/2 connection has upkeep for its control frames, refusals and
-      # graceful drains. Idle expiry drains it; keepalive adds PINGs, PING
-      # enforcement and the age limit.
+      # Every HTTP/2 connection has upkeep for its graceful drains. Idle expiry
+      # drains it; keepalive adds PINGs, PING enforcement and the age limit.
       def keep_up(resource)
         upkeep = Internal::ServerUpkeep.new(resource, parent: @lifetime, clock: @clock, random: @random,
-                                                      keepalive: @keepalive, idle_timeout: @idle_timeout,
-                                                      write_timeout: @frame_write_timeout)
+                                                      keepalive: @keepalive, idle_timeout: @idle_timeout)
         # A drain that starts while the upkeep's tasks start keeps its frames
         # queued for the writer. The reader starts later.
         resource.upkeep = upkeep
@@ -444,7 +439,7 @@ module ConnectRPC
           @admitted.delete(key) if reserved
           exchange&.decision = :admission_rejected
           @on_request_rejected&.call
-          return Internal::ServerConnection::REFUSAL if http2
+          return Internal::H2::REFUSAL if http2
 
           exchange&.http_status = 503
           retirement&.processor_finished

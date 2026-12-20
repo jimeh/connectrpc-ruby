@@ -1047,7 +1047,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
             end
             raise Errno::EPIPE
           end
-          written = fixture.resource.upkeep.refuse(99)
+          written = engine_probe(fixture.resource.connection).queue_refusal(99)
           started.wait
           send_goaway(client)
           wait_until(task, "server reader ended") { connection.reader_task.finished? }
@@ -1093,7 +1093,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
 
             write.call
           end
-          written = resource.upkeep.refuse(99)
+          written = engine_probe(resource.connection).queue_refusal(99)
           expect(written.wait).to be(false)
           wait_until(task, "connection retired") { retired?(resource) }
           expect(fixture.client.wire.goaways.size).to eq(2)
@@ -1200,7 +1200,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           await_due(task, fixture.clock, 5)
           resume = park_reader(fixture)
           reset_client(task, fixture)
-          expect(resource.upkeep.refuse(99).wait).to be(false)
+          expect(engine_probe(resource.connection).queue_refusal(99).wait).to be(false)
           expect(resource).to be_finished
           expect(closing.wait).to be(false)
           expect(resource.peer_departed?).to be(false)
@@ -1267,7 +1267,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           raw_headers(client, late, request_headers(echo_path))
           raw_data(client, late, encoded("hold-late"), end_stream: true)
           reset_client(task, fixture)
-          expect(resource.upkeep.refuse(99).wait).to be(false)
+          expect(engine_probe(resource.connection).queue_refusal(99).wait).to be(false)
           expect(resource).not_to be_finished
           resume.resolve(true)
           expect(closing.wait).to be(false)
@@ -1297,11 +1297,11 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           await_due(task, fixture.clock, 5)
           resume = park_reader(fixture)
           reset_client(task, fixture)
-          expect(resource.upkeep.refuse(99).wait).to be(false)
-          later = resource.upkeep.refuse(101)
+          expect(engine_probe(resource.connection).queue_refusal(99).wait).to be(false)
+          later = engine_probe(resource.connection).queue_refusal(101)
           expect(later).to be_resolved
           expect(later.value).to be(false)
-          resource.upkeep.send(:violate)
+          resource.upkeep.violate
           await_due(task, fixture.clock, bound)
           expect(resource).not_to be_finished
           fixture.clock.advance(bound)
@@ -1327,7 +1327,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           wait_until(task, "final discard") { resource.instance_variable_get(:@discarding) }
           expect(resource).to be_finishing
           eof = fixture.clock.now + AsyncHelpers::INTERNAL::ServerUpkeep::EOF_SECONDS
-          resource.upkeep.send(:violate)
+          resource.upkeep.violate
           await_due(task, fixture.clock, eof)
           expect(fixture.clock.sleepers.map(&:due)).to eq([eof])
           expect(resource).not_to be_finished
@@ -2449,7 +2449,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           wait_until(task, "the guard holder queued behind the ACK") { engine_probe(connection).waiting_writers == 2 }
           await_due(task, fixture.clock, 20)
           fixture.clock.advance(5)
-          refused = fixture.resource.upkeep.refuse(99)
+          refused = engine_probe(fixture.resource.connection).queue_refusal(99)
           fixture.clock.advance(15)
           await_behind_write(task, fixture.clock)
           gate.release.enqueue(true)
@@ -2486,7 +2486,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           send_ping(client, "bdp00001")
           probe = engine_probe(connection)
           wait_until(task, "the ACK waits for the frame guard") { probe.waiting_writers == 1 }
-          refused = fixture.resource.upkeep.refuse(99)
+          refused = engine_probe(fixture.resource.connection).queue_refusal(99)
           fixture.log[:feeds]["other"].enqueue("dos")
           wait_until(task, "the second stream's DATA queued behind the ACK") { probe.waiting_writers == 2 }
           release = Async::Promise.new
@@ -2535,7 +2535,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
     it "fails a control frame the writer dequeues past its deadline" do
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
-          written = fixture.resource.upkeep.refuse(99)
+          written = engine_probe(fixture.resource.connection).queue_refusal(99)
           fixture.clock.advance(21)
           expect(written.wait).to be(false)
           wait_until(task, "connection retired") { retired?(fixture.resource) }

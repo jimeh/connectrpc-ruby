@@ -201,6 +201,7 @@ files:
   grpc_wait_spec.rb: { role: none, peer: none, engine: none }
   grpc_web_spec.rb: { role: server, peer: async-http, engine: any }
   gzip_spec.rb: { role: both, peer: own, engine: any }
+  h2_engine_spec.rb: { role: none, peer: none, engine: none }
   half_open_spec.rb: { role: client, peer: raw, engine: any }
   half_open_threaded_spec.rb: { role: client, peer: raw, engine: any }
   header_list_size_spec.rb:

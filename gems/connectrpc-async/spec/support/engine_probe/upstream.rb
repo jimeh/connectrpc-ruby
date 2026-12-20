@@ -112,6 +112,10 @@ module EngineProbe
       def hold_writes(&) = @connection.synchronize(&)
       # Control frames queued behind the one being written.
       def queued_control_frames = control_writer.instance_variable_get(:@queue).size
+      # Queues a REFUSED_STREAM reset for a stream the peer has not opened, as
+      # for one above a drain's cutoff. `wait` on the result is true once it is
+      # written, and false if it was dropped.
+      def queue_refusal(stream_id) = control_writer.refuse(stream_id)
 
       # Reads from and writes to `io` from now on.
       def socket=(io)
@@ -197,7 +201,7 @@ module EngineProbe
       end
 
       def bandwidth = @connection.instance_variable_get(:@bandwidth)
-      def control_writer = @connection.upkeep.instance_variable_get(:@writer)
+      def control_writer = @connection.control_writer
     end
 
     # A stream of either role.
