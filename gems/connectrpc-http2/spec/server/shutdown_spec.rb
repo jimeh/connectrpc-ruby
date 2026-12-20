@@ -535,6 +535,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
     # have ended only its own side.
     response = [*PeerFrames::OK, *large]
     malformed = [%w[:method GET]]
+    crowded = { frame_write_timeout: nil, control_frames: 10_001 }
     {
       "a response" => [PeerFrames::REQUEST, {}],
       "the reply to a rejected request" => [malformed, { reject: ->(_) { response } }]
@@ -559,13 +560,15 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
         [malformed, { reject: ->(_) { PeerFrames::OK } }, true] }.each do |name, (request, options, cancel)|
       it "is no loss for #run when the peer leaves before it, if it is #{name}" do
         reactor do
-          pair = connect(**options) { nil }
+          pair = connect(buffer: 4_096, limits: crowded, **options) { nil }
+          # More than the sockets hold, so nothing after them is written.
+          10_000.times { pair.connection.ping("12345678") }
           pair.peer.together do
             pair.peer.headers(1, request, end_stream: !cancel)
             pair.peer.rst_stream(1) if cancel
           end
           pair.peer.leave
-          expect([pair.peer.rest, pair.running.wait]).to eq([[], nil])
+          expect(pair.running.wait).to be_nil
         end
       end
     end
@@ -573,7 +576,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
     it "is no loss for #run when it only stops the upload after a complete response" do
       reactor do
         release = Async::Condition.new
-        pair = connect(buffer: 4_096, limits: { frame_write_timeout: nil, control_frames: 10_001 }) do |stream|
+        pair = connect(buffer: 4_096, limits: crowded) do |stream|
           stream.write_headers(PeerFrames::OK, end_stream: true)
           release.wait
         end
