@@ -36,6 +36,10 @@ module Bench
       ENGINE_ORDERS = [%w[upstream upstream], %w[upstream owned owned upstream]].freeze
       BENCH_VARIANTS = { "server" => %w[async-host falcon-h2], "client" => %w[threaded per-call],
                          "memory" => %w[async-host falcon-h2 async-idle async-streams] }.freeze
+      # The speed groups that the gate compares, by default and to be complete.
+      # --full adds the rest of the matrix.
+      GATE_SPEED_GROUPS = %w[*-16b-c1 *-1k-c1 *-1k-c64 *-64k-c8 *-1m-c8].freeze
+      SPEED_ITEMS = %w[server client].freeze
       # Rounds of a cell in each pass, and those that Store#settle adds.
       ROUNDS = 3
       ADDED_ROUNDS = 2
@@ -43,7 +47,7 @@ module Bench
       SOAK = { "duration" => 20, "roll_every" => 6, "seed" => 342 }.freeze
       MEMORY_KINDS = %i[push_idle push_broadcast fleet_idle fleet_streams].freeze
       DEFAULTS = { "engines" => %w[upstream upstream], "rubies" => Matrix::RUBIES, "cpus" => {}, "rounds" => ROUNDS,
-                   "items" => ITEMS, "groups" => nil, "machine" => nil }.freeze
+                   "items" => ITEMS, "full" => false, "groups" => nil, "machine" => nil }.freeze
       # The roles whose engine the non-bench tools measure, per package.
       TOOL_ROLES = { "soak" => { async: Engine::ROLES, falcon: %w[server] },
                      "hardening" => { async: %w[server], falcon: %w[server] } }.freeze
@@ -149,13 +153,14 @@ module Bench
         refusals
       end
 
-      # What the selected items and Rubies leave out of the whole gate.
+      # What the selection leaves out of the whole gate. Groups beyond the
+      # gate's own count neither for nor against it.
       def omissions
         missing = (Matrix::RUBIES - rubies).map { |ruby| "Ruby #{ruby}" } + (ITEMS - items).map { |item| "item #{item}" }
         missing + (items & BENCH_VARIANTS.keys).filter_map do |item|
-          every = Plan.new({ "items" => [item] }).groups(item)
-          left = every.size - groups(item).size
-          "#{left} of #{every.size} #{item} groups" if left.positive?
+          every, selected = [Plan.new({ "items" => [item] }), self].map { |plan| plan.groups(item).map(&:id) }
+          left = every - selected
+          "#{left.size} of #{every.size} #{item} groups" if left.any?
         end
       end
 
@@ -166,6 +171,7 @@ module Bench
                     "machine" => [@settings["machine"]].compact }
         arguments = options.reject { |_, values| values.to_a.empty? }
                            .flat_map { |name, values| ["--#{name}", values.join(",")] }
+        arguments << "--full" if @settings["full"]
         "#{COMMAND} run #{[directory, *arguments, *extra].map { |argument| quote(argument) }.join(' ')}"
       end
 
@@ -219,7 +225,10 @@ module Bench
           unmatched = Array(@settings["groups"]).find do |pattern|
             selected.none? { |_, group| group && File.fnmatch?(pattern, group.id) }
           end
-          raise ArgumentError, "no selected group matches #{unmatched.inspect}" if unmatched
+          if unmatched
+            raise ArgumentError, "no selected group matches #{unmatched.inspect}" \
+                                 "#{'; --full adds the groups that the gate leaves out' unless @settings['full']}"
+          end
 
           selected
         end
@@ -227,9 +236,11 @@ module Bench
 
       def bench_groups(item)
         groups = Matrix.without_references(Matrix.filter(gate_groups(item), BENCH_VARIANTS.fetch(item)))
-        patterns = @settings["groups"]
-        return groups unless patterns
+        groups = matching(groups, GATE_SPEED_GROUPS) if SPEED_ITEMS.include?(item) && !@settings["full"]
+        @settings["groups"] ? matching(groups, @settings["groups"]) : groups
+      end
 
+      def matching(groups, patterns)
         groups.select { |group| patterns.any? { |pattern| File.fnmatch?(pattern, group.id) } }
       end
 

@@ -1855,7 +1855,9 @@ mise run bench:gate -- run vendor/bench/gate-baseline \
 mise run bench:gate -- run vendor/bench/gate-baseline \
   --cpus "client=0-1,server=2-3,driver=4-5" --machine desk --settle
 mise run bench:gate -- run vendor/bench/gate-server \
-  --engines upstream,owned,owned,upstream --items server,hardening
+  --cpus "client=0-1,server=2-3,driver=4-5" --machine desk \
+  --engines upstream,owned,owned,upstream \
+  --items server,memory,soak,hardening --groups "host-*,push-*"
 mise run bench:gate:report -- vendor/bench/gate-baseline # writes gate.md, also from a partial run
 ```
 
@@ -1873,7 +1875,12 @@ default), and `--items` selects some of them:
 | `soak` | `bench:load-soak`, for both servers' memory after the final GC; each round is one soak of 20 s |
 | `hardening` | the whole `async:hardening` matrix, once per engine |
 
-The whole baseline takes about 9 hours, so a run can be interrupted and
+`server` and `client` measure only the groups that the gate
+[compares](plans/http2-engine.md#compared-groups), 12 of each. `--full` adds the
+rest of the matrix, 26 of each, and the report names the set. A `gate.json` without
+a `full` setting is from before the smaller set and measured the whole matrix. A
+baseline takes about 6 hours and a comparison of both roles about 12.5, or 9 and
+19 with `--full`, so a run can be interrupted and
 continued by repeating the command. The passes of a group count only together: if
 one fails or is interrupted, the next run measures all of them again. Every
 attempt has its own directory, `DIR/attempts/<block>/<attempt>/<unit>/`, where a
@@ -1913,7 +1920,8 @@ its command.
 
 The limits are in `bench/lib/gate/verdict.rb`. The soak's RSS and its number of
 live slots are shown as `not judged`. The hardening section lists the
-probes' own verdicts and which conditions differ between the engines, without a
+probes' own verdicts, every sibling p99 before and during the attack for both
+engines side by side, and which conditions differ between the engines, without a
 verdict of its own. A probe run can be repeated only by name and with a written
 cause, for example `--rerun-probes pass1-3.4.12-hardening --cause "the VM paused"`.
 The report then shows the cause beside the probes that had failed before.
@@ -1926,7 +1934,7 @@ Once started, a run needs no network. The task itself checks the Go modules
 first, which needs none either when they are in the module cache.
 
 `--groups` limits the bench items to some groups, for a smoke run or for one
-role. A pass on `owned` is refused before it starts if a selected role has no
+role. It selects from the gate's groups, or from all of them with `--full`. A pass on `owned` is refused before it starts if a selected role has no
 owned engine yet. The `memory` item covers both roles (the `push-*` groups are
 the server's), and so does `soak`. The load soak has no CPU pinning.
 

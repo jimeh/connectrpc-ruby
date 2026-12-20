@@ -45,6 +45,7 @@ parser = OptionParser.new do |opts|
 
     settings["items"] = list
   end
+  opts.on("--full", "Every server and client group, not only those that the gate compares") { settings["full"] = true }
   opts.on("--groups LIST", Array, "Only these bench groups of the items, by id or shell pattern") do |list|
     settings["groups"] = list
   end

@@ -7,7 +7,7 @@ require_relative "../lib/gate/runner"
 require_relative "../lib/runner"
 
 directory, behavior = ARGV
-plan = Bench::Gate::Plan.new({ "rubies" => [RUBY_VERSION], "items" => %w[server], "groups" => ["host-connect-16b-c?"] })
+plan = Bench::Gate::Plan.new({ "rubies" => [RUBY_VERSION], "items" => %w[server], "groups" => ["host-connect-*-c1"] })
 source = { "revision" => "stub", "dirty" => false, "files" => {} }
 command = lambda do |unit, out|
   [[RbConfig.ruby, File.expand_path("gate_tool.rb", __dir__), out, behavior, unit.id], {}]

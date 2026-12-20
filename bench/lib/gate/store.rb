@@ -52,8 +52,12 @@ module Bench
 
       def self.path(directory) = File.join(directory, "gate.json")
 
+      # A gate from before the trimmed set has no "full" setting, and measured
+      # the whole matrix.
       def self.load(directory)
-        new(directory, JSON.parse(File.read(path(directory)))).tap(&:check_results)
+        data = JSON.parse(File.read(path(directory)))
+        data["settings"] = { "full" => true }.merge(data["settings"])
+        new(directory, data).tap(&:check_results)
       rescue Errno::ENOENT, Errno::ENOTDIR
         raise ArgumentError, "#{directory} has no gate.json; start one with `#{COMMAND} run`"
       end
