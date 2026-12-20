@@ -33,7 +33,7 @@ module ConnectRPC
           @reason = error if started
           @closer ||= ::Async::Task.new(caller, transient: true, finished: false) { shut_down(deadline, first) }
           caller.defer_cancel do
-            started ? @closer.run : first&.call
+            started ? @closer.run : despite_cancels { first&.call }
             @closer.wait
           end
           nil

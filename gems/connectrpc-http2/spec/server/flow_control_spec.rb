@@ -220,6 +220,21 @@ RSpec.describe ConnectRPC::HTTP2::ServerStream, "flow control" do
       end
     end
 
+    it "leaves no timer behind when it is cancelled, whenever that is" do
+      clock = ManualClock.new
+      reactor do |task|
+        pair = connect(clock: clock, limits: { frame_write_timeout: nil })
+        stream = open_stream(pair)
+        3.times do |turns|
+          reader = task.async { stream.read(timeout: 5) }
+          turns.times { task.yield }
+          reader.cancel
+          eventually("the reader") { reader.finished? }
+        end
+        eventually("the timers") { clock.pending.empty? }
+      end
+    end
+
     it "times a read that has no content, and only that" do
       clock = ManualClock.new
       reactor do |task|

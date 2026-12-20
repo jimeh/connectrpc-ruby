@@ -1534,6 +1534,10 @@ ended, is dropped and counts as written
 ([question 14](#open-questions-for-jim)). An expired `timeout` raises
 `TimeoutError`; the frames stay queued.
 
+When the peer ends its side of the socket while a stream is open, the connection
+is lost, as in x/net. When only the last frame of the last stream is still being
+written, the engine finishes that first, because the peer may still read it.
+
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is
 assigned; `write_headers` then raises `UnavailableError` and the result is

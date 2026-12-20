@@ -126,6 +126,26 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
   end
 
   describe "stream_writing" do
+    it "cancels only its own writer, also when others run callbacks before the frame is written" do
+      reactor do |task|
+        events = RuntimeHelpers::Events.new
+        pair = connect(observer: events, buffer: 4_096, peer_settings: { 5 => 1_000_000 })
+        stream = open_stream(pair)
+        events.handlers[:stream_writing] = ->(*) { raise Async::Cancel }
+        result = nil
+        writer = task.async do
+          stream.write_trailers([["x-large", "x" * 400_000]])
+        rescue Async::Cancel
+          result = :cancelled
+        end
+        await_blocked_write(pair)
+        expect { pair.connection.ping("12345678") }.not_to raise_error
+        expect(pair.peer.take_one.first).to eq(:headers)
+        writer.wait
+        expect([result, pair.connection.open?]).to eq([:cancelled, true])
+      end
+    end
+
     ends = { "resets" => :reset.to_proc, "closes" => :close.to_proc }
     ends.to_a.product(%w[its another]).each do |(verb, ending), whose|
       it "runs on_close after the frame when it #{verb} #{whose} stream" do

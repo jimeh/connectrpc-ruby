@@ -94,10 +94,7 @@ module ConnectRPC
 
         # Returns what the block read, or nil after ending the connection.
         def read
-          value = yield and return value
-
-          # Between two frames, and without a stream, this is a normal end.
-          lose(busy? ? EOFError.new("The peer closed the connection") : nil)
+          yield || input_over
         rescue ::Protocol::HTTP2::Error => e
           step { @model.receive_error(e) }
           nil
@@ -105,6 +102,16 @@ module ConnectRPC
           # A peer that said goodbye may reset the connection instead of
           # closing it, also because our own GOAWAY arrived after it left.
           lose(busy? || @peer_goaway.nil? || @peer_goaway[1].positive? ? e : nil)
+        end
+
+        # Between two frames, and without a stream, this is a normal end.
+        def input_over
+          return lose(EOFError.new("The peer closed the connection")) if busy?
+
+          # The peer may have ended only its own side, and still read the last frame
+          # of the last stream.
+          @changes.wait { ended? || !@model.writing? }
+          lose(nil)
         end
 
         def busy? = @model.state == :preface || @model.stream_count.positive?

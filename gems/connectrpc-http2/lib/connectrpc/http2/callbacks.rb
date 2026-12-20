@@ -15,9 +15,9 @@ module ConnectRPC
         @failed = failed
         @queue = []
         @failures = []
-        @fatal = @last = @writer = nil
+        @fatals = {}.compare_by_identity
+        @last = @writer = @runner = nil
         @steps = 0
-        @running = false
       end
 
       # The fiber that holds the write guard, from before it commits a frame
@@ -41,15 +41,16 @@ module ConnectRPC
         run
       end
 
-      # Runs what is queued, unless a caller further up does so.
+      # Runs what is queued, unless another caller does so. Then raises what a
+      # callback that this fiber ran raised, unless a caller further up does.
       def run
-        return if @running || @steps.positive? || ::Fiber.current.equal?(@writer)
+        fiber = ::Fiber.current
+        return if @steps.positive? || fiber.equal?(@writer) || fiber.equal?(@runner)
 
         begin
-          drain
+          drain unless @runner
         ensure
-          fatal = @fatal
-          @fatal = nil
+          fatal = @fatals.delete(fiber)
           raise fatal if fatal
         end
       end
@@ -61,21 +62,21 @@ module ConnectRPC
         @failures << e
         nil
       rescue Exception => e # rubocop:disable Lint/RescueException -- raised again by `run`
-        @fatal ||= e
+        @fatals[::Fiber.current] ||= e
         nil
       end
 
       private
 
       def drain
-        @running = true
+        @runner = ::Fiber.current
         while (callable, arguments = take)
           isolate { callable.call(*arguments) }
         end
         done = true
       ensure
         # A callback can also leave with `throw`, which waits for the others.
-        done ? @running = false : drain
+        done ? @runner = nil : drain
       end
 
       def take

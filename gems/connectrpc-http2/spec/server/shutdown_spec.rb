@@ -130,9 +130,11 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
         pair.peer.rst_stream(1)
         eventually("the loss") { pair.connection.error }
 
-        pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384, clock: clock, observer: cancelling)
-        open_windows(pair)
-        writer = block_writer(pair, open_stream(pair))
+        # One frame that is larger than the sockets hold.
+        pair = connect(peer_settings: { 5 => 1_000_000 }, buffer: 16_384, clock: clock, observer: cancelling)
+        stream = open_stream(pair)
+        writer = task.async(finished: false) { stream.write_trailers([["x-large", "x" * 400_000]]) }
+        await_blocked_write(pair)
         eventually("the write to time out") do
           clock.advance(30)
           writer.finished?
@@ -149,11 +151,11 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
   end
 
   it "ends when one of its own tasks is cancelled" do
-    2.times do |index|
+    3.times do |index|
       reactor do
-        pair = connect(limits: { frame_write_timeout: nil })
+        pair = connect
         stream = open_stream(pair)
-        expect(pair.connection.tasks.size).to eq(2)
+        expect(pair.connection.tasks.size).to eq(3)
         pair.connection.tasks[index].cancel
         eventually("the loss") { pair.connection.error }
         expect(stream.outcome.result).to eq(:connection_lost)
@@ -458,6 +460,24 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
       end
     end
 
+    it "waits for the reset that ended a stream to be written" do
+      reactor do |task|
+        pair = connect(buffer: 4_096, limits: { frame_write_timeout: nil, control_frames: 10_001 })
+        stream = open_stream(pair)
+        written = task.async do
+          pair.connection.drain(timeout: 5)
+          stream.outcome.reset_written?
+        end
+        pair.peer.ping(pair.peer.take(:ping).last.last, ack: true)
+        pair.peer.take(:goaway)
+        # More than the sockets hold.
+        10_000.times { pair.connection.ping("12345678") }
+        stream.reset
+        pair.peer.take(:rst_stream)
+        expect(written.wait).to be(true)
+      end
+    end
+
     it "waits 5 seconds for the answer, and its own timeout for the streams" do
       clock = ManualClock.new
       reactor do |task|
@@ -507,6 +527,29 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
             expect(pair.peer.take_one).to match([name == "DATA" ? :data : :headers, 1, anything, true])
             expect([draining.wait, writer.wait, pair.connection.open?]).to match([nil, anything, true])
           end
+        end
+      end
+    end
+
+    %w[#drain #run].each do |name|
+      it "is delivered by #{name} when the peer ends its side of the socket meanwhile" do
+        reactor do |task|
+          respond = ->(stream) { stream.write_headers([*PeerFrames::OK, *large], end_stream: true) }
+          pair = connect(peer_settings: peer_settings, buffer: 4_096, &(respond if name == "#run"))
+          pair.peer.headers(1, end_stream: true)
+          if name == "#drain"
+            stream = pair.connection.accept
+            task.async { respond.call(stream) }
+            pair.running = task.async(finished: false) do
+              pair.connection.drain(timeout: 5)
+              pair.connection.close
+            end
+          end
+          await_blocked_write(pair)
+          pair.peer.leave
+          expect(pair.peer.take_one).to eq([:headers, 1, [*PeerFrames::OK, *large], true])
+          pair.peer.rest
+          expect([pair.running.wait, pair.connection.error]).to eq([nil, nil])
         end
       end
     end
@@ -687,6 +730,34 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
           eventually("the end of run") { pair.running.finished? }
           expect(blocks).to all(be_finished)
           expect_closed(pair)
+        end
+      end
+    end
+
+    it "ends blocks that defer their first cancel, also when it and the closing task are cancelled on every turn" do
+      [1, 100].product([false, true]) do |turns, closing|
+        reactor do |task|
+          blocks = []
+          never = Async::Condition.new
+          # Every other one defers, as only cancelling the rest yields.
+          pair = connect do |stream|
+            blocks << Async::Task.current
+            (stream.id % 4) == 1 ? never.wait : blocks.last.defer_cancel { never.wait }
+          end
+          20.times { |index| pair.peer.headers((2 * index) + 1) }
+          eventually("the blocks") { blocks.size == 20 }
+          own = pair.connection.tasks
+          task.async(finished: false) { pair.connection.close } if closing
+          turns.times do
+            # Cancelling a task that is over would cancel its children.
+            [pair.running, *(pair.connection.tasks - own)].select(&:running?).each(&:cancel)
+            task.yield
+          end
+          pair.peer.rest
+          eventually("every task") { [pair.running, *own, *blocks].all?(&:finished?) }
+          expect_closed(pair)
+        ensure
+          never.signal
         end
       end
     end

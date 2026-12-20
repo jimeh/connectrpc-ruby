@@ -105,6 +105,9 @@ module ConnectRPC
           ensure
             @transport.shutdown
           end
+        ensure
+          # Also when this task was cancelled, as nothing bounds a write from now on.
+          lose(IOError.new("The connection's write watchdog stopped")) unless ended?
         end
       end
     end
