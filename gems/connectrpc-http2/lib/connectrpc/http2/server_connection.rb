@@ -201,7 +201,8 @@ module ConnectRPC
       # for streams. They end with the ConnectionError, whose `cause` is `error`.
       #
       # May be called at any time, also more than once, and from a stream's task.
-      # A cancel of the caller waits until it is done.
+      # A cancel of the caller waits until it is done. Two cancels of the task
+      # in `run` cut it short, as `timeout` would.
       def close(error = nil, timeout: 1) = @engine.close(error, Timing.check(timeout, :timeout))
 
       # Only the part of `close` that does not touch the socket, for a caller that

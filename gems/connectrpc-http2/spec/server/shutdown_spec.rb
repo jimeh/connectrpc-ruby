@@ -979,6 +979,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
         eventually("the first cancel") { writer.cancel_deferred? }
         2.times { running.cancel }
         eventually("run") { returned }
+        expect(running).to be_cancelled
         closing.wait
         expect(writer).to be_finished
         expect_closed(pair)
@@ -1016,7 +1017,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
         2.times { running.cancel }
         clock.advance(1)
         eventually("run") { returned }
-        expect(stubborn).to be_running
+        expect([running.cancelled?, stubborn.running?]).to eq([true, true])
       ensure
         released = true
         stubborn&.cancel

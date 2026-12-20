@@ -24,11 +24,12 @@ class FuzzRun
   CALLS = %i[cancel cancel cancel close stop close_task task_cancel drain goaway abort yield yield
              peer_reset peer_abort peer_goaway timeout_close].freeze
 
-  # Seconds after which a run counts as hung: its own 8, the 3 that `left`
-  # waits, and time for the cleanup.
+  # Seconds after which a run counts as hung: its own 8, within which `left`
+  # waits up to 3, and time for the cleanup.
   HANG = 20
 
-  # What was left, once known. The cleanup comes after it and can hang.
+  # What was left, once known, else nil. The cleanup comes after it and can
+  # hang.
   attr_reader :found
 
   def initialize(seed)
@@ -149,7 +150,7 @@ while runs < limit && Process.clock_gettime(Process::CLOCK_MONOTONIC) < stop
   run = FuzzRun.new(seed)
   watchdog = Thread.new do
     sleep FuzzRun::HANG
-    puts "Seed #{seed} hung#{" after it left #{run.found.inspect}" if run.found}"
+    puts "Seed #{seed} hung, having found #{run.found.inspect}"
     exit!(1)
   end
   begin

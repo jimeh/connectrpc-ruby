@@ -1511,7 +1511,7 @@ the failed write, so the adapter can keep today's narrower rule.
 | `flush(timeout: nil)` | yes | True once every frame queued so far is written or no longer needed, false if the connection ended first. Raises `TimeoutError` if `timeout` expires |
 | `abort(code, debug: "")` | no | Connection error: closes every stream, the GOAWAY is the last frame |
 | `drain(timeout:, debug: "")` | yes | Two-phase GOAWAY, then waits until no stream is open and the last frame of each is written or dropped, resets as well. A client sends one GOAWAY |
-| `close(error = nil, timeout: 1)` | yes | Does not wait for streams. Writes a final GOAWAY within `timeout`, stops and joins the engine's tasks, closes the IO. Idempotent. Never waits for the calling task |
+| `close(error = nil, timeout: 1)` | yes | Does not wait for streams. Writes a final GOAWAY within `timeout`, stops and joins the engine's tasks, closes the IO. Idempotent. Never waits for the calling task. Two cancels of `run`'s task while it shuts down cut a close in progress short, as its timeout would |
 | `stop(error = nil)` | yes | Partial shutdown: closes every stream and runs its `on_close`, then cancels the engine's tasks. No GOAWAY; leaves the IO alone |
 | `tasks`, `writers` | no | The engine's tasks; caller tasks writing or waiting for the write guard |
 | `reader` | no | The task that reads, also in `tasks`; nil before `start`. Added in phase 1b: `Resource` needs it to tell the peer's own close from a local abort, and to stop reading before a drain discards input |
