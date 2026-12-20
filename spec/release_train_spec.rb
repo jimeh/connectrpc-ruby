@@ -305,9 +305,19 @@ RSpec.describe "Release workflow boundaries" do
   end
 
   # Evaluates a job condition of the operators this workflow uses; anything else fails.
-  def condition(expression, context)
+  # Without a status function, GitHub adds success(): every needed job succeeded.
+  def condition(expression, context, cancelled: false)
     text = expression[/\A\$\{\{(.*)\}\}\s*\z/m, 1]
-    text = text.gsub("!cancelled()", "true").gsub(/startsWith\((\S+), '([^']*)'\)/) do
+    unless text.include?("cancelled()")
+      results = context.select { |name, _value| name.end_with?(".result") }.values.uniq
+      return false unless !cancelled && results == ["success"]
+    end
+
+    evaluate(text, context, cancelled)
+  end
+
+  def evaluate(text, context, cancelled)
+    text = text.gsub("!cancelled()", (!cancelled).to_s).gsub(/startsWith\((\S+), '([^']*)'\)/) do
       context.fetch(Regexp.last_match(1)).start_with?(Regexp.last_match(2)).to_s
     end
     text = text.gsub(/([a-z_.]+) == '([^']*)'/) { (context.fetch(Regexp.last_match(1)) == Regexp.last_match(2)).to_s }
@@ -322,19 +332,24 @@ RSpec.describe "Release workflow boundaries" do
   it "publishes the train only with tested hyper archives, and another unit only without them" do
     jobs = load_workflow("release.yml").first.fetch("jobs")
     unit = "needs.tag.outputs.unit"
+    results = %w[success failure cancelled skipped]
     units = [*ReleaseUnit.all.map(&:name), ""]
-    expect(units.select { |name| condition(jobs.dig("hyper_gems", "if"), { unit => name }) }).to eq(["connectrpc"])
-
-    accepted = [%w[refs/tags/x refs/heads/v0.5.8], %w[success failure cancelled skipped], units,
-                %w[success failure cancelled skipped], ["true", ""]].reduce(&:product).map(&:flatten).select do |values|
-      names = ["github.ref", "needs.tag.result", unit, "needs.hyper_gems.result", "needs.hyper_gems.outputs.verified"]
-      condition(jobs.dig("publish", "if"), names.zip(values).to_h)
+    built = results.product(units).select do |result, name|
+      condition(jobs.dig("hyper_gems", "if"), { "needs.tag.result" => result, unit => name })
     end
-    expect(accepted).to contain_exactly(
-      %w[refs/tags/x success connectrpc success true],
+    expect(built).to eq([%w[success connectrpc]])
+
+    accepted = [[false, true], %w[refs/tags/x refs/heads/v0.5.8], results, units, results, ["true", ""]]
+               .reduce(&:product).map(&:flatten).select do |cancelled, *values|
+      names = ["github.ref", "needs.tag.result", unit, "needs.hyper_gems.result", "needs.hyper_gems.outputs.verified"]
+      condition(jobs.dig("publish", "if"), names.zip(values).to_h, cancelled: cancelled)
+    end
+    expected = ReleaseUnit.all.flat_map do |release|
       # A skipped job has no outputs, so only the empty one can happen.
-      *["true", ""].map { |verified| ["refs/tags/x", "success", "connectrpc-http2", "skipped", verified] }
-    )
+      hyper = release.platforms.empty? ? [%w[skipped true], ["skipped", ""]] : [%w[success true]]
+      hyper.map { |state| [false, "refs/tags/x", "success", release.name, *state] }
+    end
+    expect(accepted).to match_array(expected)
   end
 
   # Platform archives come from unprivileged jobs in the same run; publish

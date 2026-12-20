@@ -37,7 +37,8 @@ class ReleaseTree
   end
 
   # The same with the engine never released and its releases off, whatever the
-  # checkout's state, so these specs also pass after the switch and a release.
+  # checkout's state, so these specs also pass after the switch, a release and a
+  # dependency on the engine.
   def self.unreleased
     capture do |tree|
       tree.reset_engine
@@ -91,13 +92,20 @@ class ReleaseTree
     edit(engine.config_file) { |text| text.sub(*SWITCH.reverse) }
     raise "The documented switch cannot be reverted" if engine.enabled?
 
+    unit("connectrpc").gems.each { |gem| drop_engine(gem) }
     release(ENGINE, ReleaseUnit::UNRELEASED)
     record(ENGINE, nil)
   end
 
+  def gemspec(gem) = gem == "connectrpc" ? "#{gem}.gemspec" : "gems/#{gem}/#{gem}.gemspec"
+
+  def drop_engine(gem)
+    edit(gemspec(gem)) { |text| text.gsub(/^ *spec\.add_(?:runtime_)?dependency\W+#{ENGINE}["'].*\n/, "") }
+  end
+
   # Declares a dependency of connectrpc-async on the engine.
   def need_engine(*requirements)
-    edit("gems/connectrpc-async/connectrpc-async.gemspec") do |text|
+    edit(gemspec("connectrpc-async")) do |text|
       text.sub(/^end\n\z/, "  spec.add_dependency #{[ENGINE, *requirements].map(&:dump).join(', ')}\nend\n")
     end
   end

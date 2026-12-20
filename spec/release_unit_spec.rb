@@ -156,6 +156,8 @@ RSpec.describe ReleaseUnit do
         [train, ->(config) { package[config]["draft"] = false }, /Release configuration changed/],
       "the train's labels on the engine's PR" =>
         [engine, ->(config) { config.delete("label") }, /Release configuration changed/],
+      "the engine's labels on the train's PR" =>
+        [train, ->(config) { config["label"] = "autorelease: pending connectrpc-http2" }, /configuration changed/],
       "a tag separator nothing here parses" =>
         [engine, ->(config) { config["tag-separator"] = "/" }, /Release configuration changed/],
       "a permanent release-as" => [engine, ->(config) { config["release-as"] = "1.0.0" }, /release-as override/],
@@ -178,6 +180,16 @@ RSpec.describe ReleaseUnit do
           rewrite(tree, engine) { |config| config["packages"][path] = { "component" => engine_name, **override } }
           expect { tree.engine.check! }.to raise_error(/Release configuration changed/), override.inspect
         end
+      end
+    end
+
+    it "rejects labels in a package entry, where Release Please ignores them" do
+      ReleaseTree.unreleased do |tree|
+        rewrite(tree, engine) do |config|
+          labels = described_class::LABELS.to_h { |label| [label, config.delete(label)] }
+          config["packages"] = { tree.engine.path => { "component" => engine_name, **labels } }
+        end
+        expect { tree.engine.check! }.to raise_error(/Release configuration changed/)
       end
     end
 
@@ -210,6 +222,17 @@ RSpec.describe ReleaseUnit do
       end
     end
 
+    # Turning releases off again must not block the train: what it needs is published.
+    it "is accepted while the released unit's releases are off" do
+      ReleaseTree.unreleased do |tree|
+        tree.release(engine_name, "0.1.0")
+        tree.need_engine("~> 0.1.0")
+        expect(tree.engine).not_to be_enabled
+        train = tree.unit("connectrpc")
+        expect(train.check_release!(train.tag).needs.size).to eq(1)
+      end
+    end
+
     [["~> 0.1"], [">= 0.1.0"], ["= 0.1.0"], ["~> 0.1.0", "!= 0.1.1"], ["~> 0.1.0.pre"], ["~> 1.0.0"], []]
       .each do |requirement|
       it "is rejected as #{requirement.inspect}" do
@@ -222,8 +245,7 @@ RSpec.describe ReleaseUnit do
     end
 
     {
-      "has releases off" => [->(_tree) {}, /needs connectrpc-http2 0.1.0, but releases of connectrpc-http2 are off/],
-      "was never released" => [:enable_engine.to_proc, /needs connectrpc-http2 0.1.0, but .* has no release/],
+      "was never released" => [->(_tree) {}, /needs connectrpc-http2 0.1.0, but .* has no release/],
       "is older than the floor in this checkout" => [lambda do |tree|
         tree.enable_engine
         tree.release("connectrpc-http2", "0.0.9")

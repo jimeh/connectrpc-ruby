@@ -110,15 +110,17 @@ module ReleasePublisherFakes
 end
 
 RSpec.describe ReleasePublisher do
-  let(:train) { ReleaseTrain.new }
+  attr_reader :train
+
   let(:version) { train.version }
   let(:events) { [] }
   let(:files) { train.archives.map(&:file) }
   let(:hyper_platform_files) { HyperPlatforms::NATIVE.map { |platform| "connectrpc-hyper-#{version}-#{platform}.gem" } }
 
   around do |example|
-    Dir.mktmpdir("connectrpc-publish-spec-") do |candidate|
-      @candidate = candidate
+    ReleaseTree.unreleased do |tree|
+      @train = tree.unit("connectrpc")
+      @candidate = File.join(tree.root, "candidate")
       example.run
     end
   end

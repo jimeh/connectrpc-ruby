@@ -62,7 +62,7 @@ version with `/` in the tag.
 
 Release Please assigns a commit to a unit by the files it touches:
 
-- A commit releases the engine only if it touches `gems/connectrpc-http2/`.
+- A commit releases the engine if it touches `gems/connectrpc-http2/`.
 - A commit releases the train unless every file it touches is under
   `gems/connectrpc-http2/`, `typecheck/` or `docs/plans/`, the train's
   `exclude-paths`. A commit confined to `typecheck/` or `docs/plans/` therefore
@@ -70,6 +70,11 @@ Release Please assigns a commit to a unit by the files it touches:
 - A commit that touches the engine and any other file, such as `mise.toml` or
   `docs/ci.md`, counts for both units and appears in both changelogs. Split it
   when that is wrong.
+- A commit that touches no file never releases the train, because of its
+  `exclude-paths`, and does release the engine once its releases are on. So an
+  empty commit with a `Release-As:` footer cannot set the train's version. Put the
+  footer, or any other releasing message, on a commit that changes a file of the
+  unit it is meant for.
 
 ### Order between units
 
@@ -78,8 +83,8 @@ be on RubyGems.org before the train release that introduces or raises it. None
 does today. Nothing orders the two release runs, so these checks do:
 
 - `release:check` runs offline. It requires one `~> 0.x.y` requirement per
-  dependency on another unit, with that unit's releases on, a recorded release,
-  and a floor no newer than its version in the checkout.
+  dependency on another unit, a recorded release of that unit, and a floor no
+  newer than its version in the checkout. The unit's releases may be off.
 - The publisher requires each floor version on RubyGems.org, in a gem `jimeh`
   owns, before it uploads or pushes anything. Otherwise it fails with "publish
   connectrpc-http2 first". Publish the engine, then re-run the train's failed
@@ -118,10 +123,11 @@ While it is off, Release Please opens no release PR for the engine, and
 its tags. They also refuse version 0.0.0, the placeholder of a unit that was
 never released. Reverting the line turns releases off again.
 
-Turning it on opens no release PR by itself. Release Please waits for a
-releasing commit (`feat:`, `fix:` or a breaking change) on main that touches
-`gems/connectrpc-http2/`, or for a commit there with a `Release-As: 0.1.0`
-footer. The engine's only commit at the time of writing is a `chore:`.
+Once it is on, the next run opens a release PR if main has a releasing commit
+(`feat:`, `fix:` or a breaking change) that touches `gems/connectrpc-http2/`, or
+a commit there with a `Release-As: 0.1.0` footer. Otherwise it waits for one. The
+engine's commits on main so far are not releasing ones, but any earlier commit
+counts, not only those after the switch.
 
 For the first release, in this order:
 

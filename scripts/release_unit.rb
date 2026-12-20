@@ -23,6 +23,9 @@ class ReleaseUnit # rubocop:disable Metrics/ClassLength
     "draft" => true, "force-tag-creation" => true
   }.freeze
 
+  # Release Please reads these only beside "packages", never in a package's entry.
+  LABELS = %w[label release-label].freeze
+
   # Each unit has its own Release Please config and manifest: in a shared
   # manifest, merging one unit's release PR leaves the other's in conflict.
   # The unit's name is its Release Please component.
@@ -270,11 +273,10 @@ class ReleaseUnit # rubocop:disable Metrics/ClassLength
   end
 
   # Offline: the publisher checks that the floor is on RubyGems.org.
-  def check_needs! # rubocop:disable Metrics/AbcSize
+  def check_needs!
     needs.each do |need|
       unit = ReleaseUnit.named(need.unit, root)
       label = "#{need.package} needs #{need.name} #{need.floor}"
-      raise "#{label}, but releases of #{need.unit} are off" unless unit.enabled?
       raise "#{label}, but #{need.unit} has no release" unless unit.released?
       raise "#{label}, newer than #{unit.version} in this checkout" if need.floor > Gem::Version.new(unit.version)
     end
@@ -286,14 +288,18 @@ class ReleaseUnit # rubocop:disable Metrics/ClassLength
       raise "Expected #{path} as the only package in #{config_file}"
     end
 
-    # A package entry overrides the options beside "packages".
-    settings = config.except("packages").merge(packages.fetch(path, {}))
+    settings = effective_settings
     expected = @definition.fetch(:settings)
     expected = expected.merge("component" => name) if enabled?
-    raise "Release configuration changed: #{config_file}" unless settings.slice(*expected.keys) == expected
+    raise "Release configuration changed: #{config_file}" unless settings.slice(*expected.keys, *LABELS) == expected
     raise "Permanent release-as override is forbidden" if settings.key?("release-as")
 
     check_version_updaters!(settings)
+  end
+
+  # A package entry overrides the options beside "packages", except for labels.
+  def effective_settings
+    config.except("packages").merge(config.fetch("packages").fetch(path, {}).except(*LABELS))
   end
 
   def check_version_updaters!(settings)
