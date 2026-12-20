@@ -6,6 +6,8 @@ require_relative "support/http1_helpers"
 require_relative "../../connectrpc-async/spec/support/ingress_peer"
 require_relative "../../connectrpc-async/spec/support/keepalive_client"
 
+FalconProcessFixtures.engine_probe = EngineProbe
+
 RSpec.describe "Real Falcon process-worker lifecycle" do
   include IngressPeer
   include KeepaliveClient

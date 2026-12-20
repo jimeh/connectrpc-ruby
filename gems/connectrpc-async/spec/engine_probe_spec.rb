@@ -19,6 +19,19 @@ RSpec.describe EngineProbe do
     end
   end
 
+  it "counts a connection made late by an earlier example's thread for that example only" do
+    earlier = described_class.start_record
+    connecting = Thread::Queue.new
+    thread = Thread.new do
+      connecting.pop
+      engine_server_stream(StringIO.new("".b))
+    end
+    running = described_class.start_record
+    connecting << true
+    thread.join
+    expect([earlier.names, running.names]).to eq([[described_class.expected], []])
+  end
+
   it "records a host's connection before it reads the preface, and a connection no engine made as unknown" do
     reactor do |task|
       host = ConnectRPC::Async::Host.new(server: server).start

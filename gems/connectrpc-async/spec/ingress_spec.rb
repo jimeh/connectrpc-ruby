@@ -137,12 +137,8 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           4.times { ingress_data(sender, outgoing.id, "b" * 16_384) }
           ingress_barrier(task, sender, wire)
           expect(wire[:credit][outgoing.id]).to eq(131_072)
-          expect(incoming.state).to eq(:open)
-          if direction == :request
-            incoming.send_headers([[":status", "200"]], Protocol::HTTP2::END_STREAM)
-          else
-            incoming.send_data(nil, Protocol::HTTP2::END_STREAM)
-          end
+          expect(stream_probe(incoming)).to be_open
+          stream_probe(incoming).finish
           ingress_barrier(task, sender, wire)
           expect(wire[:resets][outgoing.id]).to eq(Protocol::HTTP2::Error::NO_ERROR)
           expect(incoming).to be_closed
@@ -201,7 +197,7 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
               e
             end
             reading.dequeue
-            ingress_wait(task, "blocked body read", state: -> { [body.inspect, reader.finished?, incoming.state] }) do
+            ingress_wait(task, "blocked body read", state: -> { [body.inspect, reader.finished?, incoming.closed?] }) do
               ingress_reader_waiting?(body)
             end
             outgoing.send_reset_stream(code)

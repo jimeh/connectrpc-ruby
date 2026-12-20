@@ -885,11 +885,13 @@ not establish interoperability or hosted clean-environment success.
 
 ### HTTP/2 engine probes and selections
 
-Async and Falcon specs reach an HTTP/2 engine's internals only through
+Async and Falcon server specs reach an HTTP/2 engine's internals only through
 `gems/connectrpc-async/spec/support/engine_probe.rb`, so that they can run on
-more than one engine. `engine_probe/upstream.rb` there knows today's engine and
-documents each probe. Add a probe to it rather than reading an engine's
-instance variable or stubbing its method in a spec.
+more than one engine. `engine_probe/upstream.rb` in the same directory knows
+today's engine and documents each probe. Add a probe to it rather than reading
+an engine's instance variable or stubbing its method in a spec. The client
+examples that still reach in directly are
+[listed in the plan](plans/http2-engine.md#phase-0b-specs-on-the-seam).
 
 `spec/engine_inventory.yml` in each gem classifies every example, and a new
 spec file needs an entry. The classification also sets RSpec tags:

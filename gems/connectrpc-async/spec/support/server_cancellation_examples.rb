@@ -181,9 +181,7 @@ RSpec.shared_examples "HTTP/2 server cancellation" do
       host = cancellation_host(server: cancellation_server(probe))
       raw, connection = raw_client(task, host)
       resets = []
-      engine_probe(connection).on_frame_read do |frame|
-        resets << frame.unpack if frame.is_a?(Protocol::HTTP2::ResetStreamFrame)
-      end
+      engine_probe(connection).on_reset_received { |code| resets << code }
       body = Protocol::HTTP::Body::Writable.new
       response = raw_call(connection, host, cancellation_stall.path, body)
       expect(probe[:entered].dequeue).to eq("stall")

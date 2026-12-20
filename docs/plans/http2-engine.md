@@ -1459,11 +1459,11 @@ cover production code and are inferred unless marked measured.
   roughly 40 files in [specs below the seam](#specs-that-reach-below-the-seam)
   (inferred).
 - **Probes.** `spec/support/engine_probe.rb` in the Async gem is the only way
-  a spec reaches an engine's internals, for both suites.
+  a server spec of the Async and Falcon suites reaches an engine's internals.
   `spec/support/engine_probe/upstream.rb` is the only file that knows today's,
   and documents what each probe promises. Phase 1b adds one such file for the
   owned engine and lists it in `EngineProbe::ENGINES`. Specs may call the D1
-  seam methods directly.
+  seam methods and a stream's `id` directly.
 - **Engine assertion.** The probe records every server connection a Host,
   ServerSession or Falcon worker process makes, when its `Resource` takes it.
   After each example whose inventory entry says `engine: any` and a server
@@ -1486,6 +1486,12 @@ cover production code and are inferred unless marked measured.
   examples of `BDPEstimator`, `WriteWatchdog` and the pinned reader lifecycle,
   and `upstream_contract_spec.rb`, test today's engine only and stay
   `engine: upstream`.
+- **Outside the two suites.** These still reach into the upstream engine and
+  have to move before they run on the owned one: wire holds in the
+  OpenTelemetry gem's `completion_spec.rb`, `native_spec.rb` and
+  `streaming_spec.rb` and the Sentry gem's `native_spec.rb`, the health gem's
+  `async_host_spec.rb`, and the lifecycle campaign's
+  `soak/support/sampler.rb` and `stuck_frame_soak.rb`.
 
 ### Phase 0c: the seam and the `Upstream` adapter
 

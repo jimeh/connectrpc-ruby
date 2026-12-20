@@ -118,9 +118,11 @@ module EngineProbe
         @connection.stream.instance_variable_set(:@io, io)
       end
 
-      # Yields each control frame and a proc that writes it, at the point the
-      # writer holds the connection and has encoded nothing.
-      def around_control_frame(&block)
+      # Yields each frame written on its own and a proc that writes it, at the
+      # point its task hands it to the connection and nothing is encoded. That
+      # includes DATA but no header block. The control writer already holds
+      # the connection then.
+      def around_frame(&block)
         hook { define_method(:write_frame) { |frame| block.call(frame, -> { super(frame) }) } }
       end
 
@@ -140,7 +142,9 @@ module EngineProbe
         end
       end
 
-      # Yields a proc that reads and applies the next frame.
+      # Yields a proc that reads and applies the next frame. This and
+      # on_frame_read start with the reader's next read: a read that is already
+      # waiting for its frame goes unseen.
       def around_read(&block) = hook { define_method(:read_frame) { |&apply| block.call(-> { super(&apply) }) } }
 
       # Yields each frame the reader read, before it is applied.
@@ -153,6 +157,11 @@ module EngineProbe
             end
           end
         end
+      end
+
+      # Yields the error code of each RST_STREAM received, before it is applied.
+      def on_reset_received(&block)
+        hook { define_method(:receive_reset_stream) { |frame| block.call(frame.unpack).then { super(frame) } } }
       end
 
       # Yields each PING the reader read and a proc that applies it.
@@ -203,8 +212,27 @@ module EngineProbe
       # Whether the peer has spent over half the window, so that reading all
       # its input returns credit.
       def receive_credit_due? = @stream.local_window.limited?
-      # Whether the peer ended its half while ours is still open.
+      # Whether neither half has ended, and whether only the peer's has.
+      def open? = @stream.state == :open
       def peer_ended? = @stream.state == :half_closed_remote
+
+      # Ends our half with nothing more to send: a 200 without a body, or the
+      # end of a request body.
+      def finish
+        if @stream.is_a?(INTERNAL::RequestStream)
+          send_fields([[":status", "200"]], end_stream: true)
+        else
+          @stream.send_data(nil, ::Protocol::HTTP2::END_STREAM)
+        end
+      end
+
+      # Marks the call as gRPC, which checks each field block we send.
+      def grpc! = @stream.grpc_mark!
+
+      # Checks and sends one block of header or trailer fields.
+      def send_fields(fields, end_stream: false)
+        @stream.send_headers(fields, end_stream ? ::Protocol::HTTP2::END_STREAM : 0)
+      end
 
       # The body the peer's DATA is queued in.
       def input = @stream.instance_variable_get(:@input)

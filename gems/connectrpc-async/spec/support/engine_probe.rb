@@ -15,12 +15,16 @@ module EngineProbe
   # The variable that selects the server's engine, from phase 0c on.
   VARIABLE = "CONNECTRPC_ASYNC_H2_ENGINE"
 
-  # The server engine of every connection the running example made, in this
-  # process and the worker processes it started.
+  # The server engine of every connection one example made, in this process and
+  # the worker processes it started. Each example has its own record in fiber
+  # storage, which the threads, tasks and processes it starts inherit, so a
+  # connection that an earlier example's leftover thread makes late never
+  # counts for the running one.
   class Served
     def initialize
       @lock = Mutex.new
-      clear
+      @names = []
+      @watchers = []
     end
 
     # Called by the connection's own thread once its resource owns it, before
@@ -39,29 +43,24 @@ module EngineProbe
     # In a forked worker, reports each name instead of recording it.
     def forward(&sink) = @lock.synchronize { @sink = sink }
 
-    # Yields each server connection of the running example as it is made.
+    # Yields each server connection of the example as it is made.
     def watch(&watcher) = @lock.synchronize { @watchers << watcher }
 
     def names = @lock.synchronize { @names.dup }
-
-    def clear
-      @lock.synchronize do
-        @names = []
-        @watchers = []
-      end
-    end
   end
 
   # Reports the connections a Host, ServerSession or Falcon worker makes.
   module Observed
     def connection=(connection)
       super
-      EngineProbe.served.connected(connection) if connection
+      EngineProbe.served&.connected(connection) if connection
     end
   end
 
   class << self
-    attr_reader :served
+    # The record of the example whose fiber, thread, task or worker this is.
+    def served = Fiber[:connectrpc_engines_served]
+    def start_record = Fiber[:connectrpc_engines_served] = Served.new
 
     def engine_of(connection) = ENGINES.find { |engine| engine.connection?(connection) }
 
@@ -111,7 +110,7 @@ module EngineProbe
         fields = inventory.classify_example(metadata) or next
         metadata.merge!(EngineInventory.tags(fields))
       end
-      config.prepend_before { EngineProbe.served.clear }
+      config.prepend_before { EngineProbe.start_record }
       config.append_after do |example|
         next if example.exception || example.pending? || example.skipped?
 
@@ -121,14 +120,18 @@ module EngineProbe
     end
   end
 
-  @served = Served.new
   AsyncHelpers::INTERNAL::Resource.prepend(Observed)
 
   def engine_probe(connection) = EngineProbe.for_connection(connection)
   def stream_probe(stream) = EngineProbe.for_stream(stream)
 
+  # Tasks blocked on a connection's frame guard, including unsent dispatchers
+  # that are deliberately not registered as retirement writers.
+  def guard_waiters(connection) = engine_probe(connection).waiting_writers
+
   # A server connection of ours on `io`, without a host: it reads the peer's
-  # preface, answers with `settings` and starts its reader.
+  # preface, answers with `settings` and starts its reader. Both factories'
+  # connections end with `close`, given the reason if there is one.
   def engine_server(io, settings, parent:)
     EngineProbe.selected.server(io, settings, parent: parent).tap { |made| EngineProbe.served.connected(made) }
   end

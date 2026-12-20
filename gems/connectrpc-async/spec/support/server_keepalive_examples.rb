@@ -137,7 +137,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
   def hold_control_frame(resource, frame_type, stream_id:)
     gate = Data.define(:started, :release).new(Async::Queue.new, Async::Queue.new)
     armed = true
-    engine_probe(resource.connection).around_control_frame do |frame, write|
+    engine_probe(resource.connection).around_frame do |frame, write|
       if armed && frame.type == frame_type && frame.stream_id == stream_id
         armed = false
         gate.started.enqueue(true)
@@ -214,7 +214,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           writer = nil
           resumes = nil
           switches = []
-          engine_probe(fixture.resource.connection).around_control_frame do |frame, write|
+          engine_probe(fixture.resource.connection).around_frame do |frame, write|
             writer ||= Fiber.current if frame.type == Protocol::HTTP2::PingFrame::TYPE
             write.call
           ensure
@@ -1036,7 +1036,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           await_due(task, fixture.clock, 5)
           started = Async::Promise.new
           failing = Async::Promise.new
-          engine_probe(connection).around_control_frame do |frame, write|
+          engine_probe(connection).around_frame do |frame, write|
             next write.call unless frame.type == Protocol::HTTP2::ResetStreamFrame::TYPE
 
             started.resolve(true)
@@ -1088,7 +1088,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           release.enqueue(true)
           finishing.wait
           expect(resource).to be_finishing
-          probe.around_control_frame do |frame, write|
+          probe.around_frame do |frame, write|
             raise Errno::EPIPE if frame.type == Protocol::HTTP2::ResetStreamFrame::TYPE
 
             write.call
@@ -1156,7 +1156,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
             await_due(task, fixture.clock, 5)
             resume = park_reader(fixture)
             failures = []
-            engine_probe(connection).around_control_frame do |frame, write|
+            engine_probe(connection).around_frame do |frame, write|
               write.call
             rescue StandardError => e
               failures << e if frame.type == Protocol::HTTP2::GoawayFrame::TYPE

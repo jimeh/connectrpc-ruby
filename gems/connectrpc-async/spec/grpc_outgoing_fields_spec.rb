@@ -9,7 +9,8 @@ RSpec.describe "Complete outgoing gRPC field blocks" do
         reactor do
           bytes = StringIO.new("".b)
           stream = direction == :request ? engine_client_stream(bytes) : engine_server_stream(bytes)
-          stream.grpc_mark!
+          probe = stream_probe(stream)
+          probe.grpc!
           fields = if direction == :request
                      [[":scheme", "https"], [":method", "POST"], [":path", "/#{'long' * 1000}"],
                       [":authority", "#{'a' * 200}.example:443"], ["content-type", "application/grpc"]]
@@ -23,20 +24,20 @@ RSpec.describe "Complete outgoing gRPC field blocks" do
                    end
           size = fields.sum { |key, value| key.bytesize + value.bytesize + 32 }
           fields << ["x-pad", "x" * (65_536 + delta - size - 37)]
-          serialized = stream_probe(stream).capture_header_blocks
+          serialized = probe.capture_header_blocks
           if direction == :terminal
-            stream.send_headers([[":status", "200"], ["content-type", "application/grpc"]])
+            probe.send_fields([[":status", "200"], ["content-type", "application/grpc"]])
             serialized.clear
           end
-          flags = %i[terminal trailers_only].include?(direction) ? Protocol::HTTP2::END_STREAM : 0
+          end_stream = %i[terminal trailers_only].include?(direction)
           if delta.positive?
-            expect { stream.send_headers(fields, flags) }.to raise_error(ConnectRPC::Error) { |error|
+            expect { probe.send_fields(fields, end_stream: end_stream) }.to raise_error(ConnectRPC::Error) { |error|
               expect(error.code).to eq("resource_exhausted")
               expect(error.cause).to be_nil
             }
             expect(serialized).to be_empty
           else
-            stream.send_headers(fields, flags)
+            probe.send_fields(fields, end_stream: end_stream)
             expect(serialized).to eq([fields])
           end
         end

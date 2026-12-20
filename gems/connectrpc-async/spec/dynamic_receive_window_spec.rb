@@ -425,7 +425,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
       probes = []
       acks = []
       engine_probe(server).on_frame_read { |frame| probes << frame if bdp.call(frame, false) }
-      engine_probe(server).around_control_frame do |frame, write|
+      engine_probe(server).around_frame do |frame, write|
         write.call.tap { acks << frame if bdp.call(frame, true) }
       end
       # Each chunk follows the previous probe's ACK on the wire, so it starts
@@ -441,7 +441,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
       body.close_write
       expect(call.wait.body.bytesize).to eq(16_384 * 5)
       resource = transport.instance_variable_get(:@resources).first
-      expect([resource.calmed?, resource.finished?, server.upkeep.violated?]).to eq([false, false, false])
+      expect([resource.calmed?, resource.finished?, server.resource.upkeep.violated?]).to eq([false, false, false])
     ensure
       transport&.close(grace: 0)
       host&.close(grace: 0)
