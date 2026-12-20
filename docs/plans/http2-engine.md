@@ -1594,7 +1594,7 @@ start allowing different versions, and chose option B below on 2026-12-19
 entry per gem, component tags, `exclude-paths`, and the `linked-versions`
 plugin for groups that stay in step ([manifest docs,
 17.6.0](https://github.com/googleapis/release-please/blob/v17.6.0/docs/manifest-releaser.md)).
-This repository's own release tooling does not yet.
+This repository's own release tooling does too since phase 3b.
 
 | Option | For | Against |
 | --- | --- | --- |
@@ -1608,31 +1608,36 @@ core. It also builds the multi-unit tooling that C and D need, so moving an
 integration out of the train later becomes a decision per gem, made once its
 use of core is public API only. That decision is not part of this plan.
 
-What B needs, before the engine's first release:
+What B needs before the engine's first release. [Phase
+3b](#phase-3b-release-tooling-for-a-second-release-unit) built the tooling;
+[releasing](../releasing.md#release-units) describes it and the steps that
+remain:
 
 - **Release Please:** a second package, `gems/connectrpc-http2`, with its own
   changelog and a `connectrpc-http2-v0.x.y` tag, and that path in the root
-  package's `exclude-paths`, so engine commits do not release the train.
-  `separate-pull-requests` gives each unit its own release PR; the default is
-  one combined PR.
-- **Preparation:** `release-please.yml:59` and `release_preparation.rb:11`
-  name the train's release branch. Both become per unit, and keep the rule
-  that release-branch content is read as data, never run with the App token.
-- **Candidates:** `release_candidate.rb:328` writes to
-  `vendor/release/<version>/<commit>/`, so two units with the same version and
-  commit would collide. Paths and records gain a unit name. `ReleaseTrain`,
-  the publisher's tag check and `release.yml`'s `v*` trigger become per unit,
-  and the Hyper platform gems stay a requirement of the train only.
+  package's `exclude-paths`, so engine commits do not release the train. Each
+  unit has its own release PR, config and manifest. `typecheck` and `docs/plans`
+  are excluded too, because engine changes usually touch them.
+- **Preparation:** `release-please.yml` and `release_preparation.rb` work per
+  unit, and keep the rule that release-branch content is read as data, never run
+  with the App token.
+- **Candidates:** paths and records carry the unit's name, so two units with
+  the same version and commit do not collide. The publisher's tag check and
+  `release.yml`'s triggers are per unit, and the Hyper platform gems stay a
+  requirement of the train only.
 - **Order:** the engine is released and verified on RubyGems.org before a
   train release introduces or raises its minimum. Workflow concurrency is per
   tag and does not order them, so the train's publisher checks that the engine
-  version it needs exists.
+  version it needs exists. Raising the range for an engine minor release is an
+  open point for phase 4: the repository's path bundles cannot resolve between
+  the two PRs ([releasing](../releasing.md#order-between-units)).
 - **Dependency:** gemspecs derive internal requirements from their own
   version (`local_requirement`). connectrpc-async names the engine's range
   explicitly instead, `~> 0.x.y` with the tested release as its floor. The
   `floors:*` and `canary:*` tasks skip every local `connectrpc-*` gem
-  (`dependency_floors.rb:57-58`, `dependency_canary.rb:109`), so a new check
-  installs connectrpc-async against the lowest and the newest allowed engine.
+  (`dependency_floors.rb:57-58`, `dependency_canary.rb:109`), so
+  `release:compatibility` runs connectrpc-async against the lowest and the
+  newest allowed engine.
 - **Until the first release:** repository bundles use the engine by path.
   The published connectrpc-async does not declare it, and its `owned` selector
   raises a clear error when the gem is missing. Package checks prove that the
@@ -1641,8 +1646,6 @@ What B needs, before the engine's first release:
   `connectrpc-http2`, whose supported range is the gemspec's. The engine's
   first release includes its public signatures, its surface inventory and the
   installed signature check.
-
-This is a separate tooling PR, listed as phase 3b.
 
 ## Phases
 
@@ -1908,6 +1911,19 @@ cover production code and are inferred unless marked measured.
 
 ### Phase 3b: release tooling for a second release unit
 
+**Built.** The engine's releases are off, and one line in
+`.github/release-please-config.connectrpc-http2.json` turns them on. The result
+differs from the first text of [D10](#d10-gem-versions) in two points, both
+found by running the pinned Release Please 17.6.0 on copies of this repository:
+
+- Each unit has its own Release Please config and manifest, instead of a second
+  package in one config with `separate-pull-requests`. With a shared manifest,
+  both release PRs edit the same file. Merging one leaves the other in conflict,
+  and Release Please does not rebuild a PR whose body is unchanged.
+- The engine uses `release-type: simple`, with its `version.rb` as an annotated
+  extra file. The `ruby` type ignores `tag-separator` and would tag
+  `connectrpc-http2/v0.1.0`.
+
 - **Scope:** D10's option B: the Release Please package and
   `release-please.yml`, `ReleaseTrain`, `release_preparation.rb`, the
   candidate, the publisher, `release.yml`, the installed compatibility check
@@ -1917,8 +1933,8 @@ cover production code and are inferred unless marked measured.
   release, a train-only release, both together, both at the same version, and
   recovery from a partial release of either. Publishing needs Jim's separate
   authorization, as always.
-- **Size:** not estimated and not in the total below. The release scripts are
-  1,047 measured lines, and most of them assume one unit.
+- **Size:** not estimated and not in the total below. The release scripts were
+  1,047 measured lines before it, and most of them assumed one unit.
 - **Unblocks:** phase 4, which is the first release that needs the engine.
 
 ### Phase 4: go/no-go and the server flip

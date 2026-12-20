@@ -69,7 +69,7 @@ remaining patch pins lifted; a green run is the evidence for bumping a pin.
 Original project work is MIT licensed. Gems pin `allowed_push_host` to
 `https://rubygems.org` and require MFA; only the tag-triggered
 `.github/workflows/release.yml` publishes (see [releasing](docs/releasing.md)).
-Do not merge release PRs, push `v*` tags, run or dispatch the release workflow,
+Do not merge release PRs, push release tags, run or dispatch the release workflow,
 or otherwise publish, release, or deploy without separate, explicit
 authorization. A successful build or verify command does not authorize
 publication. `release/` holds the release job's frozen Sigstore bundle.
@@ -146,7 +146,9 @@ and the release; `ReleaseTrain::PLATFORMS` makes the candidate check them.
 Unreleased HTTP/2 engine: `gems/connectrpc-http2/` holds the standalone engine
 of [the plan](docs/plans/http2-engine.md); read its D3 and D9 first. No other gem
 may depend on it or load it until the plan's phase that says so, and it stays out
-of `ReleaseTrain`, Release Please and `APICheck::PACKAGES` until phase 3b. Its
+of `ReleaseTrain` and `APICheck::PACKAGES`: it is its own release unit in
+`scripts/release_unit.rb`, with releases off. Do not turn them on without
+separate authorization (see [releasing](docs/releasing.md)). Its
 `lib/` names no RPC, gRPC, Rack or `Protocol::HTTP` concept; `boundary_spec.rb`
 enforces that. The `http2:` bundle uses `vendor/http2` and `coverage/http2`. The
 property test's `reference_model.rb` is written from RFC 9113, never from the

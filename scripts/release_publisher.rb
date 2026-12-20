@@ -7,20 +7,20 @@ require "open3"
 require "rbconfig"
 require "uri"
 require_relative "release_tools"
-require_relative "release_train"
+require_relative "release_unit"
 
-# Publishes one canonical candidate from its release tag. Every step can be
-# re-run: draft assets and registry versions that already exist must match the
-# candidate bytes, and the GitHub release is published only after all twelve
-# gems' twenty archives. Each archive is identified by its file: gem name,
-# version and platform ("ruby" for a source gem).
+# Publishes one unit's canonical candidate from its release tag. Every step can
+# be re-run: draft assets and registry versions that already exist must match
+# the candidate bytes, and the GitHub release is published only after every
+# archive. Each archive is identified by its file: gem name, version and
+# platform ("ruby" for a source gem).
 class ReleasePublisher # rubocop:disable Metrics/ClassLength
   Artifact = Struct.new(:name, :platform, :file, :path, :sha256, keyword_init: true)
   # assets maps each asset name to an adapter-specific handle.
   Release = Struct.new(:id, :tag, :draft, :assets, keyword_init: true)
 
-  def initialize(train:, candidate:, revision:, tag:, github:, registry:, signer:, log: $stdout)
-    @train = train
+  def initialize(unit:, candidate:, revision:, tag:, github:, registry:, signer:, log: $stdout)
+    @unit = unit
     @candidate = candidate
     @revision = revision
     @tag = tag
@@ -34,11 +34,12 @@ class ReleasePublisher # rubocop:disable Metrics/ClassLength
     gems, record = verify_candidate!
     release = @github.release(@tag)
     if release.draft
+      check_needs!
       published = registry_state!(gems)
       stage!(release, [*gems, record])
       push!(gems, published)
-      @github.publish(release)
-      @log.puts "Published #{@tag}: twelve gems (twenty archives) on RubyGems.org and the GitHub release"
+      @github.publish(release, latest: @unit.latest?)
+      @log.puts "Published #{@tag}: #{@unit.size} on RubyGems.org and the GitHub release"
     else
       verify_published!(release, gems, record)
       @log.puts "#{@tag} is already published with matching assets and archives"
@@ -48,16 +49,16 @@ class ReleasePublisher # rubocop:disable Metrics/ClassLength
   private
 
   def version
-    @train.version
+    @unit.version
   end
 
   def verify_candidate! # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
-    raise "Tag #{@tag} does not match release train v#{version}" unless @tag == "v#{version}"
+    @unit.check_release!(@tag)
 
     record_path = File.join(@candidate, "candidate.json")
     record = JSON.parse(File.read(record_path))
-    unless record["version"] == version && record["revision"] == @revision
-      raise "Candidate #{@candidate} is not #{version} at #{@revision}"
+    unless record.values_at("unit", "version", "revision") == [@unit.name, version, @revision]
+      raise "Candidate #{@candidate} is not #{@unit.name} #{version} at #{@revision}"
     end
 
     records = record.fetch("artifacts")
@@ -65,15 +66,15 @@ class ReleasePublisher # rubocop:disable Metrics/ClassLength
     raise "Candidate records an archive more than once: #{@candidate}" unless files.uniq.size == files.size
 
     records = records.to_h { |artifact| [artifact.fetch("file"), artifact] }
-    archives = @train.archives
+    archives = @unit.archives
     expected = archives.map(&:file)
     unless files.sort == expected.sort && Dir.children(@candidate).sort == [*expected, "candidate.json"].sort
       raise "Candidate artifact inventory differs: #{@candidate}"
     end
 
     published = []
-    @train.specifications.each do |spec|
-      local = spec.runtime_dependencies.map(&:name) & ReleaseTrain::NAMES
+    @unit.specifications.each do |spec|
+      local = spec.runtime_dependencies.map(&:name) & @unit.gems
       raise "Publication order puts #{spec.name} before #{local - published}" unless (local - published).empty?
 
       published << spec.name
@@ -118,8 +119,21 @@ class ReleasePublisher # rubocop:disable Metrics/ClassLength
     end
   end
 
+  # Gems of other units must be installable first. Nothing orders two units'
+  # release runs, so a missing one stops this run before it changes anything.
+  def check_needs! # rubocop:disable Metrics/AbcSize
+    @unit.needs.each do |need|
+      ownership = @registry.ownership(need.name)
+      raise "#{need.name} on RubyGems.org has other owners; stop for a maintainer decision" if ownership == :foreign
+      next if ownership == :ours &&
+              RubyGems.select_sha(@registry.versions(need.name), need.floor.to_s, "ruby", need.name)
+
+      raise "#{need.package} needs #{need.name} #{need.floor}, which is not on RubyGems.org; publish #{need.unit} first"
+    end
+  end
+
   # Check every archive before uploading or pushing anything, so a conflict
-  # cannot strand a partially published train. Ownership is checked once per
+  # cannot strand a partially published unit. Ownership is checked once per
   # gem name, even when bytes match: reproducible builds let anyone push
   # identical archives first.
   def registry_state!(gems) # rubocop:disable Metrics/MethodLength
@@ -199,9 +213,9 @@ class ReleasePublisher # rubocop:disable Metrics/ClassLength
       gh("release", "upload", release.tag, path, "--repo", @repository)
     end
 
-    def publish(release)
+    def publish(release, latest:)
       gh("api", "--method", "PATCH", "repos/#{@repository}/releases/#{release.id}",
-         "-F", "draft=false", "-f", "make_latest=true")
+         "-F", "draft=false", "-f", "make_latest=#{latest}")
     end
 
     private
@@ -266,15 +280,18 @@ class ReleasePublisher # rubocop:disable Metrics/ClassLength
       JSON.parse(response.body)
     end
 
-    # Pending publishers do not reserve names, so an existing gem must already
-    # belong to the owner.
-    def claimable?(name)
+    # :ours, :foreign, or :missing for a gem name that does not exist yet.
+    def ownership(name)
       response = request(Net::HTTP::Get.new(URI("#{HOST}/api/v1/gems/#{name}/owners.json")))
-      return true if response.is_a?(Net::HTTPNotFound)
+      return :missing if response.is_a?(Net::HTTPNotFound)
 
       owners = JSON.parse(checked(response, "RubyGems.org owners lookup for #{name}").body)
-      owners.any? { |owner| owner["handle"].to_s.casecmp?(@owner) }
+      owners.any? { |owner| owner["handle"].to_s.casecmp?(@owner) } ? :ours : :foreign
     end
+
+    # Pending publishers do not reserve names, so an existing gem must already
+    # belong to the owner.
+    def claimable?(name) = ownership(name) != :foreign
 
     def push(path, attestation)
       output, status = Open3.capture2e({ "GEM_HOST_API_KEY" => api_key }, RbConfig.ruby, "-S", "gem", "push",

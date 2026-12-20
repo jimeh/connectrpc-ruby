@@ -12,6 +12,7 @@
       "bump-patch-for-minor-pre-major": true,
       "draft": true,
       "force-tag-creation": true,
+      "exclude-paths": ["gems/connectrpc-http2", "typecheck", "docs/plans"],
       "extra-files": [
         "gems/connectrpc-rack/lib/connectrpc/rack/version.rb",
         "gems/connectrpc-on-rails/lib/connectrpc/on_rails/version.rb",

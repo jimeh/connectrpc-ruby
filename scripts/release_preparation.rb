@@ -2,16 +2,14 @@
 
 require "json"
 require "open3"
-require_relative "release_train"
+require_relative "release_unit"
 
-# Commits prepared installation guides to the open release PR as the release
+# Commits prepared installation guides to a unit's open release PR as the release
 # App. The release checkout is data: its version file and guides are read as
 # text and nothing from it runs while the App token is in the environment.
 class ReleasePreparation
-  BRANCH = "release-please--branches--main--components--connectrpc"
-
-  def initialize(train:, repository:, head:, github:, log: $stdout)
-    @train = train
+  def initialize(unit:, repository:, head:, github:, log: $stdout)
+    @unit = unit
     @repository = repository
     @head = head
     @github = github
@@ -22,19 +20,19 @@ class ReleasePreparation
     verify_head!
     changes = changed_guides
     if changes.empty?
-      @log.puts "Installation guides already quote #{@train.requirement}; nothing to commit"
+      @log.puts "Installation guides already quote #{@unit.requirement}; nothing to commit"
       return
     end
 
     oid = @github.create_commit(commit_input(changes))
-    @log.puts "Committed #{changes.size} prepared installation guides for #{@train.version} to #{BRANCH}: #{oid}"
+    @log.puts "Committed #{changes.size} prepared installation guides for #{@unit.version} to #{@unit.branch}: #{oid}"
     oid
   end
 
   private
 
   def verify_head!
-    revision, error, status = Open3.capture3("git", "rev-parse", "HEAD", chdir: @train.root)
+    revision, error, status = Open3.capture3("git", "rev-parse", "HEAD", chdir: @unit.root)
     raise "Cannot read the release checkout HEAD: #{error}" unless status.success?
     return if revision.strip == @head
 
@@ -42,12 +40,12 @@ class ReleasePreparation
   end
 
   def changed_guides
-    root = File.realpath(@train.root)
-    ReleaseTrain::GUIDES.sort.each_with_object({}) do |file, changes|
+    root = File.realpath(@unit.root)
+    @unit.guides.sort.each_with_object({}) do |file, changes|
       current = guide(root, file)
       next unless current
 
-      prepared = @train.prepared_guide(current)
+      prepared = @unit.prepared_guide(current)
       changes[file] = prepared unless prepared == current
     end
   end
@@ -69,9 +67,9 @@ class ReleasePreparation
 
   def commit_input(changes)
     {
-      branch: { repositoryNameWithOwner: @repository, branchName: BRANCH },
+      branch: { repositoryNameWithOwner: @repository, branchName: @unit.branch },
       expectedHeadOid: @head,
-      message: { headline: "chore: prepare installation guides for #{@train.version}" },
+      message: { headline: "chore: prepare installation guides for #{@unit.version}" },
       # pack("m0") is strict Base64; the base64 gem is no longer a default gem on Ruby 3.4.
       fileChanges: { additions: changes.map { |path, text| { path: path, contents: [text].pack("m0") } } }
     }

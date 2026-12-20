@@ -7,14 +7,12 @@ require "rbconfig"
 require "rubygems/package"
 require "stringio"
 require "tmpdir"
-require_relative "../scripts/release_train"
+require_relative "../scripts/release_unit"
 require_relative "../typecheck/archive"
 
 RSpec.describe "Canonical package builds" do
   root = File.expand_path("..", __dir__)
-  directories = [root, *%w[async falcon on-rails rack testing otel prometheus yabeda health sentry].map do |name|
-    "#{root}/gems/connectrpc-#{name}"
-  end]
+  directories = ReleaseUnit.all.flat_map { |unit| unit.gems.map { |name| unit.directory(name) } }
 
   def archive_files(archive)
     files = {}
@@ -160,7 +158,7 @@ RSpec.describe SignatureArchive::Links do
       expect { described_class.check_markdown(specification.name, markdown, specification.files) }.not_to raise_error
       specification.name
     end
-    # The HTTP/2 engine is not released, so the train must not contain it.
-    expect(names).to match_array([*ReleaseTrain::NAMES, "connectrpc-http2"])
+    # Every gem belongs to exactly one release unit.
+    expect(names).to match_array(ReleaseUnit.all.flat_map(&:gems))
   end
 end

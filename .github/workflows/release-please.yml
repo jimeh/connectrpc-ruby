@@ -1,8 +1,10 @@
 name: Release Please
 
-# Opens and updates the release PR. Merging it tags the commit and creates
-# a draft GitHub release; release.yml publishes from that tag. A minor release
-# PR then gets a signed App commit with its prepared installation guides.
+# Opens and updates one release PR per release unit (scripts/release_unit.rb).
+# Merging it tags the commit and creates a draft GitHub release; release.yml
+# publishes from that tag. A minor release PR then gets a signed App commit with
+# its prepared installation guides. Each unit has its own config and manifest: in
+# a shared manifest, merging one release PR would leave the other in conflict.
 on:
   push:
     branches: [main]
@@ -20,10 +22,22 @@ env:
 
 jobs:
   release-please:
+    name: Release Please ${{ matrix.unit }}
     if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     environment: release-please
     timeout-minutes: 10
+    strategy:
+      # A failure in one unit must not stop the other's release PR.
+      fail-fast: false
+      matrix:
+        include:
+          - unit: connectrpc
+            config: .github/release-please-config.json
+            manifest: .github/.release-please-manifest.json
+          - unit: connectrpc-http2
+            config: .github/release-please-config.connectrpc-http2.json
+            manifest: .github/.release-please-manifest.connectrpc-http2.json
     steps:
       - name: Check App references
         env:
@@ -46,8 +60,8 @@ jobs:
         uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
         with:
           token: ${{ steps.app-token.outputs.token }}
-          config-file: .github/release-please-config.json
-          manifest-file: .github/.release-please-manifest.json
+          config-file: ${{ matrix.config }}
+          manifest-file: ${{ matrix.manifest }}
       # Looked up independently: Release Please reports no PR when its body is
       # unchanged, and the owner-qualified head filter excludes forks. The SHA
       # comes from the branch ref that createCommitOnBranch compares against;
@@ -56,7 +70,7 @@ jobs:
         name: Find the release PR
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
-          RELEASE_BRANCH: release-please--branches--main--components--connectrpc
+          RELEASE_BRANCH: release-please--branches--main--components--${{ matrix.unit }}
         run: |
           number="$(gh api "repos/$GITHUB_REPOSITORY/pulls?state=open&base=main&head=$GITHUB_REPOSITORY_OWNER:$RELEASE_BRANCH" --jq '.[0].number // empty')"
           sha=""
@@ -98,6 +112,7 @@ jobs:
         if: steps.release-pr.outputs.sha != ''
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          RELEASE_UNIT: ${{ matrix.unit }}
           RELEASE_HEAD: ${{ steps.release-pr.outputs.sha }}
           RELEASE_ROOT: release-pr
         run: mise run release:prepare:pr

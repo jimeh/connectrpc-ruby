@@ -6,6 +6,7 @@ require "json"
 require "rubygems/package"
 require "tmpdir"
 require_relative "../scripts/release_candidate"
+require_relative "support/release_tree"
 
 # Platform archives come from rb-sys-dock in CI. These synthetic archives are
 # what RbSys::ExtensionTask produces from the real source gemspec: the Ruby
@@ -303,6 +304,7 @@ RSpec.describe ReleaseCandidate do
       files = train.archives.map(&:file)
       expect(Dir.children(output)).to match_array([*files, "candidate.json"])
       record = JSON.parse(File.read(File.join(output, "candidate.json")))
+      expect(record).to include("unit" => "connectrpc", "version" => version, "revision" => "abc123")
       artifacts = record.fetch("artifacts")
       expect(artifacts.map { |artifact| artifact.fetch("file") }).to match_array(files)
       expect(artifacts.to_h { |artifact| [artifact.fetch("file"), artifact.fetch("platform")] })
@@ -345,6 +347,30 @@ RSpec.describe ReleaseCandidate do
         expect(PackageBuild).not_to receive(:build)
         expect { build }.to raise_error(failure)
         expect(File.exist?(File.dirname(output))).to be(false)
+      end
+    end
+
+    it "builds the engine from its own source alone, beside a train candidate of the same version and commit" do
+      ReleaseTree.unreleased do |tree|
+        tree.enable_engine
+        tree.release(ReleaseTree::ENGINE, version)
+        engine = tree.engine
+        neighbour = tree.unit("connectrpc").candidate_directory("abc123")
+        FileUtils.mkdir_p(neighbour)
+        File.write(File.join(neighbour, "candidate.json"), "the train's")
+
+        output = engine.candidate_directory("abc123")
+        silently { described_class.new(engine).build!(output: output, revision: "abc123", epoch: epoch) }
+
+        archive = "connectrpc-http2-#{version}.gem"
+        expect(Dir.children(output)).to contain_exactly(archive, "candidate.json")
+        record = JSON.parse(File.read(File.join(output, "candidate.json")))
+        expect(record).to include("unit" => "connectrpc-http2", "version" => version, "revision" => "abc123")
+        expect(record.fetch("artifacts")).to contain_exactly(
+          include("file" => archive, "platform" => "ruby",
+                  "sha256" => Digest::SHA256.file(File.join(output, archive)).hexdigest)
+        )
+        expect(File.read(File.join(neighbour, "candidate.json"))).to eq("the train's")
       end
     end
 

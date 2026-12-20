@@ -499,7 +499,7 @@ run = "ruby typecheck/run.rb check"
 
 [tasks."rbs:package"]
 description = "Check installed RBS discovery and consumers outside the checkout"
-depends = ["rbs:runtime", "rbs:setup", "setup:generation", "rack:setup", "testing:setup", "setup:rails", "async:setup", "falcon:setup", "otel:setup", "prometheus:setup", "yabeda:setup", "health:setup", "sentry:setup", "hyper:setup"]
+depends = ["rbs:runtime", "rbs:setup", "setup:generation", "rack:setup", "testing:setup", "setup:rails", "async:setup", "falcon:setup", "otel:setup", "prometheus:setup", "yabeda:setup", "health:setup", "sentry:setup", "hyper:setup", "http2:setup"]
 tools."aqua:protocolbuffers/protobuf/protoc" = "36.2"
 tools."aqua:bufbuild/buf" = "1.75.0"
 # The hyper source gem compiles offline at install time from pre-fetched locked crates.
@@ -1164,6 +1164,7 @@ run = [
   "mise exec -- ruby gems/connectrpc-async/scripts/run.rb test",
   "mise exec -- ruby gems/connectrpc-async/scripts/run.rb build",
   "mise exec -- ruby gems/connectrpc-async/scripts/run.rb package",
+  "mise exec -- ruby scripts/release.rb compatibility",
 ]
 
 [tasks."floors:falcon"]
@@ -1347,8 +1348,12 @@ run = "mise exec -- ruby scripts/soak.rb async falcon"
 
 # Release preparation never tags, creates a GitHub release, or publishes gems.
 [tasks."release:check"]
-description = "Check twelve synchronized gems (twenty archives), installation guides and release guards offline"
+description = "Check every release unit's versions, Release Please files, installation guides and release guards offline"
 run = "mise exec -- ruby scripts/release.rb check"
+
+[tasks."release:tag"]
+description = "Check that RELEASE_TAG may be released from this checkout and print its release unit (first job of release.yml)"
+run = "mise exec -- ruby scripts/release.rb tag"
 
 [tasks."release:prepare"]
 description = "Refresh installation guide requirements after a minor (breaking) release version update"
@@ -1359,19 +1364,23 @@ description = "CI only (release-please.yml on main): commit prepared installatio
 run = "mise exec -- ruby scripts/release.rb prepare-pr"
 
 [tasks."release:build"]
-description = "Build and compare twelve canonical archives from a clean Ruby 3.4.12 checkout, and check the eight tested connectrpc-hyper platform archives and their smoke evidence (RELEASE_HYPER_ARTIFACTS, RELEASE_HYPER_EVIDENCE)"
+description = "Build and compare a release unit's canonical archives from a clean Ruby 3.4.12 checkout (`-- [UNIT]`, default connectrpc, or the unit of RELEASE_TAG), and for connectrpc check the eight tested connectrpc-hyper platform archives and their smoke evidence (RELEASE_HYPER_ARTIFACTS, RELEASE_HYPER_EVIDENCE)"
 run = "mise exec -- ruby scripts/release.rb build"
 
 [tasks."release:hyper:collect"]
 description = "Collect connectrpc-hyper archives and smoke evidence (`-- [ARCHIVES EVIDENCE]`, default vendor/hyper/cross and vendor/hyper/evidence) into vendor/hyper/release-{artifacts,evidence} for release:build"
 run = "mise exec -- ruby scripts/release.rb collect"
 
+[tasks."release:compatibility"]
+description = "Run packages that need a gem of another release unit against its lowest and newest allowed published versions"
+run = "mise exec -- ruby scripts/release.rb compatibility"
+
 [tasks."release:tools"]
 description = "Install the frozen Sigstore signing bundle used by the release workflow"
 run = "mise exec -- ruby scripts/release.rb tools"
 
 [tasks."release:publish"]
-description = "CI only (release.yml on a v* tag): attest, push and publish the built candidate"
+description = "CI only (release.yml on a release tag): attest, push and publish the built candidate"
 run = "mise exec -- ruby scripts/release.rb publish"
 
 [tasks."release:candidate"]

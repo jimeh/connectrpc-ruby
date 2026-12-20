@@ -117,8 +117,8 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
   end
   private_class_method :overlapping?, :resolved, :replace_outputs!, :move_aside
 
-  def initialize(train = ReleaseTrain.new)
-    @train = train
+  def initialize(unit = ReleaseTrain.new)
+    @unit = unit
   end
 
   # Data members of a .gem as { name => [mode, bytes] }.
@@ -148,12 +148,12 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
   def check_archive!(archive, specification) # rubocop:disable Metrics/AbcSize
     package = Gem::Package.new(archive)
     raise "Archive manifest differs: #{specification.name}" unless package.contents.sort == specification.files.sort
-    raise "Archive version differs: #{specification.name}" unless package.spec.version.to_s == @train.version
+    raise "Archive version differs: #{specification.name}" unless package.spec.version.to_s == @unit.version
 
-    SignatureArchive.check(archive, root: @train.root)
+    SignatureArchive.check(archive, root: @unit.root)
     expected = specification.files.to_h do |file|
       executable = specification.executables.any? { |name| file == "#{specification.bindir}/#{name}" }
-      [file, [executable ? 0o755 : 0o644, File.binread(File.join(@train.directory(specification.name), file))]]
+      [file, [executable ? 0o755 : 0o644, File.binread(File.join(@unit.directory(specification.name), file))]]
     end
     raise "Archive bytes/modes differ: #{specification.name}" unless members(archive) == expected
   end
@@ -166,14 +166,14 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
     label = File.basename(archive)
     minors = HyperPlatforms::RUBY_MINORS
     raise "Platform archive identity differs: #{label}" unless spec.name == source.name &&
-                                                               spec.version.to_s == @train.version
+                                                               spec.version.to_s == @unit.version
     unless spec.platform == Gem::Platform.new(platform) && spec.original_platform.to_s == platform &&
            spec.platform.to_s == platform
       raise "Platform archive #{label} is #{spec.original_platform}, expected #{platform}"
     end
     raise "Platform archive declares an extension build: #{label}" unless spec.extensions.empty?
     unless spec.dependencies.map { |dependency| [dependency.name, dependency.type, dependency.requirement.to_s] } ==
-           [["connectrpc", :runtime, @train.requirement]]
+           [["connectrpc", :runtime, @unit.requirement]]
       raise "Platform archive dependencies differ: #{label}"
     end
     unless spec.required_ruby_version == Gem::Requirement.new(">= #{minors.first}", "< #{minors.last.succ}.dev")
@@ -189,8 +189,8 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
     raise "Platform archive metadata differs: #{label}" unless spec.metadata == source.metadata
     raise "Platform archive manifest differs: #{label}" unless package.contents.sort == spec.files.sort
 
-    SignatureArchive.check(archive, root: @train.root)
-    directory = @train.directory(source.name)
+    SignatureArchive.check(archive, root: @unit.root)
+    directory = @unit.directory(source.name)
     extension = platform.include?("darwin") ? "bundle" : "so"
     binaries = minors.map { |minor| "lib/connectrpc/hyper/#{minor}/connectrpc_hyper.#{extension}" }
     expected = source.files.grep_v(CRATE_SOURCES).to_h do |file|
@@ -244,7 +244,7 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
   # archives and their smoke evidence, and only then moves the complete set
   # into output. Nothing is written to output on failure.
   def build!(output:, revision:, epoch:, platform_archives: nil, evidence: nil) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
-    @train.check!
+    @unit.check!
     raise "Candidate output must be missing or empty: #{output}" if Dir.exist?(output) && !Dir.empty?(output)
 
     tested = tested_archives(platform_archives)
@@ -253,16 +253,16 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
     staging = Dir.mktmpdir(".candidate-", File.dirname(output))
     begin
       ENV["SOURCE_DATE_EPOCH"] = Integer(epoch).to_s
-      specifications = @train.specifications
+      specifications = @unit.specifications
       inventory = specifications.map do |spec|
-        archive = PackageBuild.build(directory: @train.directory(spec.name), output: staging)
+        archive = PackageBuild.build(directory: @unit.directory(spec.name), output: staging)
         check_archive!(archive, spec)
         { "file" => File.basename(archive), "platform" => "ruby", "sha256" => Digest::SHA256.file(archive).hexdigest,
           "members" => spec.files.sort }
       end
       Dir.mktmpdir("connectrpc-rebuild-") do |temporary|
         specifications.zip(inventory).each do |spec, record|
-          rebuilt = PackageBuild.build(directory: @train.directory(spec.name), output: temporary)
+          rebuilt = PackageBuild.build(directory: @unit.directory(spec.name), output: temporary)
           unless Digest::SHA256.file(rebuilt).hexdigest == record["sha256"]
             raise "Non-reproducible archive: #{spec.name}"
           end
@@ -288,13 +288,13 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
       end
       check_evidence!(evidence, tested_records) unless tested.empty?
 
-      expected = @train.archives.map(&:file).sort
+      expected = @unit.archives.map(&:file).sort
       raise "Unexpected candidate artifact inventory" unless Dir.children(staging).sort == expected &&
                                                              inventory.map { |record| record["file"] }.sort == expected
 
-      record = { "version" => @train.version, "revision" => revision, "source_date_epoch" => Integer(epoch),
-                 "ruby" => RUBY_VERSION, "rubygems" => Gem::VERSION, "push_host" => "https://rubygems.org",
-                 "artifacts" => inventory }
+      record = { "unit" => @unit.name, "version" => @unit.version, "revision" => revision,
+                 "source_date_epoch" => Integer(epoch), "ruby" => RUBY_VERSION, "rubygems" => Gem::VERSION,
+                 "push_host" => "https://rubygems.org", "artifacts" => inventory }
       File.write(File.join(staging, "candidate.json"), "#{JSON.pretty_generate(record)}\n")
       raise "Candidate output must be missing or empty: #{output}" if Dir.exist?(output) && !Dir.empty?(output)
 
@@ -312,30 +312,29 @@ class ReleaseCandidate # rubocop:disable Metrics/ClassLength
     output
   end
 
-  def build_from_git!(platform_archives:, evidence:) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
-    @train.check!
+  def build_from_git!(platform_archives: nil, evidence: nil) # rubocop:disable Metrics/AbcSize
+    @unit.check!
     raise "Canonical candidates require Ruby 3.4.12" unless RUBY_VERSION == "3.4.12"
 
-    status, result = Open3.capture2("git", "status", "--porcelain", "--untracked-files=all", chdir: @train.root)
+    status, result = Open3.capture2("git", "status", "--porcelain", "--untracked-files=all", chdir: @unit.root)
     raise "Candidate source must be a clean Git checkout" unless result.success? && status.empty?
 
-    revision, result = Open3.capture2("git", "rev-parse", "HEAD", chdir: @train.root)
+    revision, result = Open3.capture2("git", "rev-parse", "HEAD", chdir: @unit.root)
     raise "Cannot identify candidate revision" unless result.success?
 
-    epoch, result = Open3.capture2("git", "show", "-s", "--format=%ct", "HEAD", chdir: @train.root)
+    epoch, result = Open3.capture2("git", "show", "-s", "--format=%ct", "HEAD", chdir: @unit.root)
     raise "Cannot identify candidate timestamp" unless result.success?
 
-    output = File.join(@train.root, "vendor/release", @train.version, revision.strip)
-    build!(output: output, revision: revision.strip, epoch: epoch.strip, platform_archives: platform_archives,
-           evidence: evidence)
+    build!(output: @unit.candidate_directory(revision.strip), revision: revision.strip, epoch: epoch.strip,
+           platform_archives: platform_archives, evidence: evidence)
   end
 
   private
 
-  # The CI-built archives of every gem in ReleaseTrain::PLATFORMS: exactly its
-  # tested source gem and one archive per platform, in one flat directory.
+  # The CI-built archives of the unit's gems that have platform archives: exactly
+  # the tested source gem and one archive per platform, in one flat directory.
   def tested_archives(directory) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
-    expected = @train.archives.select { |archive| ReleaseTrain::PLATFORMS.key?(archive.name) }
+    expected = @unit.archives.select { |archive| @unit.platforms.key?(archive.name) }
     return [] if expected.empty?
     unless directory && Dir.exist?(directory)
       raise "Tested platform archives directory is missing: #{directory.inspect}"

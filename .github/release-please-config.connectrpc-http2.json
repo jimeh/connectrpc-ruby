@@ -1,0 +1,16 @@
+{
+  "$schema": "https://raw.githubusercontent.com/googleapis/release-please/main/schemas/config.json",
+  "label": "autorelease: pending connectrpc-http2",
+  "release-label": "autorelease: tagged connectrpc-http2",
+  "release-type": "simple",
+  "initial-version": "0.1.0",
+  "include-component-in-tag": true,
+  "tag-separator": "-",
+  "include-v-in-tag": true,
+  "bump-minor-pre-major": true,
+  "bump-patch-for-minor-pre-major": true,
+  "draft": true,
+  "force-tag-creation": true,
+  "extra-files": ["lib/connectrpc/http2/version.rb"],
+  "packages": {}
+}

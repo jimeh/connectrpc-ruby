@@ -671,6 +671,12 @@ and real Gemfiles never do. No launcher needs one today. The installed package
 checks expect the release RubyGems activates, which can be a newer Ruby default
 gem (for example Ruby 3.4's openssl 3.3.x) than the floor.
 
+Floors and the canary below use every connectrpc gem from the checkout, so they
+cannot show whether a package works with a published gem of another
+[release unit](releasing.md#release-units). `mise run release:compatibility`, the
+last step of `floors:async`, does that against the lowest and the newest version
+the package's requirement admits. No package needs another unit's gem today.
+
 A new optional gem under `gems/connectrpc-<name>/` follows the same model:
 
 - Its `Gemfile` uses `source "https://rubygems.org", cooldown: 3`, the gemspec,
@@ -797,7 +803,9 @@ Guides on main describe the next release. When a PR documents a feature,
 option, event or metric that the latest release lacks, mark it "Since X.Y.Z"
 in the prose with the version the next release will have:
 
-- Use the version of the open Release Please PR.
+- Use the version of the open Release Please PR of the gem's
+  [release unit](releasing.md#release-units). The rest of this list describes the
+  train.
 - When no release PR is open, use the next patch after the version in
   `.github/.release-please-manifest.json`. A merged release PR sets that
   version even while its tag waits to be published. Before 1.0, the release
@@ -1069,7 +1077,9 @@ See the [health guide](../gems/connectrpc-health/README.md).
 
 `gems/connectrpc-http2/` is the standalone HTTP/2 engine that
 [the plan](plans/http2-engine.md) introduces in phases. It is unreleased, and
-no other gem depends on it or loads it. Today it holds a protocol model without
+no other gem depends on it or loads it. It is its own
+[release unit](releasing.md#turn-the-engines-releases-on) with releases off, so
+its version stays 0.0.0 until its first release PR. Today it holds a protocol model without
 sockets. `mise run http2:setup` installs its bundle under `vendor/http2`, with
 `test`, `check`, `build`, `package` and `verify` leaves and coverage under
 `coverage/http2/<Ruby>/`.
