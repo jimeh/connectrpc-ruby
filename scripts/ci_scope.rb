@@ -45,6 +45,7 @@ module CIScope # rubocop:disable Metrics/ModuleLength
     "hyper_msrv" => %w[connectrpc-hyper],
     "hyper_gems" => %w[connectrpc-hyper],
     "hyper_windows" => %w[connectrpc-hyper],
+    "http2" => %w[connectrpc-http2],
     # Browser tasks run from the OTel bundle, then the Async, Falcon and Rack web conformance.
     "browser_grpc_web" => %w[connectrpc-otel connectrpc-async connectrpc-falcon connectrpc-rack],
     # Rack, Async and Falcon example bundles plus the Rails 8.1 lane.

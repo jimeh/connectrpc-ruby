@@ -1,0 +1,12 @@
+# frozen_string_literal: true
+
+source "https://rubygems.org", cooldown: 3
+
+gemspec
+
+# Runtime dependencies float within gemspec constraints; only tools stay exact.
+group :development, :test do
+  gem "rspec", "3.13.2"
+  gem "rubocop", "1.92.1", require: false
+  gem "simplecov", "1.3.2", require: false
+end

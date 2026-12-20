@@ -55,6 +55,8 @@ Metrics/BlockLength:
     - gems/connectrpc-sentry/scripts/**/*.rb
     - gems/connectrpc-hyper/spec/**/*.rb
     - gems/connectrpc-hyper/scripts/**/*.rb
+    - gems/connectrpc-http2/spec/**/*.rb
+    - gems/connectrpc-http2/scripts/**/*.rb
     - gems/connectrpc-testing/spec/**/*.rb
     - gems/connectrpc-testing/scripts/**/*.rb
     - gems/connectrpc-falcon/spec/**/*.rb
@@ -90,6 +92,12 @@ Metrics/MethodLength:
     - typecheck/negative_check.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/fields.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/header_list.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection_frames.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/sending.rb
     - lib/connectrpc/generator/schema.rb
     - lib/connectrpc/generator/renderer.rb
     - lib/connectrpc/generator/rbs_renderer.rb
@@ -111,6 +119,8 @@ Metrics/MethodLength:
     - gems/connectrpc-sentry/scripts/**/*.rb
     - gems/connectrpc-hyper/spec/**/*.rb
     - gems/connectrpc-hyper/scripts/**/*.rb
+    - gems/connectrpc-http2/spec/**/*.rb
+    - gems/connectrpc-http2/scripts/**/*.rb
     - gems/connectrpc-testing/spec/**/*.rb
     - gems/connectrpc-testing/scripts/**/*.rb
     - gems/connectrpc-falcon/spec/**/*.rb
@@ -146,6 +156,12 @@ Metrics/AbcSize:
     - typecheck/negative_check.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/fields.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection_frames.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/frame_rules.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/sending.rb
     - lib/connectrpc/generator/schema.rb
     - lib/connectrpc/generator/renderer.rb
     - lib/connectrpc/generator/rbs_renderer.rb
@@ -166,6 +182,8 @@ Metrics/AbcSize:
     - gems/connectrpc-sentry/scripts/**/*.rb
     - gems/connectrpc-hyper/spec/**/*.rb
     - gems/connectrpc-hyper/scripts/**/*.rb
+    - gems/connectrpc-http2/spec/**/*.rb
+    - gems/connectrpc-http2/scripts/**/*.rb
     - gems/connectrpc-testing/spec/**/*.rb
     - gems/connectrpc-testing/scripts/**/*.rb
     - gems/connectrpc-falcon/spec/**/*.rb
@@ -197,8 +215,19 @@ Metrics/ClassLength:
     - scripts/bench_gate.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection.rb
     - conformance/ledger.rb
     - lib/connectrpc/generator/schema.rb
+
+# Parts of connectrpc-http2's one state machine. These and the other
+# connectrpc-http2 library files excluded here keep each rule of RFC 9113, with
+# its order of checks, in one method.
+Metrics/ModuleLength:
+  Exclude:
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection_frames.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/sending.rb
+    - typecheck/api_check.rb
 
 # Generated handlers_for keeps its lookup in one method (see Metrics/AbcSize).
 Metrics/CyclomaticComplexity:
@@ -217,8 +246,15 @@ Metrics/CyclomaticComplexity:
     - typecheck/installed_api.rb
     - typecheck/harness.rb
     - typecheck/negative_check.rb
+    - gems/connectrpc-http2/spec/support/*.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/fields.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection_frames.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/frame_rules.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb
+    - gems/connectrpc-http2/spec/support/model_peer.rb
     - lib/connectrpc/generator/schema.rb
     - spec/support/socket_peer.rb
     - gems/connectrpc-async/spec/support/helpers.rb
@@ -247,8 +283,12 @@ Metrics/PerceivedComplexity:
     - typecheck/api_check.rb
     - typecheck/surface.rb
     - typecheck/installed_api.rb
+    - gems/connectrpc-http2/spec/support/*.rb
     - gems/connectrpc-async/lib/connectrpc/async/*.rb
     - gems/connectrpc-falcon/lib/connectrpc/falcon/*.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/fields.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/connection.rb
+    - gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb
     - lib/connectrpc/generator/schema.rb
     - spec/support/socket_peer.rb
     - gems/connectrpc-async/spec/support/helpers.rb

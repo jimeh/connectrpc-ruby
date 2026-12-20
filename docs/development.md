@@ -1035,6 +1035,26 @@ is covered by `mise run test -- spec/context_on_cancel_spec.rb`. The vendored
 schema and generated files belong to `generation:build`/`generation:check`.
 See the [health guide](../gems/connectrpc-health/README.md).
 
+## HTTP/2 engine development
+
+`gems/connectrpc-http2/` is the standalone HTTP/2 engine that
+[the plan](plans/http2-engine.md) introduces in phases. It is unreleased, and
+no other gem depends on it or loads it. Today it holds a protocol model without
+sockets. `mise run http2:setup` installs its bundle under `vendor/http2`, with
+`test`, `check`, `build`, `package` and `verify` leaves and coverage under
+`coverage/http2/<Ruby>/`.
+
+`spec/frame_sequence_spec.rb` drives random frame sequences through the model
+and through `spec/support/reference_model.rb`, which is written from RFC 9113
+and the plan's tables, not from the model. When the two disagree, decide from
+the RFC which one is wrong; never copy one into the other. A failure prints its
+seed and the shortest failing sequence found. `CONNECTRPC_HTTP2_SEED` repeats a
+seed and `CONNECTRPC_HTTP2_RUNS` sets the number of sequences (2,000 per role).
+
+`header_list.rb` and `fields.rb` started as copies of files in connectrpc-async.
+Until the plan's phases 5 and 8 delete the originals, a fix to either copy must
+be checked against the other.
+
 ## Optional hyper development
 
 `gems/connectrpc-hyper/` is a Rust extension (hyper, h2, rustls with

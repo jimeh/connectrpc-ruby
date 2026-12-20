@@ -641,9 +641,10 @@ message, so each direction of a stream also has a message state (§8.1):
   validating the message (§8.1.1 to §8.3) and offering it to the application
   are different events with different failures: a connection error, a stream
   `PROTOCOL_ERROR`, and a refusal.
-- **Malformed messages** are always a stream `PROTOCOL_ERROR`. A server may
-  send a response such as 400 first (§8.1.1), but the reset still follows. A
-  client never accepts a malformed response.
+- **Malformed messages** are a stream `PROTOCOL_ERROR`. A server may send a
+  response such as 400 "prior to closing or resetting the stream" (§8.1.1), so
+  after a complete response the reset follows only if the request is still
+  open. A client never accepts a malformed response.
 - **`content-length`** is compared with DATA payload without padding, at the
   first excess byte or at the end of content, including before trailers. It is
   not compared for responses to HEAD, for 204 and 304, or in a tunnel.
@@ -776,6 +777,21 @@ one step around `unpack`:
 - A SETTINGS window change that overflows any stream's window is a connection
   `FLOW_CONTROL_ERROR` (§6.9.2).
 - Unknown frame types are ignored (§5.5).
+- PRIORITY_UPDATE (RFC 9218) is ignored after its stream and length checks.
+- After the peer acknowledges a smaller `SETTINGS_HEADER_TABLE_SIZE` of ours,
+  its next field block must start with a table size update at or below it.
+  Otherwise the connection ends with `COMPRESSION_ERROR` (§4.3.1). Our encoder
+  sends the smallest size it passed through, then the final one (RFC 7541
+  section 4.2), and never uses a table above 4,096 bytes.
+
+Cases the closed-stream table does not name:
+
+- A completed stream that then gets the peer's RST_STREAM moves to the "peer
+  reset it" row.
+- Our `STREAM_CLOSED` reset does not move a stream to the "we reset it" row.
+  The peer ended its side first, so a server still treats later HEADERS as a
+  peer error.
+- A client stream id that was never opened, and any even id, is idle.
 
 ### D4. Flow control and write scheduling
 
@@ -1300,54 +1316,233 @@ cancellation, route timeouts, `Protocol::HTTP` bodies and raw-first
 retirement. For the last, shutdown also comes in parts: `Resource` can close
 the socket itself, then `stop(error)` and join the `tasks` view.
 
-A sketch, to be settled in phase 1a:
+The API was settled in phase 1a. Jim approved it on 2026-12-19, after one
+Codex and one Claude review of its first version:
 
 ```ruby
 # Server. The block runs in its own task per accepted stream.
-connection = ConnectRPC::HTTP2::Connection.server(io, settings:, limits:, parent: task)
-connection.on_stream { |stream| busy? ? :refuse : :accept } # must not yield
+connection = ServerConnection.new(io,
+  settings: Settings::DEFAULT, limits: Limits.new,
+  admit: ->(stream) { !busy? },                   # false sends REFUSED_STREAM
+  reject: ->(r) { [[":status", "431"]] if r.reason == :header_list_size })
 connection.run do |stream|
-  stream.headers                                  # validated fields
-  while (bytes = stream.read(timeout: 60))        # nil at the end of content
-    stream.consumed(bytes.bytesize)               # returns credit
-  end
-  stream.trailers
+  next stream.reset(ErrorCode::CONNECT_ERROR) if stream.headers.assoc(":method").last == "CONNECT"
+
   stream.write_headers([[":status", "200"]])
-  stream.write("hello", timeout: 60)
-  stream.write_trailers([["x-checksum", "1"]])    # or end_stream: true above
+  while (bytes = stream.read(timeout: 60))        # nil at the end; returns credit
+    stream.write(bytes, timeout: 60)
+  end
+  stream.write_trailers([["x-checksum", "1"]])
 end
-connection.drain                                  # two-phase GOAWAY
-connection.close                                  # or close(error)
 
 # Client
-connection = ConnectRPC::HTTP2::Connection.client(io, settings:, limits:, parent: task)
-stream = connection.reserve                       # no id, nothing written
-stream.on_reset { |code| cancel(code) }           # must not yield
-stream.write_headers(fields, end_stream: true)    # assigns the id; may yield
-stream.read_headers                               # interim blocks, then the final one
-stream.outcome                                    # complete, reset, refused, lost
-stream.release
+connection = ClientConnection.new(io, settings: Settings::DEFAULT, limits: Limits.new)
+connection.handshake(timeout: 10)
+connection.start(parent: task)
+stream = connection.reserve                       # no id, nothing written, never waits
+begin
+  stream.on_end { stream.reset(ErrorCode::NO_ERROR) } # early response: stop the upload
+  stream.write_headers(fields)                    # assigns the id
+  stream.write(body, end_stream: true)
+  head = stream.read_headers(timeout: 30) { |interim| }
+  while (bytes = stream.read(timeout: 30)) do out << bytes end
+  stream.trailers
+rescue StreamError, ConnectionError, UnavailableError
+  retry_elsewhere if stream.wait.unprocessed?     # the engine never retries
+ensure
+  stream.close
+end
 ```
 
-- **Callbacks** (`on_stream`, `on_reset`, `on_refused`, `on_failure` and the
-  frame observations) run on the reader or under the guard and must not yield.
-  A stream is first visible in `on_stream`, after its head is validated, or
-  from `reserve`.
-- **Retention:** a stream's outcome stays readable while the caller holds the
-  stream. Late events reach it until `release` or the connection's close.
-- **Proof:** the gem's specs and README run this server and client through
-  open, body, trailers, drain and failure with no other code.
+"Non-yielding" below means that a call returns without suspending the calling
+fiber. Starting or cancelling an Async task yields, because Async transfers to
+the other fiber at once. Signalling a condition or resolving a promise does
+not.
+
+**Proof:** the gem's specs and README run this server and client through open,
+body, trailers, drain and failure with no other code.
 
 **Compliance and scope.** RFC 9113 requirements are implemented whether or
 not an RPC client uses them. Optional features are added when this project
 needs them. Where the RFC allows a choice, the engine takes the one that is
-safest for any HTTP/2 peer, not the one that suits gRPC. Hardening can be
-stricter than the RFC asks, as a configurable limit.
+safest for any HTTP/2 peer, not the one that suits gRPC. Where Go (x/net,
+grpc-go, connect-go) makes a concession the RFC does not, the engine makes a
+similar one and documents it, so that it stays compatible with the reference
+implementations ([decision 7](#jims-decisions)). Hardening can be stricter than
+the RFC asks, as a configurable limit.
 
 **Releases.** The gem can stay unreleased until the server flip, with the
 `owned` selector available only in the repository. It must be published no
 later than the first connectrpc-async release that depends on it, and its
 README marks the API as unstable for 0.x.
+
+#### API: public names
+
+| Name | Built in |
+| --- | --- |
+| `ServerConnection`, `ServerStream`, `Rejection`, `Observer` | 1b |
+| `ClientConnection`, `ClientStream` | 6a |
+| `Settings`, `Limits`, `Outcome`, `ErrorCode` (integer constants only) | 1a |
+| `Error`, `ConnectionError`, `StreamError`, `UnavailableError`, `StateError`, `TimeoutError` | 1a |
+
+All live in `ConnectRPC::HTTP2`. The pure model (`ConnectRPC::HTTP2::Model`) is
+internal. 1a implements it for both roles, plus the value types and errors.
+Connection and stream classes are specified only, without stubs.
+
+#### API: streams, both roles
+
+| Method | Yields | Meaning |
+| --- | --- | --- |
+| `id` | no | nil until a client head is committed |
+| `headers` | no | The peer's validated head; on a client the final one, nil before it arrives |
+| `headers_only?` | no | The peer's head carried END_STREAM. Describes the head, not the current state |
+| `read(timeout: nil)` | yes | Up to 16 KiB, nil at the end of content. Returns stream credit for what it hands out |
+| `trailers` | no | nil when there were none. `StateError` until the peer's END_STREAM has arrived |
+| `write_headers(fields, end_stream: false)` | yes | Server: interim heads (not 101), then one final head |
+| `write(bytes, end_stream: false, timeout: nil)` | yes | Returns once every byte is handed to the socket. The timer runs from the first wait without credit until a frame is admitted |
+| `write_trailers(fields)`, `close_write` | yes | End our side. No trailers in a CONNECT tunnel |
+| `close_read` | no | Discards unread and future content and returns its stream credit while the peer can still send |
+| `reset(code = CANCEL)` | no | Closes now and queues RST_STREAM. Returns whether this call decided it. Sends nothing without an id. `REFUSED_STREAM` raises `ArgumentError` once `accept` returned the stream (section 8.7) |
+| `close` | no | The caller is done. Resets an unfinished stream: `NO_ERROR` when the response is complete, else `CANCEL`. Runs `on_close` first, then drops the other callbacks |
+| `wait(timeout: nil)` | yes | Until the stream is closed and its last frame is written or dropped. Returns the `Outcome` |
+| `outcome` | no | Snapshot |
+| `on_end { }` | no | The peer's END_STREAM arrived. A client uses it to stop an upload after an early response |
+| `on_reset { \|code\| }` | no | The peer's RST_STREAM, also after a normal completion, until `close` |
+| `on_close { \|outcome\| }` | no | Once, when the stream closes for any reason, `close` included |
+
+- Registering a callback after its event runs it at once, in the caller.
+- Once the peer's END_STREAM has arrived, `read` and `trailers` deliver the
+  whole message, whichever side resets afterwards. A reset before it discards
+  buffered content, and `read` raises `StreamError`.
+- A stream that is reserved or unfinished holds a concurrency slot until
+  `close`, so `close` belongs in an `ensure`. A client stream that we reset
+  holds its slot until the RST_STREAM is written, because the server counts it
+  until then (§5.1.2).
+
+#### API: outcomes
+
+| Fact | Meaning |
+| --- | --- |
+| `result` | nil until decided, then one of the values below. The first decision stands |
+| `code`, `error` | The reset code, and the error that decided it |
+| `early?` | The response ended before the request did |
+| `headers_received?` | Any response HEADERS arrived: interim, malformed, or after a refusal |
+| `end_written?`, `reset_written?` | Our END_STREAM, our RST_STREAM, reached the socket |
+| `unprocessed?` | Proof under section 8.7 that the peer did not process the request |
+
+| `result` | When |
+| --- | --- |
+| `:complete` | The response's END_STREAM was received (client) or committed (server). In a tunnel, both directions ended |
+| `:peer_reset`, `:local_reset` | An RST_STREAM came first |
+| `:refused` | REFUSED_STREAM, or above a GOAWAY's last id |
+| `:unsent` | The client head was never committed |
+| `:connection_lost` | The connection ended first, or the head write failed partway |
+
+`unprocessed?` is true for `:refused` and `:unsent` unless `headers_received?`.
+It can turn false later, when a contradictory HEADERS arrives, and never true
+again, so a caller that retries reads it after `wait`. `wait` ends when the
+stream is closed and our last frame is written, not when the peer can send no
+more, so HEADERS that arrive after the caller read the outcome cannot call a
+retry back. Only a peer that breaks section 8.7 sends them. A caller that has to
+rule that out waits until the connection has ended before it reads the outcome. A refusal by GOAWAY that
+came before a failed head write stands, as [D3](#d3-the-state-model) says. `error` still shows
+the failed write, so the adapter can keep today's narrower rule.
+
+#### API: connections
+
+| Method | Yields | Meaning |
+| --- | --- | --- |
+| `run { \|stream\| }` (server) | yes | `handshake`, `start`, a task per stream, then cancel and join those tasks and `close`. nil, or the `ConnectionError` |
+| `handshake(timeout:)`, `start(parent:)`, `accept` | yes | The parts of `run` |
+| `reserve` (client) | no | A stream with no id; takes a slot, writes nothing. Raises `UnavailableError`; never waits |
+| `goaway(code = NO_ERROR, debug: "")` | no | Freezes and returns the cutoff, queues GOAWAY. Never raises a cutoff. The connection goes on, whatever the code; `abort` is the way to fail it |
+| `goaway_notice(debug: "")` | no | GOAWAY at 2^31-1; freezes nothing |
+| `ping(payload)` | no | Queues a PING; the ACK reaches the observer |
+| `flush(timeout: nil)` | yes | True once every frame queued so far is written, false if any was dropped |
+| `abort(code, debug: "")` | no | Connection error: closes every stream, the GOAWAY is the last frame |
+| `drain(timeout:, debug: "")` | yes | Two-phase GOAWAY, then waits for streams. A client sends one GOAWAY |
+| `close(error = nil, timeout: 1)` | yes | Does not wait for streams. Writes a final GOAWAY within `timeout`, stops and joins the engine's tasks, closes the IO. Idempotent. Never waits for the calling task |
+| `stop(error = nil)` | yes | Partial shutdown: closes every stream and runs its `on_close`, then cancels the engine's tasks. No GOAWAY; leaves the IO alone |
+| `tasks`, `writers` | no | The engine's tasks; caller tasks writing or waiting for the write guard |
+| `open?`, `error`, `goaway_received`, `peer_settings`, `stream_count` | no | State |
+| `reusable?`, `available?` (client) | no | Can ever, and can now, take another stream. `reusable?` is false for good after either side's GOAWAY, the last id or a failure |
+
+A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
+`write_headers`. The limit and connection are checked again before the id is
+assigned; `write_headers` then raises `UnavailableError` and the result is
+`:unsent`.
+
+#### API: callbacks
+
+`admit`, `reject`, stream callbacks and observer methods must not yield, sleep
+or do IO. They may call any non-yielding method. They run after the state
+change is complete and outside the write guard, except `Observer#frame_received`
+(before the frame is applied) and `#stream_writing` (under the guard). Each one
+is isolated: if one raises, the others still run, then the connection fails
+once with `INTERNAL_ERROR`.
+
+- `admit.(stream)` only decides. It runs at HEADERS time for a valid head
+  within every limit. False refuses; the refusal is committed before any other
+  callback sees it.
+- `reject.(rejection)` may return a response head for a request the engine will
+  not deliver. The response ends the stream if the request had ended;
+  otherwise a reset follows.
+
+  | `rejection.reason` | Reset with a response | Reset without one |
+  | --- | --- | --- |
+  | `:malformed`, `:extended_connect` | `PROTOCOL_ERROR` | `PROTOCOL_ERROR` |
+  | `:header_list_size` | `NO_ERROR` | `ENHANCE_YOUR_CALM` |
+
+- `Observer`: `frame_received`, `ping_received`, `ping_acknowledged`,
+  `goaway_received`, `stream_opened`, `stream_writing`, `capacity_changed`, and
+  `ended(error_or_nil)` exactly once. A base class, so new events do not break
+  existing observers.
+
+#### API: cancellation and errors
+
+- `Task#cancel` on a writing task stops before the next frame or finishes the
+  current one. `Async::Task#with_timeout` raises into the fiber and is not
+  deferred, so around a write it can cut a frame and fail the connection. Use
+  `timeout:`, or cancel a child task.
+- `run`: a block that raises resets its stream with `INTERNAL_ERROR` and the
+  error surfaces in that task. Its own stream's `StreamError` and
+  `ConnectionError` are swallowed, so a peer cannot fill the log with resets.
+- `ConnectionError` and `StreamError` have `code`, `remote?` and `cause`.
+- A received field value may start or end with SP or HTAB, which RFC 9113
+  section 8.2.1 calls malformed. Go's httpguts accepts it, and so does #366.
+  The engine refuses to send such a value.
+- Invalid outgoing fields raise `ArgumentError`; a call the state forbids
+  raises `StateError`. Neither changes the stream.
+
+#### API: values
+
+- `Settings.new` is the RFC's initial values, which is what a peer that omits a
+  setting means. `Settings::DEFAULT` is ours: 100 streams, 64 KiB header list,
+  push off.
+- `Limits`: local values that are not SETTINGS. In 1a: `connection_window`
+  65,535 and `control_frames` 1,024. 1b adds `frame_write_timeout`. Closed
+  stream memory stays internal (open question 5).
+- Both constructors take `clock:`, monotonic by default ([D5](#d5-the-hardening-policy-set)).
+
+#### API: the D1 seam on it
+
+| Seam need | Here |
+| --- | --- |
+| Setup before upkeep, reader after it | `handshake`, build `ServerUpkeep`, `start` |
+| `reserve_admission`, `refuse_admission(request, written)` | `admit`; `on_close` feeds the adapter's queue, whose task calls `wait.reset_written?` |
+| `processing_cancellation` | `on_close`, and `on_reset` for a late CANCEL |
+| `bound_input`, `bound_output`, `reclaim_input`, `finish_input` | `read(timeout:)`, `write(timeout:)`, `close_read` |
+| 400, 431, 501 | `reject`; plain CONNECT through `accept` |
+| `run_drain` | `goaway_notice`, `ping`, `flush`, `goaway`, `flush` |
+| `too_many_pings` | `abort(ENHANCE_YOUR_CALM, debug:)`, `flush` |
+| `Resource` raw-first retirement | Close the socket, `stop(error)`, join `tasks` and `writers` |
+| Pool retirement | `Observer#ended`, `reusable?` |
+| `reserve_stream`, `send_request`, `ClientOutcome` | `reserve`, `write_headers`, `outcome` |
+| gRPC fields, `exchange=`, `Protocol::HTTP` objects | Adapter only |
+
+Additive later, so not decided now: computing the head under the guard (a
+deadline header that is not stale after a queue wait, phase 6) and receive
+window growth (phase 2).
 
 ### D10. Gem versions
 
@@ -1489,6 +1684,51 @@ cover production code and are inferred unless marked measured.
   protocol-http2's `stream.rb` is 470 measured lines and its `connection.rb`
   673; the model replaces most of the first and the frame dispatch of the
   second, and adds the message states and the outcome record.
+
+- **Built:** about 1,450 lines of code, more than estimated: the estimate did
+  not count the value types, the control queue, the settings bookkeeping or the
+  client role's sending half. Both properties run in `http2:test`, because the
+  model lives there. Decisions made on the way:
+  - A `content-length` with no content (a request or response whose head has
+    END_STREAM) is malformed, as §8.1.1 says. x/net's server accepts it. The
+    engine does not, because forwarding a length that the content does not have
+    is how requests get smuggled through an HTTP/1.1 hop, such as the Rack
+    fallback behind a proxy.
+  - A response may repeat an identical `content-length`, as RFC 9110 §8.6 allows
+    and x/net's client does. A request may not, as today.
+  - A reserved stream that the connection can no longer open stays reserved
+    until it is reset or the connection ends, and is then `:unsent`.
+  - `:refused` is an outcome only the server can cause. A client that resets with
+    REFUSED_STREAM is `:local_reset` there and `:peer_reset` on the server.
+  - Our stream and header list limits apply from the start, before the peer has
+    seen them, as in x/net. Other settings wait for publication or the ACK.
+  - An error GOAWAY names the last stream that passed the header list limit, so
+    a request turned away for its size stays safe to retry.
+  - A HEADERS frame counts as evidence against a retry when its header arrives,
+    also if its block cannot be decoded or the Framer fails on the rest of it.
+    The Framer's error does not say which frame that was, so the reader of phase
+    6a passes what the public `Framer#read_header` returned. That is the first
+    frame of a field block. HEADERS for another stream that break into an
+    unfinished block end the connection without counting for that stream. If the
+    server had refused it, the request stays safe to retry, on the server's own
+    word.
+  - `remote_ended` is reported before `stream_closed`, also when a callback ends
+    our side first. After a callback reset or released the stream it is not
+    reported, unless END_STREAM had already closed the stream before a reset.
+    `ended` is reported once, but events that the same step caused can follow it.
+  - Our decoder accepts a table up to the largest size we published, before the
+    ACK, as x/net does.
+  - Our initial SETTINGS and WINDOW_UPDATE are queued whatever the limit on
+    control frames is, and count against it until the writer takes them.
+  - The engine checks `:authority` only for being present on CONNECT, and leaves
+    its syntax, and a `host` field that differs from it, to the application.
+    x/net does the same. Phase 2's adapter must take the authority from
+    `:authority`.
+  - On sending, the engine refuses malformed HTTP/2, not every misuse of HTTP: a
+    `content-length` on a 204, content on a 205 or a status of 600 pass, as in
+    x/net.
+  - The sink must not raise: an exception from inside a `commit_*` call loses a
+    frame that HPACK has already encoded. Phase 1b isolates every callback.
 
 ### Phase 1b: server prototype on h2c and TLS
 
