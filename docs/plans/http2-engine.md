@@ -1534,10 +1534,10 @@ ended, is dropped and counts as written
 ([question 14](#open-questions-for-jim)). An expired `timeout` raises
 `TimeoutError`; the frames stay queued.
 
-When the peer ends its side of the socket while a stream is open, the connection
-is lost, as in x/net. With no stream open, the engine first finishes the streams'
-last frames, with resets and replies to rejected requests, because the peer may
-still read them.
+The connection ends as soon as the peer's input does, as in x/net, also when the
+peer shut down only its sending side. That is an error if a stream is open, or if
+the last frame of one, a reset or the reply to a rejected request is not written
+yet (Jim, 2026-12-20).
 
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is

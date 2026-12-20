@@ -83,6 +83,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection do
         release[1].signal
         eventually("the stream that waited") { started == [1, 3] }
         release[3].signal
+        pair.peer.take(:rst_stream)
         pair.peer.leave
         expect(pair.running.wait).to be_nil
       end

@@ -531,58 +531,46 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
       end
     end
 
-    %w[#drain #run].each do |name|
-      it "is delivered by #{name} when the peer ends its side of the socket meanwhile" do
-        reactor do |task|
-          respond = ->(stream) { stream.write_headers([*PeerFrames::OK, *large], end_stream: true) }
-          pair = connect(peer_settings: peer_settings, buffer: 4_096, &(respond if name == "#run"))
-          pair.peer.headers(1, end_stream: true)
-          if name == "#drain"
-            stream = pair.connection.accept
-            task.async { respond.call(stream) }
-            pair.running = task.async(finished: false) do
-              pair.connection.drain(timeout: 5)
-              pair.connection.close
-            end
-          end
-          await_blocked_write(pair)
-          pair.peer.leave
-          expect(pair.peer.take_one).to eq([:headers, 1, [*PeerFrames::OK, *large], true])
-          pair.peer.rest
-          expect([pair.running.wait, pair.connection.error]).to eq([nil, nil])
-        end
-      end
-    end
-
-    it "is delivered by #run in the same way when it is the reply to a rejected request, or a reset" do
-      fields = [%w[:status 431], *large]
-      { fields => [:headers, 1, fields, true], nil => [:rst_stream, 1, codes::PROTOCOL_ERROR] }.each do |reply, last|
+    # As in x/net: no more input means that the peer is gone, although it could
+    # have ended only its own side.
+    response = [*PeerFrames::OK, *large]
+    malformed = [%w[:method GET]]
+    {
+      "a response" => [PeerFrames::REQUEST, {}],
+      "a blocked reply to a rejected request" => [malformed, { reject: ->(_) { response } }],
+      "the reset of a rejected request" => [malformed, {}],
+      "the reset of a refused request" => [PeerFrames::REQUEST, { admit: ->(_) { false } }]
+    }.each do |name, (request, options)|
+      it "is lost, and #run says so, when the peer ends its side of the socket before #{name} is written" do
         reactor do
-          pair = connect(peer_settings: peer_settings, buffer: 4_096, reject: ->(_) { reply }) { nil }
-          pair.peer.headers(1, [%w[:method GET]], end_stream: true)
+          pair = connect(peer_settings: peer_settings, buffer: 4_096, **options) do |stream|
+            stream.write_headers(response, end_stream: true)
+          end
+          pair.peer.headers(1, request, end_stream: true)
+          await_blocked_write(pair) unless name.start_with?("the reset")
           pair.peer.leave
-          expect(pair.peer.rest).to eq([last])
-          expect([pair.running.wait, pair.connection.error]).to eq([nil, nil])
+          expect(pair.running.wait).to have_attributes(class: http2::ConnectionError, cause: an_instance_of(EOFError))
+          expect_closed(pair)
         end
       end
     end
 
-    it "is delivered with the GOAWAY of an error that comes after the peer ended its side" do
-      [0, 10].each do |turns|
-        reactor do |task|
-          pair = connect(peer_settings: peer_settings, buffer: 4_096) do |stream|
-            stream.write_headers([*PeerFrames::OK, *large], end_stream: true)
-          end
-          pair.peer.headers(1, end_stream: true)
-          await_blocked_write(pair)
-          pair.peer.leave
-          # The reader sees that, and waits for the frame.
-          turns.times { task.yield }
-          pair.connection.abort(codes::INTERNAL_ERROR)
-          expect(pair.peer.rest).to eq([[:headers, 1, [*PeerFrames::OK, *large], true],
-                                        [:goaway, 1, codes::INTERNAL_ERROR, ""]])
-          expect(pair.running.wait).to have_attributes(code: codes::INTERNAL_ERROR)
+    it "is waited for by #drain when the connection is aborted meanwhile" do
+      reactor do |task|
+        pair = connect(peer_settings: peer_settings, buffer: 4_096, limits: { frame_write_timeout: nil })
+        first, second = [1, 3].map { |id| open_stream(pair, id, end_stream: true) }
+        written = task.async do
+          pair.connection.drain(timeout: 5)
+          [first.outcome.end_written?, second.outcome.reset_written?]
         end
+        pair.peer.ping(pair.peer.take(:ping).last.last, ack: true)
+        pair.peer.take(:goaway)
+        task.async { first.write_trailers(large) }
+        await_blocked_write(pair)
+        second.reset
+        pair.connection.abort(codes::INTERNAL_ERROR)
+        expect(pair.peer.take(:goaway).map(&:first)).to eq(%i[headers rst_stream goaway])
+        expect(written.wait).to eq([true, true])
       end
     end
 
@@ -791,6 +779,33 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
         ensure
           never.signal
         end
+      end
+    end
+
+    it "ends after a GOAWAY although the client goes on opening streams" do
+      clock = ManualClock.new
+      served = 0
+      reactor do
+        pair = connect(clock: clock, buffer: 16_384) { served += 1 }
+        requests = String.new.b
+        pair.peer.define_singleton_method(:bytes) { |string| requests << string }
+        60_000.times { |index| pair.peer.headers((2 * index) + 1, end_stream: true) }
+        # In threads, so that the server always has input.
+        raw = pair.peer.io
+        flood = [Thread.new { raw.write(requests) }, Thread.new { nil while raw.readpartial(65_536) }]
+        flood.each { |thread| thread.report_on_exception = false }
+        eventually("a stream") { served.positive? }
+        pair.connection.goaway
+        # It is closing once it waits for the client to leave.
+        eventually("the close") { clock.pending.include?(1) }
+        expect(flood.first).to be_alive
+        clock.advance(1)
+        expect(pair.running.wait).to be_nil
+        expect_closed(pair)
+      ensure
+        flood&.each(&:kill)
+        # So that a failure does not leave the closing task waiting.
+        clock.advance(60)
       end
     end
 

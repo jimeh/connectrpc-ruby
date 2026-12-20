@@ -1563,7 +1563,6 @@
     "ConnectRPC::HTTP2::Engine::Reading#end_turn": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#exchange_prefaces": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#exchange_prefaces_by": {"kind":"method","visibility":"private","parameters":"deadline","classification":"internal"},
-    "ConnectRPC::HTTP2::Engine::Reading#input_over": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#launch_reader": {"kind":"method","visibility":"private","parameters":"parent","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#read": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#read_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
@@ -1711,7 +1710,8 @@
     "ConnectRPC::HTTP2::Model::Connection#state": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Connection#stream_count": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Connection#take_committed": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::Connection#write_failed": {"kind":"method","visibility":"public","parameters":"frame, error","classification":"internal"}
+    "ConnectRPC::HTTP2::Model::Connection#write_failed": {"kind":"method","visibility":"public","parameters":"frame, error","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Connection#writing?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/model/connection_frames.rb": {
     "ConnectRPC::HTTP2::Model::ConnectionFrames#connection_credit_frame": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},

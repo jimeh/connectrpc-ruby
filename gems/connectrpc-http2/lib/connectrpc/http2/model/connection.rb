@@ -99,9 +99,11 @@ module ConnectRPC
         # What is queued and not settled, in order. See ControlQueue::Entry.
         def pending = @control.pending
         def frames_lost? = @control.lost?
-        # Whether a frame of a stream is still on its way: one from a `commit_*`
-        # method, or a queued reset or reply, which can come after the stream ended.
-        def delivering? = !@committed.nil? || @closed_streams.held?
+        # Whether a frame from a `commit_*` method is being written.
+        def writing? = !@committed.nil?
+        # Whether the peer still lacks a frame of a stream: that one, or a queued
+        # reset or reply, which can come after the stream ended.
+        def delivering? = writing? || @closed_streams.held?
         # Whether the connection ended, by an error (its GOAWAY may still be
         # queued) or with its transport.
         def ended? = @failing || @closed

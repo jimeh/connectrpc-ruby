@@ -185,9 +185,11 @@ module ConnectRPC
         @engine.changes.wait(answer) { @engine.ended? || @engine.ping_answered? }
         goaway(debug: debug)
         flushed(deadline)
-        # A stream ends before its last frame is written.
-        @engine.changes.wait(deadline) { @engine.ended? || (stream_count.zero? && !@engine.model.delivering?) } or
+        # A stream ends before its last frame is written. A reset that ended one
+        # is in the queue.
+        @engine.changes.wait(deadline) { @engine.ended? || (stream_count.zero? && !@engine.model.writing?) } or
           raise TimeoutError, "The streams did not end in time"
+        flushed(deadline)
         nil
       end
 
@@ -253,7 +255,7 @@ module ConnectRPC
           serve(stream, blocks, block)
         end
         # A block can leave the last frame to a task that it started.
-        @engine.changes.wait { (blocks.empty? && !@engine.model.delivering?) || @engine.ended? }
+        @engine.changes.wait { (blocks.empty? && !@engine.model.writing?) || @engine.ended? }
       end
 
       def serve(stream, blocks, block)
