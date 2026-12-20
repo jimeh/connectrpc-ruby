@@ -31,7 +31,7 @@ RSpec.describe "gRPC blocked frame cleanup" do
       served = host_session(host).instance_variable_get(:@resources).first
       resource = transport.instance_variable_get(:@resources).first
       gate = FrameGate.new(resource.socket, frame_type: 0)
-      resource.connection.stream.instance_variable_set(:@io, gate)
+      engine_probe(resource.connection).socket = gate
       gate.armed = true
       source = ConnectRPC::CancellationSource.new
       blocked = task.async do

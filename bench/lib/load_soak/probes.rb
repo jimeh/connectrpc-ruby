@@ -3,6 +3,8 @@
 # Private observations for the local soak and its isolated socket controls.
 # A single reactor owns all counters. Reader callbacks only inspect state
 # and update fixed counters, never emit events or wait for another task.
+# What only the HTTP/2 engine knows comes from its observation points; the
+# prepended hooks sit on the layers above it, which serve every engine.
 module Bench
   module LoadSoak
     module Probes
@@ -12,15 +14,17 @@ module Bench
 
         def install
           targets = {
-            Internal::ClientConnection => Client, Internal::ResponseStream => Response,
-            Internal::ServerConnection => Server, Internal::RequestStream => Request,
-            Internal::ClientOutput => Credit, Internal::ResponseOutput => Credit,
             Internal::Resource => Retirement, ConnectRPC::Async::Transport => Transport,
             ConnectRPC::Async.const_get(:ServerSession) => Session
           }
           validate(targets)
           targets.each { |target, hook| target.prepend(hook) }
+          Internal.engine_observer = Engine.new
         end
+
+        # What this soak knows about a stream. Weak keys, so the soak's memory
+        # samples never include a stream only the probes still hold.
+        def streams = @streams ||= ObjectSpace::WeakKeyMap.new
 
         def validate(targets)
           targets.each do |target, hook|
@@ -42,7 +46,7 @@ module Bench
 
         def active(session)
           session.instance_variable_get(:@resources).sum do |resource|
-            resource.is_a?(Internal::Resource) ? (resource.connection&.streams&.size || 0) : 0
+            resource.is_a?(Internal::Resource) ? (resource.connection&.open_stream_count || 0) : 0
           end
         end
 
@@ -59,85 +63,100 @@ module Bench
           raise "warm-up still has #{resources.count { |r| !r.empty? }} busy resources and " \
                 "#{counts['pending']} pending bodies (#{counts['closing']} closing)"
         end
-
-        def reset(counts, frame)
-          counts["resets"] += 1
-          counts["reset.#{frame.unpack}"] += 1
-        end
       end
 
-      module Client
-        def write_request(response, request)
-          stream = response.stream
-          stream.instance_variable_set(:@soak, Probes.current)
-          stream.instance_variable_set(:@soak_size, request.headers["bench-size"]&.first || "control")
-          stream.instance_variable_set(:@soak_stream, request.path.end_with?("/ClientStream") ||
-            (Probes.control && request.headers["content-type"].to_s.include?("application/connect+")))
-          super
+      # One HTTP/2 stream's counters and payload size label, with the facts later
+      # observations of it need. `streaming` marks a client-stream attempt.
+      StreamRecord = Struct.new(:counts, :label, :client, :streaming, :fallback, :reset, :eof, keyword_init: true)
+
+      # The engine's observation points, for client and server connections.
+      class Engine
+        include Internal::EngineObserver
+
+        # A client connection's GOAWAY: its effective cutoff, and the id of
+        # the stream whose request head was being written when the last one
+        # arrived. An id, so the value never retains its connection.
+        Goaway = Struct.new(:cutoff, :head_id)
+
+        def initialize
+          @goaways = ObjectSpace::WeakKeyMap.new
+        end
+
+        def request_started(stream, request)
+          counts = Probes.current
+          size = request.headers["bench-size"]&.first || "control"
+          streaming = request.path.end_with?("/ClientStream") ||
+                      (Probes.control && request.headers["content-type"].to_s.include?("application/connect+"))
+          Probes.streams[stream] = StreamRecord.new(counts: counts, label: size, client: true, streaming: streaming)
+          counts["heads"] += 1
+          counts["retry_heads"] += 1 if Thread.current[:soak_retry]
+          counts["output.#{size}"] += 1
+          counts["stream_attempts"] += 1 if streaming
+        end
+
+        def response_head_received(stream, during_head)
+          counts = Probes.streams[stream].counts
+          counts["responses"] += 1
+          counts["response_overlap"] += 1 if during_head
         end
 
         # Count every peer reset, including late ones. Only the first reset
         # before response HEADERS can still find the writing head in streams.
-        def receive_reset_stream(frame)
-          stream = streams[frame.stream_id]
-          counts = stream&.instance_variable_get(:@soak) || Probes.current
-          Probes.reset(counts, frame)
-          counts["held_reset"] += 1 if stream && @head.equal?(stream) && !stream.response_headers?
-          super
+        def reset_received(connection, stream, code, during_head)
+          record = stream && Probes.streams[stream]
+          counts = connection.resource&.instance_variable_get(:@soak) || record&.counts || Probes.current
+          counts["resets"] += 1
+          counts["reset.#{code}"] += 1
+          counts["held_reset"] += 1 if during_head && !stream.response_headers?
+          fallback_reset(stream, record) if record&.fallback
         end
 
-        def receive_goaway(frame)
-          c = Probes.current
-          c["goaways"] += 1
-          c["goaway_overlap"] += 1 if @head
-          # A previous reset may already have removed the writing head.
-          @soak_head = @head if @head && streams.key?(@head.id)
-          super
-        ensure
-          @soak_head = nil
+        def goaway_received(connection, last_stream_id, head)
+          counts = Probes.current
+          counts["goaways"] += 1
+          counts["goaway_overlap"] += 1 if head
+          goaway = @goaways[connection] ||= Goaway.new
+          goaway.cutoff = [goaway.cutoff, last_stream_id].compact.min
+          # A previous reset may already have closed the writing head.
+          goaway.head_id = head&.closed? ? nil : head&.id
         end
 
-        # The capture precedes stream close callbacks, which can yield to
-        # the writer. Exclude drains that only waited for an accepted write.
-        def close!
-          super.tap do
-            next unless @soak_head && @soak_head.id > goaway_stream_id
-            next unless @writer && @drained_writer.equal?(@writer)
-
-            @soak_head.instance_variable_get(:@soak)["writer_registered"] += 1
-          end
-        end
-      end
-
-      module Response
-        def send_headers(headers, flags = 0)
-          if state == :idle
-            @soak["heads"] += 1
-            @soak["retry_heads"] += 1 if Thread.current[:soak_retry]
-            @soak["output.#{@soak_size}"] += 1
-            @soak["stream_attempts"] += 1 if @soak_stream
-          end
-          super
+        # Counts only a head still open when the GOAWAY arrived.
+        def refused_head_draining(head)
+          Probes.streams[head].counts["writer_registered"] += 1 if @goaways[head.connection].head_id == head.id
         end
 
-        def receive_initial_headers(headers, end_stream)
-          @soak["responses"] += 1
-          @soak["response_overlap"] += 1 if connection.instance_variable_get(:@head).equal?(self)
-          super
+        def stream_closed(stream, error)
+          return unless error.is_a?(::Protocol::HTTP::RefusedError)
+
+          record = Probes.streams[stream]
+          counts = record.counts
+          counts["refused"] += 1
+          counts["stream_refused"] += 1 if record.streaming
+          goaway = @goaways[stream.connection]
+          return unless goaway && stream.id > goaway.cutoff
+
+          counts["goaway_refused"] += 1
+          counts["last_refused_id"] = stream.id
+          counts["last_cutoff"] = goaway.cutoff
+          counts["head_refused"] += 1 if goaway.head_id == stream.id
         end
 
-        def closed(error)
-          if error.is_a?(::Protocol::HTTP::RefusedError)
-            @soak["refused"] += 1
-            @soak["stream_refused"] += 1 if @soak_stream
-            if connection.goaway_received? && id > connection.goaway_stream_id
-              @soak["goaway_refused"] += 1
-              @soak["last_refused_id"] = id
-              @soak["last_cutoff"] = connection.goaway_stream_id
-              @soak["head_refused"] += 1 if connection.instance_variable_get(:@soak_head).equal?(self)
-            end
-          end
-          super
+        def credit_wait(stream)
+          record = Probes.streams[stream]
+          counts = record&.counts || Probes.current
+          counts["credit.#{record&.label || 'control'}"] += 1
+          counts[record&.client ? "client_wait" : "server_wait"] += 1 if Probes.control
+        end
+
+        private
+
+        def fallback_reset(stream, record)
+          return if record.reset || stream.end_stream_sent?
+
+          record.reset = true
+          record.counts["fallback_reset"] += 1
+          record.counts["after_eof"] += 1 if record.eof
         end
       end
 
@@ -160,7 +179,7 @@ module Bench
         end
 
         def retire_refused(operation, response)
-          response.stream.instance_variable_get(:@soak)["retry_decisions"] += 1
+          Probes.streams[response.stream].counts["retry_decisions"] += 1
           operation[:soak_retiring] = true
           super.tap { operation[:soak_retry] = true }
         ensure
@@ -168,41 +187,11 @@ module Bench
         end
       end
 
-      module Credit
-        private
-
-        def await_credit(stream)
-          c = stream.instance_variable_get(:@soak) || Probes.current
-          size = stream.instance_variable_get(:@soak_size) || "control"
-          c["credit.#{size}"] += 1
-          c[is_a?(Internal::ClientOutput) ? "client_wait" : "server_wait"] += 1 if Probes.control
-          super
-        end
-      end
-
-      module Server
-        def receive_reset_stream(frame)
-          Probes.reset(resource.instance_variable_get(:@soak) || Probes.current, frame)
-          super
-        end
-      end
-
-      module Request
-        def receive_reset_stream(frame)
-          if @soak_fallback && !end_stream_sent? && !@soak_reset
-            @soak_reset = true
-            @soak["fallback_reset"] += 1
-            @soak["after_eof"] += 1 if @soak_eof
-          end
-          super
-        end
-      end
-
       class Body < ::Protocol::HTTP::Body::Wrapper
-        def initialize(body, stream, counts)
+        def initialize(body, stream, record)
           super(body)
-          @stream = stream
-          @counts = counts
+          @record = record
+          @counts = record.counts
           @resource = stream.connection.resource
           @resource.instance_variable_set(:@soak_pending, pending + 1)
           @counts["pending"] += 1
@@ -215,7 +204,7 @@ module Bench
         def read
           super.tap do |chunk|
             unless chunk
-              @stream.instance_variable_set(:@soak_eof, true)
+              @record.eof = true
               @counts["eof"] += 1
             end
           end
@@ -224,7 +213,7 @@ module Bench
         def close(error = nil)
           @resource.instance_variable_set(:@soak_closing, closing + 1)
           @counts["closing"] += 1
-          @counts["other_close_error"] += 1 if error && !@stream.instance_variable_get(:@soak_reset)
+          @counts["other_close_error"] += 1 if error && !@record.reset
           super
         ensure
           @resource.instance_variable_set(:@soak_closing, closing - 1)
@@ -243,18 +232,16 @@ module Bench
 
           c = @soak || Probes.current
           resource.instance_variable_set(:@soak, c)
-          stream = request.stream
-          stream.instance_variable_set(:@soak, c)
           size = request.headers["bench-size"]&.first || "control"
-          stream.instance_variable_set(:@soak_size, size)
           fallback = Probes.control || request.path == "/soak"
-          stream.instance_variable_set(:@soak_fallback, fallback)
+          record = StreamRecord.new(counts: c, label: size, fallback: fallback)
+          Probes.streams[request.stream] = record
           c["fallback_requests"] += 1 if fallback
           super.tap do |response|
             next unless response.respond_to?(:body) && response.body
 
             c["output.#{size}"] += 1
-            response.body = Body.new(response.body, stream, c) if fallback
+            response.body = Body.new(response.body, request.stream, record) if fallback
           end
         end
       end
@@ -263,7 +250,7 @@ module Bench
         def drain(parent, expires, reason: "graceful_stop")
           if @soak
             @soak["drains"] += 1
-            @soak["active_at_drain"] += connection&.streams&.size || 0
+            @soak["active_at_drain"] += connection&.open_stream_count || 0
             @soak["pending_at_drain"] += @soak_pending.to_i
             @soak["closing_at_drain"] += @soak_closing.to_i
           end
@@ -276,7 +263,7 @@ module Bench
         def streams_finished_by?(expires)
           if @soak
             @soak["expired"] += 1
-            @soak["active_at_expiry"] += connection&.streams&.size || 0
+            @soak["active_at_expiry"] += connection&.open_stream_count || 0
             @soak["pending_at_expiry"] += @soak_pending.to_i
             @soak["closing_at_expiry"] += @soak_closing.to_i
           end

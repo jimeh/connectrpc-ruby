@@ -116,18 +116,15 @@ RSpec.describe "Shared retirement output and client consumers" do
         output = body.started.dequeue
         resource = session.instance_variable_get(:@resources).first
         body.resource = resource
-        stream = resource.connection.streams.values.first
-        expect(stream.response_task).to equal(output)
+        stream = engine_probe(resource.connection).streams.first
+        expect(stream_probe(stream).output_task).to equal(output)
         expect(output.transient?).to be(transient)
         first_error = IOError.new("first retirement error")
         disposals = []
         cancellations = []
+        engine_probe(resource.connection).on_dispose { |error| disposals << error }
         trace = TracePoint.new(:call) do |event|
-          if event.self.equal?(resource.connection) && event.method_id == :finish_close
-            disposals << event.binding.local_variable_get(:error)
-          elsif event.self.equal?(output) && event.method_id == :cancel
-            cancellations << output.finished?
-          end
+          cancellations << output.finished? if event.self.equal?(output) && event.method_id == :cancel
         end
         trace.enable
         aborter = task.async(finished: false) { resource.abort(first_error) }
@@ -181,7 +178,7 @@ RSpec.describe "Shared retirement output and client consumers" do
         writer_gate = RetirementHelpers::CleanupGate.new
         writer_entered = Async::Queue.new
         writer = lifetime.async(finished: false) do
-          resource.connection.synchronize do
+          engine_probe(resource.connection).hold_writes do
             writer_entered.enqueue(true)
             Async::Condition.new.wait
           end

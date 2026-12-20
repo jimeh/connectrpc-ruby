@@ -4,6 +4,8 @@ require_relative "support/retirement_helpers"
 
 module EarlyRetirementOutput
   class Body < Protocol::HTTP::Body::Readable
+    include EngineProbe
+
     attr_accessor :session
     attr_reader :started, :gate, :child_gate, :child, :publication, :resource, :error
 
@@ -19,7 +21,7 @@ module EarlyRetirementOutput
       current = Async::Task.current
       current.transient = true
       @resource = @session.instance_variable_get(:@resources).first
-      @publication = @resource.connection.streams.values.first.response_task
+      @publication = stream_probe(engine_probe(@resource.connection).streams.first).output_task
       @started.enqueue(current)
       # Initiate before the first suspension or return from upstream Output#start.
       @resource.abort(@error)
@@ -51,12 +53,7 @@ RSpec.describe "Early transient output retirement publication" do
       ).start
       body.session = session
       disposals = []
-      trace = TracePoint.new(:call) do |event|
-        if event.method_id == :finish_close && event.self.equal?(body.resource&.connection)
-          disposals << event.binding.local_variable_get(:error)
-        end
-      end
-      trace.enable
+      on_server_connection { |connection| engine_probe(connection).on_dispose { |error| disposals << error } }
       acceptor = task.async(finished: false) do
         raw, = listener.accept
         accepted = session.accept(raw)
@@ -114,7 +111,6 @@ RSpec.describe "Early transient output retirement publication" do
       $stdout.flush
       raise
     ensure
-      trace&.disable
       body&.release
       # Explicitly unblock the fixture's early output if retirement missed it.
       output&.cancel unless output&.finished?

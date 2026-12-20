@@ -17,6 +17,11 @@
 #              (tests code that is deleted with the upstream engine), or none
 #   prototype: true for the server prototype's set (phase 1b)
 #   change:    an approved behaviour change the owned engine makes to it
+#
+# Role, engine and prototype select examples as the RSpec tags h2_role, h2_engine and
+# h2_prototype; docs/development.md lists the selections. An example with
+# engine any and role server or both also fails unless the selected engine
+# served every server connection it made, and there was at least one.
 changes: {}
 files:
   body_cleanup_spec.rb:

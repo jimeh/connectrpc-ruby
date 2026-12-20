@@ -37,7 +37,7 @@ RSpec.describe "HTTP/2 server DATA credit" do
     held = Async::Promise.new
     release = Async::Promise.new
     holder = task.async do
-      connection.synchronize do
+      engine_probe(connection).hold_writes do
         held.resolve(true)
         release.wait
       rescue Async::Cancel
@@ -54,7 +54,7 @@ RSpec.describe "HTTP/2 server DATA credit" do
     task.with_timeout(2) { holder.wait }
   end
 
-  def windows(stream) = [stream.connection.remote_window.available, stream.remote_window.available]
+  def windows(stream) = [engine_probe(stream.connection).send_window, stream_probe(stream).send_window]
 
   def recorded_body(chunk, closes)
     body = Protocol::HTTP::Body::Buffered.wrap([chunk])
@@ -87,16 +87,18 @@ RSpec.describe "HTTP/2 server DATA credit" do
           reading.wait
           stream = streams.fetch("/queued")
           connection = stream.connection
-          writer = stream.response_task
+          writer = stream_probe(stream).output_task
           expect(windows(stream)).to eq([65_535, 65_535])
           queued = retiring = nil
           holding_guard(task, connection) do
             send_chunk.resolve(true)
-            wait_until(task, "DATA writer queued") { connection.writers.key?(writer) && connection.guard_waiting? }
+            wait_until(task, "DATA writer queued") do
+              engine_probe(connection).writer_tasks.include?(writer) && connection.guard_waiting?
+            end
             queued = windows(stream)
             case cause
             when :peer_reset then response.stream.send_reset_stream(KeepaliveClient::CANCEL)
-            when :output_stop then stream.response_output.stop(nil)
+            when :output_stop then stream_probe(stream).stop_output
             when :retirement then retiring = task.async { connection.resource.abort }
             end
             wait_until(task, "the cancelled body to close") { closes.any? }
@@ -124,13 +126,13 @@ RSpec.describe "HTTP/2 server DATA credit" do
 
   def queue_outputs(task, client, streams, credit)
     wait_until(task, "both outputs waiting for credit") { credit_deadlines == [60, 60] }
-    writers = streams.values_at("/one", "/two").map(&:response_task)
+    writers = streams.values_at("/one", "/two").map { |stream| stream_probe(stream).output_task }
     connection = streams.fetch("/one").connection
     clock.advance(30)
     holding_guard(task, connection) do
       client.connection.send_window_update(credit)
       wait_until(task, "both outputs queued for DATA") do
-        writers.all? { |writer| connection.writers.key?(writer) }
+        writers.all? { |writer| engine_probe(connection).writer_tasks.include?(writer) }
       end
     end
     writers
@@ -172,7 +174,7 @@ RSpec.describe "HTTP/2 server DATA credit" do
               bodies.keys.any? { |name| client.wire.data_bytes[streams[name].id] == 1 }
             end
             queued, winner = bodies.keys.sort_by { |name| client.wire.data_bytes[streams[name].id] }
-            expect(connection.remote_window.available).to eq(credit - 1)
+            expect(engine_probe(connection).send_window).to eq(credit - 1)
             expect(connection).to be_guard_waiting
             expect(closes.values).to all(be_empty)
 
@@ -185,7 +187,7 @@ RSpec.describe "HTTP/2 server DATA credit" do
               expect(closes[queued]).to match([an_instance_of(AsyncHelpers::INTERNAL::ResponseBodyTimeout)])
               clock.advance(10)
               client.connection.send_window_update(1)
-              wait_until(task, "late credit before guard release") { connection.remote_window.available == 1 }
+              wait_until(task, "late credit before guard release") { engine_probe(connection).send_window == 1 }
             else
               expect(closes[queued]).to be_empty
             end

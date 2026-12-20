@@ -6,17 +6,11 @@ module FlushHold
   # buffer refill finds no pending output to flush.
   def hold_after_flush(connection, &select)
     gate = Data.define(:started, :release).new(Async::Queue.new, Async::Queue.new)
-    framer = connection.framer
-    state = { armed: true, holding: false }
-    framer.define_singleton_method(:write_frame) do |frame|
-      state[:holding] = true if state[:armed] && select.call(frame)
-      super(frame)
-    end
-    framer.define_singleton_method(:flush) do
-      super()
-      next unless state[:holding]
+    armed = true
+    engine_probe(connection).after_flush do |frame|
+      next unless armed && select.call(frame)
 
-      state[:holding] = state[:armed] = false
+      armed = false
       gate.started.enqueue(true)
       gate.release.dequeue
     end

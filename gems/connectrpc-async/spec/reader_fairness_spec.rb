@@ -57,7 +57,7 @@ RSpec.describe "HTTP/2 server reader fairness" do
   # read. Were that read to flush first, it would wait behind the held write
   # and miss the peer's reset.
   context "when the server reader yields after every frame" do
-    before { stub_const("ConnectRPC::Async::Internal::ServerConnection::READ_BATCH", 1) }
+    before { stub_engine_bound(:read_batch, 1) }
 
     include_examples "HTTP/2 peer reset during headers"
   end

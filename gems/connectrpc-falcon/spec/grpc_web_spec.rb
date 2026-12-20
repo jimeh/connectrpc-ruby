@@ -190,8 +190,8 @@ RSpec.describe "Falcon native gRPC-Web" do
         registry = Async::Utilization::Registry.new
         target = server(protocol: :grpc_web)
         streams = []
-        allow(AsyncHelpers::INTERNAL::RequestStream).to receive(:create).and_wrap_original do |original, *arguments|
-          original.call(*arguments).tap { |stream| streams << stream }
+        on_server_connection do |connection|
+          engine_probe(connection).on_stream_created { |stream| streams << stream }
         end
         falcon(server: target, utilization_registry: registry) do |host, origin|
           raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
@@ -212,7 +212,8 @@ RSpec.describe "Falcon native gRPC-Web" do
           end
           if protocol == :h2
             expect(streams).not_to be_empty
-            expect(streams).to all(have_attributes(grpc?: false, grpc_error: nil))
+            expect(streams).to all(have_attributes(grpc?: false))
+            expect(streams.map { |stream| stream_probe(stream).grpc_error }).to all(be_nil)
           end
         ensure
           connection&.close

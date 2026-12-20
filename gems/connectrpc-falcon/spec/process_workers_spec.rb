@@ -6,6 +6,8 @@ require_relative "support/http1_helpers"
 require_relative "../../connectrpc-async/spec/support/ingress_peer"
 require_relative "../../connectrpc-async/spec/support/keepalive_client"
 
+FalconProcessFixtures.engine_probe = EngineProbe
+
 RSpec.describe "Real Falcon process-worker lifecycle" do
   include IngressPeer
   include KeepaliveClient
@@ -247,9 +249,9 @@ RSpec.describe "Real Falcon process-worker lifecycle" do
           commands.enqueue(env.fetch("PATH_INFO") == "/one" ? :one : :drain)
           [200, {}, ["released"]]
         else
-          chunks = held.instance_variable_get(:@queue).instance_variable_get(:@chunks)
+          bytes, entries = ingress_backlog(held)
           [200, { "cache-control" => "no-store" },
-           [JSON.generate(bytes: chunks.sum(&:bytesize), entries: chunks.size, pid: Process.pid)]]
+           [JSON.generate(bytes: bytes, entries: entries, pid: Process.pid)]]
         end
       end
       # Static: BDP growth would change the 64 KiB window and the exact credit asserted here.

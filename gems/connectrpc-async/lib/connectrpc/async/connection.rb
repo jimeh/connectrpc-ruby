@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require_relative "engine_observer"
 require_relative "request_fields"
 
 module ConnectRPC
@@ -338,10 +339,11 @@ module ConnectRPC
         include ReceiveWindows
 
         attr_accessor :resource, :defer_close
-        attr_reader :writers, :reader_task
+        attr_reader :writers, :reader_task, :observer
 
         def initialize(...)
           super
+          @observer = Internal.engine_observer
           # Every frame write reaches this guard through #synchronize.
           @frame_guard = ::Async::Semaphore.new(1)
           @writers = {}
@@ -455,6 +457,16 @@ module ConnectRPC
           super
         ensure
           @resource&.changed
+        end
+
+        def open_stream_count = streams.size
+
+        def receive_reset_stream(frame)
+          if @observer
+            stream = streams[frame.stream_id]
+            @observer.reset_received(self, stream, frame.unpack, !stream.nil? && stream.equal?(@head))
+          end
+          super
         end
 
         # The reader closes with its failure, or with nil once a GOAWAY closed
@@ -624,6 +636,7 @@ module ConnectRPC
         # Returns when credit appears, subject to a recheck under the frame
         # guard. Raises ResponseBodyTimeout if the wait expires without credit.
         def await_credit(stream)
+          stream.connection.observer&.credit_wait(stream)
           credited = @guard.synchronize do
             size = stream.available_frame_size
             until size.positive? || @stalled
@@ -804,6 +817,7 @@ module ConnectRPC
         end
 
         def await_credit(stream)
+          stream.connection.observer&.credit_wait(stream)
           @guard.synchronize do
             until stream.available_frame_size.positive? || stream.response_ended?
               @window_updated.wait(@guard)
@@ -1583,6 +1597,7 @@ module ConnectRPC
         end
 
         def receive_initial_headers(headers, end_stream)
+          connection.observer&.response_head_received(self, connection.writing_head?(self))
           super
           # Interim HEADERS set no headers. A rejected head closed the stream.
           data_ended if end_stream && self.headers && !closed?
@@ -1602,6 +1617,7 @@ module ConnectRPC
         end
 
         def closed(error)
+          connection.observer&.stream_closed(self, error)
           @outcome.closed(error)
           detach_input if response_ended?
           # The producer must see the original failure before upstream stops
@@ -1639,6 +1655,14 @@ module ConnectRPC
           @resource&.stream_opened
         end
 
+        def write_request(response, request)
+          @observer&.request_started(response.stream, request)
+          super
+        end
+
+        # Whether `stream`'s request head is being written.
+        def writing_head?(stream) = stream.equal?(@head)
+
         # Peer SETTINGS can change stream capacity for waiting acquisitions.
         def update_remote_settings(changes)
           super
@@ -1647,7 +1671,8 @@ module ConnectRPC
         end
 
         def receive_goaway(frame)
-          _, code, debug = frame.unpack
+          last_stream_id, code, debug = frame.unpack
+          @observer&.goaway_received(self, last_stream_id, @head)
           @receiving_goaway = true
           @graceful_goaway = code.zero?
           @resource&.calmed! if code == ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM && debug == "too_many_pings"
@@ -1710,7 +1735,7 @@ module ConnectRPC
             next unless goaway_received? && streams.empty?
 
             if refused_head
-              @drained_writer = @writer if @receiving_goaway
+              drain_refused_head if @receiving_goaway
             elsif @graceful_goaway && accepted_write_ended?
               @drained_writer = @writer
             end
@@ -1737,6 +1762,11 @@ module ConnectRPC
 
         def refused_head
           @head if @head && goaway_received? && @head.id > goaway_stream_id
+        end
+
+        def drain_refused_head
+          @drained_writer = @writer
+          @observer&.refused_head_draining(@head)
         end
 
         # A response can finish a GET or cross the last DATA before the

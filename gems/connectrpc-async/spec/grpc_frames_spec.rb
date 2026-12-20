@@ -101,16 +101,16 @@ RSpec.describe "gRPC HTTP/2 frame evidence" do
     end
     gate = FrameGate.new(resource.socket, frame_type: Protocol::HTTP2::DataFrame::TYPE,
                                           flags: Protocol::HTTP2::END_STREAM)
-    connection.stream.instance_variable_set(:@io, gate)
+    engine_probe(connection).socket = gate
     gate.armed = true
     duplex.close_send
     gate.started.dequeue
     release.enqueue(true)
     expect(handled.dequeue).to eq(:receive_headers)
-    expect(connection.streams).not_to have_key(stream.id)
+    expect(engine_probe(connection).stream_ids).not_to include(stream.id)
     expect(handled.dequeue).to eq(:receive_reset_stream) if timing == :during
     gate.release.enqueue(true)
-    stream.output_task.wait
+    stream_probe(stream).output_task.wait
     expect(gate).to be_written
     if timing == :after
       release.enqueue(true)

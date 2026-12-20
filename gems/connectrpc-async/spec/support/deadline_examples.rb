@@ -41,7 +41,7 @@ RSpec.shared_examples "HTTP/2 deadlines and stream isolation" do
       locked = Async::Queue.new
       release = Async::Queue.new
       holder = task.async do
-        connection.synchronize do
+        engine_probe(connection).hold_writes do
           locked.enqueue(true)
           release.dequeue
         end
@@ -86,7 +86,7 @@ RSpec.shared_examples "HTTP/2 deadlines and stream isolation" do
       locked = Async::Queue.new
       release = Async::Queue.new
       holder = task.async do
-        connection.synchronize do
+        engine_probe(connection).hold_writes do
           locked.enqueue(true)
           release.dequeue
         end
@@ -95,9 +95,7 @@ RSpec.shared_examples "HTTP/2 deadlines and stream isolation" do
       headers = { "content-type" => ["application/proto"], "connect-timeout-ms" => ["2000"] }
       outgoing = request("#{origin}#{AsyncHelpers::ECHO::ECHO.path}", deadline: deadline, headers: headers)
       call = task.async { transport.call(outgoing) }
-      # Falcon shares these examples without the async-only ConnectionPeer helpers.
-      guard = connection.instance_variable_get(:@frame_guard)
-      wait_until(task, "call queued on the connection guard") { guard.waiting.size == 1 }
+      wait_until(task, "call queued on the connection guard") { engine_probe(connection).waiting_writers == 1 }
       clock = 1.5
       release.enqueue(true)
       holder.wait
@@ -128,7 +126,7 @@ RSpec.shared_examples "HTTP/2 deadlines and stream isolation" do
       entered.dequeue
       resource = transport.instance_variable_get(:@resources).first
       gate = FrameGate.new(resource.socket)
-      resource.connection.stream.instance_variable_set(:@io, gate)
+      engine_probe(resource.connection).socket = gate
       gate.armed = true
       partial = task.async(finished: false) do
         typed.echo(AsyncHelpers::MESSAGE.new(name: "partial"), timeout: 0.02)
@@ -193,7 +191,7 @@ RSpec.shared_examples "HTTP/2 deadlines and stream isolation" do
           wait_until(task, "partial frame is cancellation deferred") do
             transport.instance_variable_get(:@calls).keys.any? { |op| op[:task]&.cancel_deferred? }
           end
-          writer_tasks = resource.connection.writers.keys
+          writer_tasks = engine_probe(resource.connection).writer_tasks
           expect(writer_tasks).not_to be_empty
           expect { stuck.wait }.to raise_error(ConnectRPC::Error) { |e| expect(e.code).to eq("deadline_exceeded") }
           expect(AsyncHelpers::INTERNAL.now - started).to be < 0.03 + allowance + 0.27

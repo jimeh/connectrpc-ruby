@@ -3,10 +3,12 @@
 # Real localhost wire fixture. Only observations live here; parsing, HPACK,
 # stream states and application bodies remain the pinned native stack.
 require_relative "ingress_client"
+require_relative "ingress_ends"
 require_relative "ingress_wire"
 
 module IngressPeer
   include IngressClient
+  include IngressEnds
 
   # `pings` holds ACK payloads, `probes` the peer's own PING payloads and
   # `settings` its SETTINGS values; see IngressWire for resets and ends. `control` orders the peer's stream-0
@@ -57,16 +59,14 @@ module IngressPeer
     connection.write_frame(frame)
   end
 
+  # A connection of ours at the receiving end and async-http's stock one at
+  # the sending end, whose wire the observations are.
   def ingress_pair(task, direction)
     bound = IO::Endpoint.tcp("127.0.0.1", 0).bound
     listener = bound.sockets.first
     accepted, accepting = ingress_accept(task, listener, direction)
     raw = IO::Endpoint.tcp("127.0.0.1", listener.local_address.ip_port).connect
-    client_class = direction == :response ? AsyncHelpers::INTERNAL::ClientConnection : Async::HTTP::Protocol::HTTP2::Client
-    client_connection = client_class.new(IO::Stream(raw))
-    client_connection.send_connection_preface(AsyncHelpers::INTERNAL.settings(128))
-    client_wire = observe_ingress_wire(client_connection)
-    client_connection.read_in_background(parent: task)
+    client_connection, client_wire = ingress_client_end(raw, task, direction)
     server_connection, server_wire = accepted.dequeue
     sender, receiver, observations = ingress_direction(direction, client_connection, server_connection,
                                                        client_wire, server_wire)
@@ -92,12 +92,7 @@ module IngressPeer
     accepted = Async::Queue.new
     accepting = task.async do
       socket, = listener.accept
-      server_class = direction == :request ? AsyncHelpers::INTERNAL::ServerConnection : Async::HTTP::Protocol::HTTP2::Server
-      server_connection = server_class.new(IO::Stream(socket))
-      server_connection.read_connection_preface(AsyncHelpers::INTERNAL.settings(128))
-      server_wire = observe_ingress_wire(server_connection)
-      server_connection.read_in_background(parent: task)
-      accepted.enqueue([server_connection, server_wire])
+      accepted.enqueue(ingress_server_end(socket, task, direction))
     end
     [accepted, accepting]
   end
@@ -108,14 +103,15 @@ module IngressPeer
     headers << ["content-length", length.to_s] if length && direction == :request
     response.instance_variable_set(:@request, Protocol::HTTP::Request["POST", "/body", {}, nil])
     response.stream.send_headers(headers)
-    incoming = server_connection.requests.dequeue
     if direction == :response
+      incoming = server_connection.requests.dequeue
       headers = [[":status", "200"]]
       headers << ["content-length", length.to_s] if length
       incoming.stream.send_headers(headers)
       client_connection.read_response(response)
       [incoming.stream, response.stream, response.body]
     else
+      incoming = engine_probe(server_connection).next_request
       [response.stream, incoming.stream, incoming.body]
     end
   end

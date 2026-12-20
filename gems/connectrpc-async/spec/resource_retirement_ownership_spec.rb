@@ -33,8 +33,12 @@ RSpec.describe "Shared resource retirement ownership" do
           end
           expect(excess.read_nonblock(1, exception: false)).to eq(:wait_readable)
           expect(session.instance_variable_get(:@resources)).to eq([resource])
-          expect { resource.connection.synchronize { raise "late writer entered" } }.to raise_error(IOError)
-          expect(resource.connection.writers).to be_empty
+          expect do
+            engine_probe(resource.connection).hold_writes do
+              raise "late writer entered"
+            end
+          end.to raise_error(IOError)
+          expect(engine_probe(resource.connection).writer_tasks).to be_empty
           gate.release
           join_retirement_tasks(task, aborter, waiter, state.fetch(:handler))
           expect(retirement_complete?(resource)).to be(true)
@@ -212,9 +216,9 @@ RSpec.describe "Shared resource retirement ownership" do
         resource = state.fetch(:resource)
         writer_gate = RetirementHelpers::CleanupGate.new
         writer = task.async(finished: false) do
-          resource.connection.synchronize do
+          engine_probe(resource.connection).hold_writes do
             # Nested entry remains legal for the currently held writer.
-            resource.connection.synchronize { resource.abort }
+            engine_probe(resource.connection).hold_writes { resource.abort }
           end
         ensure
           resource.abort
@@ -222,8 +226,8 @@ RSpec.describe "Shared resource retirement ownership" do
         end
         writer_gate.entered.dequeue
         state.fetch(:gate).entered.dequeue
-        expect(resource.connection.writers).not_to have_key(writer)
-        expect { resource.connection.synchronize { raise "late writer entered" } }.to raise_error(IOError)
+        expect(engine_probe(resource.connection).writer_tasks).not_to include(writer)
+        expect { engine_probe(resource.connection).hold_writes { raise "late writer entered" } }.to raise_error(IOError)
         external = task.async(finished: false) { resource.abort }
         state.fetch(:gate).release
         task.yield
@@ -328,7 +332,7 @@ RSpec.describe "Retirement lifecycle coordinators" do
       host, session, handler, resource = ready.dequeue
       guard = session.instance_variable_get(:@lifetime)
       owned = [resource.task, handler, resource.connection.reader_task, *resource.tasks,
-               *resource.connection.writers.keys].compact.uniq
+               *engine_probe(resource.connection).writer_tasks].compact.uniq
       guard_entered = Async::Queue.new
       trace = TracePoint.new(:call) do |event|
         if event.self.equal?(session) && event.method_id == :abort_owned && Async::Task.current.equal?(guard)

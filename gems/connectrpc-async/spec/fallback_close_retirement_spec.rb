@@ -181,9 +181,7 @@ RSpec.describe "HTTP/2 fallback body close under retirement" do
         next Protocol::HTTP::Response[200, {}, ["next"]] if request.path == "/next"
 
         resources << request.stream.connection.resource
-        request.stream.singleton_class.prepend(Module.new do
-          define_method(:dispatched!) { super().tap { events << :dispatched } }
-        end)
+        stream_probe(request.stream).on_dispatched { events << :dispatched }
         Protocol::HTTP::Response[200, {}, body]
       end
       with_host(fallback, max_requests: 1) do |_, connect|
@@ -346,14 +344,8 @@ RSpec.describe "HTTP/2 fallback body close under retirement" do
           resume.wait
           raise
         end
-        output_class = Class.new(AsyncHelpers::INTERNAL::ResponseOutput) do
-          define_method(:await_closing) do
-            awaiting.enqueue(true)
-            super()
-          end
-        end
         fallback = lambda do |request|
-          request.stream.singleton_class.prepend(Module.new { define_method(:output_class) { output_class } })
+          stream_probe(request.stream).on_close_wait { awaiting.enqueue(true) }
           Protocol::HTTP::Response[200, {}, deferring_body(events, closing, release, body)]
         end
         with_host(fallback) do |host, connect|
@@ -380,14 +372,8 @@ RSpec.describe "HTTP/2 fallback body close under retirement" do
         closing = Async::Queue.new
         release = Async::Promise.new
         credit_waits = Async::Queue.new
-        output_class = Class.new(AsyncHelpers::INTERNAL::ResponseOutput) do
-          define_method(:await_credit) do |stream|
-            credit_waits.enqueue(true)
-            super(stream)
-          end
-        end
         fallback = lambda do |request|
-          request.stream.singleton_class.prepend(Module.new { define_method(:output_class) { output_class } })
+          stream_probe(request.stream).on_credit_wait { credit_waits.enqueue(true) }
           Protocol::HTTP::Response[200, {}, deferring_body(events, closing, release)]
         end
         with_host(fallback, idle_timeout: nil) do |host|

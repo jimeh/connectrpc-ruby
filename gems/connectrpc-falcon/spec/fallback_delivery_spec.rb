@@ -37,10 +37,7 @@ RSpec.describe "Rack fallback delivery over HTTP/2" do
   # token detaches once the app returns, so the stream's close is the signal.
   def gate(probe, stream, stage)
     reset = Async::Promise.new
-    hook = Module.new do
-      define_method(:closed) { |error| super(error).tap { reset.resolve(true) } }
-    end
-    stream.singleton_class.prepend(hook)
+    stream_probe(stream).on_closed { reset.resolve(true) }
     lambda do
       probe[:entered].enqueue(stage)
       reset.wait
@@ -49,12 +46,7 @@ RSpec.describe "Rack fallback delivery over HTTP/2" do
 
   # Waits once the stream's response HEADERS are written, inside the
   # connection's send and so while it holds the connection's frame guard.
-  def after_head(stream, gate)
-    hook = Module.new do
-      define_method(:send_headers) { |*args| super(*args).tap { gate.call } }
-    end
-    stream.singleton_class.prepend(hook)
-  end
+  def after_head(stream, gate) = stream_probe(stream).after_headers(&gate)
 
   # A body of `bytes` with only its first byte written.
   def first_byte(bytes)

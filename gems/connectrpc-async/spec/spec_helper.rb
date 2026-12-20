@@ -17,6 +17,7 @@ require "tmpdir"
 $LOAD_PATH.unshift(File.expand_path("../../../spec/fixtures/generation/echo", __dir__))
 require "echo_connect"
 require_relative "support/helpers"
+require_relative "support/engine_probe"
 require_relative "support/teardown_helpers"
 require_relative "support/hosting_helpers"
 require_relative "support/tls_observed_host"
@@ -41,6 +42,7 @@ RSpec.configure do |config|
   config.include AsyncHostingHelpers
   config.include ConnectionPeer
   config.include ThreadedHelpers
+  EngineProbe.configure(config, EngineInventory.new(File.join(__dir__, "engine_inventory.yml")))
   config.order = :random
   config.disable_monkey_patching!
   config.around do |example|

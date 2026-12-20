@@ -23,13 +23,13 @@ RSpec.shared_examples "HTTP/2 peer reset during headers" do
           entered.dequeue
           resource = cleanup_session(host).instance_variable_get(:@resources).first
           gate = FrameGate.new(resource.socket, frame_type: 1)
-          resource.connection.stream.instance_variable_set(:@io, gate)
+          engine_probe(resource.connection).socket = gate
           gate.armed = true
           call = task.async { typed.echo(AsyncHelpers::MESSAGE.new(name: "cancel"), timeout: nil) }
           gate.started.dequeue
           expect(contexts.fetch("cancel").cancellation_reason).to be_nil
-          writer = resource.connection.writers.keys.first
-          stream = resource.connection.streams.values.max_by(&:id)
+          writer = engine_probe(resource.connection).writer_tasks.first
+          stream = engine_probe(resource.connection).streams.last
           call.cancel
           call.wait
           wait_until(task, "peer reset during header flush") { stream.closed? }

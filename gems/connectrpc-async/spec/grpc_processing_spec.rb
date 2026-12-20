@@ -92,7 +92,7 @@ RSpec.describe "gRPC peer cancellation source" do
         context = entered.dequeue
         expect(context.cancellation_reason).to be_nil
         resource = host_session(host).instance_variable_get(:@resources).first
-        stream = resource.connection.streams.values.first
+        stream = engine_probe(resource.connection).streams.first
         response.stream.send_reset_stream(reset)
         wait_until(task, "actual peer reset retired native server stream") { stream.closed? }
         expect(context.cancellation_reason).to eq(:canceled)

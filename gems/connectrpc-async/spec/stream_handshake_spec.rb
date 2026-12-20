@@ -32,9 +32,7 @@ RSpec.describe "Native incremental exchange handshakes" do
       host = host_type.new(server: target).start
       origin = "http://127.0.0.1:#{host.port}"
       raw = IO::Endpoint.tcp("127.0.0.1", host.port).connect
-      connection = AsyncHelpers::INTERNAL::ClientConnection.new(IO::Stream(raw))
-      connection.send_connection_preface(AsyncHelpers::INTERNAL.settings(128))
-      connection.read_in_background(parent: task)
+      connection = engine_client(raw, AsyncHelpers::INTERNAL.settings(128), parent: task)
       response = connection.create_response
       connection.write_request(response, Protocol::HTTP::Request["POST", AsyncHelpers::ECHO::ECHO.path,
                                                                  {}, nil, scheme: "http",

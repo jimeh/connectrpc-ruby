@@ -10,7 +10,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
   include FlushHold
   include IngressPeer
 
-  let(:bdp_ping) { AsyncHelpers::INTERNAL::BDPEstimator::PING }
+  let(:bdp_ping) { bandwidth_ping }
   let(:window) { Protocol::HTTP2::Settings::INITIAL_WINDOW_SIZE }
   let(:flow_control_error) { Protocol::HTTP2::Error::FLOW_CONTROL_ERROR }
 
@@ -106,7 +106,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
           await_growth(task, wire, [131_070])
           # The connection increment comes before the SETTINGS that needs it.
           expect(wire[:control].last(2)).to eq([[:window_update, 65_535], [:settings, [[window, 131_070]]]])
-          expect(host_connection(host).local_window.desired).to eq(131_070)
+          expect(engine_probe(host_connection(host)).receive_window_target).to eq(131_070)
           # 131,070 bytes on a new stream exceed the original 65,535-byte
           # connection window, but not the grown one.
           second = open_request(connection, origin, "/second")
@@ -147,7 +147,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
         exchange.close_send
         exchange.response_head
         connection, wire, stream = peers.dequeue
-        body = exchange.instance_variable_get(:@operation).fetch(:response).stream.instance_variable_get(:@input)
+        body = stream_probe(exchange.instance_variable_get(:@operation).fetch(:response).stream).input
         ingress_burst(connection, [stream.id, 65_536])
         await_growth(task, wire, [131_072])
         # The connection's writer task sends them. The reader reserved the
@@ -202,7 +202,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
       outgoing = ConnectRPC::StreamRequest.new(url: URI("#{origin}/stream"), http_method: "POST", headers: {})
       backlog = lambda do |exchange|
         response = exchange.instance_variable_get(:@operation).fetch(:response)
-        ingress_backlog(response.stream.instance_variable_get(:@input)).first
+        ingress_backlog(stream_probe(response.stream).input).first
       end
       transport.open_stream(outgoing) do |first|
         first.close_send
@@ -213,23 +213,23 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
           second.response_head
           _, _, second_stream = peers.dequeue
           client = transport.instance_variable_get(:@resources).first.connection
-          bandwidth = client.instance_variable_get(:@bandwidth)
+          probe = engine_probe(client)
           gate = hold_after_flush(client) { |frame| bdp_ping?(frame) }
           ingress_burst(connection, [first_stream.id, 65_536])
           # The BDP PING reached the peer, and its writer still holds the
           # frame guard. The peer ACKs it and sends DATA on the sibling.
           gate.started.dequeue
           ingress_data(connection, second_stream.id, "b" * 16_384)
-          state = -> { [backlog.call(first), backlog.call(second), bandwidth.estimate] }
+          state = -> { [backlog.call(first), backlog.call(second), probe.bandwidth_estimate] }
           ingress_wait(task, "the reader to apply DATA and the ACK during the held write", state: state) do
             state.call == [65_536, 16_384, 131_072]
           end
           # The growth waits for the writer; nothing is published yet.
-          expect([ingress_growth(wire), client.stream_receive_window]).to eq([[], 65_536])
+          expect([ingress_growth(wire), probe.stream_receive_window]).to eq([[], 65_536])
           gate.release.enqueue(true)
           # The growth computed at the ACK goes out with no further DATA.
           await_growth(task, wire, [131_072])
-          expect(client.stream_receive_window).to eq(131_072)
+          expect(probe.stream_receive_window).to eq(131_072)
           ingress_burst(connection, [first_stream.id, 65_536])
           ingress_barrier(task, connection, wire)
           expect(backlog.call(first)).to eq(131_072)
@@ -269,8 +269,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
         ingress_barrier(task, connection, wire)
         # A frozen estimator clock makes every sample's bandwidth equal, so
         # growth depends only on sample sizes, not on loopback timing.
-        host_connection(host).instance_variable_get(:@bandwidth).instance_variable_set(:@clock,
-                                                                                       Struct.new(:now).new(0.0))
+        engine_probe(host_connection(host)).freeze_bandwidth_clock
         first = open_request(connection, origin, "/first")
         entered.dequeue
         ingress_burst(connection, [first.stream.id, 65_536])
@@ -292,7 +291,8 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
         expect([wire[:resets], wire[:goaway]]).to eq([{}, nil])
         held_acks.each { |frame| connection.method(:write_frame).super_method.call(frame) }
         ingress_barrier(task, connection, wire)
-        expect(host_connection(host).streams.values.map { |stream| stream.local_window.available }).to eq([0, 0, 0])
+        expect(engine_probe(host_connection(host)).streams.map { |stream| stream_probe(stream).receive_window })
+          .to eq([0, 0, 0])
         expect([wire[:resets], wire[:goaway]]).to eq([{}, nil])
       ensure
         AsyncHelpers::INTERNAL.raw_close(raw) if raw
@@ -331,17 +331,19 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
           respond.resolve(true)
           gate.started.dequeue
           connection.method(:write_frame).super_method.call(ack)
-          bandwidth = server.instance_variable_get(:@bandwidth)
-          ingress_wait(task, "growth computed", state: -> { bandwidth.estimate }) { bandwidth.estimate == 131_072 }
-          stream = server.streams.fetch(upload.stream.id)
-          published = -> { [server.local_settings.pending.initial_window_size, stream.local_window.capacity] }
+          probe = engine_probe(server)
+          ingress_wait(task, "growth computed", state: -> { probe.bandwidth_estimate }) do
+            probe.bandwidth_estimate == 131_072
+          end
+          stream = stream_probe(probe.stream(upload.stream.id))
+          published = -> { [probe.announced_stream_window, stream.receive_window_capacity] }
           # The response's HEADERS write holds the guard, so the SETTINGS
           # waits: nothing is appended or raised yet.
-          expect([published.call, server.stream_receive_window,
+          expect([published.call, probe.stream_receive_window,
                   ingress_growth(wire)]).to eq([[65_536, 65_536], 65_536, []])
           gate.release.enqueue(true)
           await_growth(task, wire, [131_072])
-          expect([published.call, server.stream_receive_window]).to eq([[131_072, 131_072], 131_072])
+          expect([published.call, probe.stream_receive_window]).to eq([[131_072, 131_072], 131_072])
           connection.read_response(responding)
           expect(responding.read).to eq("ok")
         end
@@ -368,9 +370,11 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
           gate.started.dequeue
           # The peer reads the PING and ACKs it; the host reads that ACK
           # before the PING's write_frame returns.
-          bandwidth = server.instance_variable_get(:@bandwidth)
-          ingress_wait(task, "growth from the ACK read during the PING write", state: -> { bandwidth.estimate }) do
-            bandwidth.estimate == 131_072
+          probe = engine_probe(server)
+          ingress_wait(task, "growth from the ACK read during the PING write", state: lambda {
+            probe.bandwidth_estimate
+          }) do
+            probe.bandwidth_estimate == 131_072
           end
           gate.release.enqueue(true)
           await_growth(task, wire, [131_072])
@@ -416,20 +420,13 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
       server = host_connection(host)
       bdp = lambda do |frame, ack|
         frame.is_a?(Protocol::HTTP2::PingFrame) && frame.acknowledgement? == ack &&
-          frame.unpack == AsyncHelpers::INTERNAL::BDPEstimator::PING
+          frame.unpack == bdp_ping
       end
       probes = []
       acks = []
-      server.define_singleton_method(:read_frame) do |&block|
-        super() do |frame|
-          probes << frame if bdp.call(frame, false)
-          block&.call(frame)
-        end
-      end
-      server.define_singleton_method(:write_frame) do |frame|
-        result = super(frame)
-        acks << frame if bdp.call(frame, true)
-        result
+      engine_probe(server).on_frame_read { |frame| probes << frame if bdp.call(frame, false) }
+      engine_probe(server).around_frame do |frame, write|
+        write.call.tap { acks << frame if bdp.call(frame, true) }
       end
       # Each chunk follows the previous probe's ACK on the wire, so it starts
       # a new sample: five BDP PINGs within the 5-second min_time, past the
@@ -444,7 +441,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
       body.close_write
       expect(call.wait.body.bytesize).to eq(16_384 * 5)
       resource = transport.instance_variable_get(:@resources).first
-      expect([resource.calmed?, resource.finished?, server.upkeep.violated?]).to eq([false, false, false])
+      expect([resource.calmed?, resource.finished?, server.resource.upkeep.violated?]).to eq([false, false, false])
     ensure
       transport&.close(grace: 0)
       host&.close(grace: 0)
@@ -463,8 +460,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
           ingress_barrier(task, connection, wire)
           # A frozen estimator clock makes every sample's bandwidth equal, so
           # growth depends only on sample sizes, not on loopback timing.
-          host_connection(host).instance_variable_get(:@bandwidth).instance_variable_set(:@clock,
-                                                                                         Struct.new(:now).new(0.0))
+          engine_probe(host_connection(host)).freeze_bandwidth_clock
           growth = [131_072, 262_144, 524_288, 1_048_576]
           # Each round fills a new stream's whole window, a sample that doubles
           # the estimate, until it reaches the 1 MiB ceiling.
@@ -503,8 +499,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
         with_ingress_client(task, origin, :h2c) do |connection, wire|
           # A frozen estimator clock makes every sample's bandwidth equal, so
           # growth depends only on sample sizes, not on loopback timing.
-          host_connection(host).instance_variable_get(:@bandwidth).instance_variable_set(:@clock,
-                                                                                         Struct.new(:now).new(0.0))
+          engine_probe(host_connection(host)).freeze_bandwidth_clock
           id = open_request(connection, origin, "/upload").stream.id
           sent = 0
           # One round trip: the peer spends `bytes` of stream credit in one
@@ -548,7 +543,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
             ingress_burst(connection, [upload.stream.id, 65_536])
             ingress_barrier(task, connection, wire)
             expect([wire[:probes], ingress_growth(wire), wire[:resets]]).to eq([[], [], {}]), options.inspect
-            expect(host_connection(host).instance_variable_get(:@bandwidth)).to be_nil
+            expect(engine_probe(host_connection(host)).grows_windows?).to be(false)
           end
         end
       end

@@ -19,6 +19,11 @@ RSpec.describe EngineInventory do
     expect(subject.problems(described_class.loaded_examples)).to be_empty
   end
 
+  it "tags every loaded example with its classification" do
+    subject = described_class.new(File.join(__dir__, "engine_inventory.yml"))
+    expect(subject.untagged(RSpec.world.all_examples)).to be_empty
+  end
+
   it "applies the first matching exception over the file's rule" do
     exceptions = [{ "match" => "as a client", "role" => "client" }, { "match" => "client", "role" => "none" }]
     inventory("a_spec.rb" => { **rule, "except" => exceptions }) do |subject|

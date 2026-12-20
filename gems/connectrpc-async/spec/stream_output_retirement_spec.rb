@@ -15,7 +15,7 @@ RSpec.describe "HTTP/2 stream output after a peer reset" do
   def gate_data(transport)
     resource = transport.instance_variable_get(:@resources).first
     gate = FrameGate.new(resource.socket, frame_type: Protocol::HTTP2::DataFrame::TYPE)
-    resource.connection.stream.instance_variable_set(:@io, gate)
+    engine_probe(resource.connection).socket = gate
     gate.armed = true
     [resource, gate]
   end
@@ -80,7 +80,7 @@ RSpec.describe "HTTP/2 stream output after a peer reset" do
         output = gate.writer
         current = operation(transport)
         stream = current.fetch(:response).stream
-        expect(stream.output_task).to equal(output)
+        expect(stream_probe(stream).output_task).to equal(output)
         reset.enqueue(true)
         wait_until(task, "peer reset observed while DATA is held") { stream.closed? }
         proceed.enqueue(true)

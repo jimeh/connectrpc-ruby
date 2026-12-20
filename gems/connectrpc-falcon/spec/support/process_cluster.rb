@@ -5,6 +5,12 @@ require "async/container/forked"
 require "json"
 
 module FalconProcessFixtures
+  class << self
+    # EngineProbe in the specs, whose workers then report the engine of each
+    # HTTP/2 connection they make. Nil in the interoperability scripts.
+    attr_accessor :engine_probe
+  end
+
   class FalconEventWriter < SimpleDelegator
     # puts can split the newline into a second write, interleaving worker events.
     # Each test event fits PIPE_BUF and is emitted in one atomic pipe write.
@@ -19,6 +25,7 @@ module FalconProcessFixtures
     end
 
     def run
+      FalconProcessFixtures.engine_probe&.served&.forward { |engine| emit(:engine, name: engine) }
       super
       Thread.current.thread_variable_set(:falcon_observed_worker, self)
       emit(:running, generation: tls_generation)
@@ -59,6 +66,7 @@ module FalconProcessFixtures
 
     def initialize(configuration, reader, writer)
       @events = []
+      @engines = FalconProcessFixtures.engine_probe&.served
       @reader = reader
       @writer = writer
       @service = FalconObservedService.new(configuration.environments.fetch(0))
@@ -74,7 +82,7 @@ module FalconProcessFixtures
           line = @reader.gets
           raise "Worker event pipe closed; last events #{@events.last(8)}" unless line
 
-          @events << JSON.parse(line)
+          record(line)
         end
         matches.last
       end
@@ -93,8 +101,17 @@ module FalconProcessFixtures
       stop
       @monitor.wait
       @service.stop
-      @reader.close
       @writer.close
+      @reader.each_line { |line| record(line) }
+      @reader.close
+    end
+
+    private
+
+    def record(line)
+      event = JSON.parse(line)
+      @events << event
+      @engines&.record(event.fetch("name")) if event.fetch("kind") == "engine"
     end
   end
 end
