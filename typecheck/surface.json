@@ -452,8 +452,6 @@
   },
   "gems/connectrpc-async/lib/connectrpc/async/h2.rb": {
     "ConnectRPC::Async::Internal::H2#engine": {"kind":"method","visibility":"public","parameters":"role","classification":"internal"},
-    "ConnectRPC::Async::Internal::H2#fallback": {"kind":"method","visibility":"public","parameters":"name, engines","classification":"internal"},
-    "ConnectRPC::Async::Internal::H2#select": {"kind":"method","visibility":"public","parameters":"name","classification":"internal"},
     "ConnectRPC::Async::Internal::H2#server": {"kind":"method","visibility":"public","parameters":"io, **","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Upstream.server": {"kind":"method","visibility":"public","parameters":"io, **","classification":"internal"}
   },

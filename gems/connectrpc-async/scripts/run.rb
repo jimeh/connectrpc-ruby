@@ -56,13 +56,6 @@ unless %w[exec bench].include?(command)
   puts "Async backend; Ruby #{RUBY_VERSION}; Bundler 4.0.23; Gemfile #{environment.fetch('BUNDLE_GEMFILE')}"
 end
 $stdout.flush
-# Commands that run the HTTP/2 stack must not pass on another engine than the
-# requested one. A bench side reports its engines to the harness instead.
-if ENV.key?("CONNECTRPC_ASYNC_H2_ENGINE") &&
-   !%w[setup floors canary bench build package check grpc_generation_check].include?(command)
-  system(environment, RbConfig.ruby, "-S", "bundle", "_4.0.23_", "exec", "ruby",
-         File.join(root, "scripts/h2_engine.rb"), chdir: backend) || exit(1)
-end
 # The canary driver runs outside Bundler and starts its own bounded bundle processes.
 exec(environment, RbConfig.ruby, File.join(root, "scripts/canary_driver.rb"), chdir: backend) if command == "canary"
 exec(environment, RbConfig.ruby, "-S", "bundle", "_4.0.23_", *arguments, chdir: backend)

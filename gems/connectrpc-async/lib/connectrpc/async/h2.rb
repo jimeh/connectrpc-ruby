@@ -62,9 +62,10 @@ module ConnectRPC
       module H2
         # Development tooling; see docs/development.md.
         VARIABLE = "CONNECTRPC_ASYNC_H2_ENGINE"
-        # The roles each accepted engine name implements. A role without an
-        # engine of the requested name uses upstream.
-        IMPLEMENTED = { "upstream" => %i[client server], "owned" => [] }.freeze
+        # Each role's engine, by the requested name. A name that no role has an
+        # engine for fails the require: a run that used upstream instead could
+        # pass as evidence for the engine it asked for.
+        SELECTIONS = { "upstream" => { client: :upstream, server: :upstream }.freeze }.freeze
 
         # Returned by the session's dispatch instead of a response: the
         # stream is reset with REFUSED_STREAM, which a client may retry.
@@ -83,20 +84,6 @@ module ConnectRPC
         SERVERS = { upstream: Upstream }.freeze
 
         class << self
-          # Each role's engine when `name` is requested.
-          def select(name)
-            implemented = IMPLEMENTED.fetch(name) do
-              raise ArgumentError, "#{VARIABLE} must be #{IMPLEMENTED.keys.join(' or ')}, not #{name.inspect}"
-            end
-            IMPLEMENTED.fetch("upstream").to_h { |role| [role, implemented.include?(role) ? name.to_sym : :upstream] }
-          end
-
-          # Why `engines` are not all the requested `name`, or nil.
-          def fallback(name, engines)
-            roles = engines.filter_map { |role, engine| role unless engine.name == name }
-            "#{VARIABLE}=#{name}: no #{name} engine for #{roles.join(' and ')}, using upstream" if roles.any?
-          end
-
           # The engine of `role`, :client or :server, in this process.
           def engine(role) = ENGINES.fetch(role)
 
@@ -104,9 +91,9 @@ module ConnectRPC
           def server(io, **) = SERVERS.fetch(engine(:server)).server(io, **)
         end
 
-        requested = ENV.fetch(VARIABLE, "upstream")
-        ENGINES = select(requested).freeze
-        fallback(requested, ENGINES)&.then { |problem| warn "connectrpc-async: #{problem}" }
+        ENGINES = SELECTIONS.fetch(ENV.fetch(VARIABLE, "upstream")) do |name|
+          raise ArgumentError, "#{VARIABLE} must be #{SELECTIONS.keys.join(' or ')}, not #{name.inspect}"
+        end
       end
     end
   end

@@ -907,14 +907,11 @@ any of several selecting tags, and keeps only the last of two filters on the
 same tag. An example in the dual-engine server set fails unless the selected
 engine served every server connection it made.
 
-`CONNECTRPC_ASYNC_H2_ENGINE` requests the engine, `upstream` (the default) or
-`owned`. It is development tooling, not a supported setting. The gem reads it
-once, when it is required, and raises `ArgumentError` for any other value, the
-empty string included. A role without the requested engine uses upstream, and
-the process warns once on stderr with the roles that do. No role has an owned
-engine yet, so `owned` always warns, and the Async and Falcon spec, conformance,
-interop, h2spec and lifecycle campaign tasks and the benchmark harness refuse
-the run.
+`CONNECTRPC_ASYNC_H2_ENGINE` requests the engine. It is development tooling, not
+a supported setting. The gem reads it once, when it is required, and raises
+`ArgumentError` for a name it has no engine for. Only `upstream`, the default,
+exists so far: `owned` is the planned engine's name and fails every run that
+loads the gem.
 
 ### Async property tests
 
