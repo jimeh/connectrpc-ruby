@@ -6,20 +6,25 @@ require_relative "support/reset_examples"
 RSpec.describe "HTTP/2 server reader fairness" do
   include ReaderFairness
 
-  it "serves a call on another connection while one connection floods PRIORITY frames" do
-    reactor do |task|
-      with_flood(task, :priority) do |typed, flood|
-        aggregate_failures { expect_served_during_flood(typed, flood) }
+  # These frames are cheap, so the frame count has to end the reader's turn.
+  context "when the server reader yields only for its frame count" do
+    before { stub_engine_bound(:read_slice, 60) }
+
+    it "serves a call on another connection while one connection floods PRIORITY frames" do
+      reactor do |task|
+        with_flood(task, :priority) do |typed, flood|
+          aggregate_failures { expect_served_during_flood(typed, flood) }
+        end
       end
     end
-  end
 
-  it "bounds the request queue of a connection that floods reset requests, and serves another connection" do
-    reactor do |task|
-      with_flood(task, :rapid_reset) do |typed, flood|
-        aggregate_failures do
-          expect_served_during_flood(typed, flood)
-          expect(flood.peak_requests).to be_between(1, 32)
+    it "bounds the request queue of a connection that floods reset requests, and serves another connection" do
+      reactor do |task|
+        with_flood(task, :rapid_reset) do |typed, flood|
+          aggregate_failures do
+            expect_served_during_flood(typed, flood)
+            expect(flood.peak_requests).to be_between(1, 32)
+          end
         end
       end
     end

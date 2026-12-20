@@ -18,7 +18,9 @@ module ReaderFairness
   class FloodedReader
     ARRIVAL_SECONDS = 5
 
-    attr_reader :connection, :frames, :peak_requests
+    # The connection discards what its reader raises, so `error` keeps what
+    # went wrong with feeding it.
+    attr_reader :connection, :frames, :peak_requests, :error
 
     def initialize(resource)
       @socket = resource.socket.to_io
@@ -62,6 +64,9 @@ module ReaderFairness
 
       await_arrival(sent)
       @unread = write.frames
+    rescue StandardError => e
+      @error ||= e
+      raise
     end
 
     def await_arrival(size)
@@ -115,8 +120,13 @@ module ReaderFairness
 
     attr_reader :socket
 
-    def initialize(task, port, tls:)
+    def initialize(port)
       @socket = TCPSocket.new("127.0.0.1", port)
+      # The reader would otherwise wait for a delayed ACK in `feed`.
+      @socket.setsockopt(Socket::IPPROTO_TCP, Socket::TCP_NODELAY, 1)
+    end
+
+    def connect(task, tls:)
       tls ? connect_tls(task) : @socket.write(PREFACE)
     end
 
@@ -124,7 +134,7 @@ module ReaderFairness
       bytes = pieces
       if @tls
         stop_relays
-        bytes = pieces.map { |piece| @tls.write(piece) && @wire.readpartial(piece.bytesize + 1_024) }
+        bytes = pieces.map { |piece| @tls.write(piece) && read_record }
       end
       Write.new(bytes.join, frames)
     end
@@ -151,6 +161,12 @@ module ReaderFairness
       @tls.hostname = "localhost"
       @tls.connect
       @tls.write(PREFACE)
+    end
+
+    # A record's header ends with the length of the rest of it.
+    def read_record
+      header = @wire.read(5)
+      header + @wire.read(header.unpack1("@3n"))
     end
 
     def stop_relays
@@ -215,7 +231,8 @@ module ReaderFairness
     expect(typed.echo(AsyncHelpers::MESSAGE.new(name: "warm")).message.name).to eq("warm")
     expect(host.readers.size).to eq(1)
 
-    peer = Peer.new(task, host.port, tls: !ca_file.nil?)
+    peer = Peer.new(host.port)
+    peer.connect(task, tls: !ca_file.nil?)
     # The server has read the whole preface once the connection has a reader.
     wait_until(task, "the flood connection") { host.readers.size == 2 }
     reader = host.readers.last
@@ -233,6 +250,8 @@ module ReaderFairness
   def expect_served_during_flood(typed, flood)
     read_before = flood.frames
     reply = typed.echo(AsyncHelpers::MESSAGE.new(name: "sibling"))
+    raise flood.error if flood.error
+
     expect(flood.writes_left).to be_positive, "the call waited until the flood's input ended"
     expect(reply.message.name).to eq("sibling")
     expect(flood.frames).to be > read_before
