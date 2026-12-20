@@ -1707,14 +1707,18 @@ cover production code and are inferred unless marked measured.
     seen them, as in x/net. Other settings wait for publication or the ACK.
   - An error GOAWAY names the last stream that passed the header list limit, so
     a request turned away for its size stays safe to retry.
-  - A HEADERS frame counts as evidence against a retry when it arrives, also if
-    its block cannot be decoded or its padding is wrong.
+  - A HEADERS frame counts as evidence against a retry when its header arrives,
+    also if its block cannot be decoded or the Framer fails on the rest of it.
+    The Framer's error does not say which frame that was, so the reader of phase
+    6a passes what the public `Framer#read_header` returned.
   - `remote_ended` is reported before `stream_closed`, also when a callback ends
-    our side first. `ended` is reported once, but events that the same step
-    caused can follow it.
+    our side first. After a callback reset or released the stream it is not
+    reported, unless END_STREAM had already closed the stream before a reset.
+    `ended` is reported once, but events that the same step caused can follow it.
   - Our decoder accepts a table up to the largest size we published, before the
     ACK, as x/net does.
-  - The queue's limit does not count the initial SETTINGS and WINDOW_UPDATE.
+  - Our initial SETTINGS and WINDOW_UPDATE are queued whatever the limit on
+    control frames is, and count against it until they are written.
   - The engine checks `:authority` only for being present on CONNECT, and leaves
     its syntax, and a `host` field that differs from it, to the application.
     x/net does the same. Phase 2's adapter must take the authority from

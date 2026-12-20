@@ -11,11 +11,7 @@ module ConnectRPC
         def receive(frame)
           return if ended?
 
-          # Evidence against a retry, also on a closed stream or in a frame that
-          # ends the connection.
-          if client? && frame.is_a?(::Protocol::HTTP2::HeadersFrame)
-            @records[frame.stream_id]&.record&.headers_received = true
-          end
+          note_headers(frame.stream_id) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           return receive_preface(frame) unless @peer_preface
 
           code, message = FrameRules.violation(frame)
@@ -34,10 +30,12 @@ module ConnectRPC
           end
         end
 
-        # Framer#read_frame, or read_connection_preface, raised `error`.
-        def receive_error(error)
+        # Framer#read_frame, or read_connection_preface, raised `error`. `type`
+        # and `stream_id` are those that Framer#read_header returned, if it did.
+        def receive_error(error, type: nil, stream_id: nil)
           return if ended?
 
+          note_headers(stream_id) if type == ::Protocol::HTTP2::HeadersFrame::TYPE
           case error
           when ::Protocol::HTTP2::ProtocolError then fail_connection(error.code, error.message, cause: error)
           when ::Protocol::HTTP2::Error
@@ -47,6 +45,12 @@ module ConnectRPC
         end
 
         private
+
+        # HEADERS from the server are evidence against a retry, also on a closed
+        # stream or in a frame that ends the connection.
+        def note_headers(id)
+          @records[id]&.record&.headers_received = true if client?
+        end
 
         def receive_preface(frame)
           if frame.is_a?(::Protocol::HTTP2::SettingsFrame) && !frame.acknowledgement?
@@ -200,7 +204,7 @@ module ConnectRPC
           message.finish if ended
           admitted = @sink.admit(stream)
           return if stream.closed?
-          return close_with_reset(stream, ErrorCode::REFUSED_STREAM, "Stream refused", holds_slot: true) unless admitted
+          return close_with_reset(stream, ErrorCode::REFUSED_STREAM, "Stream refused") unless admitted
 
           report_end(stream, false) if ended
         end

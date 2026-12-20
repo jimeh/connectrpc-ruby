@@ -259,6 +259,24 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "publication" do
       expect(peer.events(:ended).size).to eq(1)
     end
 
+    # The writer already has the frame, and still reports what became of it.
+    %i[server client].each do |role|
+      it "leaves open whether a #{role}'s reset in flight was written" do
+        [[true, ->(peer, frame) { peer.model.complete(frame) }],
+         [false, ->(peer, frame) { peer.model.write_failed(frame, IOError.new("gone")) }]].each do |written, report|
+          peer = public_send(role, limits: ConnectRPC::HTTP2::Limits.new(control_frames: 1))
+          stream = role == :server ? peer.headers(1) : peer.request
+          peer.model.reset(stream, codes::CANCEL)
+          frame = peer.model.publish
+          2.times { peer.ping("12345678") }
+          expect([peer.model.state, peer.model.queued - peer.model.settled]).to eq([:failing, 1])
+          report.call(peer, frame)
+          expect([stream.outcome.reset_written?, peer.model.queued - peer.model.settled, peer.model.stream_count])
+            .to eq([written, 0, 0])
+        end
+      end
+    end
+
     it "keeps a stream that the failing reset itself closed consistent" do
       peer = server(limits: ConnectRPC::HTTP2::Limits.new(control_frames: 1))
       streams = [1, 3].map { |id| peer.headers(id) }

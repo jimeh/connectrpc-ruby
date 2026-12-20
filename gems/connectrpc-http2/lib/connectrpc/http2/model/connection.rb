@@ -188,7 +188,9 @@ module ConnectRPC
         def lose(error) = close_connection(error && lost_error(error))
 
         # The next control frame to write, or nil. Its effects that follow wire
-        # order apply here.
+        # order apply here. It, `complete` and `write_failed` can call `writable`,
+        # where the sink may only wake writers: a frame committed there would
+        # have to reach the wire before this one.
         def publish = @control.take
 
         # `frame` was written and flushed.
@@ -209,6 +211,7 @@ module ConnectRPC
             @records[frame.stream_id]&.record&.write_failed(lost, request_head: request_head)
           end
           close_connection(lost)
+          @control.complete(frame, written: false)
         end
 
         private
@@ -278,10 +281,11 @@ module ConnectRPC
 
         # A server refuses a request with REFUSED_STREAM. A client that resets
         # with that code proves nothing about what the server did.
-        def close_with_reset(stream, code, message, holds_slot: client?)
+        def close_with_reset(stream, code, message)
           result = !client? && code == ErrorCode::REFUSED_STREAM ? :refused : :local_reset
           stream.record.decide(result, code: code, error: StreamError.new(message, code: code))
           close(stream, :reset)
+          holds_slot = client? || result == :refused
           enqueue_reset(stream.id, stream.closing, code, holds_slot: holds_slot, record: stream.record)
           notify_closed([stream])
         end

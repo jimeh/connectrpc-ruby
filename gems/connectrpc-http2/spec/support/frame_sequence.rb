@@ -63,6 +63,9 @@ module FrameSequence
 
       send(name, *arguments)
     rescue ConnectRPC::HTTP2::StateError, ConnectRPC::HTTP2::UnavailableError, ArgumentError
+      # Nothing a peer sends may raise.
+      raise if name.start_with?("receive")
+
       :raised
     end
 
@@ -415,7 +418,7 @@ module FrameSequence
       when 0..3 then [:respond, id, one(103, 200, 200, 204, 304, 404), chance?(0.2)]
       when 4..6 then fix_empty([:send_data, id, one(0, 1, 10, 20_000, 60_000), chance?(0.4)])
       when 7 then [:send_trailers, id, chance?(0.3)]
-      else [:reset, id, one(0, 8, 2)]
+      else [:reset, id, one(0, 8, 2, 7)]
       end.then { |operation| @role == :client && operation.first == :respond ? open : operation }
     end
 
@@ -472,7 +475,7 @@ module FrameSequence
 
     def content
       size = if @flood then 16_384
-             elsif @small then one(5, 10, 50)
+             elsif @small then one(0, 5, 10, 50)
              else one(0, 1, 5, 10, 3000, 16_384)
              end
       [size, one(nil, nil, 0, 20), chance?(@small ? 0.1 : 0.3)]

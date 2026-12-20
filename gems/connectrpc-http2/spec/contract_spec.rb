@@ -57,6 +57,23 @@ RSpec.describe "connectrpc-http2 upstream contract" do
       [header(5, 0x0, 0, 1), "\0\0", ""].each { |bytes| expect { read(bytes) }.to raise_error(EOFError) }
     end
 
+    # A reader learns from read_header which frame read_frame failed on.
+    it "calls read_header once, for the first frame header only" do
+      framer = Class.new(h2::Framer) do
+        def headers = @headers ||= []
+        def read_header = super.tap { |header| headers << header }
+      end
+      [[0x9, 1], [0x9, 3], [0x0, 1]].each do |type, id|
+        reader = framer.new(StringIO.new(wire(0x1, 0, 1, "a") + wire(type, 0x4, id, "b")))
+        begin
+          reader.read_frame(16_384)
+        rescue h2::ProtocolError
+          nil
+        end
+        expect(reader.headers).to eq([[1, 0x1, 0, 1]])
+      end
+    end
+
     it "consumes up to 8 CONTINUATIONs into the HEADERS frame, and fails any other frame between them" do
       blocks = ->(count) { [wire(0x1, 0, 1, "a"), *[wire(0x9, 0, 1, "b")] * (count - 1), wire(0x9, 0x4, 1, "c")] }
       frame = read(*blocks[8])

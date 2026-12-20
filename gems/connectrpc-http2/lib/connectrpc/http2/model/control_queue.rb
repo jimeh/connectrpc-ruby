@@ -42,19 +42,19 @@ module ConnectRPC
           end
         end
 
-        # `frame` was written. Returns what `writing?` did before.
-        def complete(frame) # rubocop:disable Naming/PredicateMethod -- an action that reports its effect
+        # `frame` was written, or failed to be. Returns what `writing?` did before.
+        def complete(frame, written: true) # rubocop:disable Naming/PredicateMethod -- an action that reports its effect
           entry = @writing.delete(frame) or return false
 
-          settle(entry, true)
+          settle(entry, written)
           true
         end
 
-        # Drops every entry that is not settled yet.
+        # Drops every entry that was not taken. What became of the others is for
+        # their writer to say.
         def clear
-          dropped = @writing.values.concat(@entries)
-          @writing.clear
-          @entries.clear
+          dropped = @entries
+          @entries = []
           dropped.each { |entry| settle(entry, false) }
         end
 

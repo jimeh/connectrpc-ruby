@@ -190,7 +190,9 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     end
 
     return reset_locally(stream, STREAM_CLOSED) if stream.remote_ended
-    return reset_locally(stream, FLOW) if total > stream.receive_window
+    # Section 6.9.1: empty frames need no credit, also when SETTINGS made the
+    # window negative.
+    return reset_locally(stream, FLOW) if total.positive? && total > stream.receive_window
 
     stream.receive_window -= total
     return reset_locally(stream, PROTOCOL) if stream.received == :head || (stream.bodiless && size.positive?)
@@ -296,7 +298,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return unless stream&.handed
     return false unless stream.live?
 
-    reset_locally(stream, code)
+    # Section 8.7: from a server this code says that it did not act on the request.
+    server? && code == REFUSED ? refuse(stream, false) : reset_locally(stream, code)
     true
   end
 

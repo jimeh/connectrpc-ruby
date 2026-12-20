@@ -139,12 +139,17 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "closed streams" do
     end
   end
 
-  # Each of these ends the connection, before or while it is decoded.
+  # Each of these ends the connection, while it is read, before it is decoded or
+  # during that.
   {
     "a corrupt block" => [codes::COMPRESSION_ERROR, ->(peer) { peer.raw(0x1, 0x4, 1, "\xff") }],
     "a literal over our limit" => [codes::COMPRESSION_ERROR, ->(peer) { peer.headers(1, [["x-a", "v" * 501]]) }],
     "padding over its size" => [codes::PROTOCOL_ERROR, ->(peer) { peer.raw(0x1, 0xc, 1, "\5ab") }],
-    "a truncated priority" => [codes::FRAME_SIZE_ERROR, ->(peer) { peer.raw(0x1, 0x24, 1, "\0" * 4) }]
+    "a truncated priority" => [codes::FRAME_SIZE_ERROR, ->(peer) { peer.raw(0x1, 0x24, 1, "\0" * 4) }],
+    "a payload over the frame size" => [codes::FRAME_SIZE_ERROR, ->(peer) { peer.raw(0x1, 0x4, 1, "\0" * 16_385) }],
+    "a CONTINUATION of another stream" => [codes::PROTOCOL_ERROR, lambda do |peer|
+      peer.bytes([0, 0, 0x1, 0, 1].pack("CnCCN") + [0, 0, 0x9, 0x4, 3].pack("CnCCN"))
+    end]
   }.each do |name, (code, send)|
     it "records HEADERS with #{name} as evidence against a retry" do
       [[:refused, ->(peer) { peer.rst_stream(1, codes::REFUSED_STREAM) }], [:refused, ->(peer) { peer.goaway(0) }],
@@ -158,6 +163,22 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "closed streams" do
         expect_connection_error(peer, code)
       end
     end
+  end
+
+  it "records HEADERS that the transport cut off" do
+    peer = client
+    stream = peer.request
+    peer.rst_stream(1, codes::REFUSED_STREAM)
+    peer.bytes([0, 9, 0x1, 0x4, 1].pack("CnCCN"))
+    expect([peer.model.state, stream.outcome.result, stream.outcome.unprocessed?]).to eq([:closed, :refused, false])
+  end
+
+  it "does not take another frame that cannot be read as an answer" do
+    peer = client
+    stream = peer.request
+    peer.rst_stream(1, codes::REFUSED_STREAM)
+    peer.raw(0x0, 0, 1, "\0" * 16_385)
+    expect([peer.model.state, stream.outcome.unprocessed?]).to eq([:failing, true])
   end
 
   it "records HEADERS that arrive before the server's SETTINGS" do

@@ -234,6 +234,16 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "stream states" do
       expect(peer.take_events.first).to eq([:admit, 5])
     end
 
+    it "holds the slot of a stream refused after admission until the reset is written" do
+      peer = server(settings: local(max_concurrent_streams: 1))
+      stream = peer.headers(1)
+      peer.model.reset(stream, codes::REFUSED_STREAM)
+      expect(peer.model.stream_count).to eq(1)
+      peer.headers(3)
+      expect_resets(peer, [1, codes::REFUSED_STREAM], [3, codes::REFUSED_STREAM])
+      expect([peer.model.stream_count, peer.headers(5).state]).to eq([0, :open])
+    end
+
     it "refuses no stream after accept, and any code but REFUSED_STREAM still resets it" do
       peer = server
       stream = peer.headers(1)

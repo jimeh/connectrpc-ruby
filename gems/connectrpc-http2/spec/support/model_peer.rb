@@ -66,10 +66,19 @@ class ModelPeer
     @model.receive(frame) if frame
   end
 
+  # Keeps the header of the frame that `read_frame` fails on.
+  class Framer < Protocol::HTTP2::Framer
+    attr_reader :header
+
+    def read_header = @header = super
+  end
+
   def read(string)
-    Protocol::HTTP2::Framer.new(StringIO.new(string)).read_frame(@model.receive_frame_size)
+    framer = Framer.new(StringIO.new(string))
+    framer.read_frame(@model.receive_frame_size)
   rescue StandardError => e
-    @model.receive_error(e)
+    _, type, _, id = framer.header
+    @model.receive_error(e, type: type, stream_id: id)
     nil
   end
 
