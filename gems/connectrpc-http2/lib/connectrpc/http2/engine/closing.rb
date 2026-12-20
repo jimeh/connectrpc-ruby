@@ -39,6 +39,19 @@ module ConnectRPC
           nil
         end
 
+        # Cancelling or joining a task yields, and this task can be cancelled
+        # there any number of times. Repeats the block until it got to its end,
+        # and then passes the cancel on.
+        def despite_cancels
+          begin
+            yield
+          rescue ::Async::Cancel => e
+            cancel = e
+            retry
+          end
+          raise cancel if cancel
+        end
+
         private
 
         def initialize_closing
@@ -110,19 +123,6 @@ module ConnectRPC
           raise # This task's: waiting for a cancelled one raises nothing.
         rescue Exception # rubocop:disable Lint/RescueException -- its own task reports it
           nil
-        end
-
-        # Cancelling or joining a task yields, and this task can be cancelled
-        # there any number of times. Repeats the block until it got to its end,
-        # and then passes the cancel on.
-        def despite_cancels
-          begin
-            yield
-          rescue ::Async::Cancel => e
-            cancel = e
-            retry
-          end
-          raise cancel if cancel
         end
       end
     end

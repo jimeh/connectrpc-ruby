@@ -1545,9 +1545,17 @@ has begun, how the peer leaves no longer matters, so `run` returns nil even if t
 cuts the blocked reply to a rejected request. And `drain` can return while the last
 frame of a stream is still being written, as the connection has ended by then.
 
-A block can also outlive `run` in one case: it defers its own cancel and then waits
-for something that the end of the connection does not end, and `run` is cancelled
-more than once. The block then can get one cancel, where it needs two.
+`run` gives each block the cancels it needs before it returns, however often its
+task is cancelled: one before the close, and a second once the connection is
+closed for a block that deferred the first. A block that is writing defers its
+first, so the second cannot cut a frame. Cancels of `run`'s task wait for that
+close, which a timeout bounds: one second for the close that `run` starts, or the
+timeout of a `close` that came first. Once its task has been cancelled twice while
+it shuts down, `run` returns without waiting for the blocks to end. A block can
+outlive it then if it yields while it ends, as a write does that hands its turn on
+to the next writer, or for good if it ignores its cancels, such as one that rescues
+them or defers again after the second. Async cancels such a block once more when
+`run`'s task ends cancelled.
 
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is
