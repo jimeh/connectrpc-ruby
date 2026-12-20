@@ -99,6 +99,8 @@ module ConnectRPC
         # What is queued and not settled, in order. See ControlQueue::Entry.
         def pending = @control.pending
         def frames_lost? = @control.lost?
+        # Whether a frame from a `commit_*` method is being written.
+        def writing? = !@committed.nil?
         # Whether the connection ended, by an error (its GOAWAY may still be
         # queued) or with its transport.
         def ended? = @failing || @closed
@@ -170,10 +172,11 @@ module ConnectRPC
         end
 
         # Stops taking streams and queues a GOAWAY. Returns the last stream id,
-        # which the first call decides. A client's is 0, as servers open none.
+        # which the first call decides, or the end of the connection. A client's
+        # is 0, as servers open none.
         def goaway(code = ErrorCode::NO_ERROR, debug = "")
           Model.check_code(code)
-          return @cutoff if ended?
+          return @cutoff || @highest_id if ended?
 
           @cutoff ||= @highest_id
           debug = debug.b.freeze
@@ -212,7 +215,8 @@ module ConnectRPC
           fail_connection(code, message, debug: debug.b.freeze, cause: cause)
         end
 
-        # The transport is gone, or was closed if `error` is nil.
+        # The transport is gone, or was closed if `error` is nil. Then `error`
+        # becomes the one that the peer gave with GOAWAY, if it gave one.
         def lose(error) = close_connection(error && lost_error(error))
 
         # The next control frame to write, or nil. Its effects that follow wire
@@ -272,7 +276,7 @@ module ConnectRPC
 
         # Remembers which stream `frame` is for until it is written.
         def committed(stream, frame)
-          stream.add_frame
+          stream.record.add_frame
           @committing = stream
           @committed = frame
         end
@@ -286,7 +290,7 @@ module ConnectRPC
         end
 
         def settle_frame(stream)
-          @sink.stream_settled(stream) if stream.settle_frame
+          @sink.stream_settled if stream.record.settle_frame && stream.closed?
         end
 
         def client? = @role == :client
@@ -335,17 +339,19 @@ module ConnectRPC
           stream.record.decide(result, code: code, error: error)
           close(stream, :reset, error)
           holds_slot = client? || result == :refused
-          enqueue_reset(stream.id, stream.closing, code, holds_slot: holds_slot, stream: stream)
+          enqueue_reset(stream.id, stream.closing, code, holds_slot: holds_slot, record: stream.record)
           notify_closed([stream])
         end
 
-        def enqueue_reset(id, closing, code, holds_slot: false, stream: nil)
+        # `record` is that of a stream that someone may still hold. The frame can
+        # wait for long, so it does not keep the stream, with its headers.
+        def enqueue_reset(id, closing, code, holds_slot: false, record: nil)
           @closed_with_slot += 1 if holds_slot
-          stream&.add_frame
+          record&.add_frame
           settled = lambda do |written|
-            stream.record.reset_written = true if stream && written
+            record.reset_written = true if record && written
             free_slot if holds_slot
-            settle_frame(stream) if stream
+            @sink.stream_settled if record&.settle_frame
           end
           enqueue_on_closed(id, closing, settled) do
             frame = ::Protocol::HTTP2::ResetStreamFrame.new(id)
@@ -428,8 +434,10 @@ module ConnectRPC
           @control.clear
           return if failed
 
-          @error = error
-          end_streams(error || lost_error(nil))
+          lost = error || lost_error(nil)
+          # Without an error of ours, the peer's still stands.
+          @error = error || (lost if @peer_error_code)
+          end_streams(lost)
         end
 
         # A stream without an id never reached the peer, so it stays unsent.
@@ -439,6 +447,8 @@ module ConnectRPC
             stream.record.decide(stream.id ? :connection_lost : :unsent, error: error)
             close(stream, :reset, error)
           end
+          # Also those that closed before and that nobody released.
+          @records.clear
           @sink.queued if goaway
           streams.each { |stream| @sink.stream_closed(stream) }
           @sink.ended(@error)

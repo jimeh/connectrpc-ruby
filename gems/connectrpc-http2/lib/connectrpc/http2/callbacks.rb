@@ -45,10 +45,13 @@ module ConnectRPC
       def run
         return if @running || @steps.positive? || ::Fiber.current.equal?(@writer)
 
-        drain
-        fatal = @fatal or return
-        @fatal = nil
-        raise fatal
+        begin
+          drain
+        ensure
+          fatal = @fatal
+          @fatal = nil
+          raise fatal if fatal
+        end
       end
 
       # Calls back now. Returns nil if that raised.
@@ -69,8 +72,10 @@ module ConnectRPC
         while (callable, arguments = take)
           isolate { callable.call(*arguments) }
         end
+        done = true
       ensure
-        @running = false
+        # A callback can also leave with `throw`, which waits for the others.
+        done ? @running = false : drain
       end
 
       def take

@@ -3,6 +3,92 @@
 RSpec.describe ConnectRPC::HTTP2::ServerConnection do
   codes = ConnectRPC::HTTP2::ErrorCode
 
+  describe "the number of blocks at once" do
+    # Serves with blocks that go on after the client reset their streams, until
+    # `release` is signalled with an id.
+    def serve_resets(limit, ids)
+      started = []
+      release = Hash.new { |conditions, id| conditions[id] = Async::Condition.new }
+      pair = connect(settings: { max_concurrent_streams: limit }) do |stream|
+        started << stream.id
+        release[stream.id].wait
+      end
+      ids.each do |id|
+        pair.peer.headers(id, end_stream: true)
+        eventually("stream #{id}") { started.include?(id) }
+        pair.peer.rst_stream(id)
+      end
+      [pair, started, release]
+    end
+
+    def settle(pair)
+      pair.peer.ping("12345678")
+      pair.peer.take(:ping_ack)
+    end
+
+    it "is at most the stream limit, also when the client resets every stream" do
+      reactor do
+        pair, started, release = serve_resets(2, [1, 3])
+        pair.peer.headers(5, end_stream: true)
+        pair.peer.headers(7, end_stream: true)
+        settle(pair)
+        expect([started, pair.connection.stream_count]).to eq([[1, 3], 2])
+        # The waiting streams hold their slots, and lose them when they close.
+        pair.peer.headers(9)
+        expect(pair.peer.take_one).to eq([:rst_stream, 9, codes::REFUSED_STREAM])
+        pair.peer.rst_stream(5)
+        settle(pair)
+        release[1].signal
+        eventually("the next stream") { started.size == 3 }
+        expect([started, pair.connection.stream_count]).to eq([[1, 3, 7], 1])
+      end
+    end
+
+    it "has no limit without a stream limit" do
+      reactor do
+        _, started, = serve_resets(nil, (1..241).step(2).to_a)
+        expect(started.size).to eq(121)
+      end
+    end
+
+    it "does not keep `run` from seeing the end of the connection, or the client's GOAWAY" do
+      reactor do
+        pair, started, = serve_resets(1, [1])
+        pair.peer.headers(3)
+        settle(pair)
+        pair.peer.abort
+        expect(pair.running.wait).to be_a(ConnectRPC::HTTP2::ConnectionError)
+        expect(started).to eq([1])
+
+        pair, started, release = serve_resets(1, [1])
+        pair.peer.headers(3, end_stream: true)
+        pair.peer.goaway(0)
+        settle(pair)
+        pair.peer.rst_stream(3)
+        expect(pair.peer.take_one).to eq([:goaway, 3, codes::NO_ERROR, ""])
+        expect([started, pair.running.running?]).to eq([[1], true])
+        release[1].signal
+        pair.peer.leave
+        expect(pair.running.wait).to be_nil
+      end
+    end
+
+    it "still serves the streams that wait when the connection stops taking more" do
+      reactor do
+        pair, started, release = serve_resets(1, [1])
+        pair.peer.headers(3, end_stream: true)
+        settle(pair)
+        pair.connection.goaway
+        pair.peer.take(:goaway)
+        release[1].signal
+        eventually("the stream that waited") { started == [1, 3] }
+        release[3].signal
+        pair.peer.leave
+        expect(pair.running.wait).to be_nil
+      end
+    end
+  end
+
   %i[tcp tls].each do |transport|
     describe "serving over #{transport}" do
       it "carries content and trailers both ways at once, and several streams" do

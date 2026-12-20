@@ -198,6 +198,28 @@ RSpec.describe ConnectRPC::HTTP2::ServerStream, "flow control" do
       end
     end
 
+    it "goes on waiting, with the same timer, when another reader takes the content" do
+      { "more" => ->(pair, _) { pair.peer.data(1, "more") }, http2::TimeoutError => ->(_, clock) { clock.advance(2) },
+        http2::StreamError => ->(pair, _) { pair.peer.rst_stream(1) } }.each do |expected, ending|
+        clock = ManualClock.new
+        reactor do |task|
+          pair = connect(clock: clock, limits: { frame_write_timeout: nil })
+          stream = open_stream(pair)
+          readers = Array.new(2) { task.async(finished: false) { stream.read(timeout: 5) } }
+          clock.advance(3)
+          pair.peer.data(1, "one")
+          eventually("the first reader") { readers.any?(&:finished?) }
+          eventually("the second reader") { clock.pending == [2] }
+          first, second = readers.sort_by { |reader| reader.finished? ? 0 : 1 }
+          expect([first.wait, second.running?]).to eq(["one", true])
+          ending.call(pair, clock)
+          next expect(second.wait).to eq(expected) if expected.is_a?(String)
+
+          expect { second.wait }.to raise_error(expected)
+        end
+      end
+    end
+
     it "times a read that has no content, and only that" do
       clock = ManualClock.new
       reactor do |task|

@@ -229,8 +229,13 @@ module ConnectRPC
 
           Model.check_reply(reply, fields)
           closing.complete! if ended
-          enqueue_on_closed(id, closing) { headers_frame(id, reply, true) }
+          enqueue_reply(id, closing, reply)
           enqueue_reset(id, closing, over_limit ? ErrorCode::NO_ERROR : ErrorCode::PROTOCOL_ERROR) unless ended
+        end
+
+        # Apart from `reject`, so that the queued block does not keep `fields`.
+        def enqueue_reply(id, closing, reply)
+          enqueue_on_closed(id, closing) { headers_frame(id, reply, true) }
         end
 
         def malformed(stream, message) = close_with_reset(stream, ErrorCode::PROTOCOL_ERROR, message)
@@ -259,7 +264,7 @@ module ConnectRPC
           when :protocol_error then return fail_connection(ErrorCode::PROTOCOL_ERROR, "Stream id was skipped")
           when :answer
             if @closed_streams.answer?(id, closing, memory_limit)
-              enqueue_reset(id, closing, ErrorCode::STREAM_CLOSED, stream: @records[id])
+              enqueue_reset(id, closing, ErrorCode::STREAM_CLOSED, record: @records[id]&.record)
             end
           end
           closing

@@ -615,8 +615,14 @@ The engine also specifies:
 - **Stream limit.** Our own `MAX_CONCURRENT_STREAMS` is enforced before the
   peer's ACK, as today.
 - **GOAWAY received by the server.** The server records it, keeps serving
-  open streams and retires the connection when they finish. It is not an
-  error.
+  open streams and retires the connection when they finish. With NO_ERROR that
+  is a clean end. Any other code becomes the connection's error once the
+  connection ends without one of its own, however the peer closes it.
+- **A queued frame keeps only what it needs.** A peer that does not read can
+  have 1,024 control frames queued, so none refers to the frame, stream or
+  header list that caused it. A reset keeps the stream's record and a window
+  update its stream id. A SETTINGS ACK keeps at most two table sizes, the
+  smallest and the last.
 
 Connection states, and the actor that decides each transition:
 
@@ -908,7 +914,7 @@ supplies it.
 | Undispatched streams per connection | Never above the stream limit: a stream reset before dispatch leaves the queue at once | async-http enqueues at HEADERS and skips closed streams only at dequeue, which grew to 227,160 entries under rapid reset before #353. Its checkpoint now lets the queue drain every 32 frames | Dispatch queue | #359 |
 | Peer resets of streams not yet dispatched | Provisional. Proposed: a net early-reset counter that rises when the peer resets a stream before dispatch and falls, not below zero, when a stream of that connection is dispatched. Over the limit, GOAWAY `ENHANCE_YOUR_CALM`. The limit is set in phase 3 and must exceed twice the stream limit, the legitimate burst #359 names (see below) | h2's 20 is a gauge of reset streams still in its accept queue (see [reference implementations](#reference-implementations)). net/http counts early resets only once a connection reaches its handler cap. grpc-go blocks the reader on its handler quota | Reader, on RST_STREAM for an undispatched stream | #359 |
 | Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused. Whether resets that answer DATA on closed streams count is open question 12 | #359 |
-| Running handlers | `max_requests: 128` host-wide (unchanged) | No cap in Go; the grpc gem uses a 30-thread pool | `ServerSession` | existing |
+| Running handlers | `max_requests: 128` host-wide (unchanged). The engine gem's `run` also starts no more blocks per connection than the stream limit | No cap per process in Go, but x/net starts at most `MAX_CONCURRENT_STREAMS` handlers per connection (`serverConn.scheduleHandler`); the grpc gem uses a 30-thread pool | `ServerSession`; `ServerConnection#run` | existing |
 | Concurrent streams | `max_concurrent_streams: 100`, at most `max_requests`, enforced before the ACK, `REFUSED_STREAM` | net/http 250; grpc-go `MaxUint32`; C-core unlimited | Reader at HEADERS | existing |
 | Field list size | 64 KiB, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as name + value + 32 while decoding; over the limit, keep decoding to stay in sync and refuse the stream: 431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC, trailers and an incomplete request. A fragment larger than twice (the unused budget plus the limit), or any further fragment once the list is over, ends the connection with `PROTOCOL_ERROR` | net/http about 1 MiB; grpc-go 1.85 16 MiB (an 8 KiB switch exists, off by default); C-core 8 KiB soft, 16 KiB hard; h2 16 MiB | #354's bounded collector inside the decode step | #354 (merged, current stack) |
 | Encoded field block | At most 8 CONTINUATIONs, so 147,456 bytes at our frame size | Go fails the connection when a fragment exceeds twice the remaining field budget | protocol-http2 frame layer (`Continued::LIMIT`) | report F9 |
@@ -1496,15 +1502,15 @@ the failed write, so the adapter can keep today's narrower rule.
 
 | Method | Yields | Meaning |
 | --- | --- | --- |
-| `run { \|stream\| }` (server) | yes | `handshake`, `start`, a task per stream, then cancel and join those tasks and `close`. nil, or the `ConnectionError` |
+| `run { \|stream\| }` (server) | yes | `handshake`, `start`, a task per stream, then cancel and join those tasks and `close`. No more of those tasks run at once than our `max_concurrent_streams`; nil means no bound. nil, or the `ConnectionError`; nil also when `close` or `stop` without an error ended its handshake |
 | `handshake(timeout:)`, `start(parent:)`, `accept` | yes | The parts of `run` |
 | `reserve` (client) | no | A stream with no id; takes a slot, writes nothing. Raises `UnavailableError`; never waits |
-| `goaway(code = NO_ERROR, debug: "")` | no | Freezes and returns the cutoff, queues GOAWAY. Never raises a cutoff. The connection goes on, whatever the code; `abort` is the way to fail it |
+| `goaway(code = NO_ERROR, debug: "")` | no | Freezes and returns the cutoff, queues GOAWAY. Never raises a cutoff. After the connection ended without one, returns the highest stream id and does nothing else. The connection goes on, whatever the code; `abort` is the way to fail it |
 | `goaway_notice(debug: "")` | no | GOAWAY at 2^31-1; freezes nothing |
 | `ping(payload)` | no | Queues a PING; the ACK reaches the observer |
-| `flush(timeout: nil)` | yes | True once every frame queued so far is written, false if any was dropped |
+| `flush(timeout: nil)` | yes | True once every frame queued so far is written or no longer needed, false if the connection ended first. Raises `TimeoutError` if `timeout` expires |
 | `abort(code, debug: "")` | no | Connection error: closes every stream, the GOAWAY is the last frame |
-| `drain(timeout:, debug: "")` | yes | Two-phase GOAWAY, then waits for streams. A client sends one GOAWAY |
+| `drain(timeout:, debug: "")` | yes | Two-phase GOAWAY, then waits until no stream is open and the last frame of each is written or dropped, resets as well. A client sends one GOAWAY |
 | `close(error = nil, timeout: 1)` | yes | Does not wait for streams. Writes a final GOAWAY within `timeout`, stops and joins the engine's tasks, closes the IO. Idempotent. Never waits for the calling task |
 | `stop(error = nil)` | yes | Partial shutdown: closes every stream and runs its `on_close`, then cancels the engine's tasks. No GOAWAY; leaves the IO alone |
 | `tasks`, `writers` | no | The engine's tasks; caller tasks writing or waiting for the write guard |
@@ -1512,14 +1518,21 @@ the failed write, so the adapter can keep today's narrower rule.
 | `open?`, `error`, `goaway_received`, `peer_settings`, `stream_count` | no | State |
 | `reusable?`, `available?` (client) | no | Can ever, and can now, take another stream. `reusable?` is false for good after either side's GOAWAY, the last id or a failure |
 
+The bound on `run`'s tasks is for a client that resets its requests: that frees
+the stream's slot at once, but the task and the content it buffered stay until it
+ends. x/net has the same bound. A stream that waits for a task keeps its slot, so
+the stream limit also bounds how many wait. A host that calls `accept` itself,
+such as `ServerSession`, sets its own bound.
+
 A caller that needs to know when exactly one GOAWAY or PING is written calls
 `flush` in a task that it starts right after queueing the frame. Async runs a new
 task at once, so nothing else can be queued before the `flush`, and later frames
 do not extend it. `shutdown_spec.rb` holds this.
 
-`flush` returns false also for a frame that was dropped because it was no longer
-needed, such as the window update of a stream that ended. Whether that should
-count as true is [open question 14](#open-questions-for-jim).
+A frame that is no longer needed, such as the window update of a stream that
+ended, is dropped and counts as written
+([question 14](#open-questions-for-jim)). An expired `timeout` raises
+`TimeoutError`; the frames stay queued.
 
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is
@@ -1897,8 +1910,8 @@ behind the seam.
   (`http2:h2spec`), which meets the [target](#h2spec-target) with 145 of 147 on
   both transports and both Rubies; socket-level specs for flow control,
   callbacks, cancellation, shutdown in every state and leaks.
-- **Built:** about 1,070 lines of code and 335 of comments, more than the 700 to
-  1,000 estimated. The model changes take about 125 of them. The rest of the
+- **Built:** about 1,140 lines of code and 380 of comments, more than the 700 to
+  1,000 estimated. The model changes take about 150 of them. The rest of the
   excess is the approved API itself (two public classes), shutdown from every
   state and under cancellation, and the watchdog's second job, the control
   queue's deadline. Decisions made on the way:
@@ -1918,7 +1931,20 @@ behind the seam.
   - After `close`'s GOAWAY the peer has one second to leave, as x/net's
     `goAwayTimeout`, so a TCP reset does not destroy the GOAWAY.
   - A transport that is reset after the peer's GOAWAY with NO_ERROR, with no
-    stream open, is a clean end.
+    stream open, is a clean end. After a GOAWAY with another code, a connection
+    that ends without an error of its own reports that code, also from `close`
+    and `stop`.
+  - A committed frame is written, or the connection ends, whatever leaves the
+    write: an exception, a cancel, or an observer's `throw`.
+  - A callback that raises something other than a StandardError, such as
+    `Async::Cancel`, or that uses `throw`, does not keep the other callbacks or
+    any step of the shutdown from running. Only then does it reach the caller.
+  - The connection ends when its reader or its control writer ends for any
+    reason, such as a cancel from outside.
+  - The task that closes the connection also cancels `run`'s blocks. Each cancel
+    yields, and `run`'s own task can be cancelled there any number of times.
+  - The model drops its streams when the connection ends. A stream that the
+    caller holds keeps its outcome and the content that arrived.
   - A single header string over the field list limit is a connection error, as in
     the bounded collector, so `reject` never sees it. `reject` gets a list whose
     sum is over the limit.
@@ -2327,12 +2353,11 @@ C-core figures beyond the issues and the report.
       server resets only the stream, and grpc-go's does not check.
     - In the client, HEADERS, WINDOW_UPDATE and RST_STREAM on an id that was never
       opened end the connection, as §5.1 requires. Both Go clients ignore them.
-14. **What `flush` says about a frame that was not needed.** A queued window
-    update is dropped when its stream ends first. [D9](#api-connections) says
-    `flush` is false if any frame was dropped, and the engine does that. Count
-    such a frame as written instead (recommended: nothing was lost, and a caller
-    that flushes a GOAWAY would otherwise see false for a reason that has nothing
-    to do with it)? It is one line in `ServerConnection`.
+14. **What `flush` says about a frame that was not needed.** Answered on
+    2026-12-20: `flush` is true once every frame queued before it is written or no
+    longer needed, and false only if the connection ended first. A queued window
+    update is dropped when its stream ends first. Nothing is lost then, and a
+    caller that flushes a GOAWAY should not see false for it.
 
 ## Sources
 

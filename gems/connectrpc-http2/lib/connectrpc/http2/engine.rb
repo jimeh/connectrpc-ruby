@@ -55,8 +55,9 @@ module ConnectRPC
       # The engine's own tasks that still run.
       def tasks = [*@tasks, @closer].compact.reject(&:finished?)
 
-      # Raises the ConnectionError unless the peer's preface and first SETTINGS
-      # arrived, and ours were written, in time.
+      # Raises a ConnectionError unless the peer's preface and first SETTINGS
+      # arrived, and ours were written, in time. It is not the connection's
+      # error if that was closed without one.
       def handshake(timeout)
         raise StateError, "The handshake already started, or the connection ended" if @handshake || over?
 
@@ -78,15 +79,14 @@ module ConnectRPC
         launch_reader(parent) unless over?
       end
 
-      # :written, :obsolete if a frame queued before this call was dropped as
-      # unnecessary, or :lost if the connection ended before one was written.
-      # nil at the deadline.
+      # :done once each frame queued before this call is written or no longer
+      # needed, :lost if the connection ended before one was. nil at the deadline.
       def flush(deadline)
         pending = @model.pending
-        result = @model.frames_lost? ? :lost : :written
+        result = @model.frames_lost? ? :lost : :done
         @changes.wait(deadline) do
           while (status = pending.first&.status)
-            result = status unless result == :lost || status == :written
+            result = :lost if status == :lost
             pending.shift
           end
           result if pending.empty?

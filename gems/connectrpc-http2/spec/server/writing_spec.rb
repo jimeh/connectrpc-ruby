@@ -181,6 +181,31 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
     end
   end
 
+  describe "an observer that leaves with `throw` before a frame is written" do
+    frames = {
+      "a head" => ->(stream) { stream.write_headers(PeerFrames::OK, end_stream: true) },
+      "content" => ->(stream) { stream.write("x", end_stream: true) },
+      "trailers" => ->(stream) { stream.write_trailers([%w[x-sum 1]]) },
+      "the end" => :close_write.to_proc
+    }
+    frames.each do |name, write|
+      it "ends the connection, whose HPACK state already has #{name}" do
+        reactor do
+          events = RuntimeHelpers::Events.new
+          pair = connect(observer: events)
+          [1, 3].each { |id| pair.peer.headers(id, end_stream: true) }
+          stream, other = Array.new(2) { pair.connection.accept }
+          stream.write_headers(PeerFrames::OK) unless name == "a head"
+          events.handlers[:stream_writing] = ->(*) { throw :halt, :caught }
+          expect(catch(:halt) { write.call(stream) }).to eq(:caught)
+          expect(pair.connection.error&.cause).to be_an(IOError)
+          expect(stream.wait(timeout: 0)).to have_attributes(result: :complete, end_written?: false)
+          expect { other.write_headers(PeerFrames::OK) }.to raise_error(pair.connection.error)
+        end
+      end
+    end
+  end
+
   describe "the stream's last frame" do
     # One header block that does not fit into the socket.
     def blocked_last_frame(task)

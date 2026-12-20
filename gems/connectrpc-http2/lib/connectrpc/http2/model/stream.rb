@@ -22,7 +22,6 @@ module ConnectRPC
           @send_window = @receive_window = @unconsumed = @credit = 0
           @headers_only = @accepted = @discarding = @released = @tunnel = @credit_queued = false
           @end_reported = false
-          @frames = 0
         end
 
         def state
@@ -58,7 +57,7 @@ module ConnectRPC
         def released? = @released
         # Whether it is closed and none of its frames is still to be written or
         # dropped.
-        def settled? = closed? && @frames.zero?
+        def settled? = closed? && @record.settled?
         # A successful CONNECT: an ended direction does not end the other.
         def tunnel? = @tunnel
 
@@ -86,11 +85,6 @@ module ConnectRPC
           @error = error
           @closing = Closing.new(how)
         end
-
-        # A frame of the stream was committed or queued, and then written or
-        # dropped. `settle_frame` returns `settled?`.
-        def add_frame = @frames += 1
-        def settle_frame = (@frames -= 1).zero? && closed? # rubocop:disable Naming/PredicateMethod
 
         def adjust_send_window(bytes) = @send_window += bytes
         def adjust_receive_window(bytes) = @receive_window += bytes

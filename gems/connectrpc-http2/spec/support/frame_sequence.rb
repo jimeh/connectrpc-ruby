@@ -98,7 +98,7 @@ module FrameSequence
     def ping_acknowledged(_payload) = @events << [:ping_acknowledged]
     def goaway(*) = @events << [:goaway]
     def ended(_error) = @events << [:ended]
-    def stream_settled(_stream) = :ignored
+    def stream_settled = :ignored
     def writable = :ignored
     def queued = :ignored
 

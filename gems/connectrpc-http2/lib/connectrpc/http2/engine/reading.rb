@@ -14,18 +14,45 @@ module ConnectRPC
 
         private
 
-        def exchange_prefaces
+        # In a task, so that closing the connection can end it as well.
+        def exchange_prefaces_by(deadline)
+          launch(::Async::Task.current) do |task|
+            @handshake = task
+            exchange_prefaces
+          end
+          @changes.wait(deadline) { @shaken }
+        ensure
+          abandon_handshake unless @shaken
+        end
+
+        # It can be blocked on the socket, so shut that down.
+        def abandon_handshake
+          lose(TimeoutError.new("The handshake did not finish"))
+        ensure
+          @transport.shutdown
+          join(@handshake)
+        end
+
+        def exchange_prefaces # rubocop:disable Metrics/MethodLength -- one sequence
           if read { @transport.read_preface }
             write_owed
             receive_frame
           end
           # The SETTINGS ACK, or the GOAWAY that says what was wrong.
           write_owed
+          done = true
         rescue *Transport::ERRORS
           nil # The connection's error says it.
         ensure
           @shaken = true
-          @changes.wake
+          done || ended? ? @changes.wake : lose(IOError.new("The handshake was interrupted"))
+        end
+
+        def launch_reader(parent)
+          launch(parent) do |task|
+            @reader = task
+            read_input
+          end
         end
 
         def read_input
@@ -37,8 +64,8 @@ module ConnectRPC
           drop_input
         ensure
           # Also when this task was cancelled, as nothing is read from now on.
-          lose(IOError.new("The connection's reader stopped")) unless ended?
           @input_ended = true
+          ended? ? @changes.wake : lose(IOError.new("The connection's reader stopped"))
         end
 
         # Closing a socket with unread input resets it, and the peer could lose

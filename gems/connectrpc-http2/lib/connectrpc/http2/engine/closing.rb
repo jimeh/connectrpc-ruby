@@ -16,26 +16,24 @@ module ConnectRPC
         end
 
         # Ends the connection and cancels the engine's tasks, without a GOAWAY.
-        # A task that is writing defers its first cancel.
         def stop(error)
           @stopping = true
           lose(error)
-          running = @tasks.reject { |task| task.finished? || task.current? }
-          running.each(&:cancel)
-          running.each { |task| task.cancel if task.cancel_deferred? }
-          nil
+        ensure
+          cancel_tasks
         end
 
         # A task of its own does the work, so it finishes whatever happens to the
-        # callers. They defer a cancel until it is done.
-        def close(error, timeout)
+        # callers. They defer a cancel until it is done. The block, if any, comes
+        # first.
+        def close(error, timeout, &first)
           caller = ::Async::Task.current
           deadline = @changes.deadline(timeout)
           started = !@closer
           @reason = error if started
-          @closer ||= ::Async::Task.new(caller, transient: true, finished: false) { shut_down(deadline) }
+          @closer ||= ::Async::Task.new(caller, transient: true, finished: false) { shut_down(deadline, first) }
           caller.defer_cancel do
-            @closer.run if started
+            started ? @closer.run : first&.call
             @closer.wait
           end
           nil
@@ -59,64 +57,48 @@ module ConnectRPC
           task.run
         end
 
-        def launch_control(parent)
-          launch(parent) do |task|
-            @control = task
-            write_control
-          end
-        end
-
-        def launch_reader(parent)
-          launch(parent) do |task|
-            @reader = task
-            read_input
-          end
-        end
-
-        # In a task, so that closing the connection can end it as well.
-        def exchange_prefaces_by(deadline)
-          launch(::Async::Task.current) do |task|
-            @handshake = task
-            exchange_prefaces
-          end
-          @changes.wait(deadline) { @shaken }
-        ensure
-          abandon_handshake unless @shaken
-        end
-
-        # It can be blocked on the socket, so shut that down.
-        def abandon_handshake
-          lose(TimeoutError.new("The handshake did not finish"))
-          @transport.shutdown
-          join(@handshake)
-        end
-
-        def shut_down(deadline)
+        # What a callback raises in here passes through, and skips no step.
+        def shut_down(deadline, first)
+          despite_cancels(&first) if first
           say_goodbye(deadline) unless @model.state == :closed || (@handshake && !@shaken)
         ensure
-          stop(nil)
-          leave
+          begin
+            stop(nil)
+          ensure
+            leave
+          end
         end
 
         def say_goodbye(deadline)
           step { @model.goaway } unless ended? || @model.cutoff
           # `start` may not have run, or not got far.
           parent = ::Async::Task.current
-          launch_control(parent) unless @control
+          launch_control(parent) unless @control&.running?
           launch(parent) { drop_input } unless @reader
-          return unless %i[written obsolete].include?(flush(deadline))
+          return unless flush(deadline) == :done
 
           linger = @changes.deadline(LINGER)
           @changes.wait([deadline, linger].compact.min) { @input_ended }
         end
 
+        # A task that is writing defers its first cancel.
+        def cancel_tasks
+          despite_cancels do
+            running = @tasks.reject { |task| task.finished? || task.current? }
+            running.reject(&:cancel_deferred?).each(&:cancel)
+            running.select(&:cancel_deferred?).each(&:cancel)
+          end
+        end
+
         # Closes the socket once no fiber uses it.
         def leave
-          @tasks.each { |task| join(task) }
-          # A caller may still be writing.
-          if @callbacks.writer
-            @transport.shutdown
-            @changes.wait { @callbacks.writer.nil? }
+          despite_cancels do
+            @tasks.each { |task| join(task) }
+            # A caller may still be writing.
+            if @callbacks.writer
+              @transport.shutdown
+              @changes.wait { @callbacks.writer.nil? }
+            end
           end
         ensure
           @transport.close
@@ -124,8 +106,23 @@ module ConnectRPC
 
         def join(task)
           task&.wait
-        rescue StandardError
-          nil # Its own task reports it.
+        rescue ::Async::Cancel
+          raise # This task's: waiting for a cancelled one raises nothing.
+        rescue Exception # rubocop:disable Lint/RescueException -- its own task reports it
+          nil
+        end
+
+        # Cancelling or joining a task yields, and this task can be cancelled
+        # there any number of times. Repeats the block until it got to its end,
+        # and then passes the cancel on.
+        def despite_cancels
+          begin
+            yield
+          rescue ::Async::Cancel => e
+            cancel = e
+            retry
+          end
+          raise cancel if cancel
         end
       end
     end

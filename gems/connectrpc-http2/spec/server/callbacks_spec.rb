@@ -113,6 +113,70 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
     end
   end
 
+  it "lets a callback leave with `throw` only once the others ran, with `ended`" do
+    reactor do
+      events = RuntimeHelpers::Events.new
+      pair = connect(observer: events)
+      stream = open_stream(pair)
+      seen = []
+      3.times { |index| stream.on_close { throw :halt, seen.push(index).last } }
+      expect(catch(:halt) { pair.connection.abort(codes::NO_ERROR) }).to eq(2)
+      expect([seen, events.seen.last]).to eq([[0, 1, 2], [:ended, pair.connection.error]])
+    end
+  end
+
+  describe "stream_writing" do
+    ends = { "resets" => :reset.to_proc, "closes" => :close.to_proc }
+    ends.to_a.product(%w[its another]).each do |(verb, ending), whose|
+      it "runs on_close after the frame when it #{verb} #{whose} stream" do
+        reactor do
+          events = RuntimeHelpers::Events.new
+          pair = connect(observer: events)
+          pair.peer.headers(1)
+          stream = pair.connection.accept
+          ended = whose == "its" ? stream : open_stream(pair, 3)
+          log = []
+          ended.on_close do
+            arrived = pair.peer.io.recv_nonblock(1, Socket::MSG_PEEK, exception: false)
+            log << (arrived == :wait_readable ? :before : :after)
+          end
+          events.handlers[:stream_writing] = lambda do |*|
+            ending.call(ended)
+            log << :frame
+          end
+          stream.write_headers(PeerFrames::OK)
+          expect(log).to eq(%i[frame after])
+          expect(Array.new(2) { pair.peer.take_one }).to eq([[:headers, 1, PeerFrames::OK, false],
+                                                             [:rst_stream, ended.id, codes::CANCEL]])
+        end
+      end
+    end
+  end
+
+  # A raise comes from the frame's own writer, or from the reader's task while
+  # the frame is blocked in the socket.
+  %i[stream_writing on_close ping_received].each do |name|
+    it "hands over the whole frame that is being written when #{name} raises" do
+      reactor do |task|
+        events = RuntimeHelpers::Events.new
+        pair = connect(observer: events, buffer: 16_384, peer_settings: { 5 => 1_000_000 })
+        pair.peer.headers(1, end_stream: true)
+        stream = pair.connection.accept
+        raising = ->(*) { raise name.to_s }
+        name == :on_close ? stream.on_close(&raising) : events.handlers[name] = raising
+        fields = [*PeerFrames::OK, ["x-large", "x" * 400_000]]
+        writer = task.async { stream.write_headers(fields, end_stream: true) }
+        await_blocked_write(pair)
+        pair.peer.ping("12345678")
+        eventually("the callback's exception") { pair.connection.error } unless name == :stream_writing
+        expect(writer).to be_running
+        frames = pair.peer.take(:goaway).reject { |frame| frame.first == :ping_ack }
+        expect(frames).to eq([[:headers, 1, fields, true], [:goaway, 1, codes::INTERNAL_ERROR, ""]])
+        expect(pair.connection.error.cause.message).to eq(name.to_s)
+      end
+    end
+  end
+
   it "refuses the stream when admit returns false or raises" do
     [->(_) { false }, ->(_) { raise "no" }].each_with_index do |admit, index|
       reactor do

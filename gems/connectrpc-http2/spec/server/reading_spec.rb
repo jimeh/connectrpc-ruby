@@ -106,19 +106,31 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "reading" do
       end
     end
 
-    it "is the peer's error after a GOAWAY with one, and no error after one without" do
-      reactor do
-        pair = connect(&:read)
-        pair.peer.headers(1)
-        pair.peer.goaway(0, codes::ENHANCE_YOUR_CALM, "too many")
-        pair.peer.close
-        expect(pair.running.wait).to have_attributes(code: codes::ENHANCE_YOUR_CALM, remote?: true)
-        expect(pair.connection.goaway_received).to eq([0, codes::ENHANCE_YOUR_CALM, "too many"])
+    # `rest` lets the server end first, which it does once no stream is left.
+    %i[close abort rest].product([false, true]).each do |ending, busy|
+      it "is the peer's error after a GOAWAY with one, on #{ending} #{busy ? 'with' : 'without'} a stream" do
+        reactor do
+          events = RuntimeHelpers::Events.new
+          pair = connect(observer: events, &:read)
+          pair.peer.headers(1) if busy
+          pair.peer.goaway(0, codes::ENHANCE_YOUR_CALM, "too many")
+          pair.peer.data(1, "", end_stream: true) if busy && ending == :rest
+          pair.peer.public_send(ending)
+          expect(pair.running.wait).to have_attributes(code: codes::ENHANCE_YOUR_CALM, remote?: true)
+          expect(events.named(:ended)).to eq([[:ended, pair.connection.error]])
+          expect(pair.connection.goaway_received).to eq([0, codes::ENHANCE_YOUR_CALM, "too many"])
+        end
+      end
+    end
 
-        pair = connect { nil }
-        pair.peer.goaway(0)
-        pair.peer.abort
-        expect(pair.running.wait).to be_nil
+    it "is no error after a GOAWAY without one" do
+      %i[close abort rest].each do |ending|
+        reactor do
+          pair = connect { nil }
+          pair.peer.goaway(0)
+          pair.peer.public_send(ending)
+          expect(pair.running.wait).to be_nil
+        end
       end
     end
   end

@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "objspace"
+
 # What is decided when a control frame is queued, and what waits until it is
 # published: the engine plan's publication table.
 RSpec.describe ConnectRPC::HTTP2::Model::Connection, "publication" do
@@ -289,6 +291,58 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "publication" do
       streams = [peer.request, peer.request]
       streams.each { |stream| peer.model.reset(stream, codes::CANCEL) }
       expect([peer.model.state, peer.model.stream_count, peer.model.settled]).to eq([:failing, 0, peer.model.queued])
+    end
+  end
+
+  describe "a frame that the peer does not let us write" do
+    large = [["x-large", "v" * 8_000]]
+    table_sizes = Array.new(2_000) { |index| [1, index] }.flatten.pack("nN" * 2_000)
+    # Each leaves one frame in the queue, or two, for what the peer sent.
+    causes = {
+      "SETTINGS ACK" => ->(peer, _) { peer.raw(0x4, 0, 0, table_sizes) },
+      "PING ACK" => ->(peer, _) { peer.ping("12345678") },
+      "reply to a rejected request" => ->(peer, id) { peer.headers(id, [%w[:method GET], *large], end_stream: true) },
+      "reset of a rejected request" => ->(peer, id) { peer.headers(id, [%w[:method GET], *large]) },
+      "reset of a stream" => lambda do |peer, id|
+        peer.headers(id, [*ModelPeer::REQUEST, *large])
+        peer.window_update(id, 0)
+      end,
+      "reset that answers late DATA" => lambda do |peer, id|
+        peer.headers(id, [*ModelPeer::REQUEST, *large])
+        peer.rst_stream(id)
+        peer.data(id)
+      end,
+      "window update of a stream that closed" => lambda do |peer, id|
+        stream = peer.headers(id, [*ModelPeer::REQUEST, *large])
+        peer.data(id, "x" * 16_384)
+        peer.model.consume(stream, 16_384)
+        peer.rst_stream(id)
+      end
+    }
+
+    def occupied
+      3.times { GC.start }
+      ObjectSpace.memsize_of_all
+    end
+
+    causes.each do |name, cause|
+      it "keeps less than 2 KiB for a #{name}" do
+        peer = server(limits: ConnectRPC::HTTP2::Limits.new(connection_window: 10_000_000))
+        peer.drain
+        peer.sink.handlers[:reject] = ->(_) { [%w[:status 431]] } if name.start_with?("reply")
+        peer.sink.handlers[:stream_closed] = ->(stream) { peer.model.release(stream) }
+        settle = lambda do |ids|
+          ids.each { |id| cause.call(peer, (2 * id) + 1) }
+          peer.sink.events.clear
+          peer.streams.clear
+        end
+        settle.call(0...20)
+        before = [peer.model.queued, occupied]
+        settle.call(20...80)
+        queued = peer.model.queued - before.first
+        expect(queued).to be >= 60
+        expect((occupied - before.last) / queued).to be < 2_048
+      end
     end
   end
 

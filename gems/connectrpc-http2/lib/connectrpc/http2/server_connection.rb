@@ -15,10 +15,7 @@ module ConnectRPC
       DRAIN_PING = "\x01\x06\x01\x08\x00\x03\x03\x09".b.freeze
       # How long `drain` waits for its answer.
       DRAIN_SECONDS = 5
-      # What `flush` returns. An obsolete frame was dropped because it became
-      # unnecessary, such as a window update for a stream that ended.
-      FLUSHED = { written: true, obsolete: false, lost: false }.freeze
-      private_constant :DRAIN_PING, :DRAIN_SECONDS, :FLUSHED
+      private_constant :DRAIN_PING, :DRAIN_SECONDS
 
       # Decides about new streams, and holds those that `accept` did not return
       # yet. Internal.
@@ -90,6 +87,9 @@ module ConnectRPC
       # Serves the connection. Each stream gets a task of its own that runs the
       # block and then closes the stream. Returns nil, or the ConnectionError.
       #
+      # No more blocks run at once than our `max_concurrent_streams`: a client
+      # that resets its stream may open another, but the block can still run.
+      #
       # Once no stream can come any more, waits for the blocks that still run.
       # They are cancelled if the connection ends first, or this task is
       # cancelled.
@@ -104,12 +104,10 @@ module ConnectRPC
         begin
           handshake
           start
-          while (stream = accept)
-            serve(stream, blocks, block)
-          end
-          @engine.changes.wait { blocks.empty? || @engine.ended? }
+          serve_streams(blocks, block)
         rescue ConnectionError => e
-          raise unless e.equal?(error)
+          # `handshake` has one of its own if the connection was closed without.
+          raise unless e.equal?(error) || (error.nil? && @engine.ended?)
         ensure
           finish(blocks)
         end
@@ -132,16 +130,10 @@ module ConnectRPC
       # Waits for the next stream. nil once there can be no more: the connection
       # ended, or `goaway` was called. A client that sent GOAWAY may still open
       # streams. When it has none left, this calls `goaway`.
-      def accept
-        loop do
-          stream = @dispatch.take and return stream
-          break if last_stream?
-
-          @engine.changes.wait { !@dispatch.empty? || last_stream? }
-        end
-        goaway unless @engine.model.cutoff
-        nil
-      end
+      #
+      # The stream limit counts open streams only. How many the caller works on,
+      # with those that the client reset, is for the caller to bound.
+      def accept = next_stream { true }
 
       # Takes no more streams, and tells the peer which was the last. Returns its
       # id, which the first call decides. The connection goes on, whatever the
@@ -162,13 +154,14 @@ module ConnectRPC
         nil
       end
 
-      # Waits until the control frames queued before this call are written:
-      # GOAWAY, PING, resets and so on. Returns false if one was dropped.
+      # Waits until each control frame queued before this call (GOAWAY, PING,
+      # resets and so on) is written or no longer needed, such as a window update
+      # for a stream that ended. Returns false if the connection ended first.
       #
       # To wait for one GOAWAY or PING, call this in a task started right after
       # it. Async runs a new task at once, before anything else can be queued.
-      def flush(timeout: nil)
-        FLUSHED.fetch(flushed(@engine.changes.deadline(Timing.check(timeout, :timeout))))
+      def flush(timeout: nil) # rubocop:disable Naming/PredicateMethod -- an action that reports its outcome
+        flushed(@engine.changes.deadline(Timing.check(timeout, :timeout))) == :done
       end
 
       # Fails the connection: closes every stream, and queues a GOAWAY with the
@@ -180,8 +173,8 @@ module ConnectRPC
 
       # Ends the connection without refusing requests that the peer sends
       # meanwhile: announces the GOAWAY, gives the peer a round trip to see
-      # that, sends it, and waits for the streams. `close` is still necessary.
-      # Someone else has to `accept`.
+      # that, sends it, and waits for the streams and their last frames. `close`
+      # is still necessary. Someone else has to `accept`.
       def drain(timeout:, debug: "") # rubocop:disable Metrics -- one sequence
         deadline = @engine.changes.deadline(Timing.check(timeout, :timeout))
         goaway_notice(debug: debug)
@@ -192,8 +185,11 @@ module ConnectRPC
         @engine.changes.wait(answer) { @engine.ended? || @engine.ping_answered? }
         goaway(debug: debug)
         flushed(deadline)
-        @engine.changes.wait(deadline) { @engine.ended? || stream_count.zero? } or
+        # A stream ends before its last frame is written. A reset that ended one
+        # is in the queue.
+        @engine.changes.wait(deadline) { @engine.ended? || (stream_count.zero? && !@engine.model.writing?) } or
           raise TimeoutError, "The streams did not end in time"
+        flushed(deadline)
         nil
       end
 
@@ -229,12 +225,37 @@ module ConnectRPC
 
       private
 
+      # Waits for a stream and for the block to say that there is room for it.
+      def next_stream
+        loop do
+          if @dispatch.empty?
+            break if last_stream?
+          elsif yield
+            return @dispatch.take
+          end
+          @engine.changes.wait { @dispatch.empty? ? last_stream? : yield }
+        end
+        goaway unless @engine.model.cutoff
+        nil
+      end
+
+      # Whether no other can come. The end of the connection empties @dispatch.
       def last_stream?
         @engine.ended? || @engine.model.cutoff || (goaway_received && stream_count.zero?)
       end
 
       def flushed(deadline)
         @engine.flush(deadline) or raise TimeoutError, "The control frames were not written in time"
+      end
+
+      # Returns once no stream can come any more and every block is done.
+      def serve_streams(blocks, block)
+        limit = @engine.model.settings.max_concurrent_streams || Float::INFINITY
+        while (stream = next_stream { blocks.size < limit })
+          serve(stream, blocks, block)
+        end
+        # A block can leave the last frame to a task that it started.
+        @engine.changes.wait { (blocks.empty? && !@engine.model.writing?) || @engine.ended? }
       end
 
       def serve(stream, blocks, block)
@@ -260,14 +281,17 @@ module ConnectRPC
         stream.close
       end
 
-      # A block that is writing defers its first cancel, and only `close` is sure
+      # A block that is writing defers its first cancel, and only closing is sure
       # to end that write. The second cancel ends what else it deferred.
+      #
+      # Each cancel yields, and this task can be cancelled there any number of
+      # times. So the closing task makes them, which starts before the first.
       def finish(blocks)
         ::Async::Task.current.defer_cancel do
-          tasks = blocks.keys
-          tasks.each(&:cancel)
-          close
-          tasks.each { |task| task.cancel if task.cancel_deferred? }
+          @engine.close(nil, 1) do
+            blocks.keys.reject(&:cancel_deferred?).each(&:cancel)
+          end
+          blocks.keys.select(&:cancel_deferred?).each(&:cancel)
           @engine.changes.wait { blocks.empty? }
         end
       end

@@ -40,7 +40,8 @@ module ConnectRPC
 
           condition = ::Async::Condition.new
           @waiting[condition] = ready
-          timer = start_timer(deadline, condition) if deadline
+          timer = new_timer(deadline, condition) if deadline
+          timer&.run
           # Starting the timer yielded, so look again before waiting.
           until (value = ready.call)
             return if expired?(deadline)
@@ -62,15 +63,13 @@ module ConnectRPC
 
         def expired?(deadline) = deadline && @clock.now >= deadline
 
-        def start_timer(deadline, condition)
-          timer = ::Async::Task.new(::Async::Task.current, transient: true, finished: false) do
+        def new_timer(deadline, condition)
+          ::Async::Task.new(::Async::Task.current, transient: true, finished: false) do
             while (left = deadline - @clock.now).positive?
               @clock.sleep(left)
             end
             condition.signal
           end
-          timer.run
-          timer
         end
       end
     end

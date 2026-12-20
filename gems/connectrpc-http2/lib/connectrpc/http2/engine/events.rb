@@ -17,7 +17,7 @@ module ConnectRPC
           @dispatch.closed(state)
         end
 
-        def stream_settled(_state) = @sends.wake
+        def stream_settled = @sends.wake
 
         def writable
           count_streams

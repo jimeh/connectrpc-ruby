@@ -35,7 +35,7 @@ module ConnectRPC
       # again. Content that arrived before the peer's END_STREAM is still
       # returned after a reset, and dropped if the reset came first.
       def read(timeout: nil)
-        await_content(Timing.check(timeout, :timeout)) unless readable?
+        await_content(timeout)
         raise StateError, "The stream's content is no longer read" if @unwanted
 
         if (bytes = @buffer.shift)
@@ -92,8 +92,8 @@ module ConnectRPC
       def close_read
         @unwanted = true
         @buffer.clear
-        @engine.step { model.discard(@state) }
         @arrivals&.wake
+        @engine.step { model.discard(@state) }
         nil
       end
 
@@ -111,9 +111,9 @@ module ConnectRPC
         @engine.step do
           model.reset(@state, @state.record.result == :complete ? ErrorCode::NO_ERROR : ErrorCode::CANCEL)
           model.release(@state)
+          close_read
+          @callbacks.clear
         end
-        close_read
-        @callbacks.clear
         nil
       end
 
@@ -166,8 +166,13 @@ module ConnectRPC
       def readable? = @unwanted || !@buffer.empty? || @state.remote_ended? || @state.closed?
 
       def await_content(timeout)
-        @arrivals ||= Timing::Waits.new(@engine.clock)
-        @arrivals.wait(@arrivals.deadline(timeout)) { readable? } or raise TimeoutError, "No content arrived in time"
+        deadline = nil
+        until readable?
+          @arrivals ||= Timing::Waits.new(@engine.clock)
+          deadline ||= @arrivals.deadline(Timing.check(timeout, :timeout))
+          # Another reader can take the content before this one goes on.
+          @arrivals.wait(deadline) { readable? } or raise TimeoutError, "No content arrived in time"
+        end
       end
 
       # Writes one frame of `chunk` and returns its size. A sibling can take the

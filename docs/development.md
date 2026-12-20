@@ -1507,11 +1507,14 @@ keeps the reports for comparison.
 
 `mise run http2:h2spec` runs the same cases against the
 [HTTP/2 engine](#http2-engine-development) over h2c and TLS, on its echo server
-and without other ConnectRPC code. Its results have an entry of their own in the
-inventory, `http2`, which replaces the common list. Each target passes 145 cases
-and fails only `5.3.1/1–2`, the self-dependency check that RFC 9113 dropped
-([target](plans/http2-engine.md#h2spec-target)). The `h2spec` task and its
-workflow leave this engine out, as the engine's own CI job runs it.
+and without other ConnectRPC code. The listener waits 0.1 seconds before it
+answers a request. Case `6.3/2` sends a malformed PRIORITY right after a whole
+request, and a stream that already closed would ignore it. The results have an
+entry of their own in the inventory, `http2`, which replaces the common list.
+Each target passes 145 cases and fails only `5.3.1/1–2`, the self-dependency
+check that RFC 9113 dropped ([target](plans/http2-engine.md#h2spec-target)). The
+`h2spec` task and its workflow leave this engine out, as the engine's own CI job
+runs it.
 
 ## Lifecycle campaign
 

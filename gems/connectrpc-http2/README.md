@@ -86,7 +86,8 @@ once the stream closed and its last frame was written or dropped.
 - `StreamError`: this stream was reset. `code` is the HTTP/2 error code, and
   `remote?` is true if the peer sent it.
 - `ConnectionError`: the connection failed or was lost, with every stream on it.
-  `cause` has the exception behind it, if there was one.
+  `cause` has the exception behind it, if there was one. A peer that sends a
+  GOAWAY with an error code also causes one, however it closes after that.
 - `StateError`: the stream's state does not allow the call, such as a second
   final response. `ArgumentError`: the arguments are never valid. Neither changes
   the stream.
@@ -136,13 +137,19 @@ header list and 64 KiB stream windows by default. `Limits` are local:
 
 There is no limit on how long a connection may be idle.
 
+The stream limit counts open streams. A client that resets one may open another
+at once, while the block for the first still runs. `run` therefore starts no more
+blocks at once than `max_concurrent_streams`, and the streams that wait keep
+their places under the limit. With nil it has no bound. A host that calls
+`accept` itself has to bound its own work.
+
 ### Ending a connection
 
 | Method | What it does |
 | --- | --- |
 | `close(error = nil, timeout: 1)` | Sends GOAWAY, gives the peer up to a second to leave, ends every stream, stops the engine's tasks and closes the socket, all within `timeout`. Does not wait for streams. Any task may call it, more than once |
-| `drain(timeout:)` | Announces a GOAWAY, waits a round trip, sends it, and waits for the streams. Then `close` |
-| `goaway` | Takes no more streams. Those that are open go on |
+| `drain(timeout:)` | Announces a GOAWAY, waits a round trip, sends it, and waits until every stream ended and its last frame is written. Then `close` |
+| `goaway` | Takes no more streams, and returns the id of the last one. Those that are open go on |
 | `abort(code)` | Fails the connection with an error code. Then `close` |
 | `stop(error = nil)` | Ends every stream and the engine's tasks, for a caller that closed the socket itself |
 

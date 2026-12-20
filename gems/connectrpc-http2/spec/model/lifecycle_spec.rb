@@ -42,9 +42,34 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "lifecycle" do
     peer.model.abort(codes::INTERNAL_ERROR)
     peer.model.goaway_notice
     peer.model.change_settings(local(max_concurrent_streams: 3))
-    expect([peer.model.goaway, peer.model.reset(stream, codes::CANCEL), peer.drain]).to eq([nil, false, []])
+    expect([peer.model.goaway, peer.model.reset(stream, codes::CANCEL), peer.drain]).to eq([0, false, []])
     expect([peer.model.state, peer.model.error, peer.take_events]).to eq([:closed, nil, []])
     expect { peer.model.reserve }.to raise_error(ConnectRPC::HTTP2::UnavailableError)
+  end
+
+  it "keeps no stream once it ended, while a stream that is held keeps what it got" do
+    peer = server
+    weak = ObjectSpace::WeakMap.new
+    held = peer.headers(1)
+    peer.data(1, "x", end_stream: true)
+    100.times { |index| weak[peer.headers((2 * index) + 3)] = true }
+    peer.model.lose(nil)
+    peer.sink.events.clear
+    peer.streams.clear
+    3.times { GC.start }
+    # The stack can still refer to a few.
+    expect(weak.size).to be < 10
+    expect([held.outcome.result, held.remote_ended?]).to eq([:connection_lost, true])
+  end
+
+  it "returns the last stream id from goaway also after it ended without one" do
+    ends = [->(peer) { peer.model.lose(nil) }, ->(peer) { 2.times { peer.ping("12345678") } }]
+    ends.each do |ending|
+      peer = server(limits: ConnectRPC::HTTP2::Limits.new(control_frames: 1))
+      [1, 5].each { |id| peer.headers(id) }
+      ending.call(peer)
+      expect([peer.model.ended?, peer.model.cutoff, peer.model.goaway]).to eq([true, nil, 5])
+    end
   end
 
   it "keeps its error, and drops what is queued, when a failing connection is lost" do
@@ -75,6 +100,16 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "lifecycle" do
     peer.model.receive_error(EOFError.new)
     expect([peer.model.error.code, peer.model.error.remote?]).to eq([codes::ENHANCE_YOUR_CALM, true])
     expect(stream.outcome.error).to equal(peer.model.error)
+  end
+
+  it "gives it also when the connection is closed in order, but not a GOAWAY without an error" do
+    [codes::ENHANCE_YOUR_CALM, codes::NO_ERROR].each do |code|
+      peer = server
+      peer.goaway(0, code)
+      peer.model.lose(nil)
+      expect(peer.model.error&.code).to eq(code.positive? ? code : nil)
+      expect(peer.events(:ended)).to eq([[:ended, peer.model.error]])
+    end
   end
 
   describe "GOAWAY received" do
