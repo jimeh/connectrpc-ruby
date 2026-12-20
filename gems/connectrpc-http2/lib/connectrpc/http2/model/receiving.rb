@@ -235,7 +235,8 @@ module ConnectRPC
 
         # Apart from `reject`, so that the queued block does not keep `fields`.
         def enqueue_reply(id, closing, reply)
-          enqueue_on_closed(id, closing) { headers_frame(id, reply, true) }
+          @replies[closing] = true
+          enqueue_on_closed(id, closing, ->(_) { @replies.delete(closing) }) { headers_frame(id, reply, true) }
         end
 
         def malformed(stream, message) = close_with_reset(stream, ErrorCode::PROTOCOL_ERROR, message)

@@ -537,9 +537,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
     malformed = [%w[:method GET]]
     {
       "a response" => [PeerFrames::REQUEST, {}],
-      "a blocked reply to a rejected request" => [malformed, { reject: ->(_) { response } }],
-      "the reset of a rejected request" => [malformed, {}],
-      "the reset of a refused request" => [PeerFrames::REQUEST, { admit: ->(_) { false } }]
+      "the reply to a rejected request" => [malformed, { reject: ->(_) { response } }]
     }.each do |name, (request, options)|
       it "is lost, and #run says so, when the peer ends its side of the socket before #{name} is written" do
         reactor do
@@ -547,11 +545,46 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
             stream.write_headers(response, end_stream: true)
           end
           pair.peer.headers(1, request, end_stream: true)
-          await_blocked_write(pair) unless name.start_with?("the reset")
+          await_blocked_write(pair)
           pair.peer.leave
           expect(pair.running.wait).to have_attributes(class: http2::ConnectionError, cause: an_instance_of(EOFError))
           expect_closed(pair)
         end
+      end
+    end
+
+    { "the reset of a rejected request" => [malformed, {}],
+      "the reset of a refused request" => [PeerFrames::REQUEST, { admit: ->(_) { false } }],
+      "a reply that the peer's own reset made unnecessary" =>
+        [malformed, { reject: ->(_) { PeerFrames::OK } }, true] }.each do |name, (request, options, cancel)|
+      it "is no loss for #run when the peer leaves before it, if it is #{name}" do
+        reactor do
+          pair = connect(**options) { nil }
+          pair.peer.together do
+            pair.peer.headers(1, request, end_stream: !cancel)
+            pair.peer.rst_stream(1) if cancel
+          end
+          pair.peer.leave
+          expect([pair.peer.rest, pair.running.wait]).to eq([[], nil])
+        end
+      end
+    end
+
+    it "is no loss for #run when it only stops the upload after a complete response" do
+      reactor do
+        release = Async::Condition.new
+        pair = connect(buffer: 4_096, limits: { frame_write_timeout: nil, control_frames: 10_001 }) do |stream|
+          stream.write_headers(PeerFrames::OK, end_stream: true)
+          release.wait
+        end
+        pair.peer.headers(1)
+        expect(pair.peer.take_one).to eq([:headers, 1, PeerFrames::OK, true])
+        # More than the sockets hold, so the reset waits behind them.
+        10_000.times { pair.connection.ping("12345678") }
+        release.signal
+        eventually("the end of the stream") { pair.connection.stream_count.zero? }
+        pair.peer.leave
+        expect(pair.running.wait).to be_nil
       end
     end
 

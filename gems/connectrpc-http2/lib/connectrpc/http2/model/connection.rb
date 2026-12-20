@@ -101,9 +101,9 @@ module ConnectRPC
         def frames_lost? = @control.lost?
         # Whether a frame from a `commit_*` method is being written.
         def writing? = !@committed.nil?
-        # Whether the peer still lacks a frame of a stream: that one, or a queued
-        # reset or reply, which can come after the stream ended.
-        def delivering? = writing? || @closed_streams.held?
+        # Whether a peer that leaves now misses something: the rest of a stream, or
+        # the reply to a rejected request. It needs no reset any more.
+        def unfinished? = @open.positive? || writing? || @replies.each_key.any? { |closing| !closing.peer_reset? }
         # Whether the connection ended, by an error (its GOAWAY may still be
         # queued) or with its transport.
         def ended? = @failing || @closed
@@ -259,6 +259,8 @@ module ConnectRPC
           @closed_streams = ClosedStreams.new
           @reserved = {}.compare_by_identity
           @open = 0
+          # How the streams closed whose rejection has a reply to be written.
+          @replies = {}.compare_by_identity
           # Closed streams that keep their slot until our RST_STREAM is written
           # or dropped. A client's, because the peer counts them until it reads
           # that frame (RFC 9113 section 5.1.2), and those a server refused,

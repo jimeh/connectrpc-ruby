@@ -1536,8 +1536,18 @@ ended, is dropped and counts as written
 
 The connection ends as soon as the peer's input does, as in x/net, also when the
 peer shut down only its sending side. That is an error if a stream is open, or if
-the last frame of one, a reset or the reply to a rejected request is not written
-yet (Jim, 2026-12-20).
+the last frame of one or the reply to a rejected request is not written yet. A
+reset that is still queued is no error, because a peer that left does not need it
+(Jim, 2026-12-20).
+
+Two rare cases stay, for a peer whose input ends. Once `close` or the end of `run`
+has begun, how the peer leaves no longer matters, so `run` returns nil even if that
+cuts the blocked reply to a rejected request. And `drain` can return while the last
+frame of a stream is still being written, as the connection has ended by then.
+
+A block can also outlive `run` in one case: it defers its own cancel and then waits
+for something that the end of the connection does not end, and `run` is cancelled
+more than once. The block then can get one cancel, where it needs two.
 
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is
