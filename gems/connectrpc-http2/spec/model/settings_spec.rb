@@ -261,7 +261,7 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "settings" do
       peer.rst_stream(1)
       peer.sink.events.clear
       expect([peer.model.stream_count, peer.model.available?]).to eq([1, false])
-      expect([peer.model.publish, peer.sink.events]).to eq([nil, [[:writable]]])
+      expect([peer.model.publish, peer.sink.events]).to eq([nil, [[:writable], [:stream_settled, 1]]])
       expect([peer.model.stream_count, peer.model.available?]).to eq([0, true])
     end
 

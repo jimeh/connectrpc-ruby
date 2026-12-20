@@ -11,15 +11,140 @@ uses it yet. It is being built in phases, described in
 
 ## What exists today
 
-There are no sockets yet, so the gem cannot serve or make a request. It has:
+The server: `ServerConnection` and `ServerStream` serve HTTP/2 over h2c and TLS
+on [async](https://github.com/socketry/async). The client comes later, and so do
+limits against abusive peers, such as one that resets every request it sends.
 
-- the value types `Settings`, `Limits`, `Outcome` and `ErrorCode`, and the error
-  classes, all in `ConnectRPC::HTTP2`;
-- an internal protocol model for both roles, which the connection and stream
-  classes will drive. It is not supported API.
+### A server
 
-The plan's section D9 specifies the connection and stream classes: the server
-comes next, then the client.
+```ruby
+require "async"
+require "connectrpc/http2"
+require "socket"
+
+include ConnectRPC::HTTP2
+
+listener = TCPServer.new("127.0.0.1", Integer(ARGV.fetch(0, 8080)))
+$stdout.puts "Listening on port #{listener.local_address.ip_port}"
+$stdout.flush
+
+Async do |task|
+  loop do
+    socket = listener.accept
+    task.async do
+      connection = ServerConnection.new(
+        socket,
+        limits: Limits.new(frame_write_timeout: 30),
+        reject: ->(r) { [[":status", "431"]] if r.reason == :header_list_size }
+      )
+      connection.run do |stream|
+        next stream.reset(ErrorCode::CONNECT_ERROR) if stream.headers.assoc(":method").last == "CONNECT"
+
+        stream.write_headers([[":status", "200"]])
+        while (bytes = stream.read(timeout: 60))
+          stream.write(bytes, timeout: 60)
+        end
+        stream.write_trailers([["x-checksum", "1"]])
+      end
+    end
+  end
+end
+```
+
+`run` gives each stream a task of its own and closes the stream when the block
+returns. It returns nil when the connection ended normally, or else the
+`ConnectionError`. It owns the socket from the start and closes it.
+
+The gem does not listen, negotiate ALPN or set up TLS. For TLS, pass an
+`OpenSSL::SSL::SSLSocket` whose `accept` returned, and have the context select
+`h2`. An `IO::Stream` from io-stream works too, also one that already read some of
+the input.
+
+`run` is `handshake`, `start`, `accept` in a loop, and `close`. A host that needs
+more control calls those itself. One reactor has to make every call on a
+connection and its streams.
+
+### Streams
+
+Field lists are arrays of name and value pairs, with the pseudo-header fields
+first. `headers` is the request's. `write_headers` takes any number of interim
+responses and then the final one. `write_trailers` or `close_write` end the
+response, and so does `end_stream: true` on `write_headers` or `write`.
+
+`read` returns up to 16 KiB, or nil at the end of the content. What it returns is
+what the client may send more of, so a block that does not read holds the client
+back. `close_read` drops the rest. `trailers` are known once the request ended.
+
+`timeout:` bounds a wait for the peer and raises `ConnectRPC::HTTP2::TimeoutError`.
+For `write` that is each wait until the peer takes more content.
+
+`outcome` says how the stream ended, as far as that is known. `wait` returns it
+once the stream closed and its last frame was written or dropped.
+
+### Errors
+
+- `StreamError`: this stream was reset. `code` is the HTTP/2 error code, and
+  `remote?` is true if the peer sent it.
+- `ConnectionError`: the connection failed or was lost, with every stream on it.
+  `cause` has the exception behind it, if there was one.
+- `StateError`: the stream's state does not allow the call, such as a second
+  final response. `ArgumentError`: the arguments are never valid. Neither changes
+  the stream.
+
+A block that raises resets its stream with `INTERNAL_ERROR`, and Async logs the
+exception. `run` ignores the `StreamError` and `ConnectionError` of the block's own
+stream, because a peer could otherwise fill the log.
+
+### Callbacks
+
+- `admit:` is called with each new stream. A false result refuses it with
+  `REFUSED_STREAM`, after which a client may safely retry.
+- `reject:` is called with a `Rejection` for a request that is never delivered:
+  `reason` is `:malformed`, `:header_list_size` or `:extended_connect`. It may
+  return the head of a response, or nil for a plain reset.
+- `ServerStream#on_end`, `#on_reset` and `#on_close` run a block when the request
+  ends, when the client resets the stream, and when the stream closes.
+- `observer:` takes a subclass of `Observer`, which is told about frames, PINGs,
+  GOAWAY, streams and the connection's end.
+
+They run on whichever task caused the event, and must not yield, sleep or do IO.
+They may call every method that does not, such as `reset` or `goaway`. If one
+raises, the others still run, and then the connection fails with
+`INTERNAL_ERROR`.
+
+### Cancellation
+
+Cancelling a task that waits in `read`, `write` or `wait` ends the wait and changes
+nothing else. A task that is writing a frame finishes that frame first. Do not put
+`Async::Task#with_timeout` around a `write`: it raises into the middle of a frame,
+and then the whole connection is lost. Use `timeout:`.
+
+### Limits
+
+`Settings` are what the connection tells the peer: 100 streams at once, a 64 KiB
+header list and 64 KiB stream windows by default. `Limits` are local:
+
+- `connection_window`, 65,535 bytes: how much content may arrive on all streams
+  before the engine returns credit. It does so on receipt, so that a stream
+  nobody reads cannot hold up the others. Each stream can therefore buffer its own
+  window.
+- `control_frames`, 1,024: how many replies a connection may owe the peer, such as
+  PING answers. One more ends it.
+- `frame_write_timeout`, 60 seconds: how long a frame may take to reach the
+  socket. On Linux, a TCP peer that still takes bytes gets the same time again. nil
+  turns it off.
+
+There is no limit on how long a connection may be idle.
+
+### Ending a connection
+
+| Method | What it does |
+| --- | --- |
+| `close(error = nil, timeout: 1)` | Sends GOAWAY, gives the peer up to a second to leave, ends every stream, stops the engine's tasks and closes the socket, all within `timeout`. Does not wait for streams. Any task may call it, more than once |
+| `drain(timeout:)` | Announces a GOAWAY, waits a round trip, sends it, and waits for the streams. Then `close` |
+| `goaway` | Takes no more streams. Those that are open go on |
+| `abort(code)` | Fails the connection with an error code. Then `close` |
+| `stop(error = nil)` | Ends every stream and the engine's tasks, for a caller that closed the socket itself |
 
 ## Where it differs from RFC 9113
 
@@ -59,5 +184,7 @@ DATA, WINDOW_UPDATE or RST_STREAM on a stream that was never opened is a
 
 ## Development
 
-`mise run http2:setup`, then `http2:test`, `http2:check` and `http2:verify`. See
+`mise run http2:setup`, then `http2:test`, `http2:check` and `http2:verify`.
+`http2:interop` runs Go's HTTP/2 client against this gem, and `http2:h2spec` runs
+h2spec. See
 [development](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#http2-engine-development).

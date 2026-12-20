@@ -1,6 +1,6 @@
 # frozen_string_literal: true
 
-module H2Spec
+module H2Spec # rubocop:disable Metrics/ModuleLength
   GROUPS = {
     "Generic tests for HTTP/2 server" => "generic",
     "Hypertext Transfer Protocol Version 2 (HTTP/2)" => "http2",
@@ -96,7 +96,12 @@ module H2Spec
     found.keys
   end
 
+  # A package with an entry of its own has the same outcomes in both modes, and
+  # shares none with the others.
   def target_baseline(data, target)
+    own = data[target.partition("-").first]
+    return baseline(own) if own
+
     baseline(data.fetch("common").merge(data.fetch(target)) { |_, common, extra| common + extra })
   end
 

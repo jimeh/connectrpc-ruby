@@ -198,7 +198,8 @@ module ConnectRPC
             @fields.exceeded!
           else
             @size += size
-            @fields << field
+            # The HPACK dynamic table holds the same strings.
+            @fields << field.each(&:freeze).freeze
           end
         end
       end

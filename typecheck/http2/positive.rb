@@ -20,3 +20,34 @@ describe = lambda { |outcome|
 # @type var outcomes: Array[ConnectRPC::HTTP2::Outcome]
 outcomes = []
 puts(outcomes.map { |outcome| describe.call(outcome) })
+
+connection = ConnectRPC::HTTP2::ServerConnection.new(
+  nil, limits: limits.with(frame_write_timeout: 1.5), observer: ConnectRPC::HTTP2::Observer.new,
+       admit: ->(stream) { !stream.headers_only? },
+       reject: ->(rejection) { [[":status", "431"]] if rejection.reason == :header_list_size }
+)
+failed = connection.run do |stream|
+  stream.on_close { |outcome| puts describe.call(outcome) }
+  stream.on_reset { |code| puts code + 1 }
+  method = stream.headers.assoc(":method")
+  next stream.reset(ConnectRPC::HTTP2::ErrorCode::CONNECT_ERROR) if method&.last == "CONNECT"
+
+  stream.write_headers([[":status", "200"]])
+  while (bytes = stream.read(timeout: 60))
+    stream.write(bytes, timeout: 60)
+  end
+  stream.write_trailers(stream.trailers || [])
+end
+puts failed.code if failed
+connection.handshake(timeout: 5)
+connection.start
+accepted = connection.accept
+puts accepted.wait(timeout: 1).result if accepted
+puts connection.goaway + connection.stream_count if connection.open?
+connection.drain(timeout: 30)
+puts "written" if connection.flush
+last, code, debug = connection.goaway_received
+puts last + 1 if last
+puts code + 1 if code
+puts debug.bytesize if debug
+connection.close(failed, timeout: nil)

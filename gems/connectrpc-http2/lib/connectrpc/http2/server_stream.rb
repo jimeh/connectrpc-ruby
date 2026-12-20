@@ -1,0 +1,232 @@
+# frozen_string_literal: true
+
+module ConnectRPC
+  module HTTP2
+    # One request and its response, from ServerConnection#accept or #run.
+    #
+    # Any task of the connection's reactor may use it, also several at once. A
+    # call on a stream that was reset, or lost with its connection, raises that
+    # StreamError or ConnectionError. A call that the stream's state does not
+    # allow raises StateError and changes nothing. `timeout:` is in seconds, and
+    # raises TimeoutError.
+    #
+    # `close` it when done: an unfinished stream counts towards the stream limit
+    # until then.
+    class ServerStream # rubocop:disable Metrics/ClassLength -- the whole API of a stream
+      # `state` is the stream in the protocol model.
+      def initialize(engine, state)
+        @engine = engine
+        @state = state
+        @buffer = InputBuffer.new
+        @arrivals = nil
+        @callbacks = {}
+        @happened = {}
+        @closed = @unwanted = false
+      end
+
+      def id = @state.id
+      # The request's header fields, as pairs of frozen strings.
+      def headers = @state.headers
+      # Whether the request was only a head. Does not change later.
+      def headers_only? = @state.headers_only?
+      def outcome = @state.outcome
+
+      # Up to 16 KiB of content, or nil at its end. Lets the peer send as much
+      # again. Content that arrived before the peer's END_STREAM is still
+      # returned after a reset, and dropped if the reset came first.
+      def read(timeout: nil)
+        await_content(Timing.check(timeout, :timeout)) unless readable?
+        raise StateError, "The stream's content is no longer read" if @unwanted
+
+        if (bytes = @buffer.shift)
+          @engine.step { model.consume(@state, bytes.bytesize) }
+          return bytes
+        end
+        raise_error unless @state.remote_ended?
+      end
+
+      # The request's trailers, or nil if it had none. They are known once its
+      # last frame arrived, also before its content was read.
+      def trailers
+        return @state.trailers if @state.remote_ended?
+
+        raise_error if @state.error
+        raise StateError, "The request has not ended"
+      end
+
+      # Any number of interim heads (status 1xx, but not 101), then a final one.
+      def write_headers(fields, end_stream: false)
+        transmit { model.commit_headers(@state, fields, end_stream: end_stream) }
+        nil
+      end
+
+      # Returns once all of `bytes` is in the socket. `timeout` bounds each wait
+      # for the peer to take more, not the writing of a frame: see
+      # Limits#frame_write_timeout.
+      def write(bytes, end_stream: false, timeout: nil)
+        Timing.check(timeout, :timeout)
+        check { model.check_sending(@state, bytes.bytesize, end_stream) }
+        offset = 0
+        while offset < bytes.bytesize
+          chunk = bytes.byteslice(offset, Model::Sending::DATA_SIZE)
+          last = end_stream && offset + chunk.bytesize == bytes.bytesize
+          offset += write_data(chunk, last, timeout)
+        end
+        close_write if end_stream && bytes.empty?
+      end
+
+      # Ends the response. A CONNECT tunnel has no trailers.
+      def write_trailers(fields)
+        transmit { model.commit_trailers(@state, fields) }
+        nil
+      end
+
+      # Ends the response without trailers.
+      def close_write
+        transmit { model.commit_data(@state, "", end_stream: true) }
+        nil
+      end
+
+      # Drops the request's unread and later content, so that the peer can send
+      # the rest of it. `read` raises StateError from now on.
+      def close_read
+        @unwanted = true
+        @buffer.clear
+        @engine.step { model.discard(@state) }
+        @arrivals&.wake
+        nil
+      end
+
+      # Ends the stream now, in both directions. Returns whether this call did.
+      # A stream that `accept` returned cannot be REFUSED_STREAM, because the
+      # peer takes that to mean that nothing was processed.
+      def reset(code = ErrorCode::CANCEL) = @engine.step { model.reset(@state, code) }
+
+      # The caller is done. An unfinished stream is reset: with NO_ERROR after a
+      # complete response, as RFC 9113 section 8.1 says, or else with CANCEL.
+      def close
+        return if @closed
+
+        @closed = true
+        @engine.step do
+          model.reset(@state, @state.record.result == :complete ? ErrorCode::NO_ERROR : ErrorCode::CANCEL)
+          model.release(@state)
+        end
+        close_read
+        @callbacks.clear
+        nil
+      end
+
+      # Waits until the stream is closed and our last frame on it is written or
+      # dropped. Returns the Outcome.
+      def wait(timeout: nil)
+        deadline = @engine.sends.deadline(Timing.check(timeout, :timeout))
+        @engine.sends.wait(deadline) { @state.settled? } or raise TimeoutError, "The stream did not end in time"
+        outcome
+      end
+
+      # Runs the block when the peer's END_STREAM arrives. Blocks must not yield,
+      # sleep or do IO, and run at once if the event already happened.
+      def on_end(&) = register(:end, &)
+
+      # Runs the block with the code of the peer's RST_STREAM, also if that comes
+      # after the stream ended normally, until `close`.
+      def on_reset(&) = register(:reset, &)
+
+      # Runs the block with the Outcome when the stream closes for any reason.
+      def on_close(&) = register(:close, &)
+
+      # The methods below are internal.
+
+      # The model's events for this stream, called inside its steps.
+      def receive(content)
+        @buffer << content
+        @arrivals&.wake
+      end
+
+      def peer_ended
+        happened(:end)
+        @arrivals&.wake
+      end
+
+      def peer_reset(code) = happened(:reset, code)
+
+      def ended
+        @buffer.clear unless @state.remote_ended?
+        happened(:close)
+        @arrivals&.wake
+      end
+
+      # Whether a call on this stream raised `error`.
+      def raised?(error) = [@state.error, model.error, @lost].any? { |own| error.equal?(own) }
+
+      private
+
+      def model = @engine.model
+      def readable? = @unwanted || !@buffer.empty? || @state.remote_ended? || @state.closed?
+
+      def await_content(timeout)
+        @arrivals ||= Timing::Waits.new(@engine.clock)
+        @arrivals.wait(@arrivals.deadline(timeout)) { readable? } or raise TimeoutError, "No content arrived in time"
+      end
+
+      # Writes one frame of `chunk` and returns its size. A sibling can take the
+      # connection's credit before it is this writer's turn. It then waits
+      # again, with the same deadline.
+      def write_data(chunk, last, timeout) # rubocop:disable Metrics/AbcSize -- one loop
+        ready = -> { model.send_credit?(@state) || !@state.sending? }
+        deadline = nil
+        loop do
+          frame = transmit { model.commit_data(@state, chunk, end_stream: last) } if ready.call
+          return frame.length if frame
+
+          deadline ||= @engine.sends.deadline(timeout)
+          @engine.sends.wait(deadline, &ready) or raise TimeoutError, "The peer did not take more content in time"
+        end
+      end
+
+      def transmit(&)
+        @engine.transmit(self) { check(&) }
+      rescue *Transport::ERRORS
+        # The write failed. If it was the stream's last frame, only the
+        # connection has the error.
+        raise_error(@state.error || model.error || (@lost ||= ConnectionError.new("The connection was lost")))
+      end
+
+      def check
+        raise_error if @state.error
+        yield
+      end
+
+      # The same error every time, with the cause it has.
+      def raise_error(error = @state.error)
+        raise error, cause: error.cause
+      end
+
+      def register(event, &block)
+        raise ArgumentError, "A block is required" unless block
+
+        if @happened.key?(event)
+          notify(event, block)
+          @engine.step { nil }
+        elsif !@closed
+          (@callbacks[event] ||= []) << block
+        end
+        nil
+      end
+
+      def happened(event, *arguments)
+        return if @happened.key?(event)
+
+        @happened[event] = arguments
+        @callbacks.delete(event)&.each { |block| notify(event, block) }
+      end
+
+      # The outcome can still gain facts until the callback runs.
+      def notify(event, block)
+        callable = event == :close ? -> { block.call(outcome) } : block
+        @engine.callbacks.push(callable, *@happened.fetch(event))
+      end
+    end
+  end
+end

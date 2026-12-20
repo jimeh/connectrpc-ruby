@@ -19,6 +19,9 @@ Gem::Specification.new do |spec|
   spec.metadata["documentation_uri"] = "#{spec.homepage}/blob/main/gems/connectrpc-http2/README.md"
   spec.files = Dir.glob(["lib/**/*.rb", "sig/**/*.{rbs,yaml}", "LICENSE", "README.md"], base: __dir__).sort
   spec.require_paths = ["lib"]
+  # Only documented API of these two, so a floor and a major cap.
+  spec.add_dependency "async", ">= 2.46.0", "< 3"
+  spec.add_dependency "io-stream", ">= 0.14.0", "< 1"
   # Patch pins, see docs/development.md#gem-dependency-constraints. The model
   # relies on behaviour behind both gems' public methods that only the specs in
   # spec/contract_spec.rb check:

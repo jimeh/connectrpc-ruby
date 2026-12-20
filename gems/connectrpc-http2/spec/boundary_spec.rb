@@ -7,10 +7,10 @@ require "rbconfig"
 RSpec.describe "Package boundary" do
   let(:package) { File.expand_path("..", __dir__) }
 
-  it "loads without other ConnectRPC code, an RPC stack or an event loop" do
+  it "loads without other ConnectRPC code, an HTTP framework or protobuf" do
     code = <<~RUBY
       require "connectrpc/http2"
-      loaded = $LOADED_FEATURES.grep(%r{/(?:async|async-http|rack|google/protobuf|io/stream)(?:/|\\.rb)})
+      loaded = $LOADED_FEATURES.grep(%r{/(?:async/http|protocol/rack|rack|google/protobuf)(?:/|\\.rb)})
       print ConnectRPC.constants.inspect, loaded.inspect
     RUBY
     output, status = Open3.capture2e(RbConfig.ruby, "-I", File.join(package, "lib"), "-e", code)

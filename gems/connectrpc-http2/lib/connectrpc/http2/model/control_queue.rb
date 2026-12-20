@@ -7,7 +7,10 @@ module ConnectRPC
       # Each entry builds its frame when it is taken, because what it says, or
       # whether it is still needed, can change while it waits.
       class ControlQueue
-        Entry = Data.define(:build, :settled)
+        # `status` is nil until the frame is `:written`, `:obsolete` (dropped
+        # because what happened meanwhile made it unnecessary) or `:lost` (the
+        # connection ended first).
+        Entry = Struct.new(:build, :settled, :status)
 
         # Entries ever queued, and those written or dropped. Both only grow.
         attr_reader :queued, :settled
@@ -17,7 +20,12 @@ module ConnectRPC
           @entries = []
           @writing = {}.compare_by_identity
           @queued = @settled = 0
+          @lost = false
         end
+
+        # Whether a frame was lost with the connection, or came after its end.
+        def lost? = @lost
+        def lost! = @lost = true
 
         def over_limit? = @entries.size > @limit
 
@@ -27,7 +35,7 @@ module ConnectRPC
         # `build` returns the frame, or nil when it is obsolete. `settled` is
         # called once, with whether it was written.
         def push(settled = nil, &build)
-          @entries << Entry.new(build: build, settled: settled)
+          @entries << Entry.new(build, settled)
           @queued += 1
         end
 
@@ -38,15 +46,18 @@ module ConnectRPC
               @writing[frame] = entry
               return frame
             end
-            settle(entry, false)
+            settle(entry, :obsolete)
           end
         end
+
+        # The entries that are not settled yet, oldest first.
+        def pending = [*@writing.values, *@entries]
 
         # `frame` was written, or failed to be. Returns what `writing?` did before.
         def complete(frame, written: true) # rubocop:disable Naming/PredicateMethod -- an action that reports its effect
           entry = @writing.delete(frame) or return false
 
-          settle(entry, written)
+          settle(entry, written ? :written : :lost)
           true
         end
 
@@ -55,14 +66,16 @@ module ConnectRPC
         def clear
           dropped = @entries
           @entries = []
-          dropped.each { |entry| settle(entry, false) }
+          dropped.each { |entry| settle(entry, :lost) }
         end
 
         private
 
-        def settle(entry, written)
+        def settle(entry, status)
           @settled += 1
-          entry.settled&.call(written)
+          entry.status = status
+          lost! if status == :lost
+          entry.settled&.call(status == :written)
         end
       end
     end

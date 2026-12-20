@@ -7,6 +7,7 @@ require "connectrpc/bindings/google_protobuf"
 $LOAD_PATH.unshift(File.expand_path("../../spec/fixtures/generation/echo", __dir__))
 require "echo_connect"
 require_relative "../../gems/connectrpc-async/spec/support/helpers"
+require_relative "suite"
 
 module H2SpecListener
   extend AsyncHelpers
@@ -57,20 +58,12 @@ module H2SpecListener
         smoke("http://127.0.0.1:#{port}")
       end
       warn "Connect echo passed on 127.0.0.1:#{port}"
-      suite(port, mode, directory)
+      H2SpecSuite.run(port, mode, directory)
     end
-  end
-
-  def self.suite(port, mode, directory)
-    args = %W[h2spec --strict --timeout 2 -h 127.0.0.1 -p #{port} -P / -j #{directory}/junit.xml]
-    args.push("-t", "-k") if mode == "tls"
-    pid = Process.spawn(*args, out: "#{directory}/h2spec.log")
-    Process.wait2(pid).last
   end
 end
 
 backends = Gem.loaded_specs.values_at("async-http", "protocol-http2", "protocol-http", "falcon")
 warn "Backend gems: #{backends.compact.map(&:full_name).join(', ')}"
 status = Sync { H2SpecListener.run(*ARGV) }
-abort "h2spec: #{status}" unless [0, 1].include?(status.exitstatus)
-puts status.exitstatus
+H2SpecSuite.report(status)

@@ -14,7 +14,8 @@ tracked = Dir.glob(["lib/**/*.rb", "sig/**/*.{rbs,yaml}"], base: package)
 expected = %w[LICENSE README.md lib/connectrpc/http2.rb sig/connectrpc-http2.rbs sig/manifest.yaml] | tracked
 abort "HTTP/2 engine manifest changed" unless archive.contents.sort == expected.sort
 dependencies = archive.spec.runtime_dependencies.to_h { |dep| [dep.name, dep.requirement.to_s] }
-unless dependencies == { "protocol-hpack" => "~> 1.5.1", "protocol-http2" => "~> 0.29.2" }
+unless dependencies == { "async" => ">= 2.46.0, < 3", "io-stream" => ">= 0.14.0, < 1",
+                         "protocol-hpack" => "~> 1.5.1", "protocol-http2" => "~> 0.29.2" }
   abort "HTTP/2 engine runtime closure changed: #{dependencies}"
 end
 abort "Package license differs" unless FileUtils.identical?(File.join(package, "LICENSE"), File.join(root, "LICENSE"))
@@ -38,7 +39,8 @@ Bundler.with_unbundled_env do
     run.call("-w", "-e", <<~'CODE')
       require "connectrpc/http2"
       abort "Other ConnectRPC code loaded" unless ConnectRPC.constants == [:HTTP2]
-      expected = %w[connectrpc-http2 protocol-hpack protocol-http protocol-http2]
+      expected = %w[async connectrpc-http2 console fiber-annotation fiber-local fiber-storage io-event io-stream json
+                    protocol-hpack protocol-http protocol-http2]
       extras = Gem::Specification.reject(&:default_gem?).map(&:name) - expected
       abort "Unexpected installed closure: #{extras}" unless extras.empty?
       loaded = Gem.loaded_specs.fetch("connectrpc-http2")

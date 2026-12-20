@@ -1,0 +1,506 @@
+# frozen_string_literal: true
+
+RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
+  http2 = ConnectRPC::HTTP2
+  codes = http2::ErrorCode
+
+  # Each returns a pair in that state.
+  states = {
+    "before the handshake" => -> { connect(handshake: false) },
+    "after a failed handshake" => lambda do
+      connect(handshake: false).tap do |pair|
+        pair.peer.bytes("GET / HTTP/1.1\r\n\r\n#{' ' * 20}")
+        expect { pair.connection.handshake }.to raise_error(http2::ConnectionError)
+      end
+    end,
+    "before start" => lambda do
+      connect(handshake: false).tap do |pair|
+        client = Async::Task.current.async { pair.peer.handshake }
+        pair.connection.handshake
+        client.wait
+      end
+    end,
+    "when idle" => -> { connect },
+    "with an open stream" => -> { connect.tap { |pair| open_stream(pair) } },
+    "with a blocked writer" => lambda do
+      connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384, limits: { frame_write_timeout: nil }).tap do |pair|
+        open_windows(pair)
+        block_writer(pair, open_stream(pair))
+      end
+    end,
+    "once the peer vanished" => lambda do
+      connect.tap do |pair|
+        open_stream(pair)
+        pair.peer.abort
+        eventually("the loss") { pair.connection.error }
+      end
+    end
+  }
+
+  def expect_closed(pair)
+    expect([pair.io.to_io.closed?, pair.connection.tasks, pair.connection.writers]).to eq([true, [], []])
+    expect(pair.connection).not_to be_open
+  end
+
+  states.each do |name, state|
+    it "closes completely #{name}, also twice, at once and after every other call" do
+      calls = {
+        close: ->(_) {},
+        stop: :stop.to_proc,
+        abort: ->(connection) { connection.abort(codes::INTERNAL_ERROR) },
+        goaway: :goaway.to_proc,
+        goaway_notice: :goaway_notice.to_proc,
+        ping: ->(connection) { connection.ping("12345678") },
+        flush: ->(connection) { connection.flush(timeout: 0.01) },
+        drain: ->(connection) { connection.drain(timeout: 0.01) }
+      }
+      calls.each_value do |call|
+        reactor do |task|
+          pair = instance_exec(&state)
+          begin
+            call.call(pair.connection)
+          rescue http2::TimeoutError
+            nil
+          end
+          closers = Array.new(2) { task.async { pair.connection.close(timeout: 0.05) } }
+          closers.each(&:wait)
+          pair.connection.close
+          expect_closed(pair)
+        end
+      end
+    end
+  end
+
+  describe "#close" do
+    it "sends a GOAWAY, and gives the peer a second to leave" do
+      clock = ManualClock.new
+      reactor do |task|
+        pair = connect(clock: clock, limits: { frame_write_timeout: nil })
+        stream = open_stream(pair)
+        reason = RuntimeError.new("shutting down")
+        closing = task.async { pair.connection.close(reason, timeout: 9) }
+        expect(pair.peer.take_one).to eq([:goaway, 1, codes::NO_ERROR, ""])
+        eventually("the second that the peer has") { clock.pending == [1] }
+        expect(pair.io).not_to be_closed
+        clock.advance(1)
+        closing.wait
+        expect_closed(pair)
+        expect(pair.connection.error).to have_attributes(code: nil, cause: reason)
+        expect { stream.write("late") }.to raise_error(pair.connection.error)
+      end
+    end
+
+    it "does not wait once the peer left, and has no error without one" do
+      reactor do |task|
+        pair = connect
+        reading = task.async { pair.peer.rest.tap { pair.peer.close } }
+        pair.connection.close(timeout: nil)
+        expect(reading.wait).to eq([[:goaway, 0, codes::NO_ERROR, ""]])
+        expect(pair.connection.error).to be_nil
+      end
+    end
+
+    it "discards what the peer still sends, so that the GOAWAY is not lost" do
+      reactor do |task|
+        pair = connect
+        sending = task.async do
+          100.times { pair.peer.data(1, "x" * 16_384) }
+          pair.peer.leave
+        end
+        eventually("the error") { pair.connection.error }
+        pair.connection.close
+        sending.wait
+        expect(pair.peer.rest).to eq([[:goaway, 0, codes::PROTOCOL_ERROR, ""]])
+      end
+    end
+
+    it "finishes although its caller is cancelled" do
+      clock = ManualClock.new
+      reactor do |task|
+        pair = connect(clock: clock, limits: { frame_write_timeout: nil })
+        closing = task.async(finished: false) { pair.connection.close }
+        pair.peer.take(:goaway)
+        closing.cancel
+        eventually("the second that the peer has") { clock.pending == [1] }
+        expect(closing).to be_running
+        clock.advance(1)
+        closing.wait
+        expect_closed(pair)
+        expect(closing).to be_stopped
+      end
+    end
+
+    it "ends a handshake that is in progress" do
+      reactor do |task|
+        pair = connect(handshake: false)
+        handshake = task.async(finished: false) { pair.connection.handshake }
+        pair.connection.close
+        expect { handshake.wait }.to raise_error(http2::ConnectionError)
+        expect_closed(pair)
+        pair.connection.start
+        expect(pair.connection.tasks).to eq([])
+      end
+    end
+
+    it "ends at once when the connection is stopped meanwhile, whenever that is" do
+      6.times do |turns|
+        reactor do |task|
+          pair = instance_exec(&states["before start"])
+          stopping = task.async do
+            turns.times { Async::Task.current.yield }
+            pair.connection.stop
+          end
+          pair.connection.close(timeout: nil)
+          stopping.wait
+          expect_closed(pair)
+        end
+      end
+    end
+
+    it "stops a start that is in progress, whenever it comes" do
+      6.times do |turns|
+        reactor do |task|
+          pair = connect(handshake: false)
+          client = task.async { pair.peer.handshake }
+          pair.connection.handshake
+          client.wait
+          closing = task.async do
+            turns.times { Async::Task.current.yield }
+            pair.connection.close(timeout: 0.01)
+          end
+          pair.connection.start
+          closing.wait
+          expect_closed(pair)
+        end
+      end
+    end
+  end
+
+  describe "#stop" do
+    it "ends every stream and the engine's tasks, and leaves the socket to the caller" do
+      reactor do
+        pair = connect
+        stream = open_stream(pair)
+        outcome = nil
+        stream.on_close { |value| outcome = value }
+        reason = IOError.new("raw close")
+        pair.connection.stop(reason)
+        expect(outcome).to have_attributes(result: :connection_lost, error: pair.connection.error)
+        expect(pair.connection.error.cause).to be(reason)
+        eventually("the tasks to end") { pair.connection.tasks.empty? }
+        expect(pair.io).not_to be_closed
+        pair.io.close
+        expect(pair.peer.rest).to eq([])
+      end
+    end
+
+    it "lets a caller that closed the socket join what used it" do
+      reactor do
+        pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384)
+        open_windows(pair)
+        block_writer(pair, open_stream(pair))
+        running = pair.connection.tasks + pair.connection.writers
+        pair.io.shutdown(:RDWR)
+        pair.connection.stop
+        running.each { |task| eventually("the task to end") { task.finished? } }
+        expect([running.size, pair.connection.writers]).to eq([4, []])
+      end
+    end
+  end
+
+  describe "#handshake" do
+    it "raises the protocol error of a wrong preface, and tells the peer" do
+      reactor do
+        pair = connect(handshake: false)
+        pair.peer.bytes(SocketPeer::PREFACE)
+        pair.peer.ping("12345678")
+        expect { pair.connection.handshake }.to raise_error(http2::ConnectionError) { |error|
+          expect([error, error.code]).to eq([pair.connection.error, codes::PROTOCOL_ERROR])
+        }
+        expect(Array.new(2) { pair.peer.take_one.first(3) }).to match([[:settings, Hash], [:goaway, 0, 1]])
+        pair.connection.start
+        expect(pair.connection.tasks).to eq([])
+      end
+    end
+
+    it "cannot be repeated, and has to come before start" do
+      reactor do
+        pair = connect(handshake: false)
+        expect { pair.connection.start }.to raise_error(http2::StateError)
+        pair = connect
+        expect { pair.connection.handshake }.to raise_error(http2::StateError)
+        expect { pair.connection.start }.to raise_error(http2::StateError)
+      end
+    end
+
+    it "fails when its time is over, and when the peer says nothing" do
+      clock = ManualClock.new
+      reactor do |task|
+        pair = connect(handshake: false, clock: clock)
+        handshake = task.async(finished: false) { pair.connection.handshake(timeout: 3) }
+        pair.peer.bytes(SocketPeer::PREFACE)
+        expect(pair.peer.take_one.first).to eq(:settings)
+        clock.advance(3)
+        expect { handshake.wait }.to raise_error(http2::ConnectionError) { |error|
+          expect(error.cause).to be_a(http2::TimeoutError)
+        }
+        silent = connect(handshake: false)
+        silent.peer.close
+        expect { silent.connection.handshake }.to raise_error(http2::ConnectionError) { |error|
+          expect(error.cause).to be_a(EOFError)
+        }
+      end
+    end
+
+    it "leaves nothing behind when its caller is cancelled" do
+      reactor do |task|
+        pair = connect(handshake: false)
+        handshake = task.async(finished: false) { pair.connection.handshake }
+        handshake.cancel
+        eventually("the cancel") { handshake.finished? }
+        expect([pair.connection.tasks, pair.connection.error.class]).to eq([[], http2::ConnectionError])
+      end
+    end
+  end
+
+  describe "#flush" do
+    it "returns true once the frames queued before it are written, whatever follows" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384, limits: { frame_write_timeout: nil })
+        open_windows(pair)
+        block_writer(pair, open_stream(pair))
+        pair.connection.ping("11111111")
+        first = task.async { pair.connection.flush }
+        pair.connection.ping("22222222")
+        second = task.async { pair.connection.flush }
+        expect { pair.connection.flush(timeout: 0) }.to raise_error(http2::TimeoutError)
+        order = []
+        [first, second].each_with_index { |flush, index| task.async { order << [index, flush.wait] } }
+        expect(pair.peer.take(:ping).last).to eq([:ping, "11111111"])
+        expect(pair.peer.take(:ping).last).to eq([:ping, "22222222"])
+        eventually("both flushes") { order.size == 2 }
+        expect(order).to eq([[0, true], [1, true]])
+      end
+    end
+
+    it "returns false when a frame was dropped, as unnecessary or with the connection" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384, limits: { frame_write_timeout: nil })
+        open_windows(pair)
+        block_writer(pair, open_stream(pair))
+        pair.peer.headers(3)
+        second = pair.connection.accept
+        pair.peer.data(3, "x" * 16_384)
+        second.read
+        unnecessary = task.async { pair.connection.flush }
+        # The stream no longer needs its window update.
+        pair.peer.data(3, "", end_stream: true)
+        await_end(second)
+        pair.peer.take_one until unnecessary.finished?
+        expect(unnecessary.wait).to be(false)
+
+        pair.connection.ping("12345678")
+        lost = task.async { pair.connection.flush }
+        pair.connection.stop
+        expect(lost.wait).to be(false)
+        pair.connection.ping("12345678")
+        expect(pair.connection.flush).to be(false)
+      end
+    end
+
+    it "covers exactly one GOAWAY when called in a task started right after it" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384,
+                       limits: { frame_write_timeout: nil, control_frames: 10_001 })
+        open_windows(pair)
+        block_writer(pair, open_stream(pair))
+        pair.connection.goaway
+        written = task.async { pair.connection.flush }
+        # More than the sockets hold.
+        10_000.times { pair.connection.ping("12345678") }
+        others = task.async { pair.connection.flush }
+        expect(pair.peer.take(:goaway).last).to eq([:goaway, 1, codes::NO_ERROR, ""])
+        expect([written.wait, others.finished?]).to eq([true, false])
+      end
+    end
+  end
+
+  describe "#drain" do
+    it "announces the GOAWAY, takes what comes within a round trip, then refuses and waits" do
+      reactor do |task|
+        pair = connect
+        first = open_stream(pair)
+        draining = task.async { pair.connection.drain(timeout: 5, debug: "bye") }
+        notice, (_, payload) = Array.new(2) { pair.peer.take_one }
+        expect(notice).to eq([:goaway, 0x7fff_ffff, codes::NO_ERROR, "bye"])
+        pair.peer.headers(3, end_stream: true)
+        pair.peer.ping("not this", ack: true)
+        pair.peer.ping(payload, ack: true)
+        expect(pair.peer.take_one).to eq([:goaway, 3, codes::NO_ERROR, "bye"])
+        pair.peer.headers(5)
+        expect(pair.peer.take_one).to eq([:rst_stream, 5, codes::REFUSED_STREAM])
+        second = pair.connection.accept
+        expect([second.id, pair.connection.accept]).to eq([3, nil])
+        second.write_headers(PeerFrames::OK, end_stream: true)
+        expect(draining).to be_running
+        first.reset
+        expect(draining.wait).to be_nil
+        expect(pair.connection).to be_open
+      end
+    end
+
+    it "waits 5 seconds for the answer, and its own timeout for the streams" do
+      clock = ManualClock.new
+      reactor do |task|
+        pair = connect(clock: clock, limits: { frame_write_timeout: nil })
+        open_stream(pair)
+        draining = task.async(finished: false) { pair.connection.drain(timeout: 8) }
+        pair.peer.take(:ping)
+        eventually("the wait for the answer") { clock.pending == [5] }
+        clock.advance(5)
+        expect(pair.peer.take_one).to eq([:goaway, 1, codes::NO_ERROR, ""])
+        eventually("the wait for the streams") { clock.pending == [3] }
+        clock.advance(3)
+        expect { draining.wait }.to raise_error(http2::TimeoutError)
+      end
+    end
+  end
+
+  describe "#run" do
+    it "lets the blocks finish once the peer opens no more streams" do
+      reactor do
+        release = Async::Condition.new
+        pair = connect do |stream|
+          release.wait if stream.id == 1
+          stream.write_headers(PeerFrames::OK, end_stream: true)
+        end
+        pair.peer.headers(1, end_stream: true)
+        pair.peer.goaway(0)
+        # x/net also takes a stream after the client's GOAWAY.
+        pair.peer.headers(3, end_stream: true)
+        expect(pair.peer.take_one).to eq([:headers, 3, PeerFrames::OK, true])
+        expect(pair.running).to be_running
+        release.signal
+        expect(pair.peer.rest).to eq([[:headers, 1, PeerFrames::OK, true], [:goaway, 3, codes::NO_ERROR, ""]])
+        expect(pair.running.wait).to be_nil
+      end
+    end
+
+    it "refuses a stream that comes after it retired the connection" do
+      reactor do
+        pair = connect
+        pair.peer.goaway(0)
+        expect(pair.connection.accept).to be_nil
+        pair.peer.headers(1)
+        expect(pair.peer.take(:rst_stream)).to eq([[:goaway, 0, codes::NO_ERROR, ""],
+                                                   [:rst_stream, 1, codes::REFUSED_STREAM]])
+        expect(pair.connection.goaway_received).to eq([0, codes::NO_ERROR, ""])
+      end
+    end
+
+    it "resets the stream of a block that raises, and lets the exception surface in its task" do
+      reactor do
+        tasks = []
+        pair = connect do |_stream|
+          tasks << Async::Task.current
+          Async::Task.current.instance_variable_set(:@finished, nil) # Expected, so not logged.
+          raise ArgumentError, "a bug"
+        end
+        pair.peer.headers(1)
+        expect(pair.peer.take_one).to eq([:rst_stream, 1, codes::INTERNAL_ERROR])
+        expect { tasks.first.wait }.to raise_error(ArgumentError, "a bug")
+        expect(pair.running).to be_running
+      end
+    end
+
+    it "swallows only the errors of the block's own stream" do
+      reactor do
+        tasks = []
+        foreign = http2::StreamError.new("of another connection", code: 8)
+        pair = connect do |stream|
+          tasks << Async::Task.current
+          Async::Task.current.instance_variable_set(:@finished, nil) # Expected, so not logged.
+          stream.id == 1 ? raise(foreign) : stream.read
+        end
+        pair.peer.headers(1)
+        pair.peer.headers(3)
+        expect(pair.peer.take_one).to eq([:rst_stream, 1, codes::INTERNAL_ERROR])
+        pair.peer.rst_stream(3)
+        expect { tasks.first.wait }.to raise_error(foreign)
+        expect(tasks.last.wait).to be_nil
+      end
+    end
+
+    it "returns the error that ended the connection, after it cancelled the blocks" do
+      reactor do
+        log = []
+        pair = connect do |_stream|
+          Async::Condition.new.wait
+        ensure
+          log << :cancelled
+        end
+        pair.peer.headers(1)
+        pair.peer.ping("12345678")
+        pair.peer.take(:ping_ack)
+        pair.peer.data(0, "x")
+        expect(pair.peer.rest).to eq([[:goaway, 1, codes::PROTOCOL_ERROR, ""]])
+        expect(pair.running.wait).to have_attributes(code: codes::PROTOCOL_ERROR)
+        expect([log, pair.connection.error]).to eq([[:cancelled], pair.running.wait])
+        expect_closed(pair)
+      end
+    end
+
+    it "returns a handshake's error" do
+      reactor do
+        pair = connect(handshake: false) { nil }
+        pair.peer.bytes("x" * 24)
+        expect(pair.peer.rest.last).to eq([:goaway, 0, codes::PROTOCOL_ERROR, ""])
+        expect(pair.running.wait).to have_attributes(class: http2::ConnectionError, code: codes::PROTOCOL_ERROR)
+        expect_closed(pair)
+      end
+    end
+
+    it "can be closed from a block" do
+      reactor do |task|
+        log = []
+        pair = connect do |stream|
+          pair.connection.close
+        ensure
+          log << pair.io.closed?
+          log << stream.outcome.result
+        end
+        pair.peer.headers(1)
+        reading = task.async { pair.peer.rest }
+        expect([pair.running.wait, log]).to eq([nil, [true, :connection_lost]])
+        expect(reading.wait).to eq([[:goaway, 1, codes::NO_ERROR, ""]])
+      end
+    end
+
+    it "ends although a block is stuck in a socket write without a timeout" do
+      endings = [->(pair) { pair.connection.abort(codes::NO_ERROR) }, ->(pair) { pair.running.cancel }]
+      endings.each do |ending|
+        clock = ManualClock.new
+        reactor do
+          blocks = []
+          pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384, clock: clock,
+                         limits: { frame_write_timeout: nil }) do |stream|
+            blocks << Async::Task.current
+            stream.write_headers(PeerFrames::OK)
+            stream.write("x" * 400_000)
+          end
+          open_windows(pair)
+          pair.peer.headers(1)
+          pair.peer.take(:headers)
+          await_blocked_write(pair)
+          ending.call(pair)
+          eventually("the close timeout") { clock.pending.include?(1) }
+          expect([pair.running.running?, blocks.first.running?]).to eq([true, true])
+          clock.advance(1)
+          pair.running.wait
+          expect(blocks.first).to be_finished
+          expect_closed(pair)
+        end
+      end
+    end
+  end
+end

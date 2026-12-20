@@ -152,7 +152,8 @@ separate authorization (see [releasing](docs/releasing.md)). Its
 `lib/` names no RPC, gRPC, Rack or `Protocol::HTTP` concept; `boundary_spec.rb`
 enforces that. The `http2:` bundle uses `vendor/http2` and `coverage/http2`. The
 property test's `reference_model.rb` is written from RFC 9113, never from the
-model.
+model. A change of the model or the runtime also needs `http2:interop` (Go
+1.27.3) and `http2:h2spec`, which `http2:verify` leaves out and CI runs.
 
 Public API changes must update the owning gem's signatures, the supported/SPI
 inventory and focused caller evidence. Read [RBS guidance](docs/rbs.md) before

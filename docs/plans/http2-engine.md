@@ -877,6 +877,12 @@ gains a client instance in phase 6, replacing
 connection (grpc-go's loopy writer) is a later option, not part of this plan:
 the guard model is what the existing specs and the write watchdog assume.
 
+Phase 1b built this with one difference. The engine's control queue and frame
+writes have a single limit, `frame_write_timeout`. Today's engine adds two
+values that its host supplies: a `control_timeout` that keepalive shortens, and
+100 ms for a control frame's own write. Neither is in the approved `Limits`, so
+[phase 2](#phases-2a-and-2b-server-parity) decides where they go.
+
 ### D5. The hardening policy set
 
 Each limit follows the parity policy the hardening issues use: grpc-go and
@@ -972,10 +978,10 @@ trade-off, recorded under [risks](#risks).
 | protocol-hpack | `Compressor#encode`, `Decompressor#decode(collector)` with `table_size_limit:`, `Context` with `table_size:` | PR #369 made it a direct dependency (`>= 1.5.1, < 2`), with contract rows for the methods `HeaderList::Decompressor` overrides or calls, and specs for the call order it relies on, including that `decode` appends with `<<`. The methods are public, but that order is not a documented API, so the engine gem needs the same rows and specs |
 | #354's `HeaderList` (collector and bounded decompressor) | The decode step | Moves into the engine gem. Engine-independent: takes the block, its fragment sizes, the HPACK context and the limit, and returns the fields or an over-limit result; no `ServerConnection` state |
 | #356's validator | After decode, before admission | Moves into the engine gem. Engine-independent: takes decoded fields and returns the stream error; the stream-id ordering check it adds to `ServerConnection#receive_headers` is rebuilt in the owned reader |
-| #353's scheduling checkpoint (`ReadBudget`) | Reader loop | The budget, its constants and its specs carry over; the specs count reads through a seam observation instead of wrapping `read_frame`. The refill rule carries over too: io-stream flushes output before each socket read, so a reader that yields could wait behind a blocked response write. PR #368 skips that flush with `UnflushedRefill`, and the owned reader needs the same |
+| #353's scheduling checkpoint (`ReadBudget`) | Reader loop | The budget, its constants and its specs carry over; the specs count reads through a seam observation instead of wrapping `read_frame`. The refill rule carries over too: io-stream flushes output before each socket read, so a reader that yields could wait behind a blocked response write. PR #368 skips that flush with `UnflushedRefill`. The owned engine does not need that: its writer has an output buffer of its own, so io-stream's is always empty and the flush returns at once. `writing_spec.rb` in the engine gem fails if a blocked write stops the reader |
 | `IngressQueue`, `BDPEstimator`, `ReceiveWindows`' credit policy | Input buffer, stream and connection credit | Generic versions in the engine gem; `ReceiveWindows` is rebased from protocol-http2's `Window` and `PendingSettings` onto owned window and settings records |
 | `Ingress` | Request and response bodies | Stays in connectrpc-async: it subclasses a `Protocol::HTTP` body (`ingress.rb:52`), and reads from the engine's buffer |
-| `ControlWriter`, `WriteWatchdog` | Control path, write deadlines | Generic versions in the engine gem: today both call `Resource` directly (`server_upkeep.rb:33-140, 234-340`), so they take a failure callback and a task owner instead |
+| `ControlWriter`, `WriteWatchdog` | Control path, write deadlines | Generic versions in the engine gem: today both call `Resource` directly (`server_upkeep.rb:33-140, 234-340`). Built in phase 1b as one `WriteWatchdog` that times frame writes and the control queue, and ends the connection when its `wait` returns |
 | `ServerUpkeep`, `KeepaliveMonitor` | Idle, age, drain and PING policy | Stay in connectrpc-async, through the seam |
 | `Resource` | Retirement | Unchanged, through the seam |
 | `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset; streaming bodies keep async-http's order |
@@ -1502,8 +1508,18 @@ the failed write, so the adapter can keep today's narrower rule.
 | `close(error = nil, timeout: 1)` | yes | Does not wait for streams. Writes a final GOAWAY within `timeout`, stops and joins the engine's tasks, closes the IO. Idempotent. Never waits for the calling task |
 | `stop(error = nil)` | yes | Partial shutdown: closes every stream and runs its `on_close`, then cancels the engine's tasks. No GOAWAY; leaves the IO alone |
 | `tasks`, `writers` | no | The engine's tasks; caller tasks writing or waiting for the write guard |
+| `reader` | no | The task that reads, also in `tasks`; nil before `start`. Added in phase 1b: `Resource` needs it to tell the peer's own close from a local abort, and to stop reading before a drain discards input |
 | `open?`, `error`, `goaway_received`, `peer_settings`, `stream_count` | no | State |
 | `reusable?`, `available?` (client) | no | Can ever, and can now, take another stream. `reusable?` is false for good after either side's GOAWAY, the last id or a failure |
+
+A caller that needs to know when exactly one GOAWAY or PING is written calls
+`flush` in a task that it starts right after queueing the frame. Async runs a new
+task at once, so nothing else can be queued before the `flush`, and later frames
+do not extend it. `shutdown_spec.rb` holds this.
+
+`flush` returns false also for a frame that was dropped because it was no longer
+needed, such as the window update of a stream that ended. Whether that should
+count as true is [open question 14](#open-questions-for-jim).
 
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is
@@ -1534,7 +1550,18 @@ once with `INTERNAL_ERROR`.
 - `Observer`: `frame_received`, `ping_received`, `ping_acknowledged`,
   `goaway_received`, `stream_opened`, `stream_writing`, `capacity_changed`, and
   `ended(error_or_nil)` exactly once. A base class, so new events do not break
-  existing observers.
+  existing observers. Phase 1b settled the arguments, which hold no
+  protocol-http2 object:
+
+  | Method | Arguments |
+  | --- | --- |
+  | `frame_received` | Type number, stream id, payload length without CONTINUATION frames |
+  | `ping_received`, `ping_acknowledged` | The payload. `drain`'s own PING is reported as well |
+  | `goaway_received` | Last stream id, code, debug data |
+  | `stream_opened` | The `ServerStream` that `admit` took |
+  | `stream_writing` | The stream, the frame's type number and length |
+  | `capacity_changed` | The new `stream_count`, which fell |
+  | `ended` | The `ConnectionError`, or nil. Always the last event |
 
 #### API: cancellation and errors
 
@@ -1855,16 +1882,91 @@ cover production code and are inferred unless marked measured.
 
 ### Phase 1b: server prototype on h2c and TLS
 
-- **Scope:** the owned connection for the server role on h2c and TLS: the
-  reader with the scheduling checkpoint, the write path under the guard, the
-  control writer, static receive windows with consumption-bounded ingress,
-  shutdown, and the `Owned` adapter that dispatches through the seam. Out of
-  scope: BDP growth, drains, keepalive, the Rack fallback's delivery order,
-  raw-first retirement beyond abort, the timers.
-- **Evidence:** the D9 server sketch runs against an `x/net/http2` client,
-  including trailers and plain CONNECT, which the Async host still rejects;
-  h2spec meets the [target](#h2spec-target) on the gem's echo server and on
-  Async h2c and TLS; the examples the [inventory](#the-existing-suites) marks
+Two parts: the engine gem's server runtime, then the adapter that puts it
+behind the seam.
+
+#### Part 1: the engine gem's server runtime
+
+- **Scope:** `ServerConnection`, `ServerStream`, `Rejection` and `Observer` over
+  the model, on h2c and TLS: the reader with the scheduling checkpoint, the
+  write path under the guard, the control writer, the write watchdog, static
+  receive windows with consumption-bounded input, callbacks, drain and shutdown.
+- **Evidence:** the README's server, which is D9's sketch, run as written by a
+  spec and by an `x/net/http2` client; that client against the gem's echo server
+  over h2c and TLS (`http2:interop`); h2spec against the same server
+  (`http2:h2spec`), which meets the [target](#h2spec-target) with 145 of 147 on
+  both transports and both Rubies; socket-level specs for flow control,
+  callbacks, cancellation, shutdown in every state and leaks.
+- **Built:** about 1,070 lines of code and 335 of comments, more than the 700 to
+  1,000 estimated. The model changes take about 125 of them. The rest of the
+  excess is the approved API itself (two public classes), shutdown from every
+  state and under cancellation, and the watchdog's second job, the control
+  queue's deadline. Decisions made on the way:
+  - The model now remembers the stream of the one frame that is being written.
+    Looking it up by id lost `end_written?` when `on_close` closed the stream
+    during its last write.
+  - The error that closed a stream is kept apart from its outcome. After an
+    early response the outcome stays `:complete`, but `read` still raises.
+  - Application callbacks run from one queue per connection after the model's
+    step, never under the guard. When one raises, the others still run.
+  - `accept` retires the connection once the client sent GOAWAY and no stream is
+    left, with a GOAWAY of its own. Until then, streams that the client still
+    opens are served, as in x/net.
+  - `close` sends no second final GOAWAY when `goaway` or `accept` already sent
+    one. `close(error)` sets the connection's error, and the GOAWAY it sends is
+    still NO_ERROR. `abort` is the call that sends a code.
+  - After `close`'s GOAWAY the peer has one second to leave, as x/net's
+    `goAwayTimeout`, so a TCP reset does not destroy the GOAWAY.
+  - A transport that is reset after the peer's GOAWAY with NO_ERROR, with no
+    stream open, is a clean end.
+  - A single header string over the field list limit is a connection error, as in
+    the bounded collector, so `reject` never sees it. `reject` gets a list whose
+    sum is over the limit.
+  - Two writers whose writes never block do not alternate after each frame. The
+    semaphore resumes the next writer inside `release`, before the first one is
+    back in the queue, so one of them can write several frames in a row. A
+    blocked write restores the order.
+- **No randomized runtime test.** A trial ran about 7,500 random scenarios over
+  socket pairs on both Rubies (handlers that write, read, cancel, reset and
+  raise, against a peer that checks windows and states). It found nothing. The
+  model's property test and the specs above cover what it could show, so the
+  gem does not carry it.
+- **Cost,** measured against a plain async-http 0.105.0 server in the same
+  process layout, on 3.4.12. On 4.0.9 the figures are within about 10% of these,
+  except that async-http sends a frame in 23 us:
+
+  | Per | Objects | Ruby method calls | Server CPU |
+  | --- | --- | --- | --- |
+  | Request with a 6-byte response | 135, async-http 167 | 540, async-http 455 | 162 us, async-http 178 us |
+  | 16 KiB DATA frame received, 64 KiB windows | 21, async-http 13 | 185, async-http 86 | 70 us, async-http 45 us |
+  | The same, 1 MiB windows | 11, async-http 7 | 103, async-http 51 | 30 us, async-http 17 us |
+  | 16 KiB DATA frame sent | 9, async-http 10 | 71, async-http 52 | 27 us, async-http 28 us |
+
+  Async-http checks less of what arrives than this engine, and connectrpc-async
+  adds its own checks on top of it. The same client against today's
+  `ConnectRPC::Async::ServerSession`, with fixed windows of the same size and a
+  plain callable as its application, on 3.4.12:
+
+  | Per | Objects | Ruby method calls | Server CPU |
+  | --- | --- | --- | --- |
+  | Request | 223 | 890 | 310 us |
+  | 16 KiB DATA frame received, 64 KiB windows | 31 | 213 | 84 us |
+  | The same, 1 MiB windows | 13 | 86 | 31 us |
+  | 16 KiB DATA frame sent | 11 | 95 | 34 us |
+
+  These include the session's own work, such as admission and a handler task for
+  each request, which the adapter will add to this engine too. So the engine costs
+  no more CPU than today's for each DATA frame, and the
+  [gate](#gono-go-gate-for-flipping-the-default) has to settle requests. Receiving
+  with small windows is the path to watch. No single method dominates its cost.
+
+#### Part 2: the `Owned` adapter
+
+- **Scope:** the adapter that dispatches through the seam. Out of scope: BDP
+  growth, drains, keepalive, the Rack fallback's delivery order, raw-first
+  retirement beyond abort, the timers.
+- **Evidence:** h2spec meets the [target](#h2spec-target) on Async h2c and TLS;
+  the examples the [inventory](#the-existing-suites) marks
   `prototype: true` pass on the owned engine. They come from
   `unary_spec.rb`, `streaming_spec.rb`,
   `ingress_spec.rb`, `hosted_ingress_spec.rb` (with the #156 shared-credit
@@ -1872,11 +1974,22 @@ cover production code and are inferred unless marked measured.
   `connection_credit_spec.rb`, the server examples of `grpc_frames_spec.rb`,
   and the peer reset and output stop examples of `server_data_credit_spec.rb`.
   `connect_reset_spec.rb` has no server examples. A non-gating CI lane.
-- **Size:** 850 to 1,300 lines, of which 150 to 300 are the adapter (about the
-  size of phase 0c's). Basis for the rest (inferred): async-http's HTTP/2
-  layer is 1,301 measured lines, of which the client-only `client.rb` and
-  `response.rb` are 349, and today's server classes in `connection.rb` are 511
-  measured lines.
+- **Size:** 150 to 300 lines (about the size of phase 0c's adapter).
+- **What it must know:**
+  - Phase 0c's list [for phase 1b](#phase-0c-the-seam-and-the-upstream-adapter)
+    still applies, except that `reader` now exists.
+  - Callbacks run in whatever fiber caused the event, often the reader. They must
+    not yield, so work that can wait belongs in a task of the adapter's.
+  - `on_close` can run before the stream's last frame is written. Delivery facts
+    come from `wait`.
+  - `stop` cancels the engine's tasks and leaves the socket open. For raw-first
+    retirement, shut the socket down, call `stop(error)`, join `tasks` and
+    `writers`, and close it last. Closing it first raises into those fibers on
+    Ruby 4, and does not wake them on 3.4.
+  - A second cancel, or `with_timeout` around a write, can cut a frame and end
+    the connection. Use `timeout:`, or cancel once.
+  - A call on a stream of a lost connection raises the connection's error, so the
+    adapter maps `ConnectionError` as well as `StreamError`.
 - **Unblocks:** phase 2. If the prototype cannot meet the h2spec target or
   the spec list, stop and report before phase 2.
 
@@ -1886,7 +1999,9 @@ cover production code and are inferred unless marked measured.
   enforcement, connection observations.
 - **2b:** the full retirement seam, `request_body_timeout`,
   `response_body_timeout`, HEAD, gRPC trailers and gRPC-Web, the Rack fallback
-  delivery order, Falcon.
+  delivery order, Falcon. Also the two host values that the engine's `Limits`
+  does not have: keepalive's `control_timeout`, and 100 ms for a control frame's
+  own write ([D4](#d4-flow-control-and-write-scheduling)).
 - **Evidence:** the full Async and Falcon suites, including the #350 timer
   cases (`server_data_credit_spec.rb:139, 159`) and its retirement example,
   conformance and Go interop on both engines in CI after 2b; the owned lanes
@@ -2212,6 +2327,12 @@ C-core figures beyond the issues and the report.
       server resets only the stream, and grpc-go's does not check.
     - In the client, HEADERS, WINDOW_UPDATE and RST_STREAM on an id that was never
       opened end the connection, as §5.1 requires. Both Go clients ignore them.
+14. **What `flush` says about a frame that was not needed.** A queued window
+    update is dropped when its stream ends first. [D9](#api-connections) says
+    `flush` is false if any frame was dropped, and the engine does that. Count
+    such a frame as written instead (recommended: nothing was lost, and a caller
+    that flushes a GOAWAY would otherwise see false for a reason that has nothing
+    to do with it)? It is one line in `ServerConnection`.
 
 ## Sources
 

@@ -1079,10 +1079,24 @@ See the [health guide](../gems/connectrpc-health/README.md).
 [the plan](plans/http2-engine.md) introduces in phases. It is unreleased, and
 no other gem depends on it or loads it. It is its own
 [release unit](releasing.md#turn-the-engines-releases-on) with releases off, so
-its version stays 0.0.0 until its first release PR. Today it holds a protocol model without
-sockets. `mise run http2:setup` installs its bundle under `vendor/http2`, with
-`test`, `check`, `build`, `package` and `verify` leaves and coverage under
-`coverage/http2/<Ruby>/`.
+its version stays 0.0.0 until its first release PR. Today it holds a protocol
+model for both roles and a server on sockets. `mise run http2:setup` installs its
+bundle under `vendor/http2`. `http2:verify` runs the `test`, `check`, `build` and
+`package` leaves, with coverage under `coverage/http2/<Ruby>/`.
+
+Two more tasks test the gem against other implementations, and CI runs both:
+
+- `mise run http2:interop` builds the Go client in
+  `gems/connectrpc-http2/interop/` (x/net's HTTP/2, Go 1.27.3) and runs it over
+  h2c and TLS against `scripts/echo_server.rb`, a server on the gem alone. It also
+  runs the server example of the gem's README, taken from the file as written.
+- `mise run http2:h2spec` runs [h2spec](#http2-conformance-baseline) against the
+  same echo server.
+
+`spec/server/` drives a real connection from a raw-frame peer in the same reactor
+(`spec/support/socket_peer.rb`). Deadlines there run on `ManualClock`. A peer that
+stops reading needs small socket buffers (`connect(buffer: 16_384)`), and content
+of at most about 400 KB, because TCP is slow with such buffers.
 
 `spec/frame_sequence_spec.rb` drives random frame sequences through the model
 and through `spec/support/reference_model.rb`, which is written from RFC 9113
@@ -1489,8 +1503,15 @@ Run `mise run test -- spec/h2spec_spec.rb`, `mise run check` and both full
 h2spec commands again. The [manual workflow](ci.md#http2-conformance-baseline)
 keeps the reports for comparison.
 
-The [HTTP/2 engine plan](plans/http2-engine.md#h2spec-target) sets the target
-for the owned engine and adds an engine dimension to the inventory.
+### The standalone engine
+
+`mise run http2:h2spec` runs the same cases against the
+[HTTP/2 engine](#http2-engine-development) over h2c and TLS, on its echo server
+and without other ConnectRPC code. Its results have an entry of their own in the
+inventory, `http2`, which replaces the common list. Each target passes 145 cases
+and fails only `5.3.1/1–2`, the self-dependency check that RFC 9113 dropped
+([target](plans/http2-engine.md#h2spec-target)). The `h2spec` task and its
+workflow leave this engine out, as the engine's own CI job runs it.
 
 ## Lifecycle campaign
 

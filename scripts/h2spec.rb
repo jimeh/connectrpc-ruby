@@ -8,12 +8,16 @@ require_relative "h2spec/report"
 
 module H2Spec
   ROOT = File.expand_path("..", __dir__)
-  PACKAGES = %w[async falcon].freeze
+  PACKAGES = %w[async falcon http2].freeze
+  # Files in h2spec/. The HTTP/2 engine is served without any other ConnectRPC code.
+  LISTENERS = Hash.new("listener.rb").merge!("http2" => "http2_listener.rb").freeze
 
   module_function
 
   def main(packages)
-    abort "Expected async, falcon or both" unless packages.any? && packages == (PACKAGES & packages)
+    unless packages.any? && packages == (PACKAGES & packages)
+      abort "Expected one or more of #{PACKAGES.join(', ')}, in that order"
+    end
 
     directory = prepare
     dry = dry_run(directory)
@@ -65,7 +69,7 @@ module H2Spec
 
   def observe(directory, package, mode, dry)
     command = [RbConfig.ruby, File.join(ROOT, "gems/connectrpc-#{package}/scripts/run.rb"),
-               "exec", "ruby", File.join(__dir__, "h2spec/listener.rb"), package, mode, directory]
+               "exec", "ruby", File.join(__dir__, "h2spec", LISTENERS[package]), package, mode, directory]
     supervise(command, File.join(directory, "exit"), File.join(directory, "listener.log"), 180)
     read_results(directory, dry)
   end

@@ -41,6 +41,7 @@ module ConnectRPC
 
           frame = ::Protocol::HTTP2::DataFrame.new(stream.id, end_stream ? ::Protocol::HTTP2::END_STREAM : 0,
                                                    ::Protocol::HTTP2::DataFrame::TYPE, size, bytes)
+          committed(stream, frame)
           end_outgoing(stream) if end_stream
           frame
         end
@@ -54,9 +55,18 @@ module ConnectRPC
           return commit_data(stream, "", end_stream: true) if fields.empty?
           raise ArgumentError, "Invalid trailers" unless Fields.trailers?(fields, strict: true)
 
-          frame = headers_frame(stream.id, fields, true)
+          frame = committed(stream, headers_frame(stream.id, fields, true))
           end_outgoing(stream)
           frame
+        end
+
+        # Raises StateError unless the stream takes `size` bytes of content now,
+        # the last of it if `ended`.
+        def check_sending(stream, size, ended)
+          raise StateError, "The stream does not accept content now" unless stream.sending?
+          return if stream.outgoing.accepts?(size, ended)
+
+          raise StateError, "Content does not match its content-length"
         end
 
         # Whether `commit_data` with content could return a frame now.
@@ -93,7 +103,7 @@ module ConnectRPC
           if head.interim?
             raise ArgumentError, "An interim response cannot end the stream" if ended
 
-            return headers_frame(stream.id, fields, false)
+            return committed(stream, headers_frame(stream.id, fields, false))
           end
 
           message = start_message(head, stream.request_method, ended)
@@ -129,16 +139,9 @@ module ConnectRPC
 
         def send_head(stream, message, fields, ended)
           stream.send_head(message)
-          frame = headers_frame(stream.id, fields, ended)
+          frame = committed(stream, headers_frame(stream.id, fields, ended))
           end_outgoing(stream) if ended
           frame
-        end
-
-        def check_sending(stream, size, ended)
-          raise StateError, "The stream does not accept content now" unless stream.sending?
-          return if stream.outgoing.accepts?(size, ended)
-
-          raise StateError, "Content does not match its content-length"
         end
 
         def end_outgoing(stream)

@@ -125,12 +125,11 @@ module ConnectRPC
           @peer_error_code = code unless code == ErrorCode::NO_ERROR
           refused = client? ? live_streams.select { |stream| stream.id > last_id } : []
           refused.each do |stream|
-            stream.record.refused_by_goaway(
-              StreamError.new("Refused by GOAWAY", code: ErrorCode::REFUSED_STREAM, remote: true)
-            )
+            error = StreamError.new("Refused by GOAWAY", code: ErrorCode::REFUSED_STREAM, remote: true)
+            stream.record.refused_by_goaway(error)
             # The peer may have sent frames before it decided, as with a
             # stream we reset.
-            close(stream, :reset)
+            close(stream, :reset, error)
           end
           notify_closed(refused)
           @sink.goaway(last_id, code, debug)
