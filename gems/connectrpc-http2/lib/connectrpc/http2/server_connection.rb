@@ -94,7 +94,8 @@ module ConnectRPC
       # They are cancelled if the connection ends first, or this task is
       # cancelled. Each gets the cancels it needs before this returns: a block
       # that defers one gets another once the connection is closed. Cancels of
-      # this task wait for that, and two end the wait for the blocks.
+      # this task wait for that close. Two cut it short, as its timeout would,
+      # and end the wait for the blocks.
       #
       # If a block raises, its stream is reset with INTERNAL_ERROR and the
       # exception stays in that task, where Async logs it. Not so the
@@ -289,17 +290,19 @@ module ConnectRPC
       # Each cancel yields, and this task can be cancelled there any number of
       # times. So the closing task makes the first ones, which starts before
       # them. This task makes the second ones once the connection is closed,
-      # and waits for that despite its own cancels, as the close's timeout
-      # bounds it. Leaving early would leave a block that deferred running after
-      # `run`, and Async's cancel when this task ends can be its first. Two
-      # cancels end only the wait for the blocks.
+      # and waits for that despite its own cancels. Leaving early would leave a
+      # block that deferred running after `run`, and Async's cancel when this
+      # task ends can be its first. A cancel raised here is at least the second,
+      # which cuts the close short: a `close` that came first may have no
+      # timeout. Two cancels also end the wait for the blocks.
       def finish(blocks)
         first = -> { blocks.keys.reject(&:cancel_deferred?).each(&:cancel) }
         ::Async::Task.current.defer_cancel do
           @engine.despite_cancels do
             # The first call makes the first cancels or leaves them to the
-            # closing task. Another call would add to those it still makes.
-            given = first
+            # closing task. Another call would add to those it still makes, and
+            # comes after a cancel, which cuts the close short.
+            given = first or @engine.cut_close
             first = nil
             @engine.close(nil, 1, &given)
             blocks.keys.select(&:cancel_deferred?).each(&:cancel)

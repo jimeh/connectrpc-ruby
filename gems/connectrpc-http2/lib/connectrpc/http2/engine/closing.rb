@@ -39,6 +39,14 @@ module ConnectRPC
           nil
         end
 
+        # Ends a `close` that is in progress as its deadline would: the closing
+        # task leaves the rest of its goodbye and stops the connection, which
+        # ends any write. Returns nil.
+        def cut_close
+          @closer.cancel if @closer&.running?
+          nil
+        end
+
         # Cancelling or joining a task yields, and this task can be cancelled
         # there any number of times. Repeats the block until it got to its end,
         # and then passes the cancel on.

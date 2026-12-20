@@ -957,6 +957,72 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
       never.signal
     end
 
+    it "cuts short a close without a timeout once it is cancelled twice while it closes" do
+      reactor do |task|
+        writer = returned = nil
+        pair = connect(handshake: false, buffer: 16_384, limits: { frame_write_timeout: nil })
+        running = task.async(finished: false) do
+          pair.connection.run do |stream|
+            writer = Async::Task.current
+            # One header block, which holds the guard until all of it is written.
+            stream.write_headers([*PeerFrames::OK, ["x", "x" * 400_000]])
+          end
+        ensure
+          returned = true
+        end
+        pair.peer.handshake
+        pair.peer.headers(1)
+        await_blocked_write(pair)
+        # Waits for as long as the write does, which no timeout bounds.
+        closing = task.async(finished: false) { pair.connection.close(timeout: nil) }
+        running.cancel
+        eventually("the first cancel") { writer.cancel_deferred? }
+        2.times { running.cancel }
+        eventually("run") { returned }
+        closing.wait
+        expect(writer).to be_finished
+        expect_closed(pair)
+      ensure
+        # Ends the write, should it still wait.
+        pair&.peer&.close
+      end
+    end
+
+    it "returns once it is cancelled twice while it closes, although a block ignores its cancels" do
+      clock = ManualClock.new
+      never = Async::Condition.new
+      released = false
+      stubborn = nil
+      reactor do |task|
+        returned = nil
+        pair = connect(handshake: false, clock: clock, limits: { frame_write_timeout: nil })
+        running = task.async(finished: false) do
+          pair.connection.run do
+            stubborn = Async::Task.current
+            begin
+              never.wait
+            rescue Async::Cancel
+              retry unless released
+            end
+          end
+        ensure
+          returned = true
+        end
+        pair.peer.handshake
+        pair.peer.headers(1)
+        eventually("the block") { stubborn }
+        running.cancel
+        eventually("the second that the peer has") { clock.pending == [1] }
+        2.times { running.cancel }
+        clock.advance(1)
+        eventually("run") { returned }
+        expect(stubborn).to be_running
+      ensure
+        released = true
+        stubborn&.cancel
+      end
+    end
+
     it "ends after a GOAWAY although the client goes on opening streams" do
       clock = ManualClock.new
       served = 0
