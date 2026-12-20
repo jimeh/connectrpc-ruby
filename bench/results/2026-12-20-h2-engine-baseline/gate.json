@@ -1,0 +1,5916 @@
+{
+  "settings": {
+    "engines": [
+      "upstream",
+      "upstream"
+    ],
+    "rubies": [
+      "3.4.12",
+      "4.0.9"
+    ],
+    "cpus": {
+      "client": "0-1",
+      "server": "2-3",
+      "driver": "4-5"
+    },
+    "rounds": 3,
+    "items": [
+      "server",
+      "client",
+      "memory",
+      "soak",
+      "hardening"
+    ],
+    "groups": null,
+    "machine": "ryzen5-5600gt-kvm"
+  },
+  "source": {
+    "revision": "8002f1bf7290c637017b94cbebb3daa21590baf4",
+    "dirty": false,
+    "files": {
+      "Gemfile.lock": "f510c40b850fa009184cfa9f0bb01c9275baa98f003e1a9634c6b16908b3c4ed",
+      "gems/connectrpc-async/Gemfile.lock": "6f17a90e5a5a4bf212fbdd558fcd356d7cac67d389f4451a53a1b83f8329877f",
+      "gems/connectrpc-falcon/Gemfile.lock": "915686a224ae8064d5f30cb7e01667a266c1ff8821802d41a98a93cc5a8aa5cd",
+      "vendor/bench/go/peer": "9c121fff41defb8018e9420600486371f1af87dc17d61830420df7ff4ca2d784"
+    }
+  },
+  "environment": {
+    "machine": "ryzen5-5600gt-kvm",
+    "cpu_model": "AMD Ryzen 5 5600GT with Radeon Graphics",
+    "logical_cpus": 6,
+    "kernel": "6.8.0-147-generic"
+  },
+  "extended": [
+    "3.4.12/host-fresh-connect-1k-c8",
+    "3.4.12/host-fresh-grpc-1k-c8",
+    "3.4.12/push-broadcast-n1000"
+  ],
+  "repeats": {
+    "3.4.12/host-fresh-grpc-1k-c8": 1,
+    "3.4.12/push-broadcast-n1000": 1
+  },
+  "attempts": {
+    "3.4.12-host-connect-16b-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:02:25Z",
+            "load_start": [
+              1.55,
+              2.25,
+              2.72
+            ],
+            "results": true,
+            "sha256": "8c62397a3f7675967c08ce29007db8105cda6b83095b809ece4c5e9ee29b757d",
+            "ended_at": "2026-12-20T00:04:07Z",
+            "load_end": [
+              1.73,
+              2.11,
+              2.61
+            ]
+          },
+          "pass2-3.4.12-host-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:04:07Z",
+            "load_start": [
+              1.73,
+              2.11,
+              2.61
+            ],
+            "results": true,
+            "sha256": "71fb12e67b27dac37d63c7031ed2eb55c12ce01e50c51825db41e21741649db2",
+            "ended_at": "2026-12-20T00:05:48Z",
+            "load_end": [
+              1.76,
+              2.03,
+              2.53
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-16b-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:05:48Z",
+            "load_start": [
+              1.76,
+              2.03,
+              2.53
+            ],
+            "results": true,
+            "sha256": "be95d0615ba4fd719e07d79a08d1f0773175f1b7a8081319e434954823f7aa03",
+            "ended_at": "2026-12-20T00:07:29Z",
+            "load_end": [
+              1.8,
+              1.96,
+              2.45
+            ]
+          },
+          "pass2-3.4.12-host-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:07:29Z",
+            "load_start": [
+              1.8,
+              1.96,
+              2.45
+            ],
+            "results": true,
+            "sha256": "2486b4903f5d906f77222d46cac0b27f6af1b812fd5ff49f13302238e5fcb464",
+            "ended_at": "2026-12-20T00:09:10Z",
+            "load_end": [
+              1.64,
+              1.86,
+              2.36
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-16b-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:09:11Z",
+            "load_start": [
+              1.64,
+              1.86,
+              2.36
+            ],
+            "results": true,
+            "sha256": "d79efb847b5bcfaf5ce6eb71fda1a5deaf3a232e54508b21214ff7fc9eef73ce",
+            "ended_at": "2026-12-20T00:10:52Z",
+            "load_end": [
+              1.43,
+              1.72,
+              2.26
+            ]
+          },
+          "pass2-3.4.12-host-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:10:52Z",
+            "load_start": [
+              1.43,
+              1.72,
+              2.26
+            ],
+            "results": true,
+            "sha256": "6facc23447cfabdb84f20ad3835aba02e7569c05847d4b2655c76500d07d6647",
+            "ended_at": "2026-12-20T00:12:33Z",
+            "load_end": [
+              1.46,
+              1.63,
+              2.17
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:12:33Z",
+            "load_start": [
+              1.46,
+              1.63,
+              2.17
+            ],
+            "results": true,
+            "sha256": "efce321fab0e7a46fe6ff25c2af77767532d76537bd98fc858ffb8ff1adf749e",
+            "ended_at": "2026-12-20T00:15:54Z",
+            "load_end": [
+              1.92,
+              1.72,
+              2.09
+            ]
+          },
+          "pass2-3.4.12-host-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:15:54Z",
+            "load_start": [
+              1.92,
+              1.72,
+              2.09
+            ],
+            "results": true,
+            "sha256": "333afaebfc1094808bb6d1190f794f84dbe26047f2dcab1d9d69dd6d2795fa19",
+            "ended_at": "2026-12-20T00:19:15Z",
+            "load_end": [
+              1.24,
+              1.53,
+              1.95
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:19:15Z",
+            "load_start": [
+              1.24,
+              1.53,
+              1.95
+            ],
+            "results": true,
+            "sha256": "c2c997f26c22291b4f2347212fb7e12799d5b30e97414c9a6ac2a69c2f06082d",
+            "ended_at": "2026-12-20T00:22:37Z",
+            "load_end": [
+              2.01,
+              1.67,
+              1.91
+            ]
+          },
+          "pass2-3.4.12-host-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:22:37Z",
+            "load_start": [
+              2.01,
+              1.67,
+              1.91
+            ],
+            "results": true,
+            "sha256": "d69cd86cf1b133b958355e2cea3f0f78f7baa2d28b5fdb2bb9af8a439e3d435a",
+            "ended_at": "2026-12-20T00:25:58Z",
+            "load_end": [
+              2.45,
+              2.16,
+              2.07
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-1k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:25:58Z",
+            "load_start": [
+              2.45,
+              2.16,
+              2.07
+            ],
+            "results": true,
+            "sha256": "435bd0d4a10ca17f1041587d5cfda3b8e18ab7cf15255e370126d4687b2b33de",
+            "ended_at": "2026-12-20T00:29:20Z",
+            "load_end": [
+              2.9,
+              2.44,
+              2.19
+            ]
+          },
+          "pass2-3.4.12-host-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:29:20Z",
+            "load_start": [
+              2.9,
+              2.44,
+              2.19
+            ],
+            "results": true,
+            "sha256": "c6b37b401defbbc6d2e513f94ac9d39d715e7071e2254df65b5be9adc223caca",
+            "ended_at": "2026-12-20T00:32:41Z",
+            "load_end": [
+              1.67,
+              2.1,
+              2.11
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-64k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:32:41Z",
+            "load_start": [
+              1.67,
+              2.1,
+              2.11
+            ],
+            "results": true,
+            "sha256": "e108a45df4c16723da98d6ceda9b7a31a921ca36a004e210a8a798e833f7ca73",
+            "ended_at": "2026-12-20T00:34:22Z",
+            "load_end": [
+              1.7,
+              1.97,
+              2.06
+            ]
+          },
+          "pass2-3.4.12-host-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:34:22Z",
+            "load_start": [
+              1.7,
+              1.97,
+              2.06
+            ],
+            "results": true,
+            "sha256": "01dee8fdb958a1ec870a2375b0a837cb6fa88a0a2c246deb9513b7dfcfdb45af",
+            "ended_at": "2026-12-20T00:36:03Z",
+            "load_end": [
+              1.65,
+              1.89,
+              2.02
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-64k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:36:03Z",
+            "load_start": [
+              1.65,
+              1.89,
+              2.02
+            ],
+            "results": true,
+            "sha256": "a3e4ad65d9a7c71b91817895c29045549f85f7bd7a4773577ca44adee1218e31",
+            "ended_at": "2026-12-20T00:37:44Z",
+            "load_end": [
+              1.49,
+              1.8,
+              1.97
+            ]
+          },
+          "pass2-3.4.12-host-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:37:44Z",
+            "load_start": [
+              1.49,
+              1.8,
+              1.97
+            ],
+            "results": true,
+            "sha256": "57aa5b2c21714e323563f2afe397106503343317030fd39908e1e9cb4acf538d",
+            "ended_at": "2026-12-20T00:39:26Z",
+            "load_end": [
+              1.35,
+              1.7,
+              1.92
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-64k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:39:26Z",
+            "load_start": [
+              1.35,
+              1.7,
+              1.92
+            ],
+            "results": true,
+            "sha256": "8bf09e7c740b0b7e7e554955e16ffb4856675a33b6e29f9970cf8382f449b281",
+            "ended_at": "2026-12-20T00:41:07Z",
+            "load_end": [
+              2.13,
+              1.78,
+              1.92
+            ]
+          },
+          "pass2-3.4.12-host-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:41:07Z",
+            "load_start": [
+              2.13,
+              1.78,
+              1.92
+            ],
+            "results": true,
+            "sha256": "36ce6067480c74c08a640e0351ea8d18967bbc0304e359254034e218d110448f",
+            "ended_at": "2026-12-20T00:42:48Z",
+            "load_end": [
+              1.59,
+              1.71,
+              1.88
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-1m-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:42:48Z",
+            "load_start": [
+              1.59,
+              1.71,
+              1.88
+            ],
+            "results": true,
+            "sha256": "a4795275b146b38a12e9e56ef528ecf521fa9f07a8e9904d61e5bfe36d628f1c",
+            "ended_at": "2026-12-20T00:44:29Z",
+            "load_end": [
+              2.1,
+              1.87,
+              1.92
+            ]
+          },
+          "pass2-3.4.12-host-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:44:29Z",
+            "load_start": [
+              2.1,
+              1.87,
+              1.92
+            ],
+            "results": true,
+            "sha256": "2c551acc5b5375143d279e5be789bc6cad4202756d5988894e0ff3664a658cab",
+            "ended_at": "2026-12-20T00:46:11Z",
+            "load_end": [
+              1.71,
+              1.8,
+              1.89
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-connect-1m-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:46:11Z",
+            "load_start": [
+              1.71,
+              1.8,
+              1.89
+            ],
+            "results": true,
+            "sha256": "18c4dc6852c103a52e8969422bba44b18007c76d9725051a5aa8e08a1a0f1c2d",
+            "ended_at": "2026-12-20T00:47:52Z",
+            "load_end": [
+              1.98,
+              1.84,
+              1.9
+            ]
+          },
+          "pass2-3.4.12-host-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:47:52Z",
+            "load_start": [
+              1.98,
+              1.84,
+              1.9
+            ],
+            "results": true,
+            "sha256": "858e67c0fefca0a00be8512ec5c58190479f6b8efce382ec480afc7935a1ec00",
+            "ended_at": "2026-12-20T00:49:34Z",
+            "load_end": [
+              1.86,
+              1.86,
+              1.9
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-16b-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:49:34Z",
+            "load_start": [
+              1.86,
+              1.86,
+              1.9
+            ],
+            "results": true,
+            "sha256": "0e3bd4532ff567086ac4c6f5e92b94c45351be663ee75810a9547ad72e96ccaa",
+            "ended_at": "2026-12-20T00:51:15Z",
+            "load_end": [
+              1.34,
+              1.68,
+              1.83
+            ]
+          },
+          "pass2-3.4.12-host-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:51:15Z",
+            "load_start": [
+              1.34,
+              1.68,
+              1.83
+            ],
+            "results": true,
+            "sha256": "f44780a882e5fbb14dde405b05a9a18d9b85a9042019edd73788f923bc050fc3",
+            "ended_at": "2026-12-20T00:52:56Z",
+            "load_end": [
+              1.43,
+              1.63,
+              1.8
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-16b-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:52:56Z",
+            "load_start": [
+              1.43,
+              1.63,
+              1.8
+            ],
+            "results": true,
+            "sha256": "df6941852220d91d10fa84e3c6f000d7c495a976d363bbcef2b381fbdb079694",
+            "ended_at": "2026-12-20T00:54:37Z",
+            "load_end": [
+              1.63,
+              1.64,
+              1.78
+            ]
+          },
+          "pass2-3.4.12-host-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:54:37Z",
+            "load_start": [
+              1.63,
+              1.64,
+              1.78
+            ],
+            "results": true,
+            "sha256": "842076becda8ec89757b6e6095748fac3298a40ab9b14435cdc2cc6a74d088ab",
+            "ended_at": "2026-12-20T00:56:18Z",
+            "load_end": [
+              1.92,
+              1.73,
+              1.8
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-16b-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:56:18Z",
+            "load_start": [
+              1.92,
+              1.73,
+              1.8
+            ],
+            "results": true,
+            "sha256": "fdbf99b65fce8bb034dd09ed0b4d5aa1fa17703ecc6a44b1496aa71932b99983",
+            "ended_at": "2026-12-20T00:57:59Z",
+            "load_end": [
+              1.87,
+              1.76,
+              1.81
+            ]
+          },
+          "pass2-3.4.12-host-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:57:59Z",
+            "load_start": [
+              1.87,
+              1.76,
+              1.81
+            ],
+            "results": true,
+            "sha256": "839d16d7d1dc933101aa911d66264ca6904cb000c648b9594527504dc8ab0533",
+            "ended_at": "2026-12-20T00:59:40Z",
+            "load_end": [
+              1.59,
+              1.66,
+              1.76
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T00:59:40Z",
+            "load_start": [
+              1.59,
+              1.66,
+              1.76
+            ],
+            "results": true,
+            "sha256": "bef654cb803f5066872c29dfff3bccd287d2c7f6a5a19d5ef5958cc14d16d1bc",
+            "ended_at": "2026-12-20T01:03:01Z",
+            "load_end": [
+              1.35,
+              1.54,
+              1.69
+            ]
+          },
+          "pass2-3.4.12-host-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:03:01Z",
+            "load_start": [
+              1.35,
+              1.54,
+              1.69
+            ],
+            "results": true,
+            "sha256": "5f3aff6b262446d1304f4373e784c861dcc1456a30c32f4aa7e78096498b3152",
+            "ended_at": "2026-12-20T01:06:22Z",
+            "load_end": [
+              1.46,
+              1.52,
+              1.65
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:06:22Z",
+            "load_start": [
+              1.46,
+              1.52,
+              1.65
+            ],
+            "results": true,
+            "sha256": "2614dcb4d1859acc016b4e30985dea9b88a69f2e8f1216fb6cb39159b5916208",
+            "ended_at": "2026-12-20T01:09:43Z",
+            "load_end": [
+              1.65,
+              1.58,
+              1.64
+            ]
+          },
+          "pass2-3.4.12-host-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:09:43Z",
+            "load_start": [
+              1.65,
+              1.58,
+              1.64
+            ],
+            "results": true,
+            "sha256": "7757264611abc7b9ab46e2db267e3c8a3e7e8f6bd2453f1e5a36a0c390b391f2",
+            "ended_at": "2026-12-20T01:13:04Z",
+            "load_end": [
+              1.86,
+              1.64,
+              1.65
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-1k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:13:04Z",
+            "load_start": [
+              1.86,
+              1.64,
+              1.65
+            ],
+            "results": true,
+            "sha256": "0403c7d9f14639b04abcdb2ff15ae5b6d9aa47327eae57c6844b85d0876bdf41",
+            "ended_at": "2026-12-20T01:16:25Z",
+            "load_end": [
+              1.61,
+              1.59,
+              1.62
+            ]
+          },
+          "pass2-3.4.12-host-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:16:25Z",
+            "load_start": [
+              1.61,
+              1.59,
+              1.62
+            ],
+            "results": true,
+            "sha256": "a39d436de5e536261ab6d44b9875ff6fc34febcaba17c91ba3634aef9576db94",
+            "ended_at": "2026-12-20T01:19:46Z",
+            "load_end": [
+              1.23,
+              1.56,
+              1.61
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-64k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:19:46Z",
+            "load_start": [
+              1.23,
+              1.56,
+              1.61
+            ],
+            "results": true,
+            "sha256": "a89ee03aef373dfd35a9c67d69f32c5efd172f477de98355c24af121c7e5e231",
+            "ended_at": "2026-12-20T01:21:27Z",
+            "load_end": [
+              1.28,
+              1.49,
+              1.59
+            ]
+          },
+          "pass2-3.4.12-host-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:21:27Z",
+            "load_start": [
+              1.28,
+              1.49,
+              1.59
+            ],
+            "results": true,
+            "sha256": "01536a3f1d6c1fee4bf0a2fffc69798824435451246f5612c35ab847124c67c4",
+            "ended_at": "2026-12-20T01:23:07Z",
+            "load_end": [
+              1.85,
+              1.6,
+              1.61
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-64k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:23:07Z",
+            "load_start": [
+              1.85,
+              1.6,
+              1.61
+            ],
+            "results": true,
+            "sha256": "ff38e823b6bf3a8d27a8cccae8db570f4fec201366322504c69e42cb5de32afc",
+            "ended_at": "2026-12-20T01:24:48Z",
+            "load_end": [
+              1.73,
+              1.66,
+              1.64
+            ]
+          },
+          "pass2-3.4.12-host-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:24:48Z",
+            "load_start": [
+              1.73,
+              1.66,
+              1.64
+            ],
+            "results": true,
+            "sha256": "29b3a6c0740fcc806d369d5de194e0aac31eb8d5da9a88d3c335701c2c857787",
+            "ended_at": "2026-12-20T01:26:29Z",
+            "load_end": [
+              1.71,
+              1.62,
+              1.62
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-64k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:26:29Z",
+            "load_start": [
+              1.71,
+              1.62,
+              1.62
+            ],
+            "results": true,
+            "sha256": "c665b6a870b10d2ac8fddc093d92408509912d8466fcf9b4bdec1ab550d16f71",
+            "ended_at": "2026-12-20T01:28:10Z",
+            "load_end": [
+              1.44,
+              1.57,
+              1.6
+            ]
+          },
+          "pass2-3.4.12-host-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:28:10Z",
+            "load_start": [
+              1.49,
+              1.57,
+              1.6
+            ],
+            "results": true,
+            "sha256": "80dbc6d483538e239207db86ab29efb4bcda23c820e675924ad7d1312937fdab",
+            "ended_at": "2026-12-20T01:29:51Z",
+            "load_end": [
+              1.55,
+              1.53,
+              1.58
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-1m-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:29:51Z",
+            "load_start": [
+              1.55,
+              1.53,
+              1.58
+            ],
+            "results": true,
+            "sha256": "18da1e5ffbef7b219626ac7a7fec245d27762f8a294f35cb686cd4c90008203c",
+            "ended_at": "2026-12-20T01:31:32Z",
+            "load_end": [
+              1.83,
+              1.64,
+              1.61
+            ]
+          },
+          "pass2-3.4.12-host-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:31:32Z",
+            "load_start": [
+              1.83,
+              1.64,
+              1.61
+            ],
+            "results": true,
+            "sha256": "9a14c3f660eb8c4b67324f29a94ef62d9615c2d978c9e2dbdc3f4548e7d7c759",
+            "ended_at": "2026-12-20T01:33:14Z",
+            "load_end": [
+              1.76,
+              1.64,
+              1.61
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-grpc-1m-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:33:14Z",
+            "load_start": [
+              1.76,
+              1.64,
+              1.61
+            ],
+            "results": true,
+            "sha256": "de70c7190cb6013060c537a3f43e451f46dcf4a99dac67bb30a40f0fb9dbbb64",
+            "ended_at": "2026-12-20T01:34:55Z",
+            "load_end": [
+              2.58,
+              2.01,
+              1.75
+            ]
+          },
+          "pass2-3.4.12-host-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:34:55Z",
+            "load_start": [
+              2.58,
+              2.01,
+              1.75
+            ],
+            "results": true,
+            "sha256": "4572c87f6fcc34839053154f1a87220126b966b6abf7bd44fc6fd2c43dd2b017",
+            "ended_at": "2026-12-20T01:36:36Z",
+            "load_end": [
+              1.88,
+              1.93,
+              1.75
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-fresh-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:36:36Z",
+            "load_start": [
+              1.88,
+              1.93,
+              1.75
+            ],
+            "results": true,
+            "sha256": "ebb10724da2899efaa5e0d3b3b264f265e6b102c6649a4a1e77dbce690220ee5",
+            "ended_at": "2026-12-20T01:39:57Z",
+            "load_end": [
+              1.85,
+              1.93,
+              1.8
+            ]
+          },
+          "pass2-3.4.12-host-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:39:57Z",
+            "load_start": [
+              1.85,
+              1.93,
+              1.8
+            ],
+            "results": true,
+            "sha256": "3b747304def71389f8288c2dec05ba26252239f1e6842f1167ab5d9a5fcd44c2",
+            "ended_at": "2026-12-20T01:43:17Z",
+            "load_end": [
+              1.83,
+              1.9,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-fresh-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:43:17Z",
+            "load_start": [
+              1.83,
+              1.9,
+              1.81
+            ],
+            "results": true,
+            "sha256": "d90fb0793646553e26ba6a2709785882b61281c52fbed3b88d0e4281db1aa07d",
+            "ended_at": "2026-12-20T01:46:38Z",
+            "load_end": [
+              1.81,
+              1.84,
+              1.81
+            ]
+          },
+          "pass2-3.4.12-host-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:46:38Z",
+            "load_start": [
+              1.81,
+              1.84,
+              1.81
+            ],
+            "results": true,
+            "sha256": "f2e8fd6869727855cc7c625c0a4f14821fc7d56d41e760ed028b075365a3fe4b",
+            "ended_at": "2026-12-20T01:49:59Z",
+            "load_end": [
+              2.1,
+              1.89,
+              1.83
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-fresh-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:49:59Z",
+            "load_start": [
+              2.1,
+              1.89,
+              1.83
+            ],
+            "results": true,
+            "sha256": "50c77d11e443445171c67ef1f90ea44cd1def6301f6b308ec4503d411de186a5",
+            "ended_at": "2026-12-20T01:53:19Z",
+            "load_end": [
+              1.23,
+              1.63,
+              1.75
+            ]
+          },
+          "pass2-3.4.12-host-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:53:19Z",
+            "load_start": [
+              1.23,
+              1.63,
+              1.75
+            ],
+            "results": true,
+            "sha256": "c764ee7b3e9a38284c42e6be79836e29dbbb8ec45650fabd749605ba557fd3d5",
+            "ended_at": "2026-12-20T01:56:40Z",
+            "load_end": [
+              1.86,
+              1.72,
+              1.75
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-fresh-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-host-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T01:56:40Z",
+            "load_start": [
+              1.86,
+              1.72,
+              1.75
+            ],
+            "results": true,
+            "sha256": "7af47c8ba1d27d18036f852a3eaf131b058b32f53913be31dc89df1621921e17",
+            "ended_at": "2026-12-20T02:00:00Z",
+            "load_end": [
+              1.66,
+              1.7,
+              1.73
+            ]
+          },
+          "pass2-3.4.12-host-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:00:00Z",
+            "load_start": [
+              1.66,
+              1.7,
+              1.73
+            ],
+            "results": true,
+            "sha256": "aa7fe254f60ed3b0a33fce75fa9b8840cef87028f22534dfb42c84ec3c7b6553",
+            "ended_at": "2026-12-20T02:03:21Z",
+            "load_end": [
+              1.65,
+              1.65,
+              1.7
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-16b-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:03:21Z",
+            "load_start": [
+              1.65,
+              1.65,
+              1.7
+            ],
+            "results": true,
+            "sha256": "1d7cdd505f7e6599071214abae6446f644e358d2aaa35c02e669b19f6f4a79e8",
+            "ended_at": "2026-12-20T02:04:12Z",
+            "load_end": [
+              2.05,
+              1.76,
+              1.74
+            ]
+          },
+          "pass2-3.4.12-warm-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:04:12Z",
+            "load_start": [
+              2.05,
+              1.76,
+              1.74
+            ],
+            "results": true,
+            "sha256": "15c08c6eb8f65742de33c66ac85eff63abd6c69f0a495780b2343c64472464f0",
+            "ended_at": "2026-12-20T02:05:02Z",
+            "load_end": [
+              1.87,
+              1.78,
+              1.75
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-16b-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:05:02Z",
+            "load_start": [
+              1.87,
+              1.78,
+              1.75
+            ],
+            "results": true,
+            "sha256": "42d7e49c99182c07d5a1fc3f30b9c6d95d8ff346161506ef19eb596640e53622",
+            "ended_at": "2026-12-20T02:05:53Z",
+            "load_end": [
+              1.77,
+              1.75,
+              1.74
+            ]
+          },
+          "pass2-3.4.12-warm-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:05:53Z",
+            "load_start": [
+              1.77,
+              1.75,
+              1.74
+            ],
+            "results": true,
+            "sha256": "6d812d2db38a2ba32a60ec3e0f7d947accadb6cb12a1effe28c6b7d66123ddd5",
+            "ended_at": "2026-12-20T02:06:44Z",
+            "load_end": [
+              1.83,
+              1.76,
+              1.74
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-16b-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:06:44Z",
+            "load_start": [
+              1.83,
+              1.76,
+              1.74
+            ],
+            "results": true,
+            "sha256": "b72fe6b73a849d808c67c55c4f378335c1633fb3a233244374b3090702477a20",
+            "ended_at": "2026-12-20T02:07:35Z",
+            "load_end": [
+              1.83,
+              1.77,
+              1.74
+            ]
+          },
+          "pass2-3.4.12-warm-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:07:35Z",
+            "load_start": [
+              1.83,
+              1.77,
+              1.74
+            ],
+            "results": true,
+            "sha256": "5d01c0a0356ed09a3b0d58bd12a135abc07a008314238c5f87442e7e123fd770",
+            "ended_at": "2026-12-20T02:08:25Z",
+            "load_end": [
+              2.04,
+              1.82,
+              1.76
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:08:26Z",
+            "load_start": [
+              2.04,
+              1.82,
+              1.76
+            ],
+            "results": true,
+            "sha256": "f4a02cab56db5e223a9136eb526ef067bcf398c2b6b307893b2b86e69b5a0bf7",
+            "ended_at": "2026-12-20T02:10:06Z",
+            "load_end": [
+              1.72,
+              1.75,
+              1.74
+            ]
+          },
+          "pass2-3.4.12-warm-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:10:06Z",
+            "load_start": [
+              1.72,
+              1.75,
+              1.74
+            ],
+            "results": true,
+            "sha256": "7c86a4851b35edda3ed765248599b400f4fbe7f13035043988b54c7a697c574b",
+            "ended_at": "2026-12-20T02:11:47Z",
+            "load_end": [
+              1.69,
+              1.74,
+              1.73
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:11:47Z",
+            "load_start": [
+              1.69,
+              1.74,
+              1.73
+            ],
+            "results": true,
+            "sha256": "924e5f02779e997286735bf80606243ce57a8290545f1e9fefa16803549fc88b",
+            "ended_at": "2026-12-20T02:13:28Z",
+            "load_end": [
+              1.85,
+              1.81,
+              1.76
+            ]
+          },
+          "pass2-3.4.12-warm-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:13:28Z",
+            "load_start": [
+              1.85,
+              1.81,
+              1.76
+            ],
+            "results": true,
+            "sha256": "d2670664a0be5982719c9d717c0144771bea17112b8afe212d86a119186b5b15",
+            "ended_at": "2026-12-20T02:15:09Z",
+            "load_end": [
+              1.61,
+              1.76,
+              1.75
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-1k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:15:09Z",
+            "load_start": [
+              1.61,
+              1.76,
+              1.75
+            ],
+            "results": true,
+            "sha256": "5104446f579c18f698201f365d162ead263fee7f473819e68be018bfbe797f17",
+            "ended_at": "2026-12-20T02:16:49Z",
+            "load_end": [
+              2.39,
+              1.96,
+              1.82
+            ]
+          },
+          "pass2-3.4.12-warm-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:16:49Z",
+            "load_start": [
+              2.39,
+              1.96,
+              1.82
+            ],
+            "results": true,
+            "sha256": "b03aad83e35b113cb7ab26d3e992113fb65cf164a8992a5eeaebfd4bd0642926",
+            "ended_at": "2026-12-20T02:18:30Z",
+            "load_end": [
+              1.82,
+              1.89,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-64k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:18:30Z",
+            "load_start": [
+              1.82,
+              1.89,
+              1.81
+            ],
+            "results": true,
+            "sha256": "431f691878b605d6b643bcfa1bb815ea37fbf2b467a4dc784275aa9a68652af8",
+            "ended_at": "2026-12-20T02:19:21Z",
+            "load_end": [
+              1.66,
+              1.84,
+              1.8
+            ]
+          },
+          "pass2-3.4.12-warm-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:19:21Z",
+            "load_start": [
+              1.66,
+              1.84,
+              1.8
+            ],
+            "results": true,
+            "sha256": "ed37272ce19a41aa5c1e6f8066d4774e413fdc7a3a0e4d61358c306f47d6ceef",
+            "ended_at": "2026-12-20T02:20:12Z",
+            "load_end": [
+              1.96,
+              1.9,
+              1.82
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-64k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:20:12Z",
+            "load_start": [
+              1.96,
+              1.9,
+              1.82
+            ],
+            "results": true,
+            "sha256": "3c1aba61f6c07f51a8defe9db5ea7b25d972cd41e4b0d711da557dc2abf697cb",
+            "ended_at": "2026-12-20T02:21:02Z",
+            "load_end": [
+              1.69,
+              1.83,
+              1.8
+            ]
+          },
+          "pass2-3.4.12-warm-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:21:03Z",
+            "load_start": [
+              1.69,
+              1.83,
+              1.8
+            ],
+            "results": true,
+            "sha256": "b6d836f1a6bc0d047347bd4743f4934199a833b10b8e9877f07603676c4ee4cd",
+            "ended_at": "2026-12-20T02:21:53Z",
+            "load_end": [
+              1.82,
+              1.86,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-64k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:21:53Z",
+            "load_start": [
+              1.82,
+              1.86,
+              1.81
+            ],
+            "results": true,
+            "sha256": "c42d6be48eeb01d573493b0070aca7f9ebe33951ad92f548810cc8212973ce96",
+            "ended_at": "2026-12-20T02:22:44Z",
+            "load_end": [
+              2.34,
+              1.96,
+              1.85
+            ]
+          },
+          "pass2-3.4.12-warm-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:22:44Z",
+            "load_start": [
+              2.34,
+              1.96,
+              1.85
+            ],
+            "results": true,
+            "sha256": "35870aae2cca8cdf6d7dafe468d326305f675c5ac6fff39e2f67e461902a30db",
+            "ended_at": "2026-12-20T02:23:35Z",
+            "load_end": [
+              2.33,
+              2.01,
+              1.87
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-1m-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:23:35Z",
+            "load_start": [
+              2.33,
+              2.01,
+              1.87
+            ],
+            "results": true,
+            "sha256": "150deec9b16c99275a7307d9d63401ed9e4c86a315e113ac5716052954af75d2",
+            "ended_at": "2026-12-20T02:24:25Z",
+            "load_end": [
+              2.04,
+              1.95,
+              1.86
+            ]
+          },
+          "pass2-3.4.12-warm-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:24:25Z",
+            "load_start": [
+              2.04,
+              1.95,
+              1.86
+            ],
+            "results": true,
+            "sha256": "991cdd3b2b6e8e8e52447f9a59b81a6b249a939bea87622d42770ff68aa1e4d8",
+            "ended_at": "2026-12-20T02:25:16Z",
+            "load_end": [
+              1.6,
+              1.86,
+              1.83
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-connect-1m-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:25:16Z",
+            "load_start": [
+              1.6,
+              1.86,
+              1.83
+            ],
+            "results": true,
+            "sha256": "c601315c471fbebcb375375da837a9412a67021f3ed6bbed6ecffb6c817e1747",
+            "ended_at": "2026-12-20T02:26:07Z",
+            "load_end": [
+              1.92,
+              1.91,
+              1.85
+            ]
+          },
+          "pass2-3.4.12-warm-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:26:07Z",
+            "load_start": [
+              1.92,
+              1.91,
+              1.85
+            ],
+            "results": true,
+            "sha256": "c4d27472789e740e693e52793c2cada2bef1ecd14e82bcc1f70a85582de35557",
+            "ended_at": "2026-12-20T02:26:58Z",
+            "load_end": [
+              1.87,
+              1.88,
+              1.84
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-16b-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:26:58Z",
+            "load_start": [
+              1.87,
+              1.88,
+              1.84
+            ],
+            "results": true,
+            "sha256": "65c1ac5eaddf3d6ab2a565371c43411beb624f9b574e2ec967d0800597d59554",
+            "ended_at": "2026-12-20T02:27:48Z",
+            "load_end": [
+              1.77,
+              1.87,
+              1.84
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:27:48Z",
+            "load_start": [
+              1.77,
+              1.87,
+              1.84
+            ],
+            "results": true,
+            "sha256": "646894b35425436121807e5e7da26543e935bfd9767a7a79692b0eab555c7644",
+            "ended_at": "2026-12-20T02:28:39Z",
+            "load_end": [
+              1.75,
+              1.85,
+              1.83
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-16b-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:28:39Z",
+            "load_start": [
+              1.75,
+              1.85,
+              1.83
+            ],
+            "results": true,
+            "sha256": "2ff3beac153ec1955791eafa458903ad518f42bddbd0d97b61a09744d059725b",
+            "ended_at": "2026-12-20T02:29:29Z",
+            "load_end": [
+              1.65,
+              1.81,
+              1.82
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:29:29Z",
+            "load_start": [
+              1.65,
+              1.81,
+              1.82
+            ],
+            "results": true,
+            "sha256": "990bc42103b35de72e5ee4a9344d71106549c51aaf9e7fc019e5e84fe0d4bc75",
+            "ended_at": "2026-12-20T02:30:20Z",
+            "load_end": [
+              1.85,
+              1.84,
+              1.83
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-16b-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:30:20Z",
+            "load_start": [
+              1.85,
+              1.84,
+              1.83
+            ],
+            "results": true,
+            "sha256": "44741498e8c5130e86b028421388d656bf3ca8243ce1fff3d5f93a89babb589e",
+            "ended_at": "2026-12-20T02:31:10Z",
+            "load_end": [
+              1.57,
+              1.77,
+              1.8
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:31:10Z",
+            "load_start": [
+              1.57,
+              1.77,
+              1.8
+            ],
+            "results": true,
+            "sha256": "b4ecbc87347fb9e69f42a379ad69b9a852162b393ebf3bcba7875cf2bf1ba8a0",
+            "ended_at": "2026-12-20T02:32:01Z",
+            "load_end": [
+              1.63,
+              1.76,
+              1.8
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:32:01Z",
+            "load_start": [
+              1.58,
+              1.75,
+              1.8
+            ],
+            "results": true,
+            "sha256": "95f3f7d75b3a718786ac4627235c304f46479276b418793aa72ee52749b92a23",
+            "ended_at": "2026-12-20T02:33:41Z",
+            "load_end": [
+              1.58,
+              1.67,
+              1.76
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:33:41Z",
+            "load_start": [
+              1.58,
+              1.67,
+              1.76
+            ],
+            "results": true,
+            "sha256": "f42311686f3cf70ba8925dfe2c0f538896b3fb626241ad20f81ebb2077903630",
+            "ended_at": "2026-12-20T02:35:22Z",
+            "load_end": [
+              1.6,
+              1.63,
+              1.73
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:35:22Z",
+            "load_start": [
+              1.6,
+              1.63,
+              1.73
+            ],
+            "results": true,
+            "sha256": "f96c70c5a61e548399b91114c580ca5c54e650db7eed665d76700c62a34059e7",
+            "ended_at": "2026-12-20T02:37:02Z",
+            "load_end": [
+              1.49,
+              1.62,
+              1.72
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:37:02Z",
+            "load_start": [
+              1.49,
+              1.62,
+              1.72
+            ],
+            "results": true,
+            "sha256": "82dab5844ff707b54072daf781956da6f1825156c4f5fb483e6b86aae70d2719",
+            "ended_at": "2026-12-20T02:38:43Z",
+            "load_end": [
+              1.66,
+              1.67,
+              1.72
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-1k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:38:43Z",
+            "load_start": [
+              1.66,
+              1.67,
+              1.72
+            ],
+            "results": true,
+            "sha256": "25deb8271070d1109bfeda9a6718e9bcaa1884bc3ae9a419f5519f94bc560c13",
+            "ended_at": "2026-12-20T02:40:23Z",
+            "load_end": [
+              1.62,
+              1.64,
+              1.71
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:40:23Z",
+            "load_start": [
+              1.62,
+              1.64,
+              1.71
+            ],
+            "results": true,
+            "sha256": "9ed1941d8ab28bfc4a727e48197a62490271f82f922053a8bd046816df339152",
+            "ended_at": "2026-12-20T02:42:04Z",
+            "load_end": [
+              1.6,
+              1.69,
+              1.72
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-64k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:42:04Z",
+            "load_start": [
+              1.6,
+              1.69,
+              1.72
+            ],
+            "results": true,
+            "sha256": "dab3d9063862edbefff157ef2f75b04d627cdefb620994f075d55b7d7f67acc6",
+            "ended_at": "2026-12-20T02:42:54Z",
+            "load_end": [
+              1.49,
+              1.65,
+              1.71
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:42:54Z",
+            "load_start": [
+              1.49,
+              1.65,
+              1.71
+            ],
+            "results": true,
+            "sha256": "d49600efc9c914be5b2ee0592b1a8312f9a14af4a6772b0c0dc09606bb0d262c",
+            "ended_at": "2026-12-20T02:43:45Z",
+            "load_end": [
+              1.93,
+              1.72,
+              1.73
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-64k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:43:45Z",
+            "load_start": [
+              1.93,
+              1.72,
+              1.73
+            ],
+            "results": true,
+            "sha256": "c9c52165cad31a05dd3b3a4d4fecfdba68ec38b34e88874ef3939d6e6191ecbb",
+            "ended_at": "2026-12-20T02:44:35Z",
+            "load_end": [
+              1.83,
+              1.72,
+              1.73
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:44:35Z",
+            "load_start": [
+              1.83,
+              1.72,
+              1.73
+            ],
+            "results": true,
+            "sha256": "fda70646f0355d3cae0e912468e484505fdf613d238829f9d1763fd2ab6075f7",
+            "ended_at": "2026-12-20T02:45:26Z",
+            "load_end": [
+              1.6,
+              1.67,
+              1.71
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-64k-c64": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:45:26Z",
+            "load_start": [
+              1.6,
+              1.67,
+              1.71
+            ],
+            "results": true,
+            "sha256": "81f24f521b4eec6995315beb14b2085e45cd6eb2c209e690a18732e591d371d4",
+            "ended_at": "2026-12-20T02:46:16Z",
+            "load_end": [
+              1.73,
+              1.71,
+              1.72
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:46:16Z",
+            "load_start": [
+              1.73,
+              1.71,
+              1.72
+            ],
+            "results": true,
+            "sha256": "74f5a661ea88dec4b80e4a820020046ca952c2a7749d8389316b33852c15f23d",
+            "ended_at": "2026-12-20T02:47:07Z",
+            "load_end": [
+              1.56,
+              1.66,
+              1.71
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-1m-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:47:07Z",
+            "load_start": [
+              1.56,
+              1.66,
+              1.71
+            ],
+            "results": true,
+            "sha256": "4aa287d574b2f2cf4954b1bab4b3438937706854880802dca8f1035048be10bd",
+            "ended_at": "2026-12-20T02:47:57Z",
+            "load_end": [
+              1.64,
+              1.67,
+              1.71
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:47:57Z",
+            "load_start": [
+              1.64,
+              1.67,
+              1.71
+            ],
+            "results": true,
+            "sha256": "f621b50d4d11d6df2e05c0bae5c30abf15d2f8d10678aae1d712fceec3d86d12",
+            "ended_at": "2026-12-20T02:48:48Z",
+            "load_end": [
+              1.65,
+              1.66,
+              1.7
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-warm-grpc-1m-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-warm-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:48:48Z",
+            "load_start": [
+              1.65,
+              1.66,
+              1.7
+            ],
+            "results": true,
+            "sha256": "29044aa0ab95003002ed5efabc8c365653aad0acb3b21cbd20d55a187b5d1e19",
+            "ended_at": "2026-12-20T02:49:39Z",
+            "load_end": [
+              2.13,
+              1.78,
+              1.74
+            ]
+          },
+          "pass2-3.4.12-warm-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:49:39Z",
+            "load_start": [
+              2.13,
+              1.78,
+              1.74
+            ],
+            "results": true,
+            "sha256": "334c2842cbaa3961cd772e393ed1a3159ed8237fd2248210d5e00b2636724cc8",
+            "ended_at": "2026-12-20T02:50:30Z",
+            "load_end": [
+              1.67,
+              1.72,
+              1.72
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fresh-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:50:30Z",
+            "load_start": [
+              1.67,
+              1.72,
+              1.72
+            ],
+            "results": true,
+            "sha256": "9f72baa21a16ccc371f11909c3dbc2dbc15b2699c05fef792e69d14e1ec9bef0",
+            "ended_at": "2026-12-20T02:52:10Z",
+            "load_end": [
+              1.6,
+              1.67,
+              1.71
+            ]
+          },
+          "pass2-3.4.12-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:52:10Z",
+            "load_start": [
+              1.6,
+              1.67,
+              1.71
+            ],
+            "results": true,
+            "sha256": "1f371de7a114a026af225959be4d9585f1114dfbbacf711bded2019654f317d2",
+            "ended_at": "2026-12-20T02:53:51Z",
+            "load_end": [
+              1.83,
+              1.7,
+              1.72
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fresh-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:53:51Z",
+            "load_start": [
+              1.83,
+              1.7,
+              1.72
+            ],
+            "results": true,
+            "sha256": "be227342bd87c7ee2fa6b752a65a6190624f7c8ce06c4512533b81e2fa09e7c6",
+            "ended_at": "2026-12-20T02:55:31Z",
+            "load_end": [
+              1.64,
+              1.66,
+              1.7
+            ]
+          },
+          "pass2-3.4.12-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:55:31Z",
+            "load_start": [
+              1.64,
+              1.66,
+              1.7
+            ],
+            "results": true,
+            "sha256": "a19ded054ae939c798c931876db4c14e49d90cc1aee1e71a89b6760223c972ff",
+            "ended_at": "2026-12-20T02:57:11Z",
+            "load_end": [
+              2.01,
+              1.72,
+              1.72
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fresh-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-3.4.12-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:57:11Z",
+            "load_start": [
+              2.01,
+              1.72,
+              1.72
+            ],
+            "results": true,
+            "sha256": "cf3ecd07f1458ca443b58f1a0e16f836350de7bd16fdf3273c419de27fa31e68",
+            "ended_at": "2026-12-20T02:58:52Z",
+            "load_end": [
+              1.88,
+              1.76,
+              1.73
+            ]
+          },
+          "pass2-3.4.12-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T02:58:52Z",
+            "load_start": [
+              1.88,
+              1.76,
+              1.73
+            ],
+            "results": true,
+            "sha256": "bf66ef92e5c77f784e4c09c82aa9843e8b316d410ae3daa6758bff92db00e006",
+            "ended_at": "2026-12-20T03:00:32Z",
+            "load_end": [
+              1.81,
+              1.76,
+              1.73
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fresh-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-3.4.12-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:00:32Z",
+            "load_start": [
+              1.81,
+              1.76,
+              1.73
+            ],
+            "results": true,
+            "sha256": "80abcce77a4f2670bb0a5b8d029c5c2f00344d86687bd1547d934db5521722c5",
+            "ended_at": "2026-12-20T03:02:12Z",
+            "load_end": [
+              1.75,
+              1.79,
+              1.75
+            ]
+          },
+          "pass2-3.4.12-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:02:12Z",
+            "load_start": [
+              1.75,
+              1.79,
+              1.75
+            ],
+            "results": true,
+            "sha256": "5231d312f99bbd561029c92497d8ad0577936e49c321e281702bc0c3c805a4ef",
+            "ended_at": "2026-12-20T03:03:52Z",
+            "load_end": [
+              1.7,
+              1.82,
+              1.77
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fleet-idle-n100": [
+      {
+        "units": {
+          "pass1-3.4.12-fleet-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:03:53Z",
+            "load_start": [
+              1.7,
+              1.82,
+              1.77
+            ],
+            "results": true,
+            "sha256": "007b1b062efbed58534de83a43e5d37011b7951ddebc5d1245eaeee88b932294",
+            "ended_at": "2026-12-20T03:05:12Z",
+            "load_end": [
+              0.76,
+              1.49,
+              1.65
+            ]
+          },
+          "pass2-3.4.12-fleet-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:05:12Z",
+            "load_start": [
+              0.76,
+              1.49,
+              1.65
+            ],
+            "results": true,
+            "sha256": "5b0a8e3bb6439acfa191003f51b34300bb6a289a4375da26459de78a5f356e48",
+            "ended_at": "2026-12-20T03:06:31Z",
+            "load_end": [
+              0.37,
+              1.18,
+              1.53
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fleet-idle-n500": [
+      {
+        "units": {
+          "pass1-3.4.12-fleet-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:06:32Z",
+            "load_start": [
+              0.37,
+              1.18,
+              1.53
+            ],
+            "results": true,
+            "sha256": "0904afa353b8c78dc8b1fc322580c2601d1fc6d6dd46ced60444ff16a8ff22c3",
+            "ended_at": "2026-12-20T03:08:11Z",
+            "load_end": [
+              0.61,
+              1.07,
+              1.45
+            ]
+          },
+          "pass2-3.4.12-fleet-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:08:11Z",
+            "load_start": [
+              0.61,
+              1.07,
+              1.45
+            ],
+            "results": true,
+            "sha256": "9f7f333d67623da4ce371db8bbc5738259e2850f79c13318b1b6ba2728fcde44",
+            "ended_at": "2026-12-20T03:09:50Z",
+            "load_end": [
+              0.7,
+              0.97,
+              1.38
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fleet-idle-n1000": [
+      {
+        "units": {
+          "pass1-3.4.12-fleet-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:09:50Z",
+            "load_start": [
+              0.7,
+              0.97,
+              1.38
+            ],
+            "results": true,
+            "sha256": "a8e5e33a73939532383fb4954222fc084490b9ca955b1832517071eb7414f4c4",
+            "ended_at": "2026-12-20T03:11:54Z",
+            "load_end": [
+              1.14,
+              1.02,
+              1.34
+            ]
+          },
+          "pass2-3.4.12-fleet-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:11:55Z",
+            "load_start": [
+              1.14,
+              1.02,
+              1.34
+            ],
+            "results": true,
+            "sha256": "e04c8acd14f8791a53e821839349c6134462ac2dd90cb3fc5a3e12c4ffd92625",
+            "ended_at": "2026-12-20T03:13:58Z",
+            "load_end": [
+              0.92,
+              0.97,
+              1.28
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fleet-streams-n100": [
+      {
+        "units": {
+          "pass1-3.4.12-fleet-streams-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:13:58Z",
+            "load_start": [
+              0.92,
+              0.97,
+              1.28
+            ],
+            "results": true,
+            "sha256": "4bd9db14e8510aa65e0b58d7113a2bb54430f9b5c8eb0391e27aceda5af7a350",
+            "ended_at": "2026-12-20T03:15:13Z",
+            "load_end": [
+              0.55,
+              0.84,
+              1.21
+            ]
+          },
+          "pass2-3.4.12-fleet-streams-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:15:13Z",
+            "load_start": [
+              0.55,
+              0.84,
+              1.21
+            ],
+            "results": true,
+            "sha256": "b23c57171bc65a37fc8e0db4c43d47a7609b8e4d2c0b42059da1d6e449f1173a",
+            "ended_at": "2026-12-20T03:16:28Z",
+            "load_end": [
+              0.47,
+              0.77,
+              1.15
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fleet-streams-n500": [
+      {
+        "units": {
+          "pass1-3.4.12-fleet-streams-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:16:28Z",
+            "load_start": [
+              0.47,
+              0.77,
+              1.15
+            ],
+            "results": true,
+            "sha256": "79f047b996e300269ce7be7aefd33df5041cf9ea568fa876f1b6badac6bb8317",
+            "ended_at": "2026-12-20T03:17:46Z",
+            "load_end": [
+              0.55,
+              0.74,
+              1.11
+            ]
+          },
+          "pass2-3.4.12-fleet-streams-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:17:46Z",
+            "load_start": [
+              0.55,
+              0.74,
+              1.11
+            ],
+            "results": true,
+            "sha256": "86f49b5a076f03df1617e21318ad2732dcf5e18731ef8c0aa0a0c7aed4016481",
+            "ended_at": "2026-12-20T03:19:03Z",
+            "load_end": [
+              0.55,
+              0.7,
+              1.06
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-fleet-streams-n1000": [
+      {
+        "units": {
+          "pass1-3.4.12-fleet-streams-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:19:03Z",
+            "load_start": [
+              0.55,
+              0.7,
+              1.06
+            ],
+            "results": true,
+            "sha256": "39634e6a899fe6924523c4d0938d64255ba27e7ff3c393f0302d6a45dcf21ba1",
+            "ended_at": "2026-12-20T03:20:23Z",
+            "load_end": [
+              0.93,
+              0.8,
+              1.07
+            ]
+          },
+          "pass2-3.4.12-fleet-streams-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:20:23Z",
+            "load_start": [
+              0.93,
+              0.8,
+              1.07
+            ],
+            "results": true,
+            "sha256": "00e91cb891987d58ca45a3d59c09655c94e4b0a1e27a9c25e3d43d483e6a6e96",
+            "ended_at": "2026-12-20T03:21:43Z",
+            "load_end": [
+              0.89,
+              0.82,
+              1.05
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-broadcast-n100": [
+      {
+        "units": {
+          "pass1-3.4.12-push-broadcast-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:21:43Z",
+            "load_start": [
+              0.89,
+              0.82,
+              1.05
+            ],
+            "results": true,
+            "sha256": "96d43d3c65cab7086fc638726b2c200d014022e3b345a00706ebfc473b53e145",
+            "ended_at": "2026-12-20T03:23:14Z",
+            "load_end": [
+              0.81,
+              0.83,
+              1.03
+            ]
+          },
+          "pass2-3.4.12-push-broadcast-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:23:14Z",
+            "load_start": [
+              0.81,
+              0.83,
+              1.03
+            ],
+            "results": true,
+            "sha256": "2a4c35c2241b18dae97dfaa142481cec7f3c3868edd9519c98c459f0e25f38cd",
+            "ended_at": "2026-12-20T03:24:45Z",
+            "load_end": [
+              1.05,
+              0.88,
+              1.03
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-broadcast-n500": [
+      {
+        "units": {
+          "pass1-3.4.12-push-broadcast-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:24:45Z",
+            "load_start": [
+              1.05,
+              0.88,
+              1.03
+            ],
+            "results": true,
+            "sha256": "718a35ecdd342a38b6b08e57244990e9a8eaa945a8ed97a6aed4b02a9549ce89",
+            "ended_at": "2026-12-20T03:26:25Z",
+            "load_end": [
+              0.6,
+              0.77,
+              0.97
+            ]
+          },
+          "pass2-3.4.12-push-broadcast-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:26:25Z",
+            "load_start": [
+              0.6,
+              0.77,
+              0.97
+            ],
+            "results": true,
+            "sha256": "fe0884c98a1bfbc3a9c92f8cbc139bcfa622f6aad571ccf446bbd3c82fe27baf",
+            "ended_at": "2026-12-20T03:28:05Z",
+            "load_end": [
+              0.75,
+              0.79,
+              0.96
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-broadcast-n1000": [
+      {
+        "units": {
+          "pass1-3.4.12-push-broadcast-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:28:05Z",
+            "load_start": [
+              0.75,
+              0.79,
+              0.96
+            ],
+            "results": true,
+            "sha256": "135c52c156d3a28511ea3bf20d0a7f0563970d655bb9518cd9c446c218fed6c4",
+            "ended_at": "2026-12-20T03:30:00Z",
+            "load_end": [
+              0.9,
+              0.84,
+              0.96
+            ]
+          },
+          "pass2-3.4.12-push-broadcast-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:30:00Z",
+            "load_start": [
+              0.9,
+              0.84,
+              0.96
+            ],
+            "results": true,
+            "sha256": "672cb2331a0a6f3cfa73377382dc9b0639eec01419df89e101d820da3aab634c",
+            "ended_at": "2026-12-20T03:31:54Z",
+            "load_end": [
+              0.57,
+              0.76,
+              0.92
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-idle-n100": [
+      {
+        "units": {
+          "pass1-3.4.12-push-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:31:55Z",
+            "load_start": [
+              0.57,
+              0.76,
+              0.92
+            ],
+            "results": true,
+            "sha256": "43df835357c6861acfe67c9d7b230a3388f1d511234024f32baf93d54ffbb542",
+            "ended_at": "2026-12-20T03:34:25Z",
+            "load_end": [
+              0.39,
+              0.56,
+              0.81
+            ]
+          },
+          "pass2-3.4.12-push-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:34:25Z",
+            "load_start": [
+              0.39,
+              0.56,
+              0.81
+            ],
+            "results": true,
+            "sha256": "961b1c1b62d23af073cc3046e62b85fcf04e281210d7095b8dd1f7c90d557221",
+            "ended_at": "2026-12-20T03:36:56Z",
+            "load_end": [
+              0.32,
+              0.48,
+              0.75
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-idle-n500": [
+      {
+        "units": {
+          "pass1-3.4.12-push-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:36:56Z",
+            "load_start": [
+              0.32,
+              0.48,
+              0.75
+            ],
+            "results": true,
+            "sha256": "9323ff84708ea077256d3fc8826a9d2af76db79417d94913024d2cccdf70e605",
+            "ended_at": "2026-12-20T03:39:37Z",
+            "load_end": [
+              0.3,
+              0.48,
+              0.71
+            ]
+          },
+          "pass2-3.4.12-push-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:39:37Z",
+            "load_start": [
+              0.3,
+              0.48,
+              0.71
+            ],
+            "results": true,
+            "sha256": "fe87378d514862dc36042903fd29a3e61442b98600acd5d5cd420bb5531450e1",
+            "ended_at": "2026-12-20T03:42:17Z",
+            "load_end": [
+              0.59,
+              0.51,
+              0.68
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-idle-n1000": [
+      {
+        "units": {
+          "pass1-3.4.12-push-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:42:17Z",
+            "load_start": [
+              0.59,
+              0.51,
+              0.68
+            ],
+            "results": true,
+            "sha256": "24445a1470d73e5ce191d5d70df4662856d4bd28bdedbf9745652b68845924c5",
+            "ended_at": "2026-12-20T03:45:11Z",
+            "load_end": [
+              0.58,
+              0.52,
+              0.65
+            ]
+          },
+          "pass2-3.4.12-push-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:45:11Z",
+            "load_start": [
+              0.58,
+              0.52,
+              0.65
+            ],
+            "results": true,
+            "sha256": "56612401d3be53c9d68ddca4e7e3a824e209b2101bcc614ba5a4d171d92ca0f0",
+            "ended_at": "2026-12-20T03:48:06Z",
+            "load_end": [
+              0.71,
+              0.59,
+              0.65
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-soak": [
+      {
+        "units": {
+          "pass1-3.4.12-soak-round1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:48:06Z",
+            "load_start": [
+              0.71,
+              0.59,
+              0.65
+            ],
+            "results": true,
+            "sha256": "d6e6098f84d5a088aaaa26b944a90c435e336be09576c740f2a49bb82756dd4f",
+            "ended_at": "2026-12-20T03:49:46Z",
+            "load_end": [
+              1.5,
+              0.94,
+              0.77
+            ]
+          },
+          "pass1-3.4.12-soak-round2": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:49:46Z",
+            "load_start": [
+              1.5,
+              0.94,
+              0.77
+            ],
+            "results": true,
+            "sha256": "3f5265c86aceb9430e0748f1f1c5ebbbd3715879f43312a8d53b611b4f2256c7",
+            "ended_at": "2026-12-20T03:51:27Z",
+            "load_end": [
+              1.79,
+              1.18,
+              0.88
+            ]
+          },
+          "pass1-3.4.12-soak-round3": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:51:27Z",
+            "load_start": [
+              1.79,
+              1.18,
+              0.88
+            ],
+            "results": true,
+            "sha256": "e60fdbf70818c7ec1bd05080ee4a8a42006bc8d50155cd55154890059d64b63a",
+            "ended_at": "2026-12-20T03:53:08Z",
+            "load_end": [
+              1.67,
+              1.34,
+              0.98
+            ]
+          },
+          "pass2-3.4.12-soak-round1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:53:08Z",
+            "load_start": [
+              1.67,
+              1.34,
+              0.98
+            ],
+            "results": true,
+            "sha256": "a84128aebd23456dcbe17eed23fda602677395f00c23ad3ff8ca54fef3a75ebb",
+            "ended_at": "2026-12-20T03:54:48Z",
+            "load_end": [
+              1.75,
+              1.48,
+              1.06
+            ]
+          },
+          "pass2-3.4.12-soak-round2": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:54:48Z",
+            "load_start": [
+              1.75,
+              1.48,
+              1.06
+            ],
+            "results": true,
+            "sha256": "8d7affafc591cfd04d4df0a5e748e700deed21ff9cab75411de84403871cdd6d",
+            "ended_at": "2026-12-20T03:56:29Z",
+            "load_end": [
+              2.14,
+              1.73,
+              1.2
+            ]
+          },
+          "pass2-3.4.12-soak-round3": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:56:29Z",
+            "load_start": [
+              2.14,
+              1.73,
+              1.2
+            ],
+            "results": true,
+            "sha256": "5f7f62d21b2d620ea1b21e29d68e870a6046e5bfa0a621cb0413aab9ea7b46fe",
+            "ended_at": "2026-12-20T03:58:09Z",
+            "load_end": [
+              1.73,
+              1.67,
+              1.23
+            ]
+          }
+        }
+      }
+    ],
+    "pass1-3.4.12-hardening": [
+      {
+        "units": {
+          "pass1-3.4.12-hardening": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T03:58:10Z",
+            "load_start": [
+              1.73,
+              1.67,
+              1.23
+            ],
+            "results": true,
+            "sha256": "785a103de4d4d1e8c1a18770cb75ee150427bb0b2fd264c0ad0de6be319d14f6",
+            "ended_at": "2026-12-20T04:35:57Z",
+            "load_end": [
+              0.42,
+              0.74,
+              0.83
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-16b-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:35:57Z",
+            "load_start": [
+              0.42,
+              0.74,
+              0.83
+            ],
+            "results": true,
+            "sha256": "8a7dfd4a2f511345c1da063d89bcf989fb2edaa14e6baa9f15e92f061a1d4aae",
+            "ended_at": "2026-12-20T04:37:38Z",
+            "load_end": [
+              1.25,
+              0.95,
+              0.9
+            ]
+          },
+          "pass2-4.0.9-host-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:37:38Z",
+            "load_start": [
+              1.25,
+              0.95,
+              0.9
+            ],
+            "results": true,
+            "sha256": "9a0071880301b8e0991e37daa4f731823150a95df5a02e994a2fd598cb1c620a",
+            "ended_at": "2026-12-20T04:39:19Z",
+            "load_end": [
+              1.29,
+              1.07,
+              0.96
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-16b-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:39:19Z",
+            "load_start": [
+              1.29,
+              1.07,
+              0.96
+            ],
+            "results": true,
+            "sha256": "aa8b261e1a91f1ef4d81cdc74325a9836a202885ec7bc417bf8ff6e8b0a11b37",
+            "ended_at": "2026-12-20T04:41:00Z",
+            "load_end": [
+              1.68,
+              1.31,
+              1.06
+            ]
+          },
+          "pass2-4.0.9-host-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:41:00Z",
+            "load_start": [
+              1.68,
+              1.31,
+              1.06
+            ],
+            "results": true,
+            "sha256": "e9e8121e5c8dc9273c59315f98a2d4fee871223e90ad9dcfbed910fcf66f9299",
+            "ended_at": "2026-12-20T04:42:42Z",
+            "load_end": [
+              1.88,
+              1.42,
+              1.12
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-16b-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:42:42Z",
+            "load_start": [
+              1.88,
+              1.42,
+              1.12
+            ],
+            "results": true,
+            "sha256": "4dff7ec934a72ba2126283ccb8eb4fdbf5d0977a4890193b3eb64fe200f1ce5c",
+            "ended_at": "2026-12-20T04:44:23Z",
+            "load_end": [
+              1.74,
+              1.49,
+              1.17
+            ]
+          },
+          "pass2-4.0.9-host-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:44:23Z",
+            "load_start": [
+              1.74,
+              1.49,
+              1.17
+            ],
+            "results": true,
+            "sha256": "25b8aafba1e6611162cf6a71d0e1beb1235bfccc1194b3f65cf8cf6ef3e335b8",
+            "ended_at": "2026-12-20T04:46:04Z",
+            "load_end": [
+              1.82,
+              1.61,
+              1.25
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:46:05Z",
+            "load_start": [
+              1.82,
+              1.61,
+              1.25
+            ],
+            "results": true,
+            "sha256": "34136d9ca50af27e65028b3bb423d83128fb3cdfcf55b05d19769580c8427e8c",
+            "ended_at": "2026-12-20T04:49:26Z",
+            "load_end": [
+              2.58,
+              1.82,
+              1.38
+            ]
+          },
+          "pass2-4.0.9-host-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:49:26Z",
+            "load_start": [
+              2.58,
+              1.82,
+              1.38
+            ],
+            "results": true,
+            "sha256": "028fd21c53eca927a682a7a0a49caa9fd4a3c4c3a7afb5076a5e3f5ea0de3ef7",
+            "ended_at": "2026-12-20T04:52:47Z",
+            "load_end": [
+              1.96,
+              1.9,
+              1.5
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:52:47Z",
+            "load_start": [
+              1.96,
+              1.9,
+              1.5
+            ],
+            "results": true,
+            "sha256": "a3fa8798fdcaddf1f3796263834b9a3fbb4c9fb0a11aef074e3edb24cb8b0a43",
+            "ended_at": "2026-12-20T04:56:08Z",
+            "load_end": [
+              1.32,
+              1.72,
+              1.52
+            ]
+          },
+          "pass2-4.0.9-host-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:56:08Z",
+            "load_start": [
+              1.32,
+              1.72,
+              1.52
+            ],
+            "results": true,
+            "sha256": "7e51738c3dc034bb5c8906be65a70246ee279ad9f48971edc1adc7ed860a5a85",
+            "ended_at": "2026-12-20T04:59:29Z",
+            "load_end": [
+              1.78,
+              1.9,
+              1.64
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-1k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T04:59:29Z",
+            "load_start": [
+              1.78,
+              1.9,
+              1.64
+            ],
+            "results": true,
+            "sha256": "395b96dec51405c0e93245be14c8b01cf91dfbbe37a4f57c81793ecc14cdbd07",
+            "ended_at": "2026-12-20T05:02:51Z",
+            "load_end": [
+              1.49,
+              1.73,
+              1.62
+            ]
+          },
+          "pass2-4.0.9-host-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:02:51Z",
+            "load_start": [
+              1.49,
+              1.73,
+              1.62
+            ],
+            "results": true,
+            "sha256": "dfa30a932ecc398a87eb8dd4f3f27c3161ab7a3cc9561304357adb8c4a6b7c6d",
+            "ended_at": "2026-12-20T05:06:12Z",
+            "load_end": [
+              2.13,
+              1.8,
+              1.66
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-64k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:06:12Z",
+            "load_start": [
+              2.13,
+              1.8,
+              1.66
+            ],
+            "results": true,
+            "sha256": "296fe08f31e24688ec2cf86d69952e4df563d5a1fc3b41d4b744659ea8d2a53e",
+            "ended_at": "2026-12-20T05:07:53Z",
+            "load_end": [
+              1.27,
+              1.59,
+              1.6
+            ]
+          },
+          "pass2-4.0.9-host-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:07:53Z",
+            "load_start": [
+              1.27,
+              1.59,
+              1.6
+            ],
+            "results": true,
+            "sha256": "c6614ed91eef04352fc4b8c3e5ee91fcf02af089474a7d304e77e2267e9a4626",
+            "ended_at": "2026-12-20T05:09:35Z",
+            "load_end": [
+              1.55,
+              1.58,
+              1.59
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-64k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:09:35Z",
+            "load_start": [
+              1.55,
+              1.58,
+              1.59
+            ],
+            "results": true,
+            "sha256": "7919594ed4baa27e189b5fad34fa2a7fe8e2edf1a36ff9fb7954834354ba13db",
+            "ended_at": "2026-12-20T05:11:16Z",
+            "load_end": [
+              2.22,
+              1.78,
+              1.66
+            ]
+          },
+          "pass2-4.0.9-host-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:11:16Z",
+            "load_start": [
+              2.22,
+              1.78,
+              1.66
+            ],
+            "results": true,
+            "sha256": "40854de41b83a510c33680f0c322fa64b4f4604e6da44c1211fe87143179dca0",
+            "ended_at": "2026-12-20T05:12:57Z",
+            "load_end": [
+              2.32,
+              1.88,
+              1.7
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-64k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:12:57Z",
+            "load_start": [
+              2.32,
+              1.88,
+              1.7
+            ],
+            "results": true,
+            "sha256": "b70f9f2f65178909c96e3029b200012b4d9b9ab28e0de0641c1e2c07ed9d06b8",
+            "ended_at": "2026-12-20T05:14:38Z",
+            "load_end": [
+              2.56,
+              2.0,
+              1.76
+            ]
+          },
+          "pass2-4.0.9-host-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:14:38Z",
+            "load_start": [
+              2.56,
+              2.0,
+              1.76
+            ],
+            "results": true,
+            "sha256": "9a3b861c80ba0bc5a947245d21dbf7cbd7500223a5015f7682c1ed871d062b83",
+            "ended_at": "2026-12-20T05:16:20Z",
+            "load_end": [
+              2.07,
+              1.97,
+              1.77
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-1m-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:16:20Z",
+            "load_start": [
+              2.07,
+              1.97,
+              1.77
+            ],
+            "results": true,
+            "sha256": "b9b9b113f1ca86715e3e6b12a8b9383158ba7255fdfdbf9d8e83ea7140ce7b98",
+            "ended_at": "2026-12-20T05:18:01Z",
+            "load_end": [
+              2.11,
+              1.99,
+              1.8
+            ]
+          },
+          "pass2-4.0.9-host-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:18:01Z",
+            "load_start": [
+              2.11,
+              1.99,
+              1.8
+            ],
+            "results": true,
+            "sha256": "1d8b5b72c879dfe9ee2176865f4c5c2494efb8aef55139b046268df8836c0128",
+            "ended_at": "2026-12-20T05:19:42Z",
+            "load_end": [
+              1.94,
+              1.95,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-connect-1m-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:19:42Z",
+            "load_start": [
+              1.94,
+              1.95,
+              1.81
+            ],
+            "results": true,
+            "sha256": "eb4f2281ef4bad8360a27f336c42e4e5b3c52956b37cf2678b56c65454e259ac",
+            "ended_at": "2026-12-20T05:21:24Z",
+            "load_end": [
+              2.37,
+              2.08,
+              1.87
+            ]
+          },
+          "pass2-4.0.9-host-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:21:24Z",
+            "load_start": [
+              2.37,
+              2.08,
+              1.87
+            ],
+            "results": true,
+            "sha256": "18ed8d6fe0215ddf5456bd1cb51aef7fd366ef6724306e7804724f29c8e893a3",
+            "ended_at": "2026-12-20T05:23:05Z",
+            "load_end": [
+              1.64,
+              1.9,
+              1.82
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-16b-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:23:05Z",
+            "load_start": [
+              1.64,
+              1.9,
+              1.82
+            ],
+            "results": true,
+            "sha256": "54896576b0dd33b805e92550f97f9491c501a48578fe5cab84d03dfff2d6965c",
+            "ended_at": "2026-12-20T05:24:46Z",
+            "load_end": [
+              1.41,
+              1.75,
+              1.78
+            ]
+          },
+          "pass2-4.0.9-host-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:24:46Z",
+            "load_start": [
+              1.41,
+              1.75,
+              1.78
+            ],
+            "results": true,
+            "sha256": "c739720b3f794c407ff49807ab0a75951ea8b4e627a5f555957bb7ca9c5d8cb2",
+            "ended_at": "2026-12-20T05:26:27Z",
+            "load_end": [
+              1.57,
+              1.72,
+              1.76
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-16b-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:26:27Z",
+            "load_start": [
+              1.57,
+              1.72,
+              1.76
+            ],
+            "results": true,
+            "sha256": "77873fec2da2536d156d1f3d50ccabbb7726e32a310c927db0603ee837a044d4",
+            "ended_at": "2026-12-20T05:28:09Z",
+            "load_end": [
+              1.39,
+              1.62,
+              1.72
+            ]
+          },
+          "pass2-4.0.9-host-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:28:09Z",
+            "load_start": [
+              1.39,
+              1.62,
+              1.72
+            ],
+            "results": true,
+            "sha256": "984a7e9fa0f1934db5a654a9d925301effcd533b423927372a6aa2024f08ab6e",
+            "ended_at": "2026-12-20T05:29:50Z",
+            "load_end": [
+              1.49,
+              1.59,
+              1.7
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-16b-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:29:50Z",
+            "load_start": [
+              1.49,
+              1.59,
+              1.7
+            ],
+            "results": true,
+            "sha256": "7460a16ebb1b782fa094dd14bff3cd1526b0251d72ee0ddac7bdb915d591ef6e",
+            "ended_at": "2026-12-20T05:31:31Z",
+            "load_end": [
+              1.43,
+              1.54,
+              1.67
+            ]
+          },
+          "pass2-4.0.9-host-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:31:31Z",
+            "load_start": [
+              1.43,
+              1.54,
+              1.67
+            ],
+            "results": true,
+            "sha256": "9e5f8628c60f1aa9dcb9dd1c0a5123671550616312418601e6dc9dee493c22ef",
+            "ended_at": "2026-12-20T05:33:12Z",
+            "load_end": [
+              2.19,
+              1.71,
+              1.71
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:33:12Z",
+            "load_start": [
+              2.19,
+              1.71,
+              1.71
+            ],
+            "results": true,
+            "sha256": "46d027d4897701a79dca78b9f36d78cbe88ca1b8b10defcbe98288f16a1d4116",
+            "ended_at": "2026-12-20T05:36:33Z",
+            "load_end": [
+              1.61,
+              1.61,
+              1.67
+            ]
+          },
+          "pass2-4.0.9-host-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:36:33Z",
+            "load_start": [
+              1.61,
+              1.61,
+              1.67
+            ],
+            "results": true,
+            "sha256": "f96c1268bee238515260b50518fa03018b519f9b6a91c475c7e773074a477cdf",
+            "ended_at": "2026-12-20T05:39:54Z",
+            "load_end": [
+              1.27,
+              1.45,
+              1.59
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:39:54Z",
+            "load_start": [
+              1.27,
+              1.45,
+              1.59
+            ],
+            "results": true,
+            "sha256": "82aa37ff79a0db9c669f9aca324de1f0aa06653baee18e186d3ef9722454d1df",
+            "ended_at": "2026-12-20T05:43:15Z",
+            "load_end": [
+              1.27,
+              1.43,
+              1.55
+            ]
+          },
+          "pass2-4.0.9-host-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:43:15Z",
+            "load_start": [
+              1.27,
+              1.43,
+              1.55
+            ],
+            "results": true,
+            "sha256": "6b5bb08b4e2b9bfcb8c8f5094f20b3a235ec3fdc945392f7b97b0a237c53996b",
+            "ended_at": "2026-12-20T05:46:36Z",
+            "load_end": [
+              1.39,
+              1.43,
+              1.53
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-1k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:46:36Z",
+            "load_start": [
+              1.39,
+              1.43,
+              1.53
+            ],
+            "results": true,
+            "sha256": "4c63e0798769fa4cc2ce87bf51846a044eeb1feb594d2b0687c879cc9562ce92",
+            "ended_at": "2026-12-20T05:49:56Z",
+            "load_end": [
+              1.43,
+              1.42,
+              1.5
+            ]
+          },
+          "pass2-4.0.9-host-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:49:57Z",
+            "load_start": [
+              1.43,
+              1.42,
+              1.5
+            ],
+            "results": true,
+            "sha256": "ede6ee5f213724b05c2c8092f04b574561f5f641d9e3169415166ef9cb354a3c",
+            "ended_at": "2026-12-20T05:53:17Z",
+            "load_end": [
+              1.8,
+              1.6,
+              1.56
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-64k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:53:17Z",
+            "load_start": [
+              1.8,
+              1.6,
+              1.56
+            ],
+            "results": true,
+            "sha256": "121e6b205710ca4af0e27b6f3c4224d37d2bb1daacbd4ce1466555353a3157a3",
+            "ended_at": "2026-12-20T05:54:58Z",
+            "load_end": [
+              1.93,
+              1.64,
+              1.57
+            ]
+          },
+          "pass2-4.0.9-host-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:54:58Z",
+            "load_start": [
+              1.93,
+              1.64,
+              1.57
+            ],
+            "results": true,
+            "sha256": "31e9144c6f9e5e02a6c278b1b66a6d1a3f7d72781cda63a828847afd25377d99",
+            "ended_at": "2026-12-20T05:56:39Z",
+            "load_end": [
+              1.68,
+              1.65,
+              1.58
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-64k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:56:39Z",
+            "load_start": [
+              1.68,
+              1.65,
+              1.58
+            ],
+            "results": true,
+            "sha256": "b75d3fa1b62771efcc3debbfb2f5f2bed568a77dc933b335899ee0bd0c4c083e",
+            "ended_at": "2026-12-20T05:58:20Z",
+            "load_end": [
+              1.63,
+              1.65,
+              1.59
+            ]
+          },
+          "pass2-4.0.9-host-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T05:58:20Z",
+            "load_start": [
+              1.63,
+              1.65,
+              1.59
+            ],
+            "results": true,
+            "sha256": "9ba7346984b1e488abdee4145c02f03ea8c19ba9d89a5039679c8fb3f7098ec1",
+            "ended_at": "2026-12-20T06:00:01Z",
+            "load_end": [
+              1.39,
+              1.56,
+              1.56
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-64k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:00:01Z",
+            "load_start": [
+              1.39,
+              1.56,
+              1.56
+            ],
+            "results": true,
+            "sha256": "e33d8a76baa6c3d184ac79a4be5509989c0c8b1368b39736d6101c0181caff26",
+            "ended_at": "2026-12-20T06:01:42Z",
+            "load_end": [
+              1.62,
+              1.6,
+              1.57
+            ]
+          },
+          "pass2-4.0.9-host-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:01:42Z",
+            "load_start": [
+              1.62,
+              1.6,
+              1.57
+            ],
+            "results": true,
+            "sha256": "aa4668a21634a5b47dd2f4e768badcf325ba10da6b988c090db28740d940bbd4",
+            "ended_at": "2026-12-20T06:03:23Z",
+            "load_end": [
+              1.47,
+              1.56,
+              1.56
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-1m-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:03:23Z",
+            "load_start": [
+              1.47,
+              1.56,
+              1.56
+            ],
+            "results": true,
+            "sha256": "7b39374155ce9aa95224e314b0759cb1fe03fba5883751d54c9d1dd41c669951",
+            "ended_at": "2026-12-20T06:05:04Z",
+            "load_end": [
+              1.77,
+              1.65,
+              1.59
+            ]
+          },
+          "pass2-4.0.9-host-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:05:04Z",
+            "load_start": [
+              1.77,
+              1.65,
+              1.59
+            ],
+            "results": true,
+            "sha256": "679deb5deec1cb4719532692fea78c20f8a2ba24c33a9aee4a6b552f0430003b",
+            "ended_at": "2026-12-20T06:06:45Z",
+            "load_end": [
+              2.56,
+              2.01,
+              1.73
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-grpc-1m-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:06:45Z",
+            "load_start": [
+              2.56,
+              2.01,
+              1.73
+            ],
+            "results": true,
+            "sha256": "d675f689ad5e2fba6b81a74dc98130497ba663f87f8017d5ee9ca23999b97101",
+            "ended_at": "2026-12-20T06:08:27Z",
+            "load_end": [
+              1.83,
+              1.94,
+              1.73
+            ]
+          },
+          "pass2-4.0.9-host-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:08:27Z",
+            "load_start": [
+              1.83,
+              1.94,
+              1.73
+            ],
+            "results": true,
+            "sha256": "909193006cb4755206fb16c47ae1fb6dc555d4345a519b62d351fac0bf91e665",
+            "ended_at": "2026-12-20T06:10:08Z",
+            "load_end": [
+              1.51,
+              1.78,
+              1.69
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-fresh-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:10:08Z",
+            "load_start": [
+              1.51,
+              1.78,
+              1.69
+            ],
+            "results": true,
+            "sha256": "21bf5b2e434b3ff5c128263110a78e82ab2f8f1d692ba6ed1222d37c893a4b17",
+            "ended_at": "2026-12-20T06:13:28Z",
+            "load_end": [
+              2.14,
+              1.95,
+              1.77
+            ]
+          },
+          "pass2-4.0.9-host-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:13:29Z",
+            "load_start": [
+              2.14,
+              1.95,
+              1.77
+            ],
+            "results": true,
+            "sha256": "133fe2110aa3cebd2cd742414aae4e267946394185010ba1da0afeda9818d28c",
+            "ended_at": "2026-12-20T06:16:49Z",
+            "load_end": [
+              1.67,
+              1.84,
+              1.77
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-fresh-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:16:49Z",
+            "load_start": [
+              1.67,
+              1.84,
+              1.77
+            ],
+            "results": true,
+            "sha256": "ab16cb6e9d5f4938c913da7ef486a0751db680646b750fb981caba352402460e",
+            "ended_at": "2026-12-20T06:20:10Z",
+            "load_end": [
+              1.81,
+              1.83,
+              1.78
+            ]
+          },
+          "pass2-4.0.9-host-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:20:10Z",
+            "load_start": [
+              1.81,
+              1.83,
+              1.78
+            ],
+            "results": true,
+            "sha256": "fa10d014d8dee768c3150edaf1f8a857a42e292419b6429ca218770d4d0aae95",
+            "ended_at": "2026-12-20T06:23:30Z",
+            "load_end": [
+              2.05,
+              1.88,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-fresh-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-host-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:23:30Z",
+            "load_start": [
+              2.05,
+              1.88,
+              1.81
+            ],
+            "results": true,
+            "sha256": "841abacd0197bcd343e0381d4032868570c551bffbc93068635cde35b3b6a0a8",
+            "ended_at": "2026-12-20T06:26:51Z",
+            "load_end": [
+              1.55,
+              1.69,
+              1.73
+            ]
+          },
+          "pass2-4.0.9-host-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:26:51Z",
+            "load_start": [
+              1.55,
+              1.69,
+              1.73
+            ],
+            "results": true,
+            "sha256": "7cb858b1f6df7d313ea0e5db3b6e02adb20de48dcc92fab0b6e84f7ea2906f79",
+            "ended_at": "2026-12-20T06:30:11Z",
+            "load_end": [
+              1.66,
+              1.67,
+              1.72
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-host-fresh-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-host-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:30:11Z",
+            "load_start": [
+              1.66,
+              1.67,
+              1.72
+            ],
+            "results": true,
+            "sha256": "df857729be48126e86c362bd6ada6efb86d5ea2a69c91cf6436bc57d22b2e9c9",
+            "ended_at": "2026-12-20T06:33:32Z",
+            "load_end": [
+              2.0,
+              1.8,
+              1.76
+            ]
+          },
+          "pass2-4.0.9-host-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:33:32Z",
+            "load_start": [
+              2.0,
+              1.8,
+              1.76
+            ],
+            "results": true,
+            "sha256": "469708c7f0603a70feb84e2c5c40575f3b2deb6ef02e82d99b1d4c42ab34e27d",
+            "ended_at": "2026-12-20T06:36:52Z",
+            "load_end": [
+              2.11,
+              1.95,
+              1.82
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-16b-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:36:52Z",
+            "load_start": [
+              2.11,
+              1.95,
+              1.82
+            ],
+            "results": true,
+            "sha256": "5d5208f2bef668099443b0492b4d3b106c2ee8c5565c9c421ef68fc85a7f1309",
+            "ended_at": "2026-12-20T06:37:43Z",
+            "load_end": [
+              2.03,
+              1.92,
+              1.82
+            ]
+          },
+          "pass2-4.0.9-warm-connect-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:37:43Z",
+            "load_start": [
+              2.03,
+              1.92,
+              1.82
+            ],
+            "results": true,
+            "sha256": "a2870ac9f25eeec5068196a09ee2cea3f7c87eafaabf0e8108855c7308b63f80",
+            "ended_at": "2026-12-20T06:38:33Z",
+            "load_end": [
+              1.44,
+              1.78,
+              1.78
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-16b-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:38:33Z",
+            "load_start": [
+              1.44,
+              1.78,
+              1.78
+            ],
+            "results": true,
+            "sha256": "3342006d7cafac95c4b7a152f92c7597a02e4a4bac0f33449e24b6f11f3f0f6f",
+            "ended_at": "2026-12-20T06:39:24Z",
+            "load_end": [
+              1.72,
+              1.8,
+              1.78
+            ]
+          },
+          "pass2-4.0.9-warm-connect-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:39:24Z",
+            "load_start": [
+              1.72,
+              1.8,
+              1.78
+            ],
+            "results": true,
+            "sha256": "c156ecd90e378491226ea611aee626a8bea74d4ff2bdc1df08f6b70c97f438fd",
+            "ended_at": "2026-12-20T06:40:15Z",
+            "load_end": [
+              1.7,
+              1.77,
+              1.77
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-16b-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:40:15Z",
+            "load_start": [
+              1.7,
+              1.77,
+              1.77
+            ],
+            "results": true,
+            "sha256": "cab7a85c3c980fd64b6754e6a697091edf8f9c80d107fdc5c5dbdf5aa52ba149",
+            "ended_at": "2026-12-20T06:41:06Z",
+            "load_end": [
+              1.56,
+              1.74,
+              1.76
+            ]
+          },
+          "pass2-4.0.9-warm-connect-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:41:06Z",
+            "load_start": [
+              1.56,
+              1.74,
+              1.76
+            ],
+            "results": true,
+            "sha256": "dde0b6d20809c7a7365fbfed11146153a894bca18cf11b3f0a16ddede5519218",
+            "ended_at": "2026-12-20T06:41:57Z",
+            "load_end": [
+              1.87,
+              1.79,
+              1.78
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:41:57Z",
+            "load_start": [
+              1.87,
+              1.79,
+              1.78
+            ],
+            "results": true,
+            "sha256": "ab0e338d13fafc34d8596b7a211322ea32b807da9899bd2c29aceb92670b8f49",
+            "ended_at": "2026-12-20T06:43:37Z",
+            "load_end": [
+              1.77,
+              1.75,
+              1.76
+            ]
+          },
+          "pass2-4.0.9-warm-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:43:37Z",
+            "load_start": [
+              1.77,
+              1.75,
+              1.76
+            ],
+            "results": true,
+            "sha256": "742ba24f2a81d124cff386a1f335672440361a47f6b6da144cc15137e9b6ef14",
+            "ended_at": "2026-12-20T06:45:18Z",
+            "load_end": [
+              2.13,
+              1.88,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:45:18Z",
+            "load_start": [
+              2.13,
+              1.88,
+              1.81
+            ],
+            "results": true,
+            "sha256": "219cb8ae316c09707a7b2fadf5ce2068fd2b4016c405e95dd9c5b7521c7bd401",
+            "ended_at": "2026-12-20T06:46:59Z",
+            "load_end": [
+              2.02,
+              1.9,
+              1.83
+            ]
+          },
+          "pass2-4.0.9-warm-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:46:59Z",
+            "load_start": [
+              2.02,
+              1.9,
+              1.83
+            ],
+            "results": true,
+            "sha256": "ff39ed968523a2d20544008047680592c9aabf6bb2a3ceaea8b11cb2d14aa71c",
+            "ended_at": "2026-12-20T06:48:40Z",
+            "load_end": [
+              1.68,
+              1.81,
+              1.8
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-1k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:48:40Z",
+            "load_start": [
+              1.68,
+              1.81,
+              1.8
+            ],
+            "results": true,
+            "sha256": "966dcb88d20a97e3f0ee799e0ed494b1fe5cafaac1d622d9a6bff725c78adf9b",
+            "ended_at": "2026-12-20T06:50:20Z",
+            "load_end": [
+              1.87,
+              1.83,
+              1.81
+            ]
+          },
+          "pass2-4.0.9-warm-connect-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:50:21Z",
+            "load_start": [
+              1.87,
+              1.83,
+              1.81
+            ],
+            "results": true,
+            "sha256": "ded4d85ffe4bb0ec5cb7c7cb4cd2a33b650ce147f467d01226d9bf1650070b0a",
+            "ended_at": "2026-12-20T06:52:01Z",
+            "load_end": [
+              1.68,
+              1.78,
+              1.8
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-64k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:52:01Z",
+            "load_start": [
+              1.68,
+              1.78,
+              1.8
+            ],
+            "results": true,
+            "sha256": "edee6badce99ec5eb7e637af28e88672dfe71a134b6bdea467e78bed8a4ce877",
+            "ended_at": "2026-12-20T06:52:52Z",
+            "load_end": [
+              2.27,
+              1.88,
+              1.83
+            ]
+          },
+          "pass2-4.0.9-warm-connect-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:52:52Z",
+            "load_start": [
+              2.27,
+              1.88,
+              1.83
+            ],
+            "results": true,
+            "sha256": "cde48656b43d0145221cfa19db42d280f323ae1d9676032be3e35c67dea24e7a",
+            "ended_at": "2026-12-20T06:53:43Z",
+            "load_end": [
+              2.05,
+              1.87,
+              1.83
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-64k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:53:43Z",
+            "load_start": [
+              2.05,
+              1.87,
+              1.83
+            ],
+            "results": true,
+            "sha256": "cdae259b7e912c6399c64d77e92967f6362ace8f651c3099803dcae966d97d51",
+            "ended_at": "2026-12-20T06:54:33Z",
+            "load_end": [
+              2.27,
+              1.93,
+              1.85
+            ]
+          },
+          "pass2-4.0.9-warm-connect-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:54:34Z",
+            "load_start": [
+              2.27,
+              1.93,
+              1.85
+            ],
+            "results": true,
+            "sha256": "17c85cd2532e65012d1b665251da1e59075d8cc28f97d1440046068d499230a6",
+            "ended_at": "2026-12-20T06:55:24Z",
+            "load_end": [
+              1.9,
+              1.88,
+              1.83
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-64k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:55:24Z",
+            "load_start": [
+              1.9,
+              1.88,
+              1.83
+            ],
+            "results": true,
+            "sha256": "b45fcc796ed7a68c652357ff10ae87b953853c846da000a3e7a6bdae8a81fd5b",
+            "ended_at": "2026-12-20T06:56:15Z",
+            "load_end": [
+              1.99,
+              1.9,
+              1.84
+            ]
+          },
+          "pass2-4.0.9-warm-connect-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:56:15Z",
+            "load_start": [
+              1.99,
+              1.9,
+              1.84
+            ],
+            "results": true,
+            "sha256": "92730a7b750e250acc46f9cd3755eedae4e2766001d8a449d5fa62a0d2308360",
+            "ended_at": "2026-12-20T06:57:06Z",
+            "load_end": [
+              1.65,
+              1.82,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-1m-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:57:06Z",
+            "load_start": [
+              1.65,
+              1.82,
+              1.81
+            ],
+            "results": true,
+            "sha256": "4c9217d484384edfd5446e9fbf720434361219f45a4b7ac474632522b57f9810",
+            "ended_at": "2026-12-20T06:57:57Z",
+            "load_end": [
+              1.6,
+              1.77,
+              1.8
+            ]
+          },
+          "pass2-4.0.9-warm-connect-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:57:57Z",
+            "load_start": [
+              1.6,
+              1.77,
+              1.8
+            ],
+            "results": true,
+            "sha256": "761b4b5ddbb50467077982c85202839e0da817f968fa480e9d7f1dd92309b330",
+            "ended_at": "2026-12-20T06:58:47Z",
+            "load_end": [
+              1.89,
+              1.81,
+              1.81
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-connect-1m-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:58:47Z",
+            "load_start": [
+              1.89,
+              1.81,
+              1.81
+            ],
+            "results": true,
+            "sha256": "429f09125d89bbffbd02b18e5bbf7cfb9b59faea9db7ea3a98254ef5f6f53c6c",
+            "ended_at": "2026-12-20T06:59:38Z",
+            "load_end": [
+              2.49,
+              1.97,
+              1.86
+            ]
+          },
+          "pass2-4.0.9-warm-connect-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T06:59:38Z",
+            "load_start": [
+              2.49,
+              1.97,
+              1.86
+            ],
+            "results": true,
+            "sha256": "3327dae4fb0add92620d64a03f9972ea2991b04b771f7b2d9610cba24a927e11",
+            "ended_at": "2026-12-20T07:00:29Z",
+            "load_end": [
+              2.13,
+              1.94,
+              1.86
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-16b-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:00:29Z",
+            "load_start": [
+              2.13,
+              1.94,
+              1.86
+            ],
+            "results": true,
+            "sha256": "5de83ffb2cf6d984a37a506e6a23399c7cc2000d4b6bd244a4af4bb27f0ca990",
+            "ended_at": "2026-12-20T07:01:19Z",
+            "load_end": [
+              1.93,
+              1.92,
+              1.86
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-16b-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:01:19Z",
+            "load_start": [
+              1.93,
+              1.92,
+              1.86
+            ],
+            "results": true,
+            "sha256": "6d675d7f3238cc830e4ce65efd1eb1798c80eb9864e232b1523d438a5c11fc17",
+            "ended_at": "2026-12-20T07:02:10Z",
+            "load_end": [
+              1.7,
+              1.86,
+              1.84
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-16b-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:02:10Z",
+            "load_start": [
+              1.7,
+              1.86,
+              1.84
+            ],
+            "results": true,
+            "sha256": "69044d9294412e1899769ceb80ce6c2a411885a11090ddf184cac721a5083482",
+            "ended_at": "2026-12-20T07:03:00Z",
+            "load_end": [
+              2.63,
+              2.04,
+              1.9
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-16b-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:03:00Z",
+            "load_start": [
+              2.63,
+              2.04,
+              1.9
+            ],
+            "results": true,
+            "sha256": "e4b8f61424b062647aa402b2292d2eb758d59ba76df30a22c5eea895f4e80f31",
+            "ended_at": "2026-12-20T07:03:51Z",
+            "load_end": [
+              1.91,
+              1.94,
+              1.87
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-16b-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:03:51Z",
+            "load_start": [
+              1.91,
+              1.94,
+              1.87
+            ],
+            "results": true,
+            "sha256": "1fbfed2c84d8dc6b08b28752c5a00dcc2675b76714527ed95d4675a918e607c4",
+            "ended_at": "2026-12-20T07:04:42Z",
+            "load_end": [
+              1.67,
+              1.87,
+              1.85
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-16b-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:04:42Z",
+            "load_start": [
+              1.67,
+              1.87,
+              1.85
+            ],
+            "results": true,
+            "sha256": "529a4206206c6fffa5d0e36f41fcf19e33d74ce19f403a6b225d7da9b5ea193f",
+            "ended_at": "2026-12-20T07:05:32Z",
+            "load_end": [
+              2.07,
+              1.93,
+              1.87
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:05:32Z",
+            "load_start": [
+              2.07,
+              1.93,
+              1.87
+            ],
+            "results": true,
+            "sha256": "f25f326e5eed41eda5a8e1da61d6120e13d9cc58301ba28de9ca1017567beb1d",
+            "ended_at": "2026-12-20T07:07:13Z",
+            "load_end": [
+              1.66,
+              1.83,
+              1.84
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:07:13Z",
+            "load_start": [
+              1.66,
+              1.83,
+              1.84
+            ],
+            "results": true,
+            "sha256": "8156b57256a4b5e26a869e68f66104d73541fa15fa93a67e27004aa4c35910be",
+            "ended_at": "2026-12-20T07:08:53Z",
+            "load_end": [
+              1.73,
+              1.79,
+              1.82
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:08:53Z",
+            "load_start": [
+              1.73,
+              1.79,
+              1.82
+            ],
+            "results": true,
+            "sha256": "a6ea6368fb515dc080b623240f0695c47fefd85dc5c2aeb531526484f60e4199",
+            "ended_at": "2026-12-20T07:10:33Z",
+            "load_end": [
+              1.52,
+              1.71,
+              1.79
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:10:33Z",
+            "load_start": [
+              1.52,
+              1.71,
+              1.79
+            ],
+            "results": true,
+            "sha256": "4ffc89ec03e8eaf81979cff373b47c7111b391a42421ffb16c789699535e1d4d",
+            "ended_at": "2026-12-20T07:12:14Z",
+            "load_end": [
+              1.88,
+              1.75,
+              1.8
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-1k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:12:14Z",
+            "load_start": [
+              1.88,
+              1.75,
+              1.8
+            ],
+            "results": true,
+            "sha256": "4173690876190617b5be7b5c17a42422eb50f741827d87a12ffeb38326ec7ff0",
+            "ended_at": "2026-12-20T07:13:54Z",
+            "load_end": [
+              3.37,
+              2.16,
+              1.93
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-1k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:13:54Z",
+            "load_start": [
+              3.37,
+              2.16,
+              1.93
+            ],
+            "results": true,
+            "sha256": "6b877996db04178366111ac805b613506d2e4c11ad28c904af7eeadb7dcf4789",
+            "ended_at": "2026-12-20T07:15:35Z",
+            "load_end": [
+              2.33,
+              2.29,
+              2.01
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-64k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:15:35Z",
+            "load_start": [
+              2.33,
+              2.29,
+              2.01
+            ],
+            "results": true,
+            "sha256": "dbffd838a076c9840e0dee32fa0a04e7a8eeba27bf05bcf4047a515249c11596",
+            "ended_at": "2026-12-20T07:16:25Z",
+            "load_end": [
+              1.8,
+              2.13,
+              1.97
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-64k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:16:25Z",
+            "load_start": [
+              1.8,
+              2.13,
+              1.97
+            ],
+            "results": true,
+            "sha256": "10e40655633e5a7ed85cab77266cbcefe2cdb1d2872d63771aea87a626f0037d",
+            "ended_at": "2026-12-20T07:17:16Z",
+            "load_end": [
+              1.38,
+              1.97,
+              1.92
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-64k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:17:16Z",
+            "load_start": [
+              1.38,
+              1.97,
+              1.92
+            ],
+            "results": true,
+            "sha256": "4b9cd1686fc574f93014f79f4f8edecd75c59f46818a00661d4e6334df16a0c6",
+            "ended_at": "2026-12-20T07:18:06Z",
+            "load_end": [
+              1.59,
+              1.92,
+              1.91
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-64k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:18:06Z",
+            "load_start": [
+              1.59,
+              1.92,
+              1.91
+            ],
+            "results": true,
+            "sha256": "b8f045211ad7bbf75195e5b139cdcdb216a720f559f1160e93adb7b22048ebe1",
+            "ended_at": "2026-12-20T07:18:57Z",
+            "load_end": [
+              2.1,
+              2.01,
+              1.94
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-64k-c64": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:18:57Z",
+            "load_start": [
+              2.1,
+              2.01,
+              1.94
+            ],
+            "results": true,
+            "sha256": "844b116eb1389a7b9ba02e5d9e883e7ddfa86cf818bc886efb5fa17d73fbb86e",
+            "ended_at": "2026-12-20T07:19:47Z",
+            "load_end": [
+              2.4,
+              2.07,
+              1.96
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-64k-c64": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:19:47Z",
+            "load_start": [
+              2.4,
+              2.07,
+              1.96
+            ],
+            "results": true,
+            "sha256": "37b0da39e969eb0ff5dcbe6daa268634b1b6d2913f634c1f4b601c878195909d",
+            "ended_at": "2026-12-20T07:20:38Z",
+            "load_end": [
+              3.39,
+              2.31,
+              2.05
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-1m-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:20:38Z",
+            "load_start": [
+              3.39,
+              2.31,
+              2.05
+            ],
+            "results": true,
+            "sha256": "0af574f7629d9580f420b6e1d0440d0a20510ec7e6379eb341ebe3d0fbbc32d1",
+            "ended_at": "2026-12-20T07:21:28Z",
+            "load_end": [
+              2.89,
+              2.35,
+              2.07
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-1m-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:21:29Z",
+            "load_start": [
+              2.89,
+              2.35,
+              2.07
+            ],
+            "results": true,
+            "sha256": "bc0ef831ebcdfae8f6c58bd426341d2fac0f847ba43395709f2296d1ef848298",
+            "ended_at": "2026-12-20T07:22:19Z",
+            "load_end": [
+              2.66,
+              2.36,
+              2.09
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-warm-grpc-1m-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-warm-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:22:19Z",
+            "load_start": [
+              2.66,
+              2.36,
+              2.09
+            ],
+            "results": true,
+            "sha256": "207c33198e234fd5b0cb807e21ce342e47f217efc9732012170d3e251746e8b0",
+            "ended_at": "2026-12-20T07:23:10Z",
+            "load_end": [
+              2.02,
+              2.24,
+              2.07
+            ]
+          },
+          "pass2-4.0.9-warm-grpc-1m-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:23:10Z",
+            "load_start": [
+              2.02,
+              2.24,
+              2.07
+            ],
+            "results": true,
+            "sha256": "de5e1da172e77144076837e53209daad622ddc5c4e79bca1e7290f60bc7f1839",
+            "ended_at": "2026-12-20T07:24:01Z",
+            "load_end": [
+              2.02,
+              2.21,
+              2.07
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fresh-connect-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:24:01Z",
+            "load_start": [
+              2.02,
+              2.21,
+              2.07
+            ],
+            "results": true,
+            "sha256": "f754a53e9f72844cf3964b5cd2a772530df1ae5a2bc7ba875ecddb36cada8c8a",
+            "ended_at": "2026-12-20T07:25:41Z",
+            "load_end": [
+              2.69,
+              2.31,
+              2.11
+            ]
+          },
+          "pass2-4.0.9-fresh-connect-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:25:41Z",
+            "load_start": [
+              2.69,
+              2.31,
+              2.11
+            ],
+            "results": true,
+            "sha256": "4dbd01173f5b19d36c0a7f497bf507ff87656a3ef65f110cfffc22b191fe6e77",
+            "ended_at": "2026-12-20T07:27:21Z",
+            "load_end": [
+              2.46,
+              2.29,
+              2.12
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fresh-connect-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:27:21Z",
+            "load_start": [
+              2.46,
+              2.29,
+              2.12
+            ],
+            "results": true,
+            "sha256": "de9a4c57e0177ac68159f8311e30fbd8a67224fed3971887e7b7b72f0ad50462",
+            "ended_at": "2026-12-20T07:29:02Z",
+            "load_end": [
+              1.57,
+              2.03,
+              2.05
+            ]
+          },
+          "pass2-4.0.9-fresh-connect-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:29:02Z",
+            "load_start": [
+              1.57,
+              2.03,
+              2.05
+            ],
+            "results": true,
+            "sha256": "19417e4832aa76abe7755eb89395fd33a7832d57e454801f097f747439ce7d7f",
+            "ended_at": "2026-12-20T07:30:42Z",
+            "load_end": [
+              1.99,
+              2.08,
+              2.06
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fresh-grpc-1k-c1": [
+      {
+        "units": {
+          "pass1-4.0.9-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:30:42Z",
+            "load_start": [
+              1.99,
+              2.08,
+              2.06
+            ],
+            "results": true,
+            "sha256": "3cfbaa8056bd74ad3ef981e6e3cb23ea18b4ba68f3279750d62387c1f098fc36",
+            "ended_at": "2026-12-20T07:32:22Z",
+            "load_end": [
+              1.8,
+              1.97,
+              2.02
+            ]
+          },
+          "pass2-4.0.9-fresh-grpc-1k-c1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:32:22Z",
+            "load_start": [
+              1.8,
+              1.97,
+              2.02
+            ],
+            "results": true,
+            "sha256": "aae90cbf07b7adf3f2f7acab7e24cae81078b84786fdf2dd345dbe20cb950aa9",
+            "ended_at": "2026-12-20T07:34:03Z",
+            "load_end": [
+              1.67,
+              1.85,
+              1.97
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fresh-grpc-1k-c8": [
+      {
+        "units": {
+          "pass1-4.0.9-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:34:03Z",
+            "load_start": [
+              1.67,
+              1.85,
+              1.97
+            ],
+            "results": true,
+            "sha256": "d33455e24c0fa34fc6665842d1a29c3e02eff288ba128fcc4975c204d816bf2c",
+            "ended_at": "2026-12-20T07:35:43Z",
+            "load_end": [
+              1.72,
+              1.86,
+              1.96
+            ]
+          },
+          "pass2-4.0.9-fresh-grpc-1k-c8": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:35:43Z",
+            "load_start": [
+              1.72,
+              1.86,
+              1.96
+            ],
+            "results": true,
+            "sha256": "1b682e19c007c8a3fa59cc9a1913919a8a657713b85bd01496419a87aeb55ab9",
+            "ended_at": "2026-12-20T07:37:23Z",
+            "load_end": [
+              1.36,
+              1.7,
+              1.89
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fleet-idle-n100": [
+      {
+        "units": {
+          "pass1-4.0.9-fleet-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:37:23Z",
+            "load_start": [
+              1.36,
+              1.7,
+              1.89
+            ],
+            "results": true,
+            "sha256": "997ef3ce87b8a96988dada33f1e264d371ee27bd313e0b2ee0e63a88ee0a4304",
+            "ended_at": "2026-12-20T07:38:42Z",
+            "load_end": [
+              0.51,
+              1.34,
+              1.75
+            ]
+          },
+          "pass2-4.0.9-fleet-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:38:43Z",
+            "load_start": [
+              0.51,
+              1.34,
+              1.75
+            ],
+            "results": true,
+            "sha256": "4b61d7805115aa3865e522889cf43c3d815dccef192cefae4ce648bc2173de72",
+            "ended_at": "2026-12-20T07:40:02Z",
+            "load_end": [
+              0.25,
+              1.06,
+              1.62
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fleet-idle-n500": [
+      {
+        "units": {
+          "pass1-4.0.9-fleet-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:40:02Z",
+            "load_start": [
+              0.25,
+              1.06,
+              1.62
+            ],
+            "results": true,
+            "sha256": "7c509f91e4d684404ef6d21d568783dc2c341f3c6906ce3e6a1717589c605114",
+            "ended_at": "2026-12-20T07:41:42Z",
+            "load_end": [
+              0.55,
+              0.92,
+              1.5
+            ]
+          },
+          "pass2-4.0.9-fleet-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:41:42Z",
+            "load_start": [
+              0.55,
+              0.92,
+              1.5
+            ],
+            "results": true,
+            "sha256": "e897ede07a5a704ae130f084f84340bf71b574222d2e7b3c552ad4f73046caf1",
+            "ended_at": "2026-12-20T07:43:20Z",
+            "load_end": [
+              0.55,
+              0.83,
+              1.41
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fleet-idle-n1000": [
+      {
+        "units": {
+          "pass1-4.0.9-fleet-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:43:20Z",
+            "load_start": [
+              0.55,
+              0.83,
+              1.41
+            ],
+            "results": true,
+            "sha256": "5275e81f635fedb18a65861023105b94bbec6a3abfbfc36bb21fddfaad91a07b",
+            "ended_at": "2026-12-20T07:45:24Z",
+            "load_end": [
+              0.63,
+              0.79,
+              1.33
+            ]
+          },
+          "pass2-4.0.9-fleet-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:45:25Z",
+            "load_start": [
+              0.63,
+              0.79,
+              1.33
+            ],
+            "results": true,
+            "sha256": "87e63d89b90f6227b881cd388828b4b3701dacd6ca4620e65b9b84eafed0bb8b",
+            "ended_at": "2026-12-20T07:47:28Z",
+            "load_end": [
+              0.61,
+              0.78,
+              1.25
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fleet-streams-n100": [
+      {
+        "units": {
+          "pass1-4.0.9-fleet-streams-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:47:28Z",
+            "load_start": [
+              0.61,
+              0.78,
+              1.25
+            ],
+            "results": true,
+            "sha256": "2e4aa0693a1bb27386562da18f7b205f1a363bf23e7304c0dbe5a9ed672e6fd1",
+            "ended_at": "2026-12-20T07:48:43Z",
+            "load_end": [
+              0.69,
+              0.72,
+              1.19
+            ]
+          },
+          "pass2-4.0.9-fleet-streams-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:48:43Z",
+            "load_start": [
+              0.69,
+              0.72,
+              1.19
+            ],
+            "results": true,
+            "sha256": "aca1b4b9f88eecd0f482b614293382684f1fd401510d50fd3d3e2d72cba1447e",
+            "ended_at": "2026-12-20T07:49:58Z",
+            "load_end": [
+              0.59,
+              0.68,
+              1.14
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fleet-streams-n500": [
+      {
+        "units": {
+          "pass1-4.0.9-fleet-streams-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:49:58Z",
+            "load_start": [
+              0.59,
+              0.68,
+              1.14
+            ],
+            "results": true,
+            "sha256": "babec581c046b6526524cc80c245b1ebc33d4a88b51c8c62fe23acb948820856",
+            "ended_at": "2026-12-20T07:51:15Z",
+            "load_end": [
+              1.04,
+              0.81,
+              1.15
+            ]
+          },
+          "pass2-4.0.9-fleet-streams-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:51:15Z",
+            "load_start": [
+              1.04,
+              0.81,
+              1.15
+            ],
+            "results": true,
+            "sha256": "ead1546c9471a316ff4051e25b82aef4f3337935565c40f513fbf61a88cfa40c",
+            "ended_at": "2026-12-20T07:52:32Z",
+            "load_end": [
+              0.55,
+              0.7,
+              1.08
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-fleet-streams-n1000": [
+      {
+        "units": {
+          "pass1-4.0.9-fleet-streams-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:52:32Z",
+            "load_start": [
+              0.55,
+              0.7,
+              1.08
+            ],
+            "results": true,
+            "sha256": "0592d8bf06637f55b6e083946effeaa52dc2536bc794a110925c245824e5b322",
+            "ended_at": "2026-12-20T07:53:52Z",
+            "load_end": [
+              0.75,
+              0.68,
+              1.03
+            ]
+          },
+          "pass2-4.0.9-fleet-streams-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:53:52Z",
+            "load_start": [
+              0.75,
+              0.68,
+              1.03
+            ],
+            "results": true,
+            "sha256": "8d1fd413a961904f308067d2537d770f5fde4c07a6ae9e63f0e2bba47cd36b71",
+            "ended_at": "2026-12-20T07:55:12Z",
+            "load_end": [
+              0.51,
+              0.62,
+              0.98
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-push-broadcast-n100": [
+      {
+        "units": {
+          "pass1-4.0.9-push-broadcast-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:55:12Z",
+            "load_start": [
+              0.51,
+              0.62,
+              0.98
+            ],
+            "results": true,
+            "sha256": "9d419df67c62bd2b5ecc6734ea3b92b3e8caba45c3e9253a8f8831ba72d758ac",
+            "ended_at": "2026-12-20T07:56:43Z",
+            "load_end": [
+              0.56,
+              0.62,
+              0.95
+            ]
+          },
+          "pass2-4.0.9-push-broadcast-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:56:43Z",
+            "load_start": [
+              0.56,
+              0.62,
+              0.95
+            ],
+            "results": true,
+            "sha256": "36c8f17196723bbcbad124faac3f3d76459e3fcc93e02fdc1fa9bd54e0d66ef4",
+            "ended_at": "2026-12-20T07:58:13Z",
+            "load_end": [
+              0.23,
+              0.48,
+              0.87
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-push-broadcast-n500": [
+      {
+        "units": {
+          "pass1-4.0.9-push-broadcast-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:58:14Z",
+            "load_start": [
+              0.23,
+              0.48,
+              0.87
+            ],
+            "results": true,
+            "sha256": "5f3442190053c380a420288f95f4a37a98f910b069d0c4171f71ea931fdbfb40",
+            "ended_at": "2026-12-20T07:59:53Z",
+            "load_end": [
+              0.45,
+              0.51,
+              0.84
+            ]
+          },
+          "pass2-4.0.9-push-broadcast-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T07:59:53Z",
+            "load_start": [
+              0.45,
+              0.51,
+              0.84
+            ],
+            "results": true,
+            "sha256": "5e1a14349b4a3197b72cf1e734fcce3b27c748455817a62b73c498419936ac83",
+            "ended_at": "2026-12-20T08:01:32Z",
+            "load_end": [
+              1.06,
+              0.79,
+              0.91
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-push-broadcast-n1000": [
+      {
+        "units": {
+          "pass1-4.0.9-push-broadcast-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:01:32Z",
+            "load_start": [
+              1.06,
+              0.79,
+              0.91
+            ],
+            "results": true,
+            "sha256": "b25d097576cc15e742807e2cd02fc797eda0488ea8a217e61d9fdeeb1baeb468",
+            "ended_at": "2026-12-20T08:03:25Z",
+            "load_end": [
+              0.74,
+              0.76,
+              0.88
+            ]
+          },
+          "pass2-4.0.9-push-broadcast-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:03:25Z",
+            "load_start": [
+              0.74,
+              0.76,
+              0.88
+            ],
+            "results": true,
+            "sha256": "c0f8af022bc1e3931edfb7e895062d000bb7460148d7e72b87d5bf4966d51c46",
+            "ended_at": "2026-12-20T08:05:19Z",
+            "load_end": [
+              0.95,
+              0.82,
+              0.89
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-push-idle-n100": [
+      {
+        "units": {
+          "pass1-4.0.9-push-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:05:19Z",
+            "load_start": [
+              0.95,
+              0.82,
+              0.89
+            ],
+            "results": true,
+            "sha256": "ca02fc9f4879b8c5f60d25befb9f74ca9de42db8d4d14b7eea61d6c5e73c8217",
+            "ended_at": "2026-12-20T08:07:50Z",
+            "load_end": [
+              0.41,
+              0.65,
+              0.82
+            ]
+          },
+          "pass2-4.0.9-push-idle-n100": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:07:50Z",
+            "load_start": [
+              0.41,
+              0.65,
+              0.82
+            ],
+            "results": true,
+            "sha256": "09ae840ca049aafff67544f8a1ba2b322b918de32ba62050e9c80e3e51780509",
+            "ended_at": "2026-12-20T08:10:21Z",
+            "load_end": [
+              0.38,
+              0.51,
+              0.73
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-push-idle-n500": [
+      {
+        "units": {
+          "pass1-4.0.9-push-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:10:21Z",
+            "load_start": [
+              0.38,
+              0.51,
+              0.73
+            ],
+            "results": true,
+            "sha256": "2815fe3aa8623c622e444e60b3b249dd0282cddbeb95670bdbc2498d8083d4d6",
+            "ended_at": "2026-12-20T08:13:00Z",
+            "load_end": [
+              0.65,
+              0.52,
+              0.7
+            ]
+          },
+          "pass2-4.0.9-push-idle-n500": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:13:00Z",
+            "load_start": [
+              0.65,
+              0.52,
+              0.7
+            ],
+            "results": true,
+            "sha256": "9b0c10b1a0b793645294afa455de4c146fcde7a73c91abf288a10a56db48e786",
+            "ended_at": "2026-12-20T08:15:40Z",
+            "load_end": [
+              0.51,
+              0.47,
+              0.65
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-push-idle-n1000": [
+      {
+        "units": {
+          "pass1-4.0.9-push-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:15:40Z",
+            "load_start": [
+              0.51,
+              0.47,
+              0.65
+            ],
+            "results": true,
+            "sha256": "ebcf408de00542b5e2d30532088687e912a74515e177eda9b63fe92efc31c6e9",
+            "ended_at": "2026-12-20T08:18:33Z",
+            "load_end": [
+              0.4,
+              0.48,
+              0.62
+            ]
+          },
+          "pass2-4.0.9-push-idle-n1000": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:18:33Z",
+            "load_start": [
+              0.4,
+              0.48,
+              0.62
+            ],
+            "results": true,
+            "sha256": "649914fd5200cd514b45575eea9dcf198a730357c9157e6f02ec1ad7160c812a",
+            "ended_at": "2026-12-20T08:21:26Z",
+            "load_end": [
+              0.6,
+              0.56,
+              0.63
+            ]
+          }
+        }
+      }
+    ],
+    "4.0.9-soak": [
+      {
+        "units": {
+          "pass1-4.0.9-soak-round1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:21:26Z",
+            "load_start": [
+              0.6,
+              0.56,
+              0.63
+            ],
+            "results": true,
+            "sha256": "5429108df6f3e2e9fe71662928f1f57bb873c2fb245ba9f142ac3edacb53a04b",
+            "ended_at": "2026-12-20T08:23:08Z",
+            "load_end": [
+              1.5,
+              0.89,
+              0.74
+            ]
+          },
+          "pass1-4.0.9-soak-round2": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:23:08Z",
+            "load_start": [
+              1.5,
+              0.89,
+              0.74
+            ],
+            "results": true,
+            "sha256": "1f061641bdfc7186803e18f17c5ee0fd2c9241fa0ec9968343110fa4e14de6e1",
+            "ended_at": "2026-12-20T08:24:49Z",
+            "load_end": [
+              2.23,
+              1.23,
+              0.87
+            ]
+          },
+          "pass1-4.0.9-soak-round3": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:24:49Z",
+            "load_start": [
+              2.23,
+              1.23,
+              0.87
+            ],
+            "results": true,
+            "sha256": "adfa8d51a315bc608fb3b4e77ea7ced65cb9a0e490d7c82dbba23cbeaa1ce616",
+            "ended_at": "2026-12-20T08:26:30Z",
+            "load_end": [
+              1.84,
+              1.38,
+              0.97
+            ]
+          },
+          "pass2-4.0.9-soak-round1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:26:30Z",
+            "load_start": [
+              1.84,
+              1.38,
+              0.97
+            ],
+            "results": true,
+            "sha256": "69b2c3a0d6a82caf8771473928f648243e68e7c07044753a74549800af745226",
+            "ended_at": "2026-12-20T08:28:11Z",
+            "load_end": [
+              1.59,
+              1.42,
+              1.03
+            ]
+          },
+          "pass2-4.0.9-soak-round2": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:28:11Z",
+            "load_start": [
+              1.59,
+              1.42,
+              1.03
+            ],
+            "results": true,
+            "sha256": "ba2102dd3c34bf6bcf17e8bebdc81b69560b2c09295ee7c2247309d8ae767d91",
+            "ended_at": "2026-12-20T08:29:52Z",
+            "load_end": [
+              1.55,
+              1.43,
+              1.07
+            ]
+          },
+          "pass2-4.0.9-soak-round3": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:29:53Z",
+            "load_start": [
+              1.55,
+              1.43,
+              1.07
+            ],
+            "results": true,
+            "sha256": "ff940502e97d17ff5de3f7a9a8055c6b75001345606b897bc39c5694df24d14b",
+            "ended_at": "2026-12-20T08:31:34Z",
+            "load_end": [
+              2.64,
+              1.83,
+              1.25
+            ]
+          }
+        }
+      }
+    ],
+    "pass1-4.0.9-hardening": [
+      {
+        "units": {
+          "pass1-4.0.9-hardening": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T08:31:34Z",
+            "load_start": [
+              2.64,
+              1.83,
+              1.25
+            ],
+            "results": true,
+            "sha256": "0edd7a6d5313c844c80b3bf86923560205fde11b773f3e0af90360f4fa5bfdd0",
+            "ended_at": "2026-12-20T09:09:20Z",
+            "load_end": [
+              0.49,
+              0.83,
+              0.82
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-fresh-connect-1k-c8-added": [
+      {
+        "units": {
+          "pass1-3.4.12-host-fresh-connect-1k-c8-added": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:10:13Z",
+            "load_start": [
+              1.42,
+              0.99,
+              0.87
+            ],
+            "results": true,
+            "sha256": "d2c4af7baa79e5cfc5875a31e0361972a7a97fe3618a8d78cf7277989814aafc",
+            "ended_at": "2026-12-20T09:12:28Z",
+            "load_end": [
+              1.18,
+              1.08,
+              0.93
+            ]
+          },
+          "pass2-3.4.12-host-fresh-connect-1k-c8-added": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:12:28Z",
+            "load_start": [
+              1.18,
+              1.08,
+              0.93
+            ],
+            "results": true,
+            "sha256": "4708843f14084f64999ad5a9ea11b707529c43bab93032488fc6bfe4a289eb30",
+            "ended_at": "2026-12-20T09:14:42Z",
+            "load_end": [
+              2.09,
+              1.4,
+              1.06
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-fresh-grpc-1k-c8-added": [
+      {
+        "units": {
+          "pass1-3.4.12-host-fresh-grpc-1k-c8-added": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:14:42Z",
+            "load_start": [
+              2.09,
+              1.4,
+              1.06
+            ],
+            "results": true,
+            "sha256": "22309f91116acb67775e64f2340c8e39b8c82420b9bbfae5b875a3670bd82850",
+            "ended_at": "2026-12-20T09:16:56Z",
+            "load_end": [
+              2.08,
+              1.6,
+              1.18
+            ]
+          },
+          "pass2-3.4.12-host-fresh-grpc-1k-c8-added": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:16:56Z",
+            "load_start": [
+              2.08,
+              1.6,
+              1.18
+            ],
+            "results": true,
+            "sha256": "03dc5ba9015a18d8ddef77c781cb5abfe2ad49b933493294af802ce989c7e3db",
+            "ended_at": "2026-12-20T09:19:10Z",
+            "load_end": [
+              1.48,
+              1.62,
+              1.25
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-broadcast-n1000-added": [
+      {
+        "units": {
+          "pass1-3.4.12-push-broadcast-n1000-added": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:19:10Z",
+            "load_start": [
+              1.48,
+              1.62,
+              1.25
+            ],
+            "results": true,
+            "sha256": "1638fb0cb166e9d73e70ab1d2eb691174b78a2898c87db74efc28025d09a028b",
+            "ended_at": "2026-12-20T09:20:27Z",
+            "load_end": [
+              1.58,
+              1.59,
+              1.27
+            ]
+          },
+          "pass2-3.4.12-push-broadcast-n1000-added": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:20:27Z",
+            "load_start": [
+              1.58,
+              1.59,
+              1.27
+            ],
+            "results": true,
+            "sha256": "8f4deca733837208b0939d227f8e13601cf7c38c34b33da3c01b44e60480b3f4",
+            "ended_at": "2026-12-20T09:21:44Z",
+            "load_end": [
+              0.89,
+              1.38,
+              1.22
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-host-fresh-grpc-1k-c8-repeat1": [
+      {
+        "units": {
+          "pass1-3.4.12-host-fresh-grpc-1k-c8-repeat1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:22:37Z",
+            "load_start": [
+              1.16,
+              1.35,
+              1.22
+            ],
+            "results": true,
+            "sha256": "36c014d15d581c56643bc1a0c9b92cb55fd8744aee95c54310a4a20c560789c0",
+            "ended_at": "2026-12-20T09:28:11Z",
+            "load_end": [
+              1.68,
+              1.51,
+              1.32
+            ]
+          },
+          "pass2-3.4.12-host-fresh-grpc-1k-c8-repeat1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:28:11Z",
+            "load_start": [
+              1.68,
+              1.51,
+              1.32
+            ],
+            "results": true,
+            "sha256": "6a62ee74f7555a11fdd8d5d418b682b5b4c761dddf63bcbfd1a8209c64039328",
+            "ended_at": "2026-12-20T09:33:44Z",
+            "load_end": [
+              1.85,
+              1.66,
+              1.44
+            ]
+          }
+        }
+      }
+    ],
+    "3.4.12-push-broadcast-n1000-repeat1": [
+      {
+        "units": {
+          "pass1-3.4.12-push-broadcast-n1000-repeat1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:33:44Z",
+            "load_start": [
+              1.85,
+              1.66,
+              1.44
+            ],
+            "results": true,
+            "sha256": "72a429489196bd4a673287b19edf64c27266ac35dd7df1f8a44405fa076388c0",
+            "ended_at": "2026-12-20T09:36:54Z",
+            "load_end": [
+              0.44,
+              1.11,
+              1.26
+            ]
+          },
+          "pass2-3.4.12-push-broadcast-n1000-repeat1": {
+            "status": "passed",
+            "engine": "upstream",
+            "started_at": "2026-12-20T09:36:54Z",
+            "load_start": [
+              0.44,
+              1.11,
+              1.26
+            ],
+            "results": true,
+            "sha256": "2a8f2b17a4af397c6f8df38d2cae9527ba67165fb134a5221241b0a0e90467d0",
+            "ended_at": "2026-12-20T09:40:04Z",
+            "load_end": [
+              0.72,
+              0.94,
+              1.17
+            ]
+          }
+        }
+      }
+    ]
+  }
+}

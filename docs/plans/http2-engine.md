@@ -1049,9 +1049,10 @@ The engine gem also needs its own job for its suite, on both Rubies.
 #### Go/no-go gate for flipping the default
 
 A role's default flips only when, on the same revision and both Rubies, the
-common items and that role's items hold. Phase 0a fixes every threshold and
-configuration below from upstream-engine runs, before the first comparative
-run; changing one later needs Jim's approval.
+common items and that role's items hold. Phase 0a fixed every threshold and
+configuration below with the [upstream baseline](../../bench/results/2026-12-20-h2-engine-baseline/findings.md)
+of 2026-12-20, before the first comparative run; changing one later needs Jim's
+approval.
 
 **Common**
 
@@ -1060,7 +1061,7 @@ run; changing one later needs Jim's approval.
    own suite.
 2. `async:soak`, and `falcon:soak` and `bench:load-soak` for the server, show
    no new retained tasks or edge-path errors.
-3. **Throughput margin** (proposed, open question 6): median calls/s at least
+3. **Throughput margin**: median calls/s at least
    95% of the upstream engine's, and CPU per call at most 105%. Only
    closed-loop groups that record both count, each compared with its own TLS
    mode and variant, never pooled. First-call groups record neither, and
@@ -1075,16 +1076,17 @@ run; changing one later needs Jim's approval.
 **Server**
 
 5. h2spec meets the target above.
-6. The throughput margin holds for `async-host` and `falcon-h2` in `phase2`'s
-   `host-*` and `host-fresh-*` groups, with server CPU. Memory: the `fleet`
+6. The throughput margin holds for `async-host` and `falcon-h2` in the
+   [compared](#compared-groups) `host-*` and `host-fresh-*` groups of `phase2`,
+   with server CPU. Memory: the `fleet`
    held-stream groups stay within 10% of upstream, and so do the load soak's
    [two memory figures](#soak-memory), each on its own.
 7. The hardening probe matrix passes with the conditions below.
 
 **Client**
 
-8. The margin holds for `threaded` in `phase1`'s `warm-*` groups and
-   `per-call` in its `fresh-*` groups, with client CPU.
+8. The margin holds for `threaded` in the [compared](#compared-groups) `warm-*`
+   groups of `phase1` and `per-call` in its `fresh-*` groups, with client CPU.
 9. Memory within 10% of upstream for an Async client holding many idle
    connections (`async-idle` in the `fleet-idle-*` groups) and many idle
    streams (`async-streams` in `fleet-streams-*`).
@@ -1095,6 +1097,34 @@ Phase 0a gives `bench`, `bench:load-soak` and `async:hardening` an `--engine`
 option for both roles. It sets the [selector](#d2-the-selector), and each
 measured side reports the engine it really used, so a run on the wrong engine
 fails.
+
+<a id="compared-groups"></a>**Compared groups.** The gate compares 12 of the 26
+server groups and 12 of the 26 client groups: `*-16b-c1`, `*-1k-c1`, `*-1k-c64`,
+`*-64k-c8` and `*-1m-c8`, for Connect and gRPC. They cover one call at a time, 64
+at once, and the larger messages. With the whole matrix a comparison of both roles
+takes about 18.7 hours, with these groups about 12.5. Jim chose them on 2026-12-20,
+before any run on the owned engine and before the baseline's results arrived. Both
+Rubies, the four passes, the three rounds and every limit stay, and so do the
+memory groups, the soak and the probes.
+
+The other groups are no longer covered, so a regression that only they would show
+goes unnoticed. Among them are the 16-byte groups with 8 or 64 calls at once,
+`*-1k-c8`, and the larger messages at other concurrencies. The fresh-connection
+groups are down to `*-fresh-*-1k-c1`, without `*-fresh-*-1k-c8`. `bench:gate run
+--full` measures the whole matrix, for example to look into a close result. Neither
+set counts as an incomplete gate.
+
+The server and the client comparison run separately, each before its own flip. The
+server's has the `host-*` and `push-*` groups, the soak and the probes, about 9.2
+hours. The client's has the `warm-*`, `fresh-*` and `fleet-*` groups, about 3.3.
+**To do before the server comparison:** `bench:load-soak` takes one engine for both
+roles and refuses `owned` while the client has no owned engine, although the gate
+judges only its servers. The soak has to accept an upstream client there.
+
+**Baseline.** Two upstream passes of the whole matrix ran on 2026-12-20. All 256
+cells settled under the rules below and no limit changed. The
+[findings](../../bench/results/2026-12-20-h2-engine-baseline/findings.md) have the drift, the
+probes' verdicts and what the baseline cannot show.
 
 <a id="measurement-rules"></a>**Measurement rules.** Jim approved the number of
 rounds and the extension on 2026-12-19, before any gate run. `bench:gate` applies
@@ -1183,7 +1213,7 @@ ones. The 95th percentile of the ratio's error was at most 0.55 points for glibc
 figure and 0.04 for slot bytes, and the largest error of all was 0.70. The other
 distances round their error up in the same way. RSS after GC had up to 5.7 points.
 
-**Probe configurations** (proposed):
+**Probe configurations:**
 
 - **Default:** every option at its default, `request_body_deadline` off.
 - **Recommended:** TLS, and separately mTLS, with `request_body_deadline: 30`,
@@ -1206,9 +1236,14 @@ The 25 ms floor is there because 2× an unloaded p99 of a few milliseconds is
 within scheduling noise. In one pilot that p99 ranged from 3 to 12 ms, so the
 limit moved between 6 and 24 ms, and a process that was not attacked missed it by
 0.2 ms. With every sibling call served, header blocks refused once a second gave 7
-to 25 ms. The PING flood, which does hurt siblings, gave 40 ms or more. The
-upstream baselines settle the floor's final value, before any run on the owned
-engine.
+to 25 ms. The PING flood, which does hurt siblings, gave 40 ms or more. Jim
+confirmed the floor as final on 2026-12-20, after the baseline: unloaded p99s were
+2.4 to 8.8 ms there, and the highest p99 under an attack that has this limit was
+14.2 ms.
+
+An engine can slow its siblings several times over and stay under the floor. The
+gate's report therefore lists every probe's sibling p99, before and during the
+attack, for both engines side by side. That table has no limit and decides nothing.
 
 The direct-exposure statement names the recommended configuration it was
 tested with, for TLS and for mTLS. It does not cover the default
@@ -1402,12 +1437,13 @@ cover production code and are inferred unless marked measured.
   inventory ([D7](#d7-conformance-and-tests)); the `Protocol::HTTP::Request`
   methods protocol-rack and Falcon call. No library changes.
 - **Evidence:** upstream-engine results for every gate item, from which the
-  gate's thresholds and configurations are fixed.
+  gate's thresholds and configurations are fixed: the
+  [baseline](../../bench/results/2026-12-20-h2-engine-baseline/findings.md)
+  of 2026-12-20.
 - **Delivery:** two PRs. The first has the probes, their
   [contract](hardening-probes.md) and the engine field, the second the client
   memory workload, the inventory, the method list, the baselines and the
-  fixed gate values. Until then the thresholds in [D8](#d8-migration) are
-  proposals.
+  fixed gate values. The thresholds in [D8](#d8-migration) are final.
 
 ### Phase 0b: specs on the seam
 
@@ -1766,9 +1802,9 @@ C-core figures beyond the issues and the report.
    to keepalive as today?
 5. **Locally reset stream memory.** Count-bounded only (recommended, per the
    RFC's advice against timers), or h2's count plus 5 s?
-6. **Throughput margin.** A fixed 5% on calls/s and CPU per call and 10% on
-   memory, with drifted runs repeated rather than the budget widened, as
-   proposed?
+6. **Throughput margin.** Answered on 2026-12-20: a fixed 5% on calls/s and CPU
+   per call and 10% on memory, with drifted runs repeated rather than the budget
+   widened ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
 7. **Deleting the old engine.** One minor release after the flip with
    `upstream` as an escape hatch (recommended), or in the flip release?
 8. **Early-reset accounting.** Use the net early-reset counter D5 proposes,
@@ -1782,8 +1818,8 @@ C-core figures beyond the issues and the report.
     sends one stream `STREAM_CLOSED` reset per stream, and the connection stays open
     ([decision 6](#jims-decisions), [closed-stream table](#frames-on-closed-streams)).
 11. **Sibling latency limit of the hardening probes.** Answered on 2026-12-19:
-    the larger of 2× the sibling's own unloaded p99 and a fixed floor, 25 ms
-    until the upstream baselines settle it
+    the larger of 2× the sibling's own unloaded p99 and a fixed floor. The floor
+    is 25 ms, final since 2026-12-20
     ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
 12. **Resets that answer DATA on closed streams.** For phase 3, with #359: do
     they count towards the 1,024 induced stream errors that end a connection?
@@ -1791,9 +1827,9 @@ C-core figures beyond the issues and the report.
     sockets could reach the limit in normal use, since each cancelled upload can
     cause one. If they do not, only the control queue
     limits a client that sends such DATA on purpose.
-13. **Two rules stricter than both Go implementations.** Keep them
-    (recommended: RFC 9113 asks for or allows each, today's engine has the first,
-    and we know of no client or server that breaks them), or follow Go?
+13. **Two rules stricter than both Go implementations.** Answered on 2026-12-20:
+    keep both. RFC 9113 asks for or allows each, today's engine has the first, and
+    we know of no client or server that breaks them.
     - On the server, DATA past the connection window ends the connection. x/net's
       server resets only the stream, and grpc-go's does not check.
     - In the client, HEADERS, WINDOW_UPDATE and RST_STREAM on an id that was never

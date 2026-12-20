@@ -10,8 +10,7 @@ module Bench
     # always has is read with fetch, so a renamed field raises.
     module Verdict # rubocop:disable Metrics/ModuleLength
       P99_FACTOR = 2
-      # The least that limit is, in ms. The upstream baselines settle it, before
-      # any run on the owned engine (docs/plans/http2-engine.md, D8).
+      # The least that limit is, in ms (docs/plans/http2-engine.md, D8).
       P99_FLOOR_MS = 25
       P99_CALLS = 100
       RSS_GROWTH_KB = 100 * 1024
