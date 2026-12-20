@@ -16,7 +16,10 @@ module Bench
     FLEET_METRICS = { completion: "broadcast completion time", reconnect: "time until every client is back" }.freeze
     # Name, quantile and the calls a run needs before it is shown (D3).
     FLEET_QUANTILES = [["p50", 0.5, 1], ["p99", 0.99, 1_000]].freeze
-    IDLE_KINDS = %w[fleet_idle push_idle].freeze
+    # What one more of in a fleet costs in memory, by the group kinds that show
+    # it: the heading's unit and the column's.
+    MEMORY_UNITS = { ["idle server", "server"] => %w[fleet_idle push_idle],
+                     ["held stream", "stream"] => %w[fleet_streams] }.freeze
     FLEET_NOTE = "Exactly-once evidence (the fleet groups) compares both sides' records with the calls, pushes and " \
                  "streams the run's parameters imply, and with the connections each must use (D10)."
 
@@ -70,7 +73,13 @@ module Bench
                           "#{seconds(schedule, 'window_start', 'window_end')} s"
       fault = fleet["fault"] && "; every #{Fleet::FAULT_EVERY}th server #{fleet['fault']}, each call's deadline " \
                                 "#{fleet['call_timeout_s']} s"
-      "#{fleet['servers']} #{fleet['design'] == 'held' ? 'clients, each holding a stream' : 'servers'}#{times}#{fault}."
+      "#{fleet_size(fleet)}#{times}#{fault}."
+    end
+
+    def fleet_size(fleet)
+      return "#{fleet['streams']} streams held to #{fleet['servers']} servers" if fleet["streams"]
+
+      "#{fleet['servers']} #{fleet['design'] == 'held' ? 'clients, each holding a stream' : 'servers'}"
     end
 
     def seconds(schedule, from, to) = ((schedule[to] - schedule[from]) / 1e9).round(1)
@@ -78,7 +87,7 @@ module Bench
     # Column heading => its cell from an entry's passed runs.
     def fleet_columns(kind)
       columns = case kind
-                when "fleet_idle", "push_idle" then idle_columns
+                when "fleet_idle", "push_idle", "fleet_streams" then idle_columns
                 when "push_one" then one_client_columns
                 when "push_reconnect" then reconnect_columns
                 when "push_broadcast" then broadcast_columns
@@ -176,30 +185,34 @@ module Bench
       median && quiescent && (median - quiescent)
     end
 
-    # The increment for one more idle server between the smallest and the
-    # largest fleet, with the middle one beside the line through both.
+    # The increment for one more idle server or held stream between the
+    # smallest and the largest fleet, with the middle one beside the line
+    # through both.
     def idle_memory
-      groups = @groups.select { |group| IDLE_KINDS.include?(group["kind"]) }
+      MEMORY_UNITS.each { |(heading, unit), kinds| memory_per(heading, unit, kinds) }
+    end
+
+    def memory_per(heading, unit, kinds)
+      groups = @groups.select { |group| kinds.include?(group["kind"]) }
       return if groups.empty?
 
-      line("### Memory per idle server on Ruby #{@ruby}")
+      line("### Memory per #{heading} on Ruby #{@ruby}")
       line
       smallest, middle, largest = Matrix::FLEET_SIZES
       rows = groups.group_by { |group| group["kind"] }.flat_map do |kind, sized|
         sized.flat_map { |group| ruby_entries(group) }.uniq.map do |entry|
           growth = Matrix::FLEET_SIZES.to_h { |size| [size, idle_growth(sized, entry, size)] }
-          per_server = growth[largest] && growth[smallest] &&
-                       (growth[largest] - growth[smallest]).fdiv(largest - smallest)
-          line_at_middle = per_server && (growth[smallest] + (per_server * (middle - smallest))).round
+          each = growth[largest] && growth[smallest] && (growth[largest] - growth[smallest]).fdiv(largest - smallest)
+          line_at_middle = each && (growth[smallest] + (each * (middle - smallest))).round
           [Matrix::FLEET_KIND_LABELS.fetch(kind.to_sym), entry, *growth.values.map { |value| kilobytes(value) },
-           kilobytes(line_at_middle), per_server ? format("%.1f kB", per_server) : "no claim"]
+           kilobytes(line_at_middle), each ? format("%.1f kB", each) : "no claim"]
         end
       end
       table(["Fleet", "Entry", *Matrix::FLEET_SIZES.map { |size| "RSS growth at #{size}" },
-             "Line at #{middle}", "Per server"], rows)
+             "Line at #{middle}", "Per #{unit}"], rows)
       line
       line("RSS growth is a run's median RSS in the window above its RSS before the fleet connected, as the median " \
-           "across rounds. Per server is the growth from #{smallest} to #{largest} servers divided by " \
+           "across rounds. Per #{unit} is the growth from #{smallest} to #{largest} #{unit}s divided by " \
            "#{largest - smallest}, in the whole Ruby process.")
       line
     end

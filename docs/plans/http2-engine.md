@@ -88,7 +88,16 @@ These are fixed inputs to this plan.
    [D10](#d10-gem-versions)'s option B.
 6. **Frames on streams the peer closed** (2026-12-19). They end the
    connection, as the [closed-stream table](#frames-on-closed-streams) sets
-   out, instead of being dropped.
+   out, instead of being dropped. Amended the same day: on the server, DATA
+   after the client's own reset resets only that stream, once, and the connection
+   stays open. HEADERS there still end it. For the client, decision 7 leads to
+   other rules.
+7. **Specifications first, with Go's concessions** (2026-12-19). Follow the
+   RFCs. Where the Go implementations (net/http and grpc-go) make a concession,
+   make a similar one and document it here, so that the engine stays compatible
+   with the reference implementations of Connect and gRPC. The
+   [closed-stream table](#frames-on-closed-streams) applies this in two more
+   places than decision 6 names.
 
 ## Goals
 
@@ -249,8 +258,9 @@ Each consumer reaches the HTTP/2 layer through these calls (measured with
 
 The Rack fallback and Falcon's middleware receive `Protocol::HTTP::Request`
 objects (async-http's `Request`) and return `Protocol::HTTP::Response`
-objects. Which request methods protocol-rack 0.23.1 and Falcon 0.57 call is
-not inventoried yet; phase 0a does that. Falcon's `upgrade_spec.rb:132-142`
+objects. [D1](#what-middleware-calls-on-our-objects) lists the methods that
+protocol-rack 0.23.1 and Falcon 0.57 call on them. Falcon's
+`upgrade_spec.rb:132-142`
 expects a 501 for `upgrade` fields, `:protocol` and extended CONNECT over
 HTTP/2. PR #366 settled how that fits with header validation, and the owned
 engine keeps its result: a request with a connection-specific field such as
@@ -386,6 +396,38 @@ The seam keeps three properties:
   seam state (stream state, outcome, window, queue depth) through a small
   spec-only probe, not on instance variables.
 
+#### What middleware calls on our objects
+
+Read from the installed sources of protocol-rack 0.23.1, Falcon 0.57.0,
+protocol-http 0.72.1's `ContentEncoding` and async-http-cache 0.4.6, then
+checked by recording the calls other gems made on HTTP/2 requests, request
+bodies and Rack responses during the 151 examples of 12 Falcon spec files that
+exercise the fallback, on Ruby 3.4.12.
+The trace found no protocol-rack call that the sources did not show. The
+`Owned` adapter has to support all of them:
+
+| Object | Caller | Methods |
+| --- | --- | --- |
+| Request | protocol-rack, every fallback request | `path`, `authority`, `scheme`, `method`, `version`, `protocol`, `headers`, `body`, `head?`, `peer` (then `ip_address`), and `respond_to?(:hijack?)` with `hijack?` |
+| Request | protocol-rack's `Rewindable` middleware, if an application adds it | `body=` |
+| Request | `ContentEncoding` | `headers` |
+| Request | async-http-cache, with Falcon's `cache: true` | `authority`, `method`, `path`, `headers` (including `set` and `delete`), `body`, `protocol`, `head?` |
+| Request | Falcon's `Verbose`, `Redirect` and `Proxy`, which this package does not install | `method`, `path`, `version`, `headers`, `authority`, `authority=`, `scheme`, `remote_address` |
+| Request | This project | `respond_to?(:stream)`, which is how `ServerSession`, `Application` and `RackGuard` tell HTTP/2 from HTTP/1, `stream.processing_cancellation`, `scheme=` and the readers above |
+| Request body | protocol-rack's `Input` and adapter | `length`, `empty?`, `read`, `close(error)` and, when the application rewinds its input, `rewind`, which may return false |
+| Response | The engine, replacing async-http's `send_response` | `status`, `headers` (`header`, then `trailer!` before the head is sent), `body`, `close` |
+
+Three consequences for the adapter:
+
+- The request itself reaches the application as `env["protocol.http.request"]`,
+  so an application can call any public `Protocol::HTTP::Request` method. The
+  adapter keeps building a subclass of it rather than an object with only the
+  methods above.
+- protocol-rack deletes `content-type` from the request's headers, so the
+  adapter must pass headers that can be modified.
+- `hijack?` must stay false for HTTP/2, and `peer` must answer for TLS and
+  plain sockets.
+
 ### D2. The selector
 
 `ServerSession` (and, from phase 6, `Transport` and `ConnectionManager`) pick
@@ -508,7 +550,7 @@ therefore says what is decided when queued and what waits for publication, as
 
 | Frame | Decided when queued | At publication |
 | --- | --- | --- |
-| RST_STREAM | The stream is closed; its writers are refused | Dropped if the peer's own RST_STREAM arrived first (§6.4); its completion still resolves |
+| RST_STREAM | The stream is closed; its writers are refused | Dropped if the peer's own RST_STREAM arrived first (§6.4), unless it answers DATA that came after that reset; its completion still resolves |
 | GOAWAY | The cutoff | Carries the lowest cutoff decided so far |
 | SETTINGS ACK | The peer's values are processed in order. Window, frame size and concurrency limits apply at once, because the peer already accepts them | HPACK encoder size changes apply here, so the size update opens the first field block after the ACK. One ACK per SETTINGS frame, in order |
 | Our SETTINGS | Nothing | Appended to the pending list, so ACKs match wire order. A larger receive window is accepted from here, because the peer may use it before its ACK reaches us; a smaller value binds the peer only after its ACK |
@@ -630,10 +672,10 @@ message, so each direction of a stream also has a message state (§8.1):
 | §5.1.1 a new stream id must exceed every id the peer opened; otherwise connection `PROTOCOL_ERROR`; skipped ids close implicitly | Reader, by the same table | Our override bypassed the check (h2spec `5.1.1/2`). Since PR #366, HEADERS with request pseudo-header fields on an absent lower id are a connection `PROTOCOL_ERROR`; other HEADERS there are still decoded and dropped |
 | §5.1.1 id exhaustion: an endpoint that runs out of ids opens a new connection | Client: the connection stops being reusable once the next id would pass 2^31-1; `ConnectionManager` opens a replacement and calls in flight finish. Server: nothing to do, because frame parsing masks the reserved bit, so no id past 2^31-1 arrives | `next_stream_id` increments without a check (`connection.rb:174-180`); frame encoding raises later |
 | §5.1.2 HEADERS over the advertised `MAX_CONCURRENT_STREAMS` is a stream `REFUSED_STREAM` | Reader, counting open streams plus refused streams whose reset is unwritten, enforced before the client's ACK | `ServerConnection#receive_headers` and `streams_toward_limit` (`connection.rb:1677-1919`) |
-| §5.4 at most one stream error per stream; the first wins | Outcome owner: the first `commit_reset` wins; later ones are no-ops | Scattered `closed?` checks |
+| §5.4 at most one stream error per stream; the first wins | Outcome owner: the first `commit_reset` wins; later ones are no-ops. On [closed streams](#frames-on-closed-streams) this holds while the engine remembers that it answered the id | Scattered `closed?` checks |
 | §5.4.1 connection error: GOAWAY with the last processed id and the error, then close TCP | Reader or control writer moves to `failing`; the control writer writes the GOAWAY within `frame_write_timeout`; shutdown closes | protocol-http2 `read_frame` rescues and sends GOAWAY on the reader (`connection.rb:208-231`) |
 | §5.4.1 a NO_ERROR GOAWAY may be followed by an error GOAWAY | Allowed: a drain can end in `failing` | Same |
-| §5.4.2 RST_STREAM is the last frame on a stream; never answer RST_STREAM with RST_STREAM | Writers refuse frames after `commit_reset`; the engine never queues a reset for a stream the peer reset; see the table below | protocol-http2 |
+| §5.4.2 RST_STREAM is the last frame on a stream; never answer RST_STREAM with RST_STREAM | Writers refuse frames after `commit_reset`; the engine never answers RST_STREAM with a reset. The one reset it queues for a stream the peer reset answers DATA on the server; see the table below | protocol-http2 |
 | §5.4.3 TCP loss with open streams: not retryable | Outcome `connection_lost`; only `refused` (REFUSED_STREAM or above the GOAWAY id) stays retryable, as in the [refused-stream retry](../../gems/connectrpc-async/README.md#reroutes-and-the-refused-stream-retry) | `ClientOutcome#retryable?` (#352) |
 
 #### Frames on closed streams
@@ -642,36 +684,76 @@ The engine remembers how recent ids closed, in a bounded memory: closed
 streams, and the ranges of ids the peer skipped. Each holds at most twice our
 advertised `MAX_CONCURRENT_STREAMS` entries, at least 50 (h2's count rule).
 HEADERS are always decoded first, and DATA always charged to the connection
-window and credited back, whatever the outcome.
+window and credited back, whatever the outcome, as x/net's `processData` does.
+The rows cover both roles unless they name one. Only a client can skip ids,
+since the server opens no streams.
 
 | How the id closed | HEADERS | DATA | WINDOW_UPDATE, RST_STREAM |
 | --- | --- | --- | --- |
 | We reset it | Dropped: it may have been in flight (§5.1) | Dropped | Ignored |
-| The peer reset it | Connection `STREAM_CLOSED` (§5.1) | Connection `STREAM_CLOSED`. §6.1 asks for a stream error, §6.4 forbids sending one after the peer's reset, and §5.4.1 lets a connection error replace it | Ignored |
-| Both sides sent END_STREAM | Connection `STREAM_CLOSED` (§5.1) | Stream `STREAM_CLOSED` (§6.1), once per stream, as h2 and net/http do | WINDOW_UPDATE ignored; the first RST_STREAM reaches any reset subscriber the stream still has (D3 rule 3) |
-| The peer skipped it | Connection `PROTOCOL_ERROR` (§5.1.1) | Connection `STREAM_CLOSED` (§5.1) | Connection `STREAM_CLOSED` (§5.1) |
+| The peer reset it | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Server: stream `STREAM_CLOSED` (§6.1) as in net/http, but once per stream; a departure from §6.4, see below. Client: dropped | Ignored |
+| Both sides sent END_STREAM | Server: connection `STREAM_CLOSED` (§5.1). Client: dropped, see below | Server: stream `STREAM_CLOSED` (§6.1), once per stream, as h2 and net/http do. Client: dropped | WINDOW_UPDATE ignored; the first RST_STREAM reaches any reset subscriber the stream still has (D3 rule 3) |
+| The peer skipped it | Connection `PROTOCOL_ERROR` (§5.1.1) | Stream `STREAM_CLOSED` (§6.1), once per stream while remembered, see below | Ignored |
+| A GOAWAY refused it (client) | Dropped, see below | Dropped | Ignored |
 | Forgotten | Dropped | Dropped | Ignored |
 
 A peer's frames arrive in the order it sent them. HEADERS after the peer's own
 RST_STREAM or END_STREAM are therefore a peer error, never a frame that was in
 flight. net/http also fails the connection for HEADERS on an old id. Only our
 own reset can cross a legitimate frame, and a forgotten id might be one of
-those, so it gets minimal processing. The cost of the connection errors is
-that one faulty client loses its other streams. Jim accepted that cost
+those, so it gets minimal processing. The cost of the server's connection errors
+is that one faulty client loses its other streams. Jim accepted that cost
 ([decision 6](#jims-decisions)): dropping the frames would have spared those
 streams but failed h2spec `5.1/9,12`.
 
-Phase 0a found that DATA after the peer's own reset is not only a faulty
-client's behaviour. protocol-http2 0.29.2's `Stream#send_reset_stream` writes
-the frame before it closes the stream, so an output task keeps sending while
-that write waits on a full socket. Measured with an upload reset while the
-server had stopped reading: a stock async-http 0.105.0 client sent 18 DATA
+On the server, DATA after the peer's own reset is the exception, because
+legitimate clients send it. protocol-http2 0.29.2's `Stream#send_reset_stream`
+writes the frame before it closes the stream, so an output task keeps sending
+while that write waits on a full socket. Phase 0a measured an upload reset while
+the server had stopped reading: a stock async-http 0.105.0 client sent 18 DATA
 frames after its RST_STREAM, and connectrpc-async 0.5.6, the latest release,
-sent one. The current client, with #352, sent none. x/net v0.60.0 answers such
-DATA with a stream `STREAM_CLOSED` error (`processData`) and grpc-go drops it
-(`handleData`); neither ends the connection.
-[Open question 10](#open-questions-for-jim) asks whether the DATA row should
-follow them.
+sent one. The current client, with #352, sent none. Ending the connection would
+cost such a client every other call on it.
+
+The RFC does not settle the answer. §6.1 asks for a stream `STREAM_CLOSED` error,
+while §6.4 forbids sending frames on a stream after receiving its RST_STREAM.
+x/net v0.60.0 answers with that stream error (`processData`) and grpc-go v1.85.0
+drops the DATA (`handleData`); neither ends the connection. The engine sends the
+stream error, at most once per stream while it remembers the id, and drops later
+DATA ([decisions 6 and 7](#jims-decisions)). h2spec `5.1/8` accepts it.
+
+Two rules follow from [decision 7](#jims-decisions) alone. The RFC allows stricter
+answers in both, and neither Go implementation gives them:
+
+- **The client drops late HEADERS and DATA,** also on a stream that a GOAWAY
+  refused. grpc-go's client ignores both on a stream it no longer has, and so
+  does x/net's. The engine decodes the HEADERS, so that HPACK stays in sync, and
+  drops them, so one faulty response does not cost the connection's other calls.
+  Two limits stay: DATA on an id the client never opened is a connection
+  `PROTOCOL_ERROR`, and DATA past the connection window is a connection
+  `FLOW_CONTROL_ERROR`. x/net's client does both, but checks only that an id is
+  below its next one, so it drops DATA on a lower even id. While the stream's
+  outcome record is held, the HEADERS still count there as evidence against a
+  replay ([rule 3](#d3-the-state-model)), as in today's client: a call the
+  server refused and then answered is not sent again. h2spec `5.1/9,12` test
+  servers only. A stream that is still half-closed (remote) is not closed, so
+  HEADERS and DATA there stay a stream error.
+- **The server keeps the connection on skipped ids.** x/net resets the stream for
+  DATA and ignores WINDOW_UPDATE and RST_STREAM; grpc-go ignores all three. Both
+  end the connection for HEADERS, as the engine does.
+
+**Once per stream, in bounded memory.** A closed stream's entry notes that its
+DATA was answered. A skipped id has no entry of its own, only a range, so
+answering it adds one that says the id was skipped and answered. That entry can
+drop out before the range does. The id then counts as unanswered, and its next
+DATA gets another reset. Once the range has dropped out too, the id is forgotten
+and its DATA is dropped. A client that walks through many skipped ids can
+therefore cause many resets, but never more than one per DATA frame it sends. The
+control queue bounds those that are unwritten: it holds 1,024 frames, and the
+connection fails when another is queued while it is full. x/net keeps no record of
+skipped ids, resets on every such frame and relies on its own queue limit of
+10,000. Whether these resets also count towards the budget for induced stream
+errors is [open question 12](#open-questions-for-jim).
 
 #### Frame rules the engine adds
 
@@ -765,7 +847,7 @@ supplies it.
 | Reader scheduling checkpoint | Yield after 32 applied frames, or once 1 ms has passed since the last yield, whichever comes first. The time counts every socket read, so large header blocks and frames split into many TLS records count in full | Go: one goroutine per connection, no rule. C-core's `max_requests_per_read = 32` counts request starts per read, not frames | Reader loop, after a whole frame is applied, never mid-frame; also while a draining connection discards input | #353 (merged, current stack) |
 | Undispatched streams per connection | Never above the stream limit: a stream reset before dispatch leaves the queue at once | async-http enqueues at HEADERS and skips closed streams only at dequeue, which grew to 227,160 entries under rapid reset before #353. Its checkpoint now lets the queue drain every 32 frames | Dispatch queue | #359 |
 | Peer resets of streams not yet dispatched | Provisional. Proposed: a net early-reset counter that rises when the peer resets a stream before dispatch and falls, not below zero, when a stream of that connection is dispatched. Over the limit, GOAWAY `ENHANCE_YOUR_CALM`. The limit is set in phase 3 and must exceed twice the stream limit, the legitimate burst #359 names (see below) | h2's 20 is a gauge of reset streams still in its accept queue (see [reference implementations](#reference-implementations)). net/http counts early resets only once a connection reaches its handler cap. grpc-go blocks the reader on its handler quota | Reader, on RST_STREAM for an undispatched stream | #359 |
-| Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused | #359 |
+| Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused. Whether resets that answer DATA on closed streams count is open question 12 | #359 |
 | Running handlers | `max_requests: 128` host-wide (unchanged) | No cap in Go; the grpc gem uses a 30-thread pool | `ServerSession` | existing |
 | Concurrent streams | `max_concurrent_streams: 100`, at most `max_requests`, enforced before the ACK, `REFUSED_STREAM` | net/http 250; grpc-go `MaxUint32`; C-core unlimited | Reader at HEADERS | existing |
 | Field list size | 64 KiB, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as name + value + 32 while decoding; over the limit, keep decoding to stay in sync and refuse the stream: 431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC, trailers and an incomplete request. A fragment larger than twice (the unused budget plus the limit), or any further fragment once the list is over, ends the connection with `PROTOCOL_ERROR` | net/http about 1 MiB; grpc-go 1.85 16 MiB (an 8 KiB switch exists, off by default); C-core 8 KiB soft, 16 KiB hard; h2 16 MiB | #354's bounded collector inside the decode step | #354 (merged, current stack) |
@@ -901,15 +983,20 @@ above stay, because they test the integration.
   engine handled its connection, so a fallback to `upstream` cannot pass as
   owned-engine evidence. `upstream_contract_spec.rb` keeps its examples for
   async `List` and io-stream, which outlive both engines.
-- **An inventory per example, not per file.** Phase 0a lists, for each example
-  in the prototype's and the gate's spec set, which role it tests, its peer,
-  the engine it applies to, and any approved behaviour change. Files mix
-  these: much of `connect_reset_spec.rb` and `grpc_frames_spec.rb` tests the
-  client, which has no owned engine until phase 6. `ingress_spec.rb:154-168`
-  expects a wrong `content-length` to appear as an `EOFError` at the reader
-  and accepts `+3` as a length, while the owned engine resets the stream.
-  Examples carry tags for the sets, because one line can generate several
-  (`server_data_credit_spec.rb:79` generates three).
+- **An inventory per example, not per file.** `spec/engine_inventory.yml` in
+  the Async and Falcon gems says for every example which role it tests, its
+  peer, the engine it applies to, whether it is in the prototype's set, and any
+  approved behaviour change. Files mix these, so a file has one rule and lists
+  the examples that differ from it by description. `engine_inventory_spec.rb`
+  fails when a loaded example has no classification or a rule matches nothing,
+  so a new spec file needs an entry. Phase 0a measured role and peer by tracing
+  both suites, 1,911 Async and 834 Falcon examples at `1f5eaee`.
+- **Seven examples change behaviour,** all with `content-length`: today a wrong
+  length appears as an `EOFError` at the reader, and `+3`, `0xa` or `1_0` count
+  as a length, while the owned engine resets the stream (`ingress_spec.rb`,
+  `backend_headers_spec.rb`). Three examples of `connect_reset_spec.rb` send
+  HEADERS after a peer's reset and expect no replay and siblings that continue.
+  The client's closed-stream rules keep both.
 - **Regression gates.** The request-head, GOAWAY and reset specs from #327 to
   #339 and #352, the credit reproducers from #156 and #350
   (`spec/support/response_credit_examples.rb`), and the fallback delivery
@@ -962,9 +1049,10 @@ The engine gem also needs its own job for its suite, on both Rubies.
 #### Go/no-go gate for flipping the default
 
 A role's default flips only when, on the same revision and both Rubies, the
-common items and that role's items hold. Phase 0a fixes every threshold and
-configuration below from upstream-engine runs, before the first comparative
-run; changing one later needs Jim's approval.
+common items and that role's items hold. Phase 0a fixed every threshold and
+configuration below with the [upstream baseline](../../bench/results/2026-12-20-h2-engine-baseline/findings.md)
+of 2026-12-20, before the first comparative run; changing one later needs Jim's
+approval.
 
 **Common**
 
@@ -973,34 +1061,35 @@ run; changing one later needs Jim's approval.
    own suite.
 2. `async:soak`, and `falcon:soak` and `bench:load-soak` for the server, show
    no new retained tasks or edge-path errors.
-3. **Throughput margin** (proposed, open question 6): median calls/s at least
+3. **Throughput margin**: median calls/s at least
    95% of the upstream engine's, and CPU per call at most 105%. Only
    closed-loop groups that record both count, each compared with its own TLS
    mode and variant, never pooled. First-call groups record neither, and
    open-loop groups take their rate from each run's own calibration
    (`bench/lib/runner.rb:282-313`), so two engines would get different loads.
    Open-loop latency may be reported when both engines share one calibration.
-   Runs use `--rounds 5` on one machine with pinned CPUs, in counterbalanced
-   order (upstream, owned, owned, upstream). The budget is fixed: if the two
-   upstream runs differ by more than 5%, the run is inconclusive and is
-   repeated, not widened.
+   Runs follow the [measurement rules](#measurement-rules). The budget is
+   fixed: if the two runs of one engine differ by more than 5%, the result is
+   inconclusive and is repeated, not widened.
 4. No open review finding against the owned engine is classed as a bug.
 
 **Server**
 
 5. h2spec meets the target above.
-6. The throughput margin holds for `async-host` and `falcon-h2` in `phase2`'s
-   `host-*` and `host-fresh-*` groups, with server CPU. Memory: the `fleet`
-   held-stream groups and the load soak's RSS stay within 10% of upstream.
+6. The throughput margin holds for `async-host` and `falcon-h2` in the
+   [compared](#compared-groups) `host-*` and `host-fresh-*` groups of `phase2`,
+   with server CPU. Memory: the `fleet`
+   held-stream groups stay within 10% of upstream, and so do the load soak's
+   [two memory figures](#soak-memory), each on its own.
 7. The hardening probe matrix passes with the conditions below.
 
 **Client**
 
-8. The margin holds for `threaded` in `phase1`'s `warm-*` groups and
-   `per-call` in its `fresh-*` groups, with client CPU.
-9. Memory within 10% of upstream in a new workload: an Async client holding
-   many idle streams and connections. The fleet's only Ruby client is Hyper
-   (`bench/lib/fleet_matrix.rb:26-42`), so nothing measures this today.
+8. The margin holds for `threaded` in the [compared](#compared-groups) `warm-*`
+   groups of `phase1` and `per-call` in its `fresh-*` groups, with client CPU.
+9. Memory within 10% of upstream for an Async client holding many idle
+   connections (`async-idle` in the `fleet-idle-*` groups) and many idle
+   streams (`async-streams` in `fleet-streams-*`).
 10. The gem's client suite passes against `x/net/http2` and raw-frame servers,
     including a hostile server (header floods, GOAWAY and reset sequences).
 
@@ -1009,7 +1098,123 @@ option for both roles. It sets the [selector](#d2-the-selector), and each
 measured side reports the engine it really used, so a run on the wrong engine
 fails.
 
-**Probe configurations** (proposed):
+<a id="compared-groups"></a>**Compared groups.** The gate compares 12 of the 26
+server groups and 12 of the 26 client groups: `*-16b-c1`, `*-1k-c1`, `*-1k-c64`,
+`*-64k-c8` and `*-1m-c8`, for Connect and gRPC. They cover one call at a time, 64
+at once, and the larger messages. With the whole matrix a comparison of both roles
+takes about 18.7 hours, with these groups about 12.5. Jim chose them on 2026-12-20,
+before any run on the owned engine and before the baseline's results arrived. Both
+Rubies, the four passes, the three rounds and every limit stay, and so do the
+memory groups, the soak and the probes.
+
+The other groups are no longer covered, so a regression that only they would show
+goes unnoticed. Among them are the 16-byte groups with 8 or 64 calls at once,
+`*-1k-c8`, and the larger messages at other concurrencies. The fresh-connection
+groups are down to `*-fresh-*-1k-c1`, without `*-fresh-*-1k-c8`. `bench:gate run
+--full` measures the whole matrix, for example to look into a close result. Neither
+set counts as an incomplete gate.
+
+The server and the client comparison run separately, each before its own flip. The
+server's has the `host-*` and `push-*` groups, the soak and the probes, about 9.2
+hours. The client's has the `warm-*`, `fresh-*` and `fleet-*` groups, about 3.3.
+The report of each names the other role's items as left out, which is expected.
+**To do before the server comparison:** `bench:load-soak` takes one engine for both
+roles and refuses `owned` while the client has no owned engine, although the gate
+judges only its servers. The soak has to accept an upstream client there.
+
+**Baseline.** Two upstream passes of the whole matrix ran on 2026-12-20. All 256
+cells settled under the rules below and no limit changed. The
+[findings](../../bench/results/2026-12-20-h2-engine-baseline/findings.md) have the drift, the
+probes' verdicts and what the baseline cannot show.
+
+<a id="measurement-rules"></a>**Measurement rules.** Jim approved the number of
+rounds and the extension on 2026-12-19, before any gate run. `bench:gate` applies
+them, so whoever runs it chooses nothing after seeing a result.
+
+- A cell is one Ruby, benchmark group, variant and TLS mode. Its passes run back
+  to back on one machine with pinned CPUs (the load soak alone is unpinned), in counterbalanced order (upstream,
+  owned, owned, upstream), so that slow drift of the machine hardly separates
+  them. A baseline has two upstream passes.
+- Every pass has 3 rounds, and its figure is their median. One load soak of 20 s
+  is one round of its cells.
+- A cell fails when one of its metrics misses its limit without drift. If two
+  passes of one engine differ by more than 5% in a metric and none failed that
+  way, the cell is inconclusive.
+- **Extension.** A group gets 2 more rounds, in every pass of every engine, if in
+  one of its cells two passes of one engine differ by more than 5%, or a ratio is
+  within 3 percentage points of its limit for calls/s and CPU per call, 4 for
+  held-stream memory, or 1 for the load soak's memory, with both ends included. Until then none of its cells has a verdict.
+  All 5 rounds then count together, and the result is final unless it is
+  inconclusive.
+- **Repeat.** A group with a cell that is inconclusive with 5 rounds is measured
+  again from the start, with all 5 rounds in every pass. Limits do not move, and
+  rounds of two measurements never count together. A cell that was decided keeps
+  its pass or fail: the repeat decides only the inconclusive ones. The report
+  shows every measurement and where a later one contradicts a kept verdict.
+- **Failed attempts.** A pass counts only if its tool finished, on the gate's own
+  revision, engine, rounds and CPU sets, with every figure present. If a pass
+  fails that check or is interrupted, all passes of its group are measured again,
+  so that the passes compared always ran back to back. Earlier attempts are kept,
+  and the report lists them with their cause and any limit they missed. If
+  the results of any attempt are lost or changed, the gate starts over.
+- **Probes.** The probe matrix runs once per engine, since its conditions are
+  limits and not comparisons. It runs again only when a probe could not be
+  measured, or for a cause outside the server that is written down when the
+  rerun starts. The earlier results are kept, and a probe's earlier failure
+  counts unless the written cause explains that failure.
+
+Three rounds cost little accuracy. The table resamples the rounds of the
+committed baselines in `bench/results` (144 server, 72 client and 24 memory
+cells). The distances above are the three-round ratio errors, rounded up at the
+limit; the soak's is derived [below](#soak-memory). Resampling covers the noise
+within one run, not drift over hours, which is why a cell's passes run back to
+back.
+
+| Measure | Equal passes differ by over 5%: 5 rounds | 3 rounds | Ratio error, 95th percentile: 5 rounds | 3 rounds |
+| --- | --- | --- | --- | --- |
+| Server calls/s | 1.9% | 2.6% | 2.4% | 2.6% |
+| Server CPU per call | 2.4% | 2.8% | 2.6% | 2.9% |
+| Client calls/s | 1.3% | 1.9% | 2.3% | 2.6% |
+| Client CPU per call | 0.8% | 1.4% | 2.2% | 2.3% |
+| Held-stream RSS growth | 4.0% | 5.0% | 2.9% | 3.2% |
+
+<a id="soak-memory"></a>**Load soak memory.** The soak is judged on its two
+servers, since item 9 covers the client, by two figures after the final GC: what
+glibc has allocated (`uordblks + hblkhd`) and the bytes in live heap slots. Jim
+chose them on 2026-12-19, before the baselines. Each must stay within 10% of
+upstream on its own, because neither covers the other: glibc's figures leave out
+Ruby's heap slots, and those leave out what objects keep outside their slot. The
+report also shows peak RSS, RSS after GC and the number of live slots. They have
+no limit and no part in a verdict, an extension or a repeat. A count of slots
+treats one of 40 bytes like one of 640.
+
+RSS is too noisy for a 10% limit. In eight equal soaks on Ruby 3.4.12 the Async
+server's peak was 61 to 62 MB twice and 71 to 75 MB six times, because Ruby's heap
+grows once by about 11 MB at a random time, which can be after the soak's 20 s.
+Two passes of the same engine can land on either side, and rounds do not average
+that out: resampled, two equal engines would fail in about 3% of comparisons, and
+one that uses 20% more memory would pass in about 2%.
+
+What is in use after the final GC is far steadier. The table has the largest
+difference between equal soaks of both servers, in later runs: six of 20 s and four
+of 60 s on 3.4.12, and three of 20 s on 4.0.9.
+
+| After the final GC | 3.4.12, 20 s | 3.4.12, 60 s | 4.0.9, 20 s |
+| --- | --- | --- | --- |
+| RSS | 6.3% | 7.0% | 4.7% |
+| Allocated by glibc (`uordblks + hblkhd`), 21 to 24 MB | 0.7% | 0.3% | 0.1% |
+| Live heap slots, 94,000 to 103,000 | <0.1% | <0.1% | <0.1% |
+| Bytes in live heap slots, 5.0 to 5.6 MB | <0.1% | <0.1% | <0.1% |
+
+The distance of 1 percentage point comes from these 13 soaks and the four of a
+gate rehearsal, two on each Ruby. Each set (20 s and 60 s on 3.4.12, and 4.0.9) was
+resampled 20,000 times per server into a comparison at the limit: four passes of
+three soaks, each pass its median, with the owned passes 10% above the upstream
+ones. The 95th percentile of the ratio's error was at most 0.55 points for glibc's
+figure and 0.04 for slot bytes, and the largest error of all was 0.70. The other
+distances round their error up in the same way. RSS after GC had up to 5.7 points.
+
+**Probe configurations:**
 
 - **Default:** every option at its default, `request_body_deadline` off.
 - **Recommended:** TLS, and separately mTLS, with `request_body_deadline: 30`,
@@ -1018,7 +1223,7 @@ fails.
 
 | Probe | Pass condition |
 | --- | --- |
-| All | A sibling connection's calls all succeed, with p99 latency, read after the body, within 2× its unloaded p99. Peak RSS stays within 100 MB of the idle process. The stalled-body probe replaces the first condition |
+| All | A sibling connection's calls all succeed, with p99 latency, read after the body, within the larger of 2× its unloaded p99 and 25 ms. Peak RSS stays within 100 MB of the idle process. The stalled-body probe replaces the first condition |
 | Rapid reset | The connection ends with GOAWAY `ENHANCE_YOUR_CALM` from the early-reset or induced-error budget |
 | Control-frame floods (PING, SETTINGS, PRIORITY, WINDOW_UPDATE, empty DATA) | PING floods end with `too_many_pings` or the full-queue failure. The control queue never exceeds 1,024 frames. Empty DATA ends by the budget if phase 3 adopts one |
 | HPACK bomb in one frame | Only the stream is refused over the field list limit (431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC), and a later request on the same connection succeeds |
@@ -1027,6 +1232,19 @@ fails.
 | Stalled bodies | Recommended: every stalled slot is released within `request_body_deadline` plus 1 s, and sibling calls then succeed. Default: slots stay held, and siblings are refused within their own deadline instead of hanging. This is a documented exposure, not a pass for direct exposure |
 | Idle sockets | A silent handshake closes within `handshake_timeout` plus 1 s. An idle HTTP/2 connection closes within `idle_timeout` plus the drain's 5 s PING wait and 1 s EOF grace (`server_upkeep.rb:389-390`). Occupancy up to `max_connections` meanwhile stays a documented limit |
 | HTTP/1 head flood (Falcon) | 431 and close at 1 MiB (#355) |
+
+The 25 ms floor is there because 2× an unloaded p99 of a few milliseconds is
+within scheduling noise. In one pilot that p99 ranged from 3 to 12 ms, so the
+limit moved between 6 and 24 ms, and a process that was not attacked missed it by
+0.2 ms. With every sibling call served, header blocks refused once a second gave 7
+to 25 ms. The PING flood, which does hurt siblings, gave 40 ms or more. Jim
+confirmed the floor as final on 2026-12-20, after the baseline: unloaded p99s were
+2.4 to 8.8 ms there, and the highest p99 under an attack that has this limit was
+14.2 ms.
+
+An engine can slow its siblings several times over and stay under the floor. The
+gate's report therefore lists every probe's sibling p99, before and during the
+attack, for both engines side by side. That table has no limit and decides nothing.
 
 The direct-exposure statement names the recommended configuration it was
 tested with, for TLS and for mTLS. It does not cover the default
@@ -1220,12 +1438,13 @@ cover production code and are inferred unless marked measured.
   inventory ([D7](#d7-conformance-and-tests)); the `Protocol::HTTP::Request`
   methods protocol-rack and Falcon call. No library changes.
 - **Evidence:** upstream-engine results for every gate item, from which the
-  gate's thresholds and configurations are fixed.
+  gate's thresholds and configurations are fixed: the
+  [baseline](../../bench/results/2026-12-20-h2-engine-baseline/findings.md)
+  of 2026-12-20.
 - **Delivery:** two PRs. The first has the probes, their
   [contract](hardening-probes.md) and the engine field, the second the client
   memory workload, the inventory, the method list, the baselines and the
-  fixed gate values. Until then the thresholds in [D8](#d8-migration) are
-  proposals.
+  fixed gate values. The thresholds in [D8](#d8-migration) are final.
 
 ### Phase 0b: specs on the seam
 
@@ -1282,13 +1501,14 @@ cover production code and are inferred unless marked measured.
 - **Evidence:** the D9 server sketch runs against an `x/net/http2` client,
   including trailers and plain CONNECT, which the Async host still rejects;
   h2spec meets the [target](#h2spec-target) on the gem's echo server and on
-  Async h2c and TLS; the examples tagged for the prototype pass on the owned
-  engine. They come from `unary_spec.rb`, `streaming_spec.rb`,
+  Async h2c and TLS; the examples the [inventory](#the-existing-suites) marks
+  `prototype: true` pass on the owned engine. They come from
+  `unary_spec.rb`, `streaming_spec.rb`,
   `ingress_spec.rb`, `hosted_ingress_spec.rb` (with the #156 shared-credit
   example), `receive_window_spec.rb` with dynamic windows off,
-  `connection_credit_spec.rb`, the server examples of `connect_reset_spec.rb`
-  and `grpc_frames_spec.rb`, and the peer reset and output stop examples of
-  `server_data_credit_spec.rb`. A non-gating CI lane.
+  `connection_credit_spec.rb`, the server examples of `grpc_frames_spec.rb`,
+  and the peer reset and output stop examples of `server_data_credit_spec.rb`.
+  `connect_reset_spec.rb` has no server examples. A non-gating CI lane.
 - **Size:** 850 to 1,300 lines, of which 150 to 300 are the adapter (about the
   size of phase 0c's). Basis for the rest (inferred): async-http's HTTP/2
   layer is 1,301 measured lines, of which the client-only `client.rb` and
@@ -1444,7 +1664,7 @@ or to notify. The deleted adapter stays recoverable from the phase 5 and phase
   `max_concurrent_streams`, several processes).
 - **Parity drift.** Behaviour the specs do not pin can change silently. The
   phase 0b spec move and running every suite on both engines limit that, and
-  the gate needs the full matrix.
+  the gate needs every suite to pass on the owned engine.
 - **Estimates.** The size ranges are inferences; the phase 1b stop point exists
   so the prototype tests them early.
 - **Two engines in CI** cost about 46 extra runner-minutes per affected run
@@ -1563,7 +1783,8 @@ Adopted:
   not 502, and #352 added 53 lines to `connection.rb`, not 29.
 
 No finding was rejected. The thresholds in the gate and the small-DATA
-decision stay provisional until phases 0a and 3 measure them. The reviewer ran
+decision were provisional until phases 0a and 3 measure them; phase 0a has since
+made the thresholds [final](#gono-go-gate-for-flipping-the-default). The reviewer ran
 no tests and did not check upstream activity, CI timings or the grpc-go and
 C-core figures beyond the issues and the report.
 
@@ -1583,9 +1804,9 @@ C-core figures beyond the issues and the report.
    to keepalive as today?
 5. **Locally reset stream memory.** Count-bounded only (recommended, per the
    RFC's advice against timers), or h2's count plus 5 s?
-6. **Throughput margin.** A fixed 5% on calls/s and CPU per call and 10% on
-   memory, with drifted runs repeated rather than the budget widened, as
-   proposed?
+6. **Throughput margin.** Answered on 2026-12-20: a fixed 5% on calls/s and CPU
+   per call and 10% on memory, with drifted runs repeated rather than the budget
+   widened ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
 7. **Deleting the old engine.** One minor release after the flip with
    `upstream` as an escape hatch (recommended), or in the flip release?
 8. **Early-reset accounting.** Use the net early-reset counter D5 proposes,
@@ -1595,23 +1816,26 @@ C-core figures beyond the issues and the report.
 9. **Upstream.** Offer the owned engine's findings (validation, budgets) to
    socketry as issues under #92 once phase 3 lands, with your go-ahead per
    ask?
-10. **DATA after the peer's own reset.** Keep ending the connection, as
-    decision 6 and the [closed-stream table](#frames-on-closed-streams) say,
-    or answer with one stream `STREAM_CLOSED` reset per stream, as net/http
-    does (recommended: async-http clients and connectrpc-async up to 0.5.6
-    send such DATA when they cancel an upload on a full socket, and would lose
-    every other call on the connection; h2spec `5.1/8` accepts either)? The
-    stream reset departs from §6.4, which forbids frames on a stream after the
-    peer reset it. HEADERS, which `5.1/9,12` test, would still end the
-    connection.
-11. **Sibling latency limit of the hardening probes.** Keep 2× the sibling's
-    own unloaded p99, or use the larger of that and a fixed floor
-    (recommended, set from the final baselines; the pilots suggest 25 ms)? In
-    one pilot the unloaded p99 ranged from 3 to 12 ms, so the limit moved
-    between 6 and 24 ms. With every sibling call served, header blocks refused
-    once a second gave 7 to 25 ms, and a process that was not attacked missed
-    its limit by 0.2 ms. The PING flood, which does hurt siblings, gave 40 ms
-    or more.
+10. **DATA after the peer's own reset.** Answered on 2026-12-19: the server
+    sends one stream `STREAM_CLOSED` reset per stream, and the connection stays open
+    ([decision 6](#jims-decisions), [closed-stream table](#frames-on-closed-streams)).
+11. **Sibling latency limit of the hardening probes.** Answered on 2026-12-19:
+    the larger of 2× the sibling's own unloaded p99 and a fixed floor. The floor
+    is 25 ms, final since 2026-12-20
+    ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
+12. **Resets that answer DATA on closed streams.** For phase 3, with #359: do
+    they count towards the 1,024 induced stream errors that end a connection?
+    If they do, a long-lived async-http client that cancels many uploads on full
+    sockets could reach the limit in normal use, since each cancelled upload can
+    cause one. If they do not, only the control queue
+    limits a client that sends such DATA on purpose.
+13. **Two rules stricter than both Go implementations.** Answered on 2026-12-20:
+    keep both. RFC 9113 asks for or allows each, today's engine has the first, and
+    we know of no client or server that breaks them.
+    - On the server, DATA past the connection window ends the connection. x/net's
+      server resets only the stream, and grpc-go's does not check.
+    - In the client, HEADERS, WINDOW_UPDATE and RST_STREAM on an id that was never
+      opened end the connection, as §5.1 requires. Both Go clients ignore them.
 
 ## Sources
 

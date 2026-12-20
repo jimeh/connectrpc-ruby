@@ -23,6 +23,8 @@ module Bench
       Variant.new("hyper-per-call", :hyper, :per_call, "2", PROTOCOLS, nil, nil),
       Variant.new("per-call", :async, :per_call, "2", PROTOCOLS, nil, nil),
       Variant.new("net-http", :core, :per_call, "1.1", %w[connect], nil, nil),
+      # The reactor-owned Transport, which only the fleet groups measure.
+      Variant.new("async-transport", :async, :pooled, "2", PROTOCOLS, 128, nil),
       # Demonstration only: a connection_observer reports each transport's
       # pending calls and active connections (bench/ruby/adapter.rb).
       Variant.new("threaded-observed", :async, :pooled, "2", PROTOCOLS, 128, "connection_observer"),
@@ -325,6 +327,9 @@ module Bench
         group.with(entries: ruby + references, pairs: group.pairs.select { |pair| pair.all? { |id| ids.include?(id) } })
       end
     end
+
+    # --no-references: the Ruby runs alone.
+    def without_references(groups) = groups.map { |group| group.with(entries: group.ruby_entries) }
 
     KIND_LABELS = {
       warm: "warm closed loop", open: "warm open loop", contention: "CPU contention", yjit: "YJIT on",

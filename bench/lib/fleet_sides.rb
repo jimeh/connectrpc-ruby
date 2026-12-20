@@ -15,7 +15,8 @@ module Bench
     FLEET_PLANTS = {
       server: { "call" => %w[corrupt status], "broadcast" => %w[miss duplicate], "one" => %w[miss duplicate],
                 "reconnect" => %w[miss duplicate] },
-      client: { "call" => %w[miss duplicate extra_connection], "idle" => %w[extra_connection] },
+      client: { "call" => %w[miss duplicate extra_connection], "idle" => %w[extra_connection],
+                "streams" => %w[miss extra_connection] },
       driver: %w[broadcast one idle reconnect].to_h { |workload| [workload, %w[missing_stream]] }
     }.freeze
 
@@ -39,7 +40,8 @@ module Bench
     def fleet_plant(role, group) = plant(role, FLEET_PLANTS.fetch(role).fetch(group.fleet.workload, []))
 
     def fleet_server(group, parameters, work)
-      config = { "servers" => parameters["servers"], "faulty" => Fleet.faulty(parameters),
+      config = { "servers" => parameters["servers"], "max_streams" => parameters["streams_per_connection"],
+                 "faulty" => Fleet.faulty(parameters),
                  "fault" => parameters["fault"], "origins_path" => File.join(work, Fleet::ORIGINS_FILE),
                  "ledger_path" => File.join(work, Reconcile::LEDGER_FILE),
                  "connections_path" => File.join(work, Reconcile::CONNECTIONS_FILE),
@@ -50,14 +52,17 @@ module Bench
     end
 
     def fleet_client(group, entry, parameters, work)
-      command, chdir, env = ruby_command(:hyper, "fleet_client")
-      config = parameters.slice("state", "threads", "fault", "call_timeout_s", "keepalive_s").merge(
+      package = Matrix::VARIANTS.fetch(entry.variant).package
+      command, chdir, env = ruby_command(package, package == :async ? "fleet_async_client" : "fleet_client")
+      keys = %w[state threads fault call_timeout_s keepalive_s streams streams_per_connection]
+      config = parameters.slice(*keys).merge(
         "faulty" => Fleet.faulty(parameters), "payload" => group.payload_bytes,
         "origins_path" => File.join(work, Fleet::ORIGINS_FILE), "records_path" => File.join(work, "client.calls"),
+        "streams_path" => (File.join(work, Fleet::STREAMS_FILE) if parameters["streams"]),
         "ca_file" => @certificates.fetch(:ca_file), "plant" => fleet_plant(:client, group)
       ).compact
       SideSpec.new(name: "Ruby #{entry.id} client", role: :client, command: command, env: env, chdir: chdir,
-                   config: config)
+                   config: config, engine: requested_engine(entry))
     end
 
     def fleet_host(group, entry, parameters, work)

@@ -41,6 +41,8 @@ Benchmarks section of [development](docs/development.md) and
 `bench/lib/hardening/`, `bench/ruby/hardening_host.rb` and
 `bench/peer/hardening*.go` are the non-gating `async:hardening` probes, whose
 contract is [hardening probes](docs/plans/hardening-probes.md).
+`scripts/bench_gate.rb` and `bench/lib/gate/` run these tools for the HTTP/2
+engine gate and compare engines (`bench:gate`, also non-gating).
 
 Before protocol, adapter, message-binding, or public-API work, read
 [design](docs/design.md). Keep shared protocol code independent of HTTP hosting

@@ -12,9 +12,9 @@
 #   mise run bench -- host-connect-1k-c8 --rounds 1 --plant driver=gzip_request
 #   mise run bench -- --render vendor/bench/20261214T120000-smoke
 #
-# Every run writes vendor/bench/<timestamp>-<label>/results.jsonl and renders
-# summary.md from it, also after a failed, hung or interrupted (SIGINT or
-# SIGTERM) run. Per-call records, ledgers and raw stderr go to
+# Every run writes vendor/bench/<timestamp>-<label>/results.jsonl (or --out's
+# directory) and renders summary.md from it, also after a failed, hung or
+# interrupted (SIGINT or SIGTERM) run. Per-call records, ledgers and raw stderr go to
 # vendor/bench/.work/<timestamp>-<label>/, outside the results directory, and
 # are removed as each run is reconciled. With several Rubies, every selected
 # group runs on the first, then on the next, into the same directory. The
@@ -24,13 +24,14 @@ require "tmpdir"
 require_relative "../bench/lib/certificates"
 require_relative "../bench/lib/environment"
 require_relative "../bench/lib/matrix"
+require_relative "../bench/lib/output"
 require_relative "../bench/lib/runner"
 require_relative "../bench/lib/sides"
 require_relative "../bench/lib/summary"
 
 options = { rounds: nil, primary_rounds: nil, cpus: {}, yjit: false, rubies: [RUBY_VERSION], label: "adhoc",
             machine: nil, seed: 1, variants: nil, timing: {}, baseline: nil, plants: {},
-            engine: Bench::Engine::DEFAULT }
+            engine: Bench::Engine::DEFAULT, references: true }
 parser = OptionParser.new do |opts|
   opts.banner = "Usage: mise run bench -- [options] SCENARIO..."
   opts.separator "SCENARIO is a group id or shell pattern, `primary`, `phase1`, `phase2`, `fleet` or `all`; " \
@@ -40,6 +41,7 @@ parser = OptionParser.new do |opts|
           "Only these Ruby variants, hosts or entry ids (and the references they need)") do |list|
     options[:variants] = list
   end
+  opts.on("--no-references", "Leave out the Go reference runs") { options[:references] = false }
   opts.on("--rounds N", Integer, "Rounds for every group (default 3, primary groups 5)") do |n|
     options[:rounds] = n
   end
@@ -60,6 +62,9 @@ parser = OptionParser.new do |opts|
           "HTTP/2 engine of the connectrpc-async sides: #{Bench::Engine::NAMES.join(', ')} " \
           "(default #{Bench::Engine::DEFAULT})") { |name| options[:engine] = name }
   opts.on("--label LABEL", /\A[\w.-]+\z/, "Results directory label") { |v| options[:label] = v }
+  opts.on("--out DIR", "Results directory, new or empty (default vendor/bench/<timestamp>-<label>)") do |dir|
+    options[:out] = dir
+  end
   opts.on("--machine NAME", "Machine label recorded with the results") { |v| options[:machine] = v }
   opts.on("--seed N", Integer, "Order seed (default 1)") { |n| options[:seed] = n }
   opts.on("--warmup SECONDS", Float, "Warm-up per run (default 5, fleet groups 3)") do |v|
@@ -105,6 +110,7 @@ rescue ArgumentError => e
 end
 abort "No group keeps a Ruby variant after --variant" if groups.empty?
 groups = groups.map { |group| group.with(yjit: true) } if options[:yjit]
+groups = Bench::Matrix.without_references(groups) unless options[:references]
 
 fleet_timing = options[:timing].slice(:warmup, :window)
 refusals = Bench::Fleet.refusals(groups, Bench::Environment.limits, window: fleet_timing[:window])
@@ -114,7 +120,11 @@ timing = Bench::Timing.default.with(**options[:timing])
 rounds = options[:rounds] || 3
 primary_rounds = options[:primary_rounds] || options[:rounds] || 5
 stamp = Time.now.utc.strftime("%Y%m%dT%H%M%SZ")
-out = File.join(Bench::ROOT, "vendor/bench", "#{stamp}-#{options[:label]}")
+begin
+  out = Bench::Output.directory(options[:out], "#{stamp}-#{options[:label]}")
+rescue ArgumentError => e
+  abort e.message
+end
 
 Dir.mktmpdir("connectrpc-bench-") do |tmp|
   certificates = Bench::Certificates.write(tmp)
@@ -141,6 +151,7 @@ Dir.mktmpdir("connectrpc-bench-") do |tmp|
     "cleanup_s" => timing.cleanup, "pinning" => sides.values.first.pinning,
     "first_call_processes" => Bench::Runner::FIRST_CALL_PROCESSES
   }
+  settings["references"] = false unless options[:references]
   settings["plants"] = options[:plants] unless options[:plants].empty?
   runner = Bench::Runner.new(groups: groups, sides: sides, out: out, settings: settings, timing: timing,
                              seed: options[:seed], rounds: rounds, primary_rounds: primary_rounds,

@@ -88,11 +88,14 @@ type callInfo struct {
 type infoKey struct{}
 
 // wireEncoding is a message's compression as its headers declare it: the
-// Connect unary Content-Encoding, or the gRPC and gRPC-Web Grpc-Encoding.
+// Connect unary Content-Encoding, a Connect stream's Connect-Content-Encoding,
+// or the gRPC and gRPC-Web Grpc-Encoding.
 func wireEncoding(header http.Header) string {
 	encoding := header.Get("Content-Encoding")
-	if grpcEncoding := header.Get("Grpc-Encoding"); grpcEncoding != "" && grpcEncoding != "identity" {
-		encoding = grpcEncoding
+	for _, name := range []string{"Connect-Content-Encoding", "Grpc-Encoding"} {
+		if messages := header.Get(name); messages != "" && messages != "identity" {
+			encoding = messages
+		}
 	}
 	return encoding
 }

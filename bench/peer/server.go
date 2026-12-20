@@ -56,7 +56,8 @@ type ServeConfig struct {
 	ResponseDelayMS int    `json:"response_delay_ms"`
 	DrainMS         int    `json:"drain_ms"`
 	// Fleet makes the server note when it checked each request's message and
-	// which connections received bytes in the window (fleet_server.go).
+	// which connections received bytes in the window, and hold server streams
+	// (fleet_server.go).
 	Fleet bool `json:"-"`
 }
 
@@ -120,6 +121,8 @@ type Server struct {
 
 	inflight  atomic.Int64
 	openConns atomic.Int64
+	// streams counts the server streams a fleet's server holds.
+	streams atomic.Int64
 	// window is set only in a fleet, once its schedule is known.
 	window atomic.Pointer[Schedule]
 
@@ -305,27 +308,42 @@ func (w *recordingWriter) Flush() {
 	}
 }
 
+// answer is one connect-go request's response message, or its error.
+func (s *Server) answer(ctx context.Context, current *call, request *connect.Request[pb.Message]) (*pb.Message, error) {
+	if current.entry.CallID == 0 {
+		current.entry.Outcome = ledgerNoCallID
+		return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("missing %s", callHeader))
+	}
+	response, err := s.respond(ctx, current, request.Header().Get(sizeHeader), request.Msg)
+	if err != nil {
+		return nil, connect.NewError(connect.CodeInvalidArgument, err)
+	}
+	return response, nil
+}
+
 func (s *Server) connectHandler() http.Handler {
 	options := []connect.HandlerOption{connect.WithCompression("gzip", nil, nil)}
 	unary := connect.NewUnaryHandler(unaryPath,
 		func(ctx context.Context, request *connect.Request[pb.Message]) (*connect.Response[pb.Message], error) {
-			current := ctx.Value(callKey{}).(*call)
-			if current.entry.CallID == 0 {
-				current.entry.Outcome = ledgerNoCallID
-				return nil, connect.NewError(connect.CodeInvalidArgument, fmt.Errorf("missing %s", callHeader))
-			}
-			response, err := s.respond(ctx, current, request.Header().Get(sizeHeader), request.Msg)
+			response, err := s.answer(ctx, ctx.Value(callKey{}).(*call), request)
 			if err != nil {
-				return nil, connect.NewError(connect.CodeInvalidArgument, err)
+				return nil, err
 			}
 			return connect.NewResponse(response), nil
 		}, options...)
+	handler := http.Handler(unary)
+	if s.config.Fleet {
+		mux := http.NewServeMux()
+		mux.Handle("/", unary)
+		mux.Handle(serverStreamPath, connect.NewServerStreamHandler(serverStreamPath, s.hold, options...))
+		handler = mux
+	}
 	return http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		current := s.begin(request.RemoteAddr, request.ProtoMajor, request.Header.Get(callHeader))
 		current.entry.ReqEncoding = encodingCode(wireEncoding(request.Header))
 		s.publish(current)
 		recorder := &recordingWriter{ResponseWriter: writer, current: current}
-		unary.ServeHTTP(recorder, request.WithContext(context.WithValue(request.Context(), callKey{}, current)))
+		handler.ServeHTTP(recorder, request.WithContext(context.WithValue(request.Context(), callKey{}, current)))
 		if request.Context().Err() != nil && current.entry.Outcome == 0 {
 			current.entry.Outcome = ledgerCanceled
 		} else if recorder.status != http.StatusOK && current.entry.Outcome == 0 {

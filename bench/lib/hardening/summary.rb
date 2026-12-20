@@ -14,6 +14,8 @@ module Bench
                  "result is a documented exposure either way: a pass only says that the slots stayed held and that " \
                  "siblings are refused promptly."
 
+      attr_reader :probes
+
       def self.render(path) = new(File.readlines(path)).render
 
       def initialize(lines)

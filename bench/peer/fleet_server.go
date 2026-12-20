@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -10,6 +11,8 @@ import (
 	"syscall"
 	"time"
 
+	"connectrpc.com/connect"
+	pb "github.com/jimeh/connectrpc-ruby/interop/grpc/gen"
 	"golang.org/x/sys/unix"
 )
 
@@ -18,9 +21,11 @@ import (
 // Faulty replaced by a port that refuses ("refused") or never answers
 // ("silent"). The origins go to a file in the run's work directory, in
 // server order, as do the ledger and the connection records, whose ids are
-// unique across the fleet. Plant is ServeConfig's, on every healthy server.
+// unique across the fleet. Plant and MaxStreams are ServeConfig's, on every
+// healthy server.
 type FleetConfig struct {
 	Servers         int    `json:"servers"`
+	MaxStreams      uint32 `json:"max_streams"`
 	Faulty          []int  `json:"faulty"`
 	Fault           string `json:"fault"`
 	OriginsPath     string `json:"origins_path"`
@@ -32,16 +37,16 @@ type FleetConfig struct {
 }
 
 // FleetEntry is a ledger entry with the index of the server that handled it.
-// Its record has 44 bytes: call id, connection id and the time the message
-// was checked (uint64), then server, HTTP major version, outcome, request
-// encoding and response encoding (uint32).
+// Its record has 52 bytes: call id, connection id, the time the message was
+// checked and the time the request ended (uint64), then server, HTTP major
+// version, outcome, request encoding and response encoding (uint32).
 type FleetEntry struct {
 	LedgerEntry
 	Server uint32
 }
 
 func (e *FleetEntry) encode(buffer []byte) []byte {
-	for _, value := range []uint64{e.CallID, e.ConnID, e.Checked} {
+	for _, value := range []uint64{e.CallID, e.ConnID, e.Checked, e.Done} {
 		buffer = binary.LittleEndian.AppendUint64(buffer, value)
 	}
 	for _, value := range []uint32{e.Server, e.HTTP, e.Outcome, e.ReqEncoding, e.Encoding} {
@@ -79,7 +84,7 @@ func StartFleet(config FleetConfig) (*Fleet, error) {
 		}
 		server, err := StartServer(ServeConfig{
 			Protocol: "connect", TLS: true, CertFile: config.CertFile, KeyFile: config.KeyFile, Plant: config.Plant,
-			Fleet: true,
+			MaxStreams: config.MaxStreams, Fleet: true,
 		})
 		if err != nil {
 			fleet.Close()
@@ -178,12 +183,32 @@ func (f *Fleet) Schedule(schedule Schedule) {
 }
 
 func (f *Fleet) Gauges() map[string]any {
-	var inflight, open int64
+	var inflight, open, streams int64
 	for _, server := range f.healthy {
 		inflight += server.inflight.Load()
 		open += server.openConns.Load()
+		streams += server.streams.Load()
 	}
-	return map[string]any{"inflight": inflight, "open_connections": open, "open_files": openFiles()}
+	return map[string]any{
+		"inflight": inflight, "open_connections": open, "open_streams": streams, "open_files": openFiles(),
+	}
+}
+
+// hold answers a server stream with the one message Unary would answer with,
+// then keeps the stream open until the client leaves.
+func (s *Server) hold(ctx context.Context, request *connect.Request[pb.Message], out *connect.ServerStream[pb.Message]) error {
+	current := ctx.Value(callKey{}).(*call)
+	s.streams.Add(1)
+	defer s.streams.Add(-1)
+	response, err := s.answer(ctx, current, request)
+	if err != nil {
+		return err
+	}
+	if err := out.Send(response); err != nil {
+		return err
+	}
+	<-ctx.Done()
+	return ctx.Err()
 }
 
 // Finish gathers every server's snapshot (Server.Finish), each request and

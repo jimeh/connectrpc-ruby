@@ -118,7 +118,7 @@ probe passes only when all its conditions do.
 | --- | --- |
 | all | each server process is alive at the end of the tail |
 | all but `stalled-bodies` | every sibling call that started in attack or tail succeeds, on every process, with at least one call started in each of the two windows |
-| all but `stalled-bodies` | each process's sibling p99 in the attack window is at most twice its baseline p99, with at least 100 successful calls in each |
+| all but `stalled-bodies` | each process's sibling p99 in the attack window is at most the larger of twice its baseline p99 and 25 ms, with at least 100 successful calls in each |
 | all | each process's peak RSS is at most its idle RSS + 100 MB |
 | `rapid-reset` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM, and not with the debug text `too_many_pings`, which is the PING policy; one still open fails |
 | `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or without a GOAWAY as `eof` or `connection_reset` after its own control writer refused a frame on a full queue, matched by the client port; a port that two connections used matches neither |
@@ -199,8 +199,8 @@ observed value of each. Then compare the attacked process with the other one in
   full.
 - A `not measured` p99 usually means that the attack left too few successful
   calls. The sibling condition then fails too.
-- A p99 that fails alone, with every call successful and a baseline of a few
-  milliseconds, can come from scheduling noise. Compare the other process and
+- A p99 that fails alone and just over the 25 ms floor, with every call
+  successful, can come from scheduling noise. Compare the other process and
   the load average, and repeat the probe on a quiet machine.
 - An `error` is a harness or startup fault. The record has the side's name and
   the end of its stderr.

@@ -13,7 +13,8 @@ module Bench
   # The measured Ruby client of a direct fleet run (docs/plans/benchmarks.md,
   # D10): calling threads, started before the first broadcast, take servers
   # from one queue and call each once. An adapter supplies the transport under
-  # test (bench/ruby/fleet_client.rb) or a stub (bench/stubs/fleet_client.rb):
+  # test (bench/ruby/fleet_client.rb) or a stub (bench/stubs/fleet_client.rb).
+  # A client that lives in one reactor uses bench/lib/fleet_reactor_side.rb.
   #
   #   load(config) -> requires what the client needs; returns extra facts
   #   open(origins) -> a connection set in the run's connection state, with
@@ -109,16 +110,19 @@ module Bench
     def worker(records)
       buffer = @pattern.buffer
       while (job = @queue.pop)
-        connections, number, server, started = job
-        id = Fleet.call_id(number, server)
-        @pattern.fill(buffer, id)
-        @lock.synchronize { @in_call += 1 }
-        start = Bench.now
-        outcome, detail = invoke(connections, server, id, buffer)
-        finish = Bench.now
-        Ledger.pack_call(records, id, started, start, finish, 0, outcome)
-        ended(outcome, detail, number, server)
+        perform(records, buffer, *job)
       end
+    end
+
+    def perform(records, buffer, connections, number, server, started)
+      id = Fleet.call_id(number, server)
+      @pattern.fill(buffer, id)
+      @lock.synchronize { @in_call += 1 }
+      start = Bench.now
+      outcome, detail = invoke(connections, server, id, buffer)
+      finish = Bench.now
+      Ledger.pack_call(records, id, started, start, finish, 0, outcome)
+      ended(outcome, detail, number, server)
     end
 
     def invoke(connections, server, id, buffer)
@@ -142,7 +146,7 @@ module Bench
     def schedule(schedule)
       @schedule = schedule
       @meter = Meter.new(schedule, gauges: -> { gauges }, quiescent: @quiescent)
-      @broadcaster = Thread.new { broadcasts } unless @state == "idle"
+      @broadcaster = Thread.new { broadcasts } unless %w[idle streams].include?(@state)
       @extra = Thread.new { extra_connection } if @plant == "extra_connection"
       @control.emit("event" => "scheduled", "quiescent_rss_kb" => @meter.quiescent)
     end
