@@ -1710,7 +1710,11 @@ cover production code and are inferred unless marked measured.
   - A HEADERS frame counts as evidence against a retry when its header arrives,
     also if its block cannot be decoded or the Framer fails on the rest of it.
     The Framer's error does not say which frame that was, so the reader of phase
-    6a passes what the public `Framer#read_header` returned.
+    6a passes what the public `Framer#read_header` returned. That is the first
+    frame of a field block. HEADERS for another stream that break into an
+    unfinished block end the connection without counting for that stream. If the
+    server had refused it, the request stays safe to retry, on the server's own
+    word.
   - `remote_ended` is reported before `stream_closed`, also when a callback ends
     our side first. After a callback reset or released the stream it is not
     reported, unless END_STREAM had already closed the stream before a reset.
@@ -1718,7 +1722,7 @@ cover production code and are inferred unless marked measured.
   - Our decoder accepts a table up to the largest size we published, before the
     ACK, as x/net does.
   - Our initial SETTINGS and WINDOW_UPDATE are queued whatever the limit on
-    control frames is, and count against it until they are written.
+    control frames is, and count against it until the writer takes them.
   - The engine checks `:authority` only for being present on CONNECT, and leaves
     its syntax, and a `host` field that differs from it, to the application.
     x/net does the same. Phase 2's adapter must take the authority from
