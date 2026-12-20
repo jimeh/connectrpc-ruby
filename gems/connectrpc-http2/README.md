@@ -52,6 +52,11 @@ It is stricter than Go's server in two cases. A request with a `content-length`
 but no content is malformed, as section 8.1.1 says, and so is a request that
 repeats `content-length`.
 
+Two more rules are stricter than in Go, and end the connection. On a server,
+DATA past the connection window is a `FLOW_CONTROL_ERROR`. On a client, HEADERS,
+DATA, WINDOW_UPDATE or RST_STREAM on a stream that was never opened is a
+`PROTOCOL_ERROR`, as section 5.1 requires.
+
 ## Development
 
 `mise run http2:setup`, then `http2:test`, `http2:check` and `http2:verify`. See

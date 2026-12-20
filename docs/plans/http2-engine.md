@@ -786,9 +786,6 @@ one step around `unpack`:
 
 Cases the closed-stream table does not name:
 
-- A client stream that a GOAWAY refused is treated like one we reset, because
-  the server may have sent frames before it decided. Its HEADERS are still
-  recorded as evidence against a replay.
 - A completed stream that then gets the peer's RST_STREAM moves to the "peer
   reset it" row.
 - Our `STREAM_CLOSED` reset does not move a stream to the "we reset it" row.
@@ -1371,8 +1368,8 @@ needs them. Where the RFC allows a choice, the engine takes the one that is
 safest for any HTTP/2 peer, not the one that suits gRPC. Where Go (x/net,
 grpc-go, connect-go) makes a concession the RFC does not, the engine makes a
 similar one and documents it, so that it stays compatible with the reference
-implementations (Jim, 2026-12-19). Hardening can be stricter than the RFC
-asks, as a configurable limit.
+implementations ([decision 7](#jims-decisions)). Hardening can be stricter than
+the RFC asks, as a configurable limit.
 
 **Releases.** The gem can stay unreleased until the server flip, with the
 `owned` selector available only in the repository. It must be published no
