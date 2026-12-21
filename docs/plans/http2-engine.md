@@ -354,7 +354,7 @@ Server side, as phase 0c built it. The last column is the
 | `each { \|request\| ... }` returning a response or `H2::REFUSAL` | same | `accept`, with a task per stream; `REFUSAL` resets with CANCEL, as an accepted stream cannot be refused with REFUSED_STREAM |
 | `goaway_notice(debug)`, `queue_ping(payload)`, `goaway(debug, code:)`, each returning a handle to wait on | `ServerUpkeep` | `goaway_notice`, `ping`, then `goaway`, or `abort` for a code other than `NO_ERROR`; the handle is a promise that a transient task resolves with `flush` |
 | `send_ping(payload)`, both roles | `KeepaliveMonitor` | `ping`, `flush` |
-| `open_stream_count`, `busy?`, `writer_tasks`, both roles | `Resource` | `stream_count`, `writers`, and the adapter's output tasks |
+| `open_stream_count`, `busy?`, `writer_tasks`, both roles | `Resource` | For `open_stream_count`, the adapter's streams whose last frame is not written yet, as `stream_count` falls when END_STREAM is committed; `stream_count`, `writers`, and the adapter's output tasks |
 | `cancel_processing`, `output_tasks`, both roles | `Resource` | The adapter's, over streams whose cancellation or output task is still live, including ones the engine already removed |
 | `reader_task`, both roles | `Resource` | The adapter's reader task, which outlasts the engine's `reader` until the end is decided, as today's reader does |
 | `final_goaway`, `goaway_received?`, both roles | `Resource` | `goaway` and `flush`; `goaway_received` |
@@ -2153,7 +2153,8 @@ behind the seam.
   - Callbacks never yield. What may wait (a refused stream's admission, a PING
     violation, stopping an output task) goes to a queue that the adapter's work
     task drains; `start_control` starts that task. Since phase 2a, the adapter's
-    reader task ends the resource.
+    reader task decides what the end of the connection means for the resource
+    ([below](#phases-2a-and-2b-server-parity)).
   - A GOAWAY or PING handle is a promise that a transient task resolves with
     `flush`. `goaway` with a code other than NO_ERROR is `abort`. Retirement
     flushes the terminal GOAWAY for at most one second, as the engine's
@@ -2294,6 +2295,26 @@ behind the seam.
   enforcement, connection observations, and the two host values that the
   engine's `Limits` did not have: keepalive's `control_timeout`, and 100 ms for a
   control frame's own write ([D4](#d4-flow-control-and-write-scheduling)).
+- **The end of a connection in a drain (2a).** A drain is clean only if the peer
+  left and lost nothing, with today's verdict as the reference. A stream is open
+  until its last frame is written. An end that the engine's reader found reaches
+  `Resource#abort` from the adapter's reader task, which `abort` takes for the
+  peer leaving. A failure of ours, such as a write bound or a failed write,
+  reaches it from a task of its own. After a peer's GOAWAY that ends a drain, the
+  adapter stops only the engine's reader, so a control frame that is being
+  written finishes, or fails at its own bound; today's has only the drain's
+  grace left then. Differences from today's:
+  - After a failed write, the engine reads what the peer sent before it left only
+    to learn which streams that opened. A stream that the peer opened and then
+    reset there, or opened after one PING too many, still counts as lost, so the
+    drain reports false where today's reports true. Accepted, as the safe side.
+  - The reply to a rejected request (431 or 501) holds no stream, so a drain does
+    not wait for one that is still unwritten when the peer leaves. For 2b to
+    decide, as it needs an engine API.
+  - A reply to a rejected request forgives PINGs when it is queued. Today's does
+    when it is written.
+  - A peer that makes us owe too many control frames fails an empty drain. Today's
+    drain reports true, as its reader aborts then. Read from the code.
 - **2b:** the full retirement seam, `request_body_timeout`,
   `response_body_timeout`, HEAD, gRPC trailers and gRPC-Web, the Rack fallback
   delivery order, Falcon.
@@ -2356,7 +2377,8 @@ behind the seam.
   | 2b | A forbidden request trailer is dropped, not reset | 1 | 1 | `server_request_fields_spec.rb` |
   | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | 2 | `backend_headers_spec.rb` |
 
-  2a leaves 38 of the 862 failing, the same ones on both Rubies. It fixed the 33
+  2a leaves 38 of the 862 failing, the same ones on both Rubies. It also adds 12
+  shared examples, which pass on both engines, so the set is now 874. It fixed the 33
   examples of its own rows and 17 of 2b's: 11 of the body timeouts, five of the
   retirement and one admission example. The body timeout examples depend neither
   on the shorter control bounds nor on the control writer waking before the
@@ -2376,7 +2398,7 @@ behind the seam.
     is 2b's to decide.
   - `host_fallback_spec.rb:173`: the adapter reports a peer's NO_ERROR reset
     of an unsent body as code 0; today's engine reports STREAM_CLOSED (5).
-  - `support/server_keepalive_examples.rb:1558`: at HEADERS refusal the
+  - `support/server_keepalive_examples.rb:1833`: at HEADERS refusal the
     owned engine returns 40,000 bytes of connection credit where today's
     returns 32,768, which fits the approved `connection-credit` change if Jim
     extends it.

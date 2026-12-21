@@ -14,7 +14,9 @@ RSpec.describe "Owned HTTP/2 adapter" do
     resource.define_singleton_method(:changed) { progress.signal }
     resource.define_singleton_method(:abort) { |error = nil, **| aborted.resolve(error) unless aborted.resolved? }
     %i[track maintain].each { |name| resource.define_singleton_method(name) { |task, **| task } }
-    %i[finished? finishing? outlives_peer?].each { |name| resource.define_singleton_method(name) { |*| false } }
+    %i[finished? finishing? outlives_peer? peer_departed?].each do |name|
+      resource.define_singleton_method(name) { |*| false }
+    end
     %i[retirement_error upkeep frame_read stream_opened ping_acknowledged].each do |name|
       resource.define_singleton_method(name) { |*| nil }
     end
@@ -148,6 +150,42 @@ RSpec.describe "Owned HTTP/2 adapter" do
     ensure
       release&.resolve(true)
       holder&.stop
+      serving&.stop
+      connection&.close
+      client&.close
+      AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      bound&.close
+    end
+  end
+
+  # Upstream's writer has only the drain's grace left then.
+  it "keeps the bound of a control frame that is being written when the peer's GOAWAY ends a drain" do
+    reactor do |task|
+      bound, socket, raw = socket_pair
+      clock = ConnectionPeer::FakeClock.new
+      resource = stand_in_resource
+      departed = false
+      connection = nil
+      resource.define_singleton_method(:outlives_peer?) { |_| !departed && connection.goaway_received? }
+      resource.define_singleton_method(:peer_departed!) { departed = true }
+      resource.define_singleton_method(:peer_departed?) { departed }
+      resource.define_singleton_method(:finishing?) { departed }
+      client, connection = owned_pair(task, socket, raw, resource: resource, clock: clock)
+      serving = task.async { connection.each { nil } }
+      gate = FrameGate.new(socket, frame_type: Protocol::HTTP2::ResetStreamFrame::TYPE)
+      probe = EngineProbe::Owned::ConnectionProbe.new(connection)
+      probe.socket = gate
+      gate.armed = true
+      probe.queue_refusal(99)
+      gate.started.dequeue
+      client.send_goaway
+      wait_until(task, "the reader task's end") { connection.reader_task.finished? }
+      expect([departed, gate.writer.finished?]).to eq([true, false])
+      wait_until(task, "the write's bound") { clock.sleepers.any? { |sleeper| sleeper.due <= 0.1 } }
+      clock.advance(0.1)
+      expect(raw.wait_readable(2)).to be_truthy
+    ensure
+      gate&.release&.enqueue(true)
       serving&.stop
       connection&.close
       client&.close
