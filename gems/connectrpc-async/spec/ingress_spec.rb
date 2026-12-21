@@ -80,10 +80,19 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           512.times { ingress_data(sender, outgoing.id, "", padding: 255) }
           ingress_barrier(task, sender, wire)
           expect(ingress_backlog(body)).to eq([0, 0])
-          # Discarded padding returns in quarters of the 65,536-byte window,
-          # every 64 frames of 256 bytes.
-          expect(wire[:credit][outgoing.id]).to eq(16_384 * 8)
-          expect(stream_probe(incoming).receive_window).to eq(65_536)
+          if engine_change?("credit-coalescing")
+            # The credit-coalescing change: each WINDOW_UPDATE takes all the
+            # credit due when it is written, and less than a quarter of the
+            # window can wait for the next one.
+            pending = stream_probe(incoming).pending_credit
+            expect(wire[:credit][outgoing.id] + pending).to eq(16_384 * 8)
+            expect(pending).to be < 16_384
+          else
+            # Discarded padding returns in quarters of the 65,536-byte window,
+            # every 64 frames of 256 bytes.
+            expect(wire[:credit][outgoing.id]).to eq(16_384 * 8)
+            expect(stream_probe(incoming).receive_window).to eq(65_536)
+          end
           ingress_data(sender, outgoing.id, "abc", padding: 7, finish: true)
           ingress_barrier(task, sender, wire)
           expect(body.length).to eq(3)

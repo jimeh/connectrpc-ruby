@@ -23,7 +23,7 @@ module EngineProbe
       write_progress: ["ConnectRPC::HTTP2::Transport", :LINUX]
     }.freeze
     # The approved changes of engine_inventory.yml that this engine makes.
-    CHANGES = %w[content-length peer-reset-discard connection-credit].freeze
+    CHANGES = %w[content-length peer-reset-discard connection-credit credit-coalescing].freeze
 
     class << self
       def adapter = AsyncHelpers::INTERNAL::H2.const_get(:Owned)
@@ -131,6 +131,9 @@ module EngineProbe
 
       def send_window = state.send_window
       def receive_window = state.receive_window + (state.credit_queued ? state.credit : 0)
+      # Credit not yet written in a WINDOW_UPDATE, queued or not (the
+      # credit-coalescing change).
+      def pending_credit = state.credit
       def receive_window_capacity = @stream.engine.instance_variable_get(:@engine).model.settings.initial_window_size
       def open? = state.state == :open
       def peer_ended? = state.state == :half_closed_remote

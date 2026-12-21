@@ -185,7 +185,7 @@ module ConnectRPC
               ReadBudget.new(frames: ServerConnection::READ_BATCH, seconds: ServerConnection::READ_SLICE)
             end
 
-            def retiring? = (@set_up && !@h2.open?) || !!@resource&.finished? || !!@resource&.send(:raw_failed?)
+            def retiring? = (@set_up && !@h2.open?) || !!@resource&.finished? || !!@resource&.raw_failed?
 
             # For a connection without a host; see the spec probe.
             def close(error = nil) = @h2.close(error)
@@ -206,7 +206,7 @@ module ConnectRPC
                 engine_stream.reset(CODES::PROTOCOL_ERROR)
                 return false
               end
-              if stream.grpc? && fields.sum { |name, value| name.bytesize + value.bytesize + 32 } > GRPCProtocol::FIELD_LIMIT
+              if stream.grpc? && GRPCFields.oversized?(fields)
                 engine_stream.reset(CODES::ENHANCE_YOUR_CALM)
                 return false
               end
@@ -228,8 +228,8 @@ module ConnectRPC
               when :header_list_size
                 fields = rejection.headers
                 pseudo = fields.select { |name, _| name.start_with?(":") }
-                type = fields.assoc("content-type")&.last.to_s.b.downcase
-                return if type.start_with?("application/grpc") || RequestFields.validate(pseudo) != :valid
+                return if GRPCFields.content_type(fields.assoc("content-type")&.last) ||
+                          RequestFields.validate(pseudo) != :valid
 
                 [[":status", "431"]]
               when :extended_connect then [[":status", "501"]]
@@ -403,8 +403,7 @@ module ConnectRPC
               @cancellation = CancellationSource.new
               length = engine.headers.assoc("content-length")&.last
               @declared_length = Integer(length, 10) if length
-              type = engine.headers.assoc("content-type")&.last.to_s.b.downcase
-              @grpc = type.start_with?("application/grpc") && !type.start_with?("application/grpc-web")
+              @grpc = GRPCFields.content_type(engine.headers.assoc("content-type")&.last) == :grpc
               engine.on_reset { cancel_processing }
               engine.on_close { |outcome| closed(outcome) }
             end

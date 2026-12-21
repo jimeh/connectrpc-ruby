@@ -36,6 +36,11 @@ changes:
     The owned engine sends a connection window above the RFC's 65,535 in a
     WINDOW_UPDATE at once, the byte that reaches 65,536 included, as grpc-go
     does. Today that credit waits until a quarter of the window is used.
+  credit-coalescing: >-
+    The owned engine takes the stream credit due when it writes the
+    WINDOW_UPDATE, not when it queues it, so a frame can carry more than a
+    quarter of the window, and up to a quarter can stay unsent until the next
+    one, as x/net does. Today the credit returns in exact quarters.
 files:
   application_spec.rb: { role: none, peer: none, engine: none }
   backend_headers_spec.rb:
@@ -298,6 +303,7 @@ files:
       - { match: "wakes a blocked request reader on peer reset 0 and", change: peer-reset-discard }
       - { match: "returns request stream and connection credit once a quarter", change: connection-credit }
       - { match: "rejects request connection over-credit", change: connection-credit }
+      - { match: "accounts padding-only request credit", change: credit-coalescing }
       - { match: "preserves response Content-Length 2 for \"a\"", role: client, prototype: false, change: content-length }
       - { match: "preserves response Content-Length 0 for \"a\"", role: client, prototype: false, change: content-length }
       - { match: "preserves response Content-Length \"+3\" for \"abc\"", role: client, prototype: false, change: content-length }
