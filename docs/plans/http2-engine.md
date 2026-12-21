@@ -2292,10 +2292,17 @@ behind the seam.
   engine's reads and its frame output, so a `FrameGate` sees every frame,
   PING ACKs included, and `server_stream` builds stream 1 from a peer's
   HEADERS. Every probe uses the engine's or adapter's own objects; none
-  needed a change to either. The dual-engine server set, without
-  `resource_retirement_ownership_spec.rb` (below), is 841 examples. On the
-  owned engine 84 of them fail on Ruby 3.4.12 and 4.0.9, the same examples on
-  both. Each was read at its failure:
+  needed a change to either, and one prepend only records the body each
+  response's output reads. A probe that injects a frame write's failure
+  runs inside the engine's handling of it, and gRPC trailers go through the
+  adapter's own output. Two reach past the engine's public API:
+  `queue_refusal` pushes a RST_STREAM onto the model's control queue, which
+  only the private `refuse` does, without a result; and `around_ping` and
+  `on_reset_received` take the frame the reader's step applies from that
+  step's block, failing the connection if it stops naming one. An engine
+  hook for each would replace them. The dual-engine server set is 862
+  examples. On the owned engine 88 of them fail on Ruby 3.4.12 and 4.0.9,
+  the same examples on both. Each was read at its failure:
 
   | Phase | Cause | Examples | Files |
   | --- | --- | --- | --- |
@@ -2306,6 +2313,7 @@ behind the seam.
   | 2b | Keepalive's `control_timeout` and the 100 ms control write | 10 | `server_keepalive_spec.rb` |
   | 2b | Rack fallback delivery and close errors, HEAD | 10 | `fallback_delivery_window_spec.rb` (7), `fallback_close_retirement_spec.rb` (2), `host_fallback_spec.rb` |
   | 2b | Retirement beyond abort | 13 | `retirement_reader_spec.rb` (4), `resource_retirement_spec.rb` (3), `retirement_output_finish_spec.rb` (2), `resource_retirement_consumers_spec.rb` (2), `retirement_window_update_spec.rb`, `retirement_early_output_spec.rb` |
+  | 2b | A writer that enters after retirement is not refused: the engine has no writer entry for callers, which today's `synchronize` is | 4 | `resource_retirement_ownership_spec.rb` |
   | 2b | Admission at HEADERS | 2 | `server_keepalive_spec.rb` |
   | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | `header_list_size_spec.rb` |
   | 2b | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | `soak_harness_spec.rb` |
@@ -2327,7 +2335,7 @@ behind the seam.
     is 2b's to decide.
   - `host_fallback_spec.rb:173`: the adapter reports a peer's NO_ERROR reset
     of an unsent body as code 0; today's engine reports STREAM_CLOSED (5).
-  - `server_keepalive_spec.rb:1558`: at HEADERS refusal the owned engine
+  - `support/server_keepalive_examples.rb:1558`: at HEADERS refusal the owned engine
     returns 40,000 bytes of connection credit where today's returns 32,768,
     which fits the approved `connection-credit` change if Jim extends it.
 
@@ -2336,37 +2344,31 @@ behind the seam.
   reject and starts no worker, so 2b either counts that stream another way or
   states owned's expectation.
 
-  Outside the set, the seven client-role examples that failed with the owned
+  The seven client-role examples outside the set that failed with the owned
   Host (`retirement_reader_spec.rb`, `dynamic_receive_window_spec.rb`,
   `connection_credit_spec.rb`) were probe errors, as was the both-role
-  `dynamic_receive_window_spec.rb` example of a Transport's BDP PINGs. The
-  probe's lifecycle events asked only the selected engine, so the
-  Transport's reader went unseen, and `bandwidth_ping` gave the owned
-  server's payload where the Transport's was meant. All eight pass on owned;
-  their inventory entries stand. The `upstream_contract_spec.rb` example
-  that fails on owned counts upstream's frame guards on both ends, and it is
-  `engine: upstream`, as the inventory says, so it is not in the owned set.
+  `dynamic_receive_window_spec.rb` example of a Transport's BDP PINGs, which
+  is in the set. The probe's lifecycle events asked only the selected
+  engine, so the Transport's reader went unseen, and `bandwidth_ping` gave
+  the owned server's payload where the Transport's was meant. All eight pass
+  on owned; their inventory entries stand. The `upstream_contract_spec.rb`
+  example that fails on owned counts upstream's frame guards on both ends,
+  and it is `engine: upstream`, as the inventory says, so it is not in the
+  owned set.
 
-  `resource_retirement_ownership_spec.rb` still hangs, at one example only:
-  run alone with a 45-second bound, 28 of its 29 examples pass on owned, and
-  each of three whole-file orders stops at "keeps a removed writer owned
-  during reentry and refuses a new writer". Its writer holds the frame guard
-  (`hold_writes`, the engine's `transmit`) and calls `Resource#abort` inside
-  it; the engine's close waits for the guard's holder to leave, so neither
-  ends. The example passes on today's engine. Whether owned keeps that
-  contract or the example becomes `engine: upstream` is 2b's to decide.
+  `resource_retirement_ownership_spec.rb` no longer hangs, so the set
+  includes it. The hang was the probe's: its `hold_writes` held the guard
+  without registering the task as a writer, as today's `synchronize` does,
+  so a holder's own `Resource#abort` waited for itself. Each of three orders
+  of the file now ends with the four failures in the table.
 
   Also for 2b: a peer's GOAWAY on a connection with no open streams ends
   `accept`, so the resource aborts at once instead of waiting for the peer's
   EOF as today's engine does (read from the code, not reproduced).
 
-  Two phase 2b items must be done before [phase 4](#phase-4-gono-go-and-the-server-flip)
-  flips the default:
-
-  - The session's `REFUSAL` resets with CANCEL on the owned engine, not
-    REFUSED_STREAM, so clients do not retry a refused request.
-  - An example of `resource_retirement_ownership_spec.rb`, a guard holder's
-    abort, does not end on the owned engine.
+  One phase 2b item must be done before [phase 4](#phase-4-gono-go-and-the-server-flip)
+  flips the default: the session's `REFUSAL` resets with CANCEL on the owned
+  engine, not REFUSED_STREAM, so clients do not retry a refused request.
 
   The owned Connect conformance flake, `request-exceeds-server-limit` (server
   stream), came from the engine's former reset for a request body short of

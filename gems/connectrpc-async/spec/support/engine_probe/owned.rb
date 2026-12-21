@@ -11,9 +11,11 @@ module EngineProbe
   # needs it fails with NoMethodError and lands in the phase 2 work list
   # (docs/plans/http2-engine.md).
   #
-  # Hooks extend the adapter's objects or the engine's, as Upstream's do, and
-  # leave the library's code alone. Those on the engine's model run inside one
-  # of its steps, where nothing may yield.
+  # Hooks extend the adapter's objects or the engine's, as Upstream's do. The
+  # one change to a class, RecordOutput below, only records what `respond`
+  # gets. The blocks of on_stream_created, on_body_data, on_credit_returned
+  # and the hooks on the engine's model run inside one of its steps, where
+  # nothing may yield.
   #
   # Other packages load this file without the engine gem, so nothing here
   # names it before an owned connection exists.
@@ -41,7 +43,7 @@ module EngineProbe
       def loaded? = AsyncHelpers::INTERNAL::H2.const_defined?(:Owned, false)
 
       def connection?(object) = loaded? && object.is_a?(adapter::Connection)
-      def stream?(object) = loaded? && object.is_a?(adapter::Stream)
+      def stream?(object) = loaded? && (object.is_a?(adapter::Stream) || object.is_a?(Refused))
       def body?(object) = loaded? && object.is_a?(adapter::Input)
       def server?(connection) = connection?(connection)
 
@@ -157,13 +159,16 @@ module EngineProbe
       def writer_tasks = @connection.writer_tasks
       def waiting_writers = engine.instance_variable_get(:@guard).waiting.size
 
-      # The block runs as a writer that commits no frame. As on upstream, the
-      # writer holding the guard enters again at once.
+      # The block runs as a writer that commits no frame. Passing a stream
+      # registers the task among the engine's writers, as upstream's
+      # `synchronize` does; with no frame committed it is never written to.
+      # The writer holding the guard enters again at once, since the engine's
+      # guard is not reentrant. Unlike upstream's, nothing refuses a writer
+      # after retirement: the engine has no such entry for callers.
       def hold_writes
         return yield if engine.instance_variable_get(:@callbacks).writer.equal?(Fiber.current)
-        raise IOError, "HTTP/2 connection closed" if @connection.resource&.finished?
 
-        engine.transmit do
+        engine.transmit(:hold_writes) do
           yield
           nil
         end
@@ -174,6 +179,8 @@ module EngineProbe
 
       # Queued in the engine's control queue as a RST_STREAM it owes, written
       # in turn with the others. Resolves false if the connection ends first.
+      # The model drops a frame queued after its end without settling it, so
+      # that case resolves here.
       def queue_refusal(stream_id)
         written = Async::Promise.new
         engine.step do
@@ -195,13 +202,15 @@ module EngineProbe
       end
 
       # Control frames as well as DATA, inside the write guard. A header block
-      # passes unseen, as on upstream.
+      # passes unseen, as on upstream. The block runs where the engine writes
+      # to the transport, so what it raises fails the frame as a socket's
+      # error would, and a write it holds counts against the write timeout.
       def around_frame(&block)
-        hook_engine do
-          define_method(:write_frame) do |frame, stream|
-            next super(frame, stream) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+        Owned.intercept(transport) do
+          define_method(:write) do |frame|
+            next super(frame) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
 
-            block.call(frame, -> { super(frame, stream) })
+            block.call(frame, -> { super(frame) })
           end
         end
       end
@@ -240,16 +249,16 @@ module EngineProbe
         end
       end
 
-      # The adapter's stream for each request the engine admits, refused ones
-      # excepted, before any of its DATA. The engine holds the adapter's
-      # `admit` as a Method, so this hooks the engine's side of the call.
+      # The adapter's stream for each request the engine admits, and a
+      # Refused one for each it refuses, before any of its DATA. The engine
+      # holds the adapter's `admit` as a Method, so this hooks the engine's
+      # side of the call.
       def on_stream_created(&block)
         live = @connection.instance_variable_get(:@live)
         Owned.intercept(h2.instance_variable_get(:@dispatch)) do
           define_method(:admit) do |state|
-            super(state).tap do |admitted|
-              stream = admitted && live[state.handle]
-              block.call(stream) if stream
+            super(state).tap do
+              block.call(live[state.handle] || Refused.new(state.handle)) if state.handle
             end
           end
         end
@@ -280,20 +289,28 @@ module EngineProbe
       def hook_engine(&) = Owned.intercept(engine, &)
 
       # Yields each frame the reader read and a proc that applies it. The
-      # reader applies a frame in the next step it takes, a block whose
-      # `frame` is that frame. A second step with it, which fails the
-      # connection after the first raised, is not yielded.
+      # engine reports each frame to its observer, then applies it in the
+      # reader's next step, a block whose `frame` is that frame. A step that
+      # follows a report without one fails the connection, so a renamed
+      # variable cannot leave these probes silently blind.
       def around_apply(&block)
         reader = -> { engine.reader }
-        applied = nil
+        read = false
+        Owned.intercept(engine.instance_variable_get(:@observer)) do
+          define_method(:frame_received) do |*arguments|
+            read = true if Async::Task.current.equal?(reader.call)
+            super(*arguments)
+          end
+        end
         hook_engine do
           define_method(:step) do |&change|
-            scope = change.binding
-            frame = scope.local_variable_get(:frame) if scope.local_variable_defined?(:frame)
-            next super(&change) unless frame && !frame.equal?(applied) && Async::Task.current.equal?(reader.call)
+            next super(&change) unless read && Async::Task.current.equal?(reader.call)
 
-            applied = frame
-            block.call(frame, -> { super(&change) })
+            read = false
+            scope = change.binding
+            raise "the reader's step names no frame" unless scope.local_variable_defined?(:frame)
+
+            block.call(scope.local_variable_get(:frame), -> { super(&change) })
           end
         end
       end
@@ -305,6 +322,12 @@ module EngineProbe
       def queued_connection_credit
         model.instance_variable_get(:@receive_credit_queued) ? model.instance_variable_get(:@receive_credit) : 0
       end
+    end
+
+    # The engine's stream of a request that the adapter refused, which has no
+    # adapter stream. Its probe sees what the engine gives that stream.
+    Refused = Struct.new(:engine) do
+      def id = engine.id
     end
 
     # A server stream.
@@ -341,8 +364,15 @@ module EngineProbe
 
       def grpc! = @stream.instance_variable_set(:@grpc, true)
 
-      # Through the adapter's own head write, which checks gRPC fields.
-      def send_fields(fields, end_stream: false) = @stream.send(:write_head, fields, end_stream)
+      # A block with a :status goes through the adapter's head write, and one
+      # without, trailers, through its output of an empty body, which `respond`
+      # gives a closing promise first. Each checks gRPC fields as a response's.
+      def send_fields(fields, end_stream: false)
+        return @stream.send(:write_head, fields, end_stream) if fields.any? { |name, _| name == ":status" }
+
+        @stream.instance_variable_set(:@closing, ::Async::Promise.new)
+        @stream.send(:output, ::Protocol::HTTP::Body::Buffered.new([]), fields)
+      end
 
       def input = @stream.instance_variable_get(:@input)
       def output_task = @stream.output_task
@@ -361,13 +391,19 @@ module EngineProbe
         hook_engine { define_method(:receive) { |content| block.call(content.bytesize).then { super(content) } } }
       end
 
-      # Each read that consumes content, in the engine's step.
+      # Each read that consumes content, and a close that discards what is
+      # still buffered, in the engine's step.
       def on_credit_returned(&block)
         target = state
         Owned.intercept(engine_model) do
           define_method(:consume) do |stream, bytes|
             block.call if stream.equal?(target)
             super(stream, bytes)
+          end
+          define_method(:discard) do |stream|
+            block.call if stream.equal?(target) && !stream.discarding? &&
+                          stream.instance_variable_get(:@unconsumed).positive?
+            super(stream)
           end
         end
       end
@@ -403,12 +439,16 @@ module EngineProbe
 
       def fail_write(error) = hook { define_method(:write) { |*| raise error } }
 
-      # Collects each header block the adapter gives the engine, and writes
-      # none.
+      # Collects each header or trailer block the adapter gives the engine,
+      # and writes none.
       def capture_header_blocks
         blocks = []
         hook_engine do
           define_method(:write_headers) do |fields, **|
+            blocks << fields
+            nil
+          end
+          define_method(:write_trailers) do |fields|
             blocks << fields
             nil
           end

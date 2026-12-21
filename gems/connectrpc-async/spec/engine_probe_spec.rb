@@ -52,6 +52,10 @@ RSpec.describe EngineProbe do
   it "puts a swapped socket under a host connection's control frames and reads" do
     reactor do |task|
       gate = FrameGate.new(nil, frame_type: Protocol::HTTP2::PingFrame::TYPE, flags: Protocol::HTTP2::ACKNOWLEDGEMENT)
+      read = String.new
+      gate.define_singleton_method(:read_nonblock) do |*arguments, **options|
+        __getobj__.read_nonblock(*arguments, **options).tap { |bytes| read << bytes if bytes.is_a?(String) }
+      end
       on_server_connection do |connection|
         gate.__setobj__(connection.resource.socket)
         engine_probe(connection).socket = gate
@@ -74,7 +78,7 @@ RSpec.describe EngineProbe do
           break frame if frame.is_a?(Protocol::HTTP2::PingFrame) && frame.acknowledgement?
         end
       end
-      expect([acknowledged.unpack, gate.written?]).to eq(["swapped!", true])
+      expect([acknowledged.unpack, gate.written?, read.include?("swapped!")]).to eq(["swapped!", true, true])
     ensure
       AsyncHelpers::INTERNAL.raw_close(raw) if raw
       host&.close(grace: 0)
