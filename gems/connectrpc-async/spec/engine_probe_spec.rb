@@ -46,4 +46,42 @@ RSpec.describe EngineProbe do
       host&.close(grace: 0)
     end
   end
+
+  # The engine answers a PING from its own control writer, and reads the
+  # peer's frames, through the socket that the probe swapped in.
+  it "puts a swapped socket under a host connection's control frames and reads" do
+    reactor do |task|
+      gate = FrameGate.new(nil, frame_type: Protocol::HTTP2::PingFrame::TYPE, flags: Protocol::HTTP2::ACKNOWLEDGEMENT)
+      read = String.new
+      gate.define_singleton_method(:read_nonblock) do |*arguments, **options|
+        __getobj__.read_nonblock(*arguments, **options).tap { |bytes| read << bytes if bytes.is_a?(String) }
+      end
+      on_server_connection do |connection|
+        gate.__setobj__(connection.resource.socket)
+        engine_probe(connection).socket = gate
+        gate.armed = true
+      end
+      host = ConnectRPC::Async::Host.new(server: server).start
+      raw = IO::Endpoint.tcp("127.0.0.1", host.port).connect
+      peer = Protocol::HTTP2::Framer.new(IO::Stream(raw))
+      peer.write_connection_preface
+      peer.write_frame(Protocol::HTTP2::SettingsFrame.new.tap { |settings| settings.pack([]) })
+      ping = Protocol::HTTP2::PingFrame.new
+      ping.pack("swapped!")
+      peer.write_frame(ping)
+      peer.flush
+      task.with_timeout(2) { gate.started.dequeue }
+      gate.release.enqueue(true)
+      acknowledged = task.with_timeout(2) do
+        loop do
+          frame = peer.read_frame
+          break frame if frame.is_a?(Protocol::HTTP2::PingFrame) && frame.acknowledgement?
+        end
+      end
+      expect([acknowledged.unpack, gate.written?, read.include?("swapped!")]).to eq(["swapped!", true, true])
+    ensure
+      AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      host&.close(grace: 0)
+    end
+  end
 end

@@ -420,7 +420,7 @@ RSpec.describe "HTTP/2 dynamic receive windows" do
       server = host_connection(host)
       bdp = lambda do |frame, ack|
         frame.is_a?(Protocol::HTTP2::PingFrame) && frame.acknowledgement? == ack &&
-          frame.unpack == bdp_ping
+          frame.unpack == bandwidth_ping(:client)
       end
       probes = []
       acks = []

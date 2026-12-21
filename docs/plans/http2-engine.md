@@ -2246,9 +2246,9 @@ behind the seam.
 - **Not done (phase 2):** receive window growth (windows stay static), two-phase
   drains, `ServerKeepalive` enforcement, `control_timeout` and the 100 ms
   control write, the Rack fallback's delivery order, HEAD and its body close,
-  gRPC-Web, the gRPC field limits on outgoing heads and trailers (incoming
-  request trailers are checked), raw-first retirement beyond abort, and the
-  spec probes listed under [phases 2a and 2b](#phases-2a-and-2b-server-parity).
+  gRPC-Web, raw-first retirement beyond abort, and the receive window spec
+  probes listed under [phases 2a and 2b](#phases-2a-and-2b-server-parity).
+  The gRPC field limits on outgoing heads and trailers pass their examples.
   Body timeouts work on the write and the read, but not with today's deadline
   and sibling rules.
 - **Evidence** (2026-12-21, Ruby 3.4.12 unless stated): the prototype set
@@ -2283,57 +2283,113 @@ behind the seam.
   or are rebuilt are `ReceiveWindows` (209 measured lines), `BDPEstimator`
   (96), `WriteWatchdog` (107), `ResponseOutput` (95), and `HeadBody` with
   `RequestStream` (192), about 700 in all, plus adapter code.
-- **Work list from phase 1b.** The dual-engine server set is 861 examples. On
-  the owned engine 147 of them fail on Ruby 3.4.12 and 148 on 4.0.9; the
-  difference is in `resource_retirement_ownership_spec.rb`, which each run
-  left at a different example (below). By cause, on 3.4.12:
+- **Work list from phase 2's probe.** The spec probe is complete: the owned
+  side has every probe the dual-engine examples call, except the receive
+  window ones that 2a builds (`BANDWIDTH_PING`, `grows_windows?`,
+  `bandwidth_estimate`, `receive_window_limit`, `freeze_bandwidth_clock`,
+  `announced_stream_window`, `receive_window_target`,
+  `stream_receive_window`). Its `socket=` now replaces the socket under the
+  engine's reads and its frame output, so a `FrameGate` sees every frame,
+  PING ACKs included, and `server_stream` builds stream 1 from a peer's
+  HEADERS. Every probe uses the engine's or adapter's own objects; none
+  needed a change to either, and one prepend only records the body each
+  response's output reads. A probe that injects a frame write's failure
+  runs inside the engine's handling of it, and gRPC trailers go through the
+  adapter's own output. The probe file may use the engine's internals (Jim,
+  2026-12-21), so an engine refactor can break it. Most hooks wrap a method:
+  `around_read`, `after_data` and `on_credit_wait` a private one of the
+  engine, and `around_frame`, `after_flush`, `on_frame_read`,
+  `on_stream_created` and `on_credit_returned` one of its internal
+  transport, dispatch or model. Others, such as `socket=` and
+  `queued_control_frames`, read or set instance variables. Two go further:
+
+  - `queue_refusal` pushes a RST_STREAM onto the model's control queue. An
+    engine method such as `refuse(stream_id)`, which reports whether the
+    reset was written, would replace it; the model's own `refuse` is private
+    and reports nothing.
+  - `around_ping` and `on_reset_received` take the frame that the reader's
+    step applies from that step's block, and fail the connection if it stops
+    naming one. A method of the engine that applies one frame, such as
+    `apply(frame)`, which the reader calls and a probe can wrap, would
+    replace that. The observer cannot: it may not wait, and its
+    `frame_received` has no payload.
+
+  The dual-engine server set is 862 examples. On the owned engine 88 of them
+  fail on Ruby 3.4.12 and 4.0.9, the same examples on both. Each was read at
+  its failure:
 
   | Phase | Cause | Examples | Files |
   | --- | --- | --- | --- |
-  | 2a | Receive window growth | 8 | `dynamic_receive_window_spec.rb` |
-  | 2a | Two-phase drains | 20 | `server_keepalive_spec.rb` (graceful drains), `wire_drain_spec.rb` |
-  | 2a | PING enforcement and a PING after the final GOAWAY | 6 | `server_keepalive_spec.rb` |
-  | 2b | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 37 | `server_keepalive_spec.rb` (write and body progress), `server_data_credit_spec.rb`, `host_fallback_spec.rb` |
-  | 2b | Rack fallback delivery order, HEAD | 18 | `fallback_close_retirement_spec.rb`, `fallback_delivery_window_spec.rb`, `host_fallback_spec.rb` |
-  | 2b | Retirement beyond abort, teardown failures | 21 | `resource_retirement*_spec.rb`, `retirement_*_spec.rb`, `teardown_outcome_spec.rb`, `stream_cleanup_spec.rb` |
-  | 2b | Outgoing gRPC field limits | 12 | `grpc_outgoing_fields_spec.rb` |
+  | 2a | Receive window growth: windows stay static, and the probes above | 9 | `dynamic_receive_window_spec.rb` (7), `receive_window_spec.rb`, `server_keepalive_spec.rb` (growth SETTINGS) |
+  | 2a | Two-phase drains | 13 | `server_keepalive_spec.rb` (12), `wire_drain_spec.rb` |
+  | 2a | The too_many_pings GOAWAY of a read goes out in a second control write, after the ACKs | 1 | `server_keepalive_spec.rb` |
+  | 2b | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 14 | `server_keepalive_spec.rb` (10), `server_data_credit_spec.rb` (2), `host_fallback_spec.rb`, `fallback_delivery_window_spec.rb` |
+  | 2b | Keepalive's `control_timeout` and the 100 ms control write | 10 | `server_keepalive_spec.rb` |
+  | 2b | Rack fallback delivery and close errors, HEAD | 10 | `fallback_delivery_window_spec.rb` (7), `fallback_close_retirement_spec.rb` (2), `host_fallback_spec.rb` |
+  | 2b | Retirement beyond abort | 13 | `retirement_reader_spec.rb` (4), `resource_retirement_spec.rb` (3), `retirement_output_finish_spec.rb` (2), `resource_retirement_consumers_spec.rb` (2), `retirement_window_update_spec.rb`, `retirement_early_output_spec.rb` |
+  | 2b | A writer that enters after retirement is not refused: the engine has no writer entry for callers, which today's `synchronize` is | 4 | `resource_retirement_ownership_spec.rb` |
+  | 2b | Admission at HEADERS | 2 | `server_keepalive_spec.rb` |
   | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | `header_list_size_spec.rb` |
-  | 2b | Admission at HEADERS (probes) | 5 | `server_keepalive_spec.rb` |
-  | 2b | Reader fairness fixtures | 7 | `reader_fairness_spec.rb` |
-  | 2b | The lifecycle campaign's sampler, which reads today's engine | 5 | `soak_harness_spec.rb` |
+  | 2b | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | `soak_harness_spec.rb` |
   | 2b | A forbidden request trailer is dropped, not reset | 1 | `server_request_fields_spec.rb` |
   | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | `backend_headers_spec.rb` |
-  | 2a | `announced_stream_window` probe | 1 | `receive_window_spec.rb` |
 
-  About 40 of them stop at a probe that `engine_probe/owned.rb` does not have
-  yet (`around_request_cleanup`, `around_frame`, `on_stream_created`,
-  `on_dispose` and others), and about 30 at a `FrameGate` that never sees its
-  frame. The probe's `socket=` replaces the transport's socket but not the
-  one its frame output writes to, which correction batch 3 found when a gate
-  missed a PING's ACK; whether the gate is the only cause is not known. Their
-  behaviour on the owned engine is not known yet.
-  `resource_retirement_ownership_spec.rb` does not finish within 300 seconds:
-  one of its examples, a different one with each order, never ends, so the
-  whole suite hangs there; the owned lane runs only the prototype set until
-  then. Its count in the table is of the examples that ran. Outside the set, seven
-  client-role examples whose server is now the owned Host fail
-  (`retirement_reader_spec.rb`, `dynamic_receive_window_spec.rb`,
-  `connection_credit_spec.rb`), so their inventory entries need a look in 2a,
-  as do an `upstream_contract_spec.rb` example and the probe's own
-  `server_stream`, which the owned engine cannot build without a peer's
-  HEADERS.
+  The examples that failed at a missing probe or a gate that never fired
+  now fail, where they still do, at the behaviour they test: drains wait out
+  the keepalive timeout or the grace, control frames wait 60 seconds behind
+  a held write instead of 20, and body bounds start twice. The outgoing gRPC
+  field limits (12 examples), reader fairness (5), teardown outcomes and
+  stream cleanup pass on owned. Three causes need a decision rather than
+  code, and are findings, not bugs:
+
+  - `fallback_delivery_window_spec.rb:371` (4 examples): a reset read while
+    a stream's END_STREAM DATA or trailers flush leaves the engine's
+    outcome `:complete`, decided when END_STREAM was committed, so the
+    body's close gets nil instead of the reset. Which one the Rack body sees
+    is 2b's to decide.
+  - `host_fallback_spec.rb:173`: the adapter reports a peer's NO_ERROR reset
+    of an unsent body as code 0; today's engine reports STREAM_CLOSED (5).
+  - `support/server_keepalive_examples.rb:1558`: at HEADERS refusal the
+    owned engine returns 40,000 bytes of connection credit where today's
+    returns 32,768, which fits the approved `connection-credit` change if Jim
+    extends it.
+
+  `header_list_size_spec.rb:433` and `:480` wait for a worker that writes
+  the 431 under the frame guard; the owned engine writes it through its own
+  reject and starts no worker, so 2b either counts that stream another way or
+  states owned's expectation.
+
+  The seven client-role examples outside the set that failed with the owned
+  Host (`retirement_reader_spec.rb`, `dynamic_receive_window_spec.rb`,
+  `connection_credit_spec.rb`) were probe errors, as was the both-role
+  `dynamic_receive_window_spec.rb` example of a Transport's BDP PINGs, which
+  is in the set. The probe's lifecycle events asked only the selected
+  engine, so the Transport's reader went unseen, and `bandwidth_ping` gave
+  the owned server's payload where the Transport's was meant. All eight pass
+  on owned; their inventory entries stand. The `upstream_contract_spec.rb`
+  example that fails on owned counts upstream's frame guards on both ends,
+  and it is `engine: upstream`, as the inventory says, so it is not in the
+  owned set.
+
+  `resource_retirement_ownership_spec.rb` no longer hangs, so the set
+  includes it. The hang was the probe's: its `hold_writes` held the guard
+  without registering the task as a writer, as today's `synchronize` does,
+  so a holder's own `Resource#abort` waited for itself. Each of three orders
+  of the file now ends with the four failures in the table. The example that
+  hung stops at that refusal; with one added to the probe for a trial, it
+  passed to its end, and without the registration it hung again. The four
+  show a missing seam, not how owned's writers behave: its late writer is a
+  `transmit` that commits no frame, where a stream's write checks the
+  stream's state first, and the probe lets the guard's holder enter again
+  itself, because the engine's guard is not reentrant.
 
   Also for 2b: a peer's GOAWAY on a connection with no open streams ends
   `accept`, so the resource aborts at once instead of waiting for the peer's
   EOF as today's engine does (read from the code, not reproduced).
 
-  Two phase 2b items must be done before [phase 4](#phase-4-gono-go-and-the-server-flip)
-  flips the default:
-
-  - The session's `REFUSAL` resets with CANCEL on the owned engine, not
-    REFUSED_STREAM, so clients do not retry a refused request.
-  - An example of `resource_retirement_ownership_spec.rb` does not end on the
-    owned engine.
+  One phase 2b item must be done before [phase 4](#phase-4-gono-go-and-the-server-flip)
+  flips the default: the session's `REFUSAL` resets with CANCEL on the owned
+  engine, not REFUSED_STREAM, so clients do not retry a refused request.
 
   The owned Connect conformance flake, `request-exceeds-server-limit` (server
   stream), came from the engine's former reset for a request body short of
