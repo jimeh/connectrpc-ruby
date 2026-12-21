@@ -177,12 +177,8 @@ module EngineProbe
 
   # One of the server engine's fixed bounds, and its replacement for this
   # example; see Upstream::BOUNDS.
-  # An owner may be named, for an engine that is not always loaded.
-  def engine_bound(name)
-    EngineProbe.selected::BOUNDS.fetch(name).then { |owner, constant| Object.const_get(owner.to_s).const_get(constant) }
-  end
-
-  def stub_engine_bound(name, value) = stub_const(EngineProbe.selected::BOUNDS.fetch(name).join("::"), value)
+  def engine_bound(name) = EngineProbe.selected.bound(name)
+  def stub_engine_bound(name, value) = EngineProbe.selected.stub_bound(self, name, value)
 
   # Whether the selected server engine makes the approved change `name` to
   # the running example, which then states the engine's own expectation.

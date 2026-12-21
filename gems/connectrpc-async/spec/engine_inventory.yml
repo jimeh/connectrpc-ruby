@@ -171,6 +171,7 @@ files:
     except:
       - { match: "counts a connection made late", role: server }
       - { match: "records a host's connection before", role: server }
+      - { match: "puts a swapped socket under", role: server, peer: raw, engine: any }
   fallback_close_retirement_spec.rb:
     role: server
     peer: async-http
