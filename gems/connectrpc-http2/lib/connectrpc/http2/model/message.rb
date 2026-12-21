@@ -41,7 +41,8 @@ module ConnectRPC
         def fits?(bytes) = @expected.nil? || @size + bytes <= @expected
 
         # Whether `bytes` more content, the last of it if `ended`, matches the
-        # content-length exactly, as a message we send must.
+        # content-length exactly: what we send, and a head that ends the
+        # message.
         def accepts?(bytes, ended)
           return true unless @expected
 
@@ -55,7 +56,7 @@ module ConnectRPC
           @phase = :done
           return unless @expected && @size < @expected
 
-          @error = Error.new("Content ended after #{@size} bytes, short of its content-length of #{@expected}")
+          @error = ContentLengthError.new(declared: @expected, received: @size)
         end
       end
     end

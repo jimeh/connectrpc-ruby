@@ -34,8 +34,8 @@ module ConnectRPC
       # Up to 16 KiB of content, or nil at its end. Lets the peer send as much
       # again. Content that arrived before the peer's END_STREAM is still
       # returned after a reset, and dropped if the reset came first. Content
-      # that ended short of its content-length raises Error after its last
-      # byte, and the stream goes on, as in Go.
+      # that ended short of its content-length raises ContentLengthError after
+      # its last byte, and the stream goes on, as in Go.
       def read(timeout: nil)
         await_content(timeout)
         raise StateError, "The stream's content is no longer read" if @unwanted

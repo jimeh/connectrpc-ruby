@@ -3,8 +3,7 @@
 module ConnectRPC
   module HTTP2
     # Every error this gem raises or records, except ArgumentError for an
-    # argument that is never valid. Raised on its own for content that ended
-    # short of its content-length, which resets nothing.
+    # argument that is never valid.
     class Error < StandardError; end
 
     # An error with an HTTP/2 error code (see ErrorCode).
@@ -29,6 +28,20 @@ module ConnectRPC
 
     # One stream was reset or refused. The connection is not affected.
     class StreamError < CodedError; end
+
+    # The peer's content ended short of its content-length. The stream was
+    # not reset, as in Go, so a response can still follow. Content past the
+    # length is a StreamError instead.
+    class ContentLengthError < Error
+      # The content-length, and the bytes of content that arrived.
+      attr_reader :declared, :received
+
+      def initialize(declared:, received:)
+        super("Content ended after #{received} bytes, short of its content-length of #{declared}")
+        @declared = declared
+        @received = received
+      end
+    end
 
     # The connection cannot take this new stream, now or ever. Nothing was sent.
     class UnavailableError < Error; end

@@ -139,14 +139,15 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
         "DATA" => ->(peer) { peer.data(1, "", end_stream: true) },
         "trailers" => ->(peer) { peer.headers(1, trailers, end_stream: true) }
       }.each do |name, send|
-        it "ends content that #{name} end short without a reset, and records the error for its read" do
+        it "ends content short of its length at #{name} with END_STREAM without a reset, and records the error" do
           peer, stream = open_stream(role, [*head, length[3]])
           peer.data(1, "ab")
           send.call(peer)
           expect([stream.state, stream.remote_ended?, stream.error]).to eq([:half_closed_remote, true, nil])
           expect(peer.take_events).to eq([[:data, 1, "ab"], [:remote_ended, 1]])
-          expect(stream.incoming.error).to be_an_instance_of(ConnectRPC::HTTP2::Error)
-            .and have_attributes(message: "Content ended after 2 bytes, short of its content-length of 3")
+          expect(stream.incoming.error).to be_an_instance_of(ConnectRPC::HTTP2::ContentLengthError)
+            .and have_attributes(declared: 3, received: 2,
+                                 message: "Content ended after 2 bytes, short of its content-length of 3")
           expect_resets(peer)
           expect_open(peer)
         end

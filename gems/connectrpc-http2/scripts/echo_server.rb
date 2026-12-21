@@ -104,17 +104,14 @@ class EchoServer
     stream.write_trailers(copy(stream))
   end
 
-  # Echoes the request's content, and returns its trailers to send back. For
-  # content that ended short of its content-length, which raises Error itself
-  # rather than one of its subclasses, returns that error instead.
+  # Echoes the request's content, and returns its trailers to send back, or
+  # the error for content that ended short of its content-length.
   def copy(stream)
     while (bytes = stream.read(timeout: 60))
       stream.write(bytes, timeout: 60)
     end
     (stream.trailers || []).map { |name, value| ["x-echo-#{name}", value] }
-  rescue HTTP2::Error => e
-    raise unless e.instance_of?(HTTP2::Error)
-
+  rescue HTTP2::ContentLengthError => e
     [["x-echo-error", e.message]]
   end
 

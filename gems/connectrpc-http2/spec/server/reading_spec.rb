@@ -283,10 +283,10 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "reading" do
           expect(stream.read).to eq("abc")
           message = "Content ended after 3 bytes, short of its content-length of 10"
           raised = nil
-          expect { stream.read }.to raise_error(http2::Error, message) { |error| raised = error }
+          expect { stream.read }.to raise_error(http2::ContentLengthError, message) { |error| raised = error }
           expect { stream.read }.to(raise_error { |error| expect(error).to be(raised) })
           expect { stream.trailers }.to(raise_error { |error| expect(error).to be(raised) })
-          expect(raised).to be_an_instance_of(http2::Error)
+          expect(raised).to have_attributes(declared: 10, received: 3)
           stream.write("rejected", end_stream: true)
           pair.peer.ping("12345678")
           expect(pair.peer.take(:ping_ack)).to eq([[:data, 1, "rejected", true], [:ping_ack, "12345678"]])
