@@ -9,7 +9,8 @@ module ConnectRPC
     # or finishing a write, or queueing a frame, only sets a deadline. The tasks
     # that run `watches` serve the connection for its lifetime. Bounds of the same
     # length share one, because a task that sleeps can miss only a deadline that
-    # is set later and is due earlier.
+    # is set later and is due earlier. A bound of zero has its own: its task can
+    # sleep until a write ends, and would miss any other.
     class WriteWatchdog
       # Watches bounds of the same length. One task calls `wait`.
       class Watch
@@ -31,7 +32,8 @@ module ConnectRPC
             left = due - @clock.now
             # Once a frame that waited past its bound is written, the next one
             # can be due before it, but not sooner than a whole bound from then.
-            next @clock.sleep([left, @timeout].min) if left.positive?
+            # With a bound of zero, the writer finds that one `overdue`.
+            next @clock.sleep(@timeout.zero? ? left : [left, @timeout].min) if left.positive?
 
             expired = @bounds.find(&:expired?) and return expired.message
           end
@@ -183,7 +185,7 @@ module ConnectRPC
         timeout = limits.control_timeout
         @queue = Queue.new(clock, timeout, pending, -> { @running }) if timeout
         bounds = [@frames, @controls, @queue].compact
-        @watches = bounds.group_by(&:timeout).each_value.map { |group| Watch.new(clock, group) }
+        @watches = share(bounds).map { |group| Watch.new(clock, group) }
       end
 
       # A control frame was queued.
@@ -207,6 +209,11 @@ module ConnectRPC
       # What to say about it if the next control frame is out of time already.
       # Its Watch may not have run since.
       def overdue = (@queue.message if @queue&.expired?)
+
+      private
+
+      # The groups of bounds that share a Watch.
+      def share(bounds) = bounds.group_by { |bound| bound.timeout.zero? ? bound : bound.timeout }.values
     end
   end
 end

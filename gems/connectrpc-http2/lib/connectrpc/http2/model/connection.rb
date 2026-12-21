@@ -41,7 +41,8 @@ module ConnectRPC
       #
       # The caller writes each frame that `publish` or a `commit_*` method
       # returns before it asks for another, then reports it with `complete` or
-      # `write_failed`. HPACK state follows the order of those calls.
+      # `write_failed`, which `settle_failed` follows. HPACK state follows the
+      # order of those calls.
       #
       # `sink` receives the events, after the state change is complete. It may
       # call back into the model. What it raises reaches the caller of the
@@ -65,6 +66,8 @@ module ConnectRPC
           # The frame from a `commit_*` method that is being written, and its
           # stream. The stream can be released before the write ends.
           @committed = @committing = nil
+          # The frame whose write failed, with its stream, until it is settled.
+          @failed = nil
           initialize_streams
           initialize_windows(limits.connection_window)
           # The sink may not be ready yet, so it is not told about these.
@@ -261,17 +264,23 @@ module ConnectRPC
         end
 
         # Writing `frame` raised `error`. It may be partly on the wire, so the
-        # connection is lost. The block, if any, runs once it is, before the
-        # frame is settled.
+        # connection is lost. The frame counts as unsettled until `settle_failed`.
         def write_failed(frame, error)
           lost = lost_error(error)
           if !@control.writing?(frame) && (stream = take_committed(frame))
             request_head = client? && frame.is_a?(::Protocol::HTTP2::HeadersFrame)
             stream.record.write_failed(lost, request_head: request_head)
           end
+          @failed = [frame, stream]
           close_connection(lost)
-          yield if block_given?
-        ensure
+        end
+
+        # Settles the frame whose write failed, if any.
+        def settle_failed
+          frame, stream = @failed
+          return unless frame
+
+          @failed = nil
           @control.complete(frame, written: false)
           settle_frame(stream) if stream
         end

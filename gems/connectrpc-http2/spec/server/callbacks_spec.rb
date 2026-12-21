@@ -246,6 +246,90 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
     end
   end
 
+  describe "after a write that failed" do
+    # What each `on_close` finds: how many hold the write guard, whether the
+    # connection is open, and whether `waiter` knows that the frame is lost.
+    def watch_close(pair, stream, waiter)
+      guard = pair.connection.instance_variable_get(:@engine).instance_variable_get(:@guard)
+      seen = []
+      stream.on_close { seen << [guard.count, pair.connection.open?, waiter.finished?] }
+      seen
+    end
+
+    # `throw` leaves from the observer, before the frame's bytes are written.
+    { "raises" => ->(*) { raise Errno::EPIPE }, "throws" => ->(*) { throw :halt, :thrown } }.each do |way, leave|
+      it "runs them without the write guard, before a waiter learns of it, if the write #{way}" do
+        reactor do |task|
+          events = RuntimeHelpers::Events.new
+          pair = connect(observer: events)
+          pair.peer.headers(1, end_stream: true)
+          stream = pair.connection.accept
+          waiter = task.async { stream.wait.end_written? }
+          seen = watch_close(pair, stream, waiter)
+          if way == "throws"
+            events.handlers[:stream_writing] = leave
+          else
+            transport = pair.connection.instance_variable_get(:@engine).instance_variable_get(:@transport)
+            transport.define_singleton_method(:write, &leave)
+          end
+          left = catch(:halt) do
+            stream.write_headers(PeerFrames::OK, end_stream: true)
+          rescue http2::ConnectionError => e
+            e.cause
+          end
+          expect(left).to eq(:thrown).or be_a(Errno::EPIPE)
+          expect([seen, waiter.wait]).to eq([[[0, false, false]], false])
+        end
+      end
+    end
+
+    it "does so for a control frame, whatever they raise" do
+      reactor do |task|
+        pair = connect
+        stream = open_stream(pair)
+        transport = pair.connection.instance_variable_get(:@engine).instance_variable_get(:@transport)
+        failing = Async::Promise.new
+        transport.define_singleton_method(:write) do |_|
+          failing.wait
+          raise Errno::EPIPE
+        end
+        pair.connection.ping("12345678")
+        waiter = task.async { pair.connection.flush }
+        seen = watch_close(pair, stream, waiter)
+        stream.on_close { raise "from a callback" }
+        expect(seen).to eq([])
+        expect do
+          failing.resolve(true)
+          waiter.wait
+        end.to output(/a callback raised after the connection ended: from a callback/).to_stderr
+        expect([seen, waiter.wait]).to eq([[[0, false, false]], false])
+      end
+    end
+
+    it "does so for a cancelled write that others wait behind" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384)
+        open_windows(pair)
+        stream = open_stream(pair)
+        other = open_stream(pair, 3)
+        writer = block_writer(pair, stream)
+        others = Array.new(2) do
+          task.async do
+            other.write("x")
+          rescue http2::ConnectionError
+            :lost
+          end
+        end
+        waiter = task.async { stream.wait.result }
+        seen = watch_close(pair, stream, waiter)
+        2.times { writer.cancel }
+        writer.wait
+        expect([seen, waiter.wait]).to eq([[[0, false, false]], :connection_lost])
+        expect(others.map(&:wait)).to eq(%i[lost lost])
+      end
+    end
+  end
+
   it "refuses the stream when admit returns false or raises" do
     [->(_) { false }, ->(_) { raise "no" }].each_with_index do |admit, index|
       reactor do

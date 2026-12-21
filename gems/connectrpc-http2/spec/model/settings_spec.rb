@@ -273,6 +273,7 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "settings" do
       available = []
       peer.sink.handlers[:writable] = -> { available << peer.model.available? }
       peer.model.write_failed(peer.model.publish, Errno::EPIPE.new)
+      peer.model.settle_failed
       expect([available, peer.model.stream_count]).to eq([[false], 0])
     end
 

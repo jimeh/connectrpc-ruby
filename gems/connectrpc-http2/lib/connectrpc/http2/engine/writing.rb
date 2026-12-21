@@ -27,7 +27,7 @@ module ConnectRPC
           end
         ensure
           @writers.delete(task)
-          run_callbacks
+          settle
         end
 
         private
@@ -40,10 +40,13 @@ module ConnectRPC
                                                     pending: -> { @model.queued - @model.settled })
         end
 
-        # What a callback raises can leave from here as well.
-        def run_callbacks
+        # Runs the callbacks, now that the guard is free, before whoever waits for
+        # a frame whose write failed learns that it is lost. So they know the
+        # connection's end by then. What a callback raises can leave from here.
+        def settle
           @callbacks.run
         ensure
+          @model.settle_failed
           @changes.wake
         end
 
@@ -59,16 +62,7 @@ module ConnectRPC
           raise
         ensure
           # There is no exception after a `throw` from the observer.
-          fail_write(frame, error || IOError.new("The write was abandoned")) unless done
-        end
-
-        # The callbacks run before whoever waits for the frame learns that it is
-        # lost, so that they find the connection's end known.
-        def fail_write(frame, error)
-          @model.write_failed(frame, error) do
-            @callbacks.writer = nil
-            run_callbacks
-          end
+          @model.write_failed(frame, error || IOError.new("The write was abandoned")) unless done
         end
 
         def put(frame, stream)

@@ -63,7 +63,9 @@ module ConnectRPC
         @highest = bandwidth if bandwidth > @highest
         return unless @sample >= BETA * @estimate && bandwidth == @highest
 
-        @estimate = [GAMMA * @sample, @limit].min
+        # A sample can meet a small or zero estimate and still not raise it.
+        grown = [GAMMA * @sample, @limit].min
+        @estimate = grown if grown > @estimate
       end
 
       private

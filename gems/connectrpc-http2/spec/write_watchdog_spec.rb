@@ -166,6 +166,56 @@ RSpec.describe ConnectRPC::HTTP2::WriteWatchdog do
     end
   end
 
+  describe "with a bound of zero" do
+    # Fails a task that sleeps on and on without the clock moving.
+    def count_sleeps(watchdog)
+      sleeps = 0
+      clock = watchdog.watches.first.instance_variable_get(:@clock)
+      sleep = clock.method(:sleep)
+      clock.define_singleton_method(:sleep) do |seconds|
+        raise "Slept for #{seconds} s again" if (sleeps += 1) > 5
+
+        sleep.call(seconds)
+      end
+      -> { sleeps }
+    end
+
+    it "sleeps until the longer write that a queued frame waits for is due" do
+      watch(control_timeout: 0) do |watchdog, advance, _, queue|
+        sleeps = count_sleeps(watchdog)
+        watchdog.started(control: false)
+        queue.call(1)
+        watchdog.queued
+        expect([advance.call(0), sleeps.call, advance.call(4.9), advance.call(0.1)]).to eq([false, 2, false, true])
+      end
+    end
+
+    it "expires at once for a queued frame, or for a write, that nothing else delays" do
+      watch(control_timeout: 0) do |watchdog, advance, _, queue|
+        queue.call(1)
+        watchdog.queued
+        expect([watchdog.overdue, advance.call(0)]).to match([/control timeout/, true])
+      end
+      watch(frame_write_timeout: 0) do |watchdog, advance|
+        watchdog.started(control: false)
+        expect(advance.call(0)).to be(true)
+      end
+    end
+
+    it "does not miss a control frame's own bound while a queued one waits for a longer write" do
+      watch(control_timeout: 0, control_write_timeout: 0) do |watchdog, advance, _, queue|
+        count_sleeps(watchdog)
+        watchdog.started(control: false)
+        queue.call(1)
+        watchdog.queued
+        expect(advance.call(1)).to be(false)
+        watchdog.finished
+        watchdog.started(control: true)
+        expect(advance.call(0)).to be(true)
+      end
+    end
+  end
+
   it "needs a task for each length of its bounds" do
     limits = ConnectRPC::HTTP2::Limits
     bounds = [limits.new, limits.new(control_timeout: 20), limits.new(control_timeout: 20, control_write_timeout: 0.1),

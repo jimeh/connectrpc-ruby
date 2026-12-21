@@ -36,6 +36,13 @@ RSpec.describe ConnectRPC::HTTP2::BandwidthEstimator do
     expect(bandwidth.starts_sample?(65_536)).to be(false)
   end
 
+  # Empty DATA needs no credit, so it can come to a window of zero.
+  it "reports growth only when the estimate rises" do
+    bandwidth = described_class.new(window: 0, limit: 100, clock: clock)
+    expect([sample(bandwidth, 0), bandwidth.estimate]).to eq([nil, 0])
+    expect([sample(bandwidth, 10), sample(bandwidth, 0), bandwidth.estimate]).to eq([20, nil, 20])
+  end
+
   it "takes one answer for each PING, which comes after its write" do
     bandwidth = estimator
     ping = described_class::PING
