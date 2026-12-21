@@ -490,9 +490,17 @@ module FrameSequence
       details[:admit] = false if chance?(0.05)
       details[:reply] = true if chance?(0.5)
       shape = one(*SHAPES.fetch(@role))
-      fresh = @role == :server && chance?(0.5)
       ended = chance?(0.35) || (shape == :trailers && chance?(0.8))
-      [:receive_headers, fresh ? fresh_id : id, shape, ended, details, *reaction]
+      [:receive_headers, headers_id, shape, ended, details, *reaction]
+    end
+
+    # HEADERS on a skipped id end the connection, so few of them are kept. `id`
+    # alone would leave none in about one run of 150.
+    def headers_id
+      return id if @role == :client
+      return fresh_id if chance?(0.5)
+
+      (skipped if chance?(0.1)) || id
     end
 
     def fresh_id = (@reference.highest.zero? ? -1 : @reference.highest) + (chance?(0.15) ? 4 : 2)
@@ -503,11 +511,13 @@ module FrameSequence
       case @random.rand(100)
       when 0..69 then one(*@reference.live.map(&:id)) || one(*known) || 1
       when 70..93 then one(*known) || 1
-      when 94..96 then one(*(1.step(@reference.highest, 2).to_a - known)) || one(*known) || 1
+      when 94..96 then skipped || one(*known) || 1
       when 97..98 then one(2, 99)
       else 0
       end
     end
+
+    def skipped = one(*(1.step(@reference.highest, 2).to_a - @reference.streams.keys))
   end
 
   def self.generate(role, random, covered) = Generator.new(role, random).sequence(covered)
