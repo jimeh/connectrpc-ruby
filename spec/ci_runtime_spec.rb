@@ -690,14 +690,15 @@ RSpec.describe "Hyper CI mapping" do
               ["owned_h2spec", "mise run --skip-deps async:h2spec:owned"]])
     # The owned steps' own task dependencies would only warn about a broken
     # setup, so gating steps set up first and the owned steps run no setup:
-    # Mise's dry run of each lists its task alone.
+    # Mise's dry run of each lists its task alone. Mise colors its output
+    # when CI is set, so color is off for the parse.
     setup = steps.take_while { |step| !step["continue-on-error"] }.filter_map { |step| step["run"] }
     expect(setup).to include("mise run async:setup", "mise run setup:h2spec")
+    mise_output = { "MISE_ENV" => "ci", "MISE_QUIET" => "0", "MISE_SILENT" => "0", "NO_COLOR" => "1" }
     owned.each do |step|
       task = step.fetch("run").split.last
       command = step.fetch("run").split.insert(2, "--dry-run")
-      output, status = Open3.capture2e({ "MISE_ENV" => "ci", "MISE_QUIET" => "0", "MISE_SILENT" => "0" }, *command,
-                                       chdir: root)
+      output, status = Open3.capture2e(mise_output, *command, chdir: root)
       expect(status.success?).to be(true), output
       expect(output.scan(/^\[([^\]]+)\]/).flatten.uniq).to eq([task])
     end
