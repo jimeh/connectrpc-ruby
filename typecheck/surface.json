@@ -1589,7 +1589,7 @@
     "ConnectRPC::HTTP2::CodedError#initialize": {"kind":"method","visibility":"public","parameters":"message, code: nil, remote: false","classification":"internal"},
     "ConnectRPC::HTTP2::CodedError#remote?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::ContentLengthError#declared": {"kind":"attribute","visibility":"public","classification":"supported"},
-    "ConnectRPC::HTTP2::ContentLengthError#initialize": {"kind":"method","visibility":"public","parameters":"declared:, received:","classification":"supported"},
+    "ConnectRPC::HTTP2::ContentLengthError#initialize": {"kind":"method","visibility":"public","parameters":"declared:, received:","classification":"internal"},
     "ConnectRPC::HTTP2::ContentLengthError#received": {"kind":"attribute","visibility":"public","classification":"supported"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/fields.rb": {

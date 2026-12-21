@@ -698,14 +698,15 @@ message, so each direction of a stream also has a message state (§8.1):
   on trailers, is malformed under §8.1.1, but the engine resets nothing. The
   message ends as usual, and the application's `read` raises
   `ContentLengthError`, with both sizes, once it has returned the content that
-  came. Jim chose that class on 2026-12-21, over the base `Error` with only a
-  message, as Go's server has. This is Go's
-  concession ([decision 7](#jims-decisions)). x/net v0.60.0's server resets only
-  for an excess (`processData`: "sender tried to send more than declared
-  Content-Length") and fails just the body's read for a short end (`endStream`:
-  "request declared a Content-Length of %d but only wrote %d bytes"). Its client
-  does the same for a response: the body's read returns `io.ErrUnexpectedEOF`
-  (`transportResponseBody.Read`), so the engine applies the rule to both roles.
+  came. Not resetting is Go's concession ([decision 7](#jims-decisions)).
+  x/net v0.60.0's server resets only for an excess (`processData`: "sender
+  tried to send more than declared Content-Length") and fails just the body's
+  read for a short end (`endStream`: "request declared a Content-Length of %d
+  but only wrote %d bytes"). Its client does the same for a response: the body's
+  read returns `io.ErrUnexpectedEOF` (`transportResponseBody.Read`), so the
+  engine applies the rule to both roles. Go's server gives only a formatted
+  error; Jim chose a class of its own on 2026-12-21, so that a caller can tell
+  this case apart without reading the message.
   It matters for Connect: connect-go answers a server's early error by ending
   its request at once, so a reset for the short request could overtake the
   error response it had read. A head with END_STREAM and a nonzero
