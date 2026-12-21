@@ -2295,14 +2295,23 @@ behind the seam.
   needed a change to either, and one prepend only records the body each
   response's output reads. A probe that injects a frame write's failure
   runs inside the engine's handling of it, and gRPC trailers go through the
-  adapter's own output. Two reach past the engine's public API:
-  `queue_refusal` pushes a RST_STREAM onto the model's control queue, which
-  only the private `refuse` does, without a result; and `around_ping` and
-  `on_reset_received` take the frame the reader's step applies from that
-  step's block, failing the connection if it stops naming one. An engine
-  hook for each would replace them. The dual-engine server set is 862
-  examples. On the owned engine 88 of them fail on Ruby 3.4.12 and 4.0.9,
-  the same examples on both. Each was read at its failure:
+  adapter's own output. By exception, two reach past the engine's public API
+  and the adapter's seams:
+
+  - `queue_refusal` pushes a RST_STREAM onto the model's control queue. An
+    engine method such as `refuse(stream_id)`, which reports whether the
+    reset was written, would replace it; the model's own `refuse` is private
+    and reports nothing.
+  - `around_ping` and `on_reset_received` take the frame that the reader's
+    step applies from that step's block, and fail the connection if it stops
+    naming one. A method of the engine that applies one frame, such as
+    `apply(frame)`, which the reader calls and a probe can wrap, would
+    replace that. The observer cannot: it may not wait, and its
+    `frame_received` has no payload.
+
+  The dual-engine server set is 862 examples. On the owned engine 88 of them
+  fail on Ruby 3.4.12 and 4.0.9, the same examples on both. Each was read at
+  its failure:
 
   | Phase | Cause | Examples | Files |
   | --- | --- | --- | --- |
@@ -2335,9 +2344,9 @@ behind the seam.
     is 2b's to decide.
   - `host_fallback_spec.rb:173`: the adapter reports a peer's NO_ERROR reset
     of an unsent body as code 0; today's engine reports STREAM_CLOSED (5).
-  - `support/server_keepalive_examples.rb:1558`: at HEADERS refusal the owned engine
-    returns 40,000 bytes of connection credit where today's returns 32,768,
-    which fits the approved `connection-credit` change if Jim extends it.
+  - `support/server_keepalive_examples.rb:1558`: at HEADERS refusal the
+    owned engine returns 40,000 bytes of connection credit where today's
+    returns 32,768, which fits the approved `connection-credit` change if Jim extends it.
 
   `header_list_size_spec.rb:433` and `:480` wait for a worker that writes
   the 431 under the frame guard; the owned engine writes it through its own
@@ -2360,8 +2369,10 @@ behind the seam.
   includes it. The hang was the probe's: its `hold_writes` held the guard
   without registering the task as a writer, as today's `synchronize` does,
   so a holder's own `Resource#abort` waited for itself. Each of three orders
-  of the file now ends with the four failures in the table. They show a
-  missing seam, not how owned's writers behave: its late writer is a
+  of the file now ends with the four failures in the table. The example that
+  hung stops at that refusal; with one added to the probe for a trial, it
+  passed to its end, and without the registration it hung again. The four
+  show a missing seam, not how owned's writers behave: its late writer is a
   `transmit` that commits no frame, where a stream's write checks the
   stream's state first, and the probe lets the guard's holder enter again
   itself, because the engine's guard is not reentrant.
