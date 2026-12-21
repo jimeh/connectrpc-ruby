@@ -99,7 +99,8 @@ module ConnectRPC
       #
       # If a block raises, its stream is reset with INTERNAL_ERROR and the
       # exception stays in that task, where Async logs it. Not so the
-      # StreamError and ConnectionError that calls on its own stream raise.
+      # StreamError and ConnectionError that calls on its own stream raise, or
+      # the Error for its content that ended short: the peer caused those.
       def run(&block) # rubocop:disable Metrics/MethodLength -- one sequence
         raise ArgumentError, "A block is required" unless block
 

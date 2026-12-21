@@ -3,7 +3,8 @@
 module ConnectRPC
   module HTTP2
     # Every error this gem raises or records, except ArgumentError for an
-    # argument that is never valid.
+    # argument that is never valid. Raised on its own for content that ended
+    # short of its content-length, which resets nothing.
     class Error < StandardError; end
 
     # An error with an HTTP/2 error code (see ErrorCode).

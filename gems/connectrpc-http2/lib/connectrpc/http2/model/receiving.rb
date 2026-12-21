@@ -96,9 +96,9 @@ module ConnectRPC
           size = content.bytesize
           ended = frame.end_stream?
           return malformed(stream, "DATA before the response head") unless stream.incoming.streaming?
-          unless stream.incoming.accepts?(size, ended)
-            return malformed(stream, "Content does not match its content-length")
-          end
+          # Content that ends short of its content-length is not reset, as in
+          # x/net: reading it raises the error that `finish` records.
+          return malformed(stream, "Content exceeds its content-length") unless stream.incoming.fits?(size)
 
           stream.receive_data(length, size)
           closed = ended && end_incoming(stream)
@@ -166,7 +166,6 @@ module ConnectRPC
           unless ended && stream.incoming.phase == :content && Fields.trailers?(fields)
             return malformed(stream, "Malformed trailers")
           end
-          return malformed(stream, "Content does not match its content-length") unless stream.incoming.accepts?(0, true)
 
           stream.trailers = fields.freeze
           report_end(stream, end_incoming(stream))

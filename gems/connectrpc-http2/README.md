@@ -74,6 +74,9 @@ response, and so does `end_stream: true` on `write_headers` or `write`.
 `read` returns up to 16 KiB, or nil at the end of the content. What it returns is
 what the client may send more of, so a block that does not read holds the client
 back. `close_read` drops the rest. `trailers` are known once the request ended.
+If the content ended short of its `content-length`, `read` raises
+`ConnectRPC::HTTP2::Error` after the content that came, and so does `trailers`.
+The stream goes on, so the block can still respond.
 
 `timeout:` bounds a wait for the peer and raises `ConnectRPC::HTTP2::TimeoutError`.
 For `write` that is each wait until the peer takes more content.
@@ -91,10 +94,13 @@ once the stream closed and its last frame was written or dropped.
 - `StateError`: the stream's state does not allow the call, such as a second
   final response. `ArgumentError`: the arguments are never valid. Neither changes
   the stream.
+- `Error`, the base class of the others, on its own: the request's content ended
+  short of its `content-length`. The stream was not reset.
 
 A block that raises resets its stream with `INTERNAL_ERROR`, and Async logs the
 exception. `run` ignores the `StreamError` and `ConnectionError` of the block's own
-stream, because a peer could otherwise fill the log.
+stream, and the `Error` for its content that ended short, because a peer could
+otherwise fill the log.
 
 ### Callbacks
 
@@ -169,6 +175,9 @@ where those matter for interoperability:
 - HPACK table sizes we announced apply before the peer acknowledges them.
 - A space inside `:path` or another pseudo-header field is accepted on receipt.
   The engine never sends one.
+- Content that ends short of its `content-length` is malformed under section
+  8.1.1, but resets nothing. Reading it fails instead, as in Go's server and
+  client. Content past the length still resets the stream.
 
 Where the RFC allows either, a server ends the connection for HEADERS on a stream
 the client already ended or reset, and a client drops such a frame.
@@ -180,9 +189,9 @@ allows, such as no `content-length` on a 204.
 A response may repeat `content-length` if every value is identical, as RFC 9110
 section 8.6 allows and Go's client does. `headers` keeps the fields as received.
 
-It is stricter than Go's server in two cases. A request with a `content-length`
-but no content is malformed, as section 8.1.1 says, and so is a request that
-repeats `content-length`.
+It is stricter than Go's server in two cases. A request whose head ends the
+stream with a nonzero `content-length` is malformed, as section 8.1.1 says, and so
+is a request that repeats `content-length`.
 
 Two more rules are stricter than in Go, and end the connection. On a server,
 DATA past the connection window is a `FLOW_CONTROL_ERROR`. On a client, HEADERS,

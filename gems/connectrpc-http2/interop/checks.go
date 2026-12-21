@@ -26,6 +26,7 @@ var echoChecks = []check{
 	{"HEAD, 204 and 304", withoutContent},
 	{"a CONNECT tunnel", tunnel},
 	{"padding", padding},
+	{"content short of its content-length", shortContent},
 	{"small windows", smallWindows},
 	{"a cancelled request, and the connection after it", cancelled},
 	{"a server reset", serverReset},
