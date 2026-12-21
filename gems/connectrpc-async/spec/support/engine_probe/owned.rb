@@ -204,7 +204,8 @@ module EngineProbe
       # Control frames as well as DATA, inside the write guard. A header block
       # passes unseen, as on upstream. The block runs where the engine writes
       # to the transport, so what it raises fails the frame as a socket's
-      # error would, and a write it holds counts against the write timeout.
+      # error would. Unlike upstream's, a write it holds counts against the
+      # write timeout, and the stream's observer has already seen the frame.
       def around_frame(&block)
         Owned.intercept(transport) do
           define_method(:write) do |frame|
@@ -369,6 +370,7 @@ module EngineProbe
       # gives a closing promise first. Each checks gRPC fields as a response's.
       def send_fields(fields, end_stream: false)
         return @stream.send(:write_head, fields, end_stream) if fields.any? { |name, _| name == ":status" }
+        raise ArgumentError, "trailers end the stream" unless end_stream
 
         @stream.instance_variable_set(:@closing, ::Async::Promise.new)
         @stream.send(:output, ::Protocol::HTTP::Body::Buffered.new([]), fields)
@@ -392,7 +394,9 @@ module EngineProbe
       end
 
       # Each read that consumes content, and a close that discards what is
-      # still buffered, in the engine's step.
+      # still buffered, in the engine's step. Credit that a stream's release
+      # returns without that close goes unseen, as upstream's reclaim skips
+      # an input that ended with an error.
       def on_credit_returned(&block)
         target = state
         Owned.intercept(engine_model) do

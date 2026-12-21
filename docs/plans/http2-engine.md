@@ -2360,7 +2360,11 @@ behind the seam.
   includes it. The hang was the probe's: its `hold_writes` held the guard
   without registering the task as a writer, as today's `synchronize` does,
   so a holder's own `Resource#abort` waited for itself. Each of three orders
-  of the file now ends with the four failures in the table.
+  of the file now ends with the four failures in the table. They show a
+  missing seam, not how owned's writers behave: its late writer is a
+  `transmit` that commits no frame, where a stream's write checks the
+  stream's state first, and the probe lets the guard's holder enter again
+  itself, because the engine's guard is not reentrant.
 
   Also for 2b: a peer's GOAWAY on a connection with no open streams ends
   `accept`, so the resource aborts at once instead of waiting for the peer's
