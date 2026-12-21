@@ -758,6 +758,7 @@
     "ConnectRPC::Async::Internal::H2::Owned::Input#bound_progress": {"kind":"method","visibility":"public","parameters":"_clock, seconds","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Input#close": {"kind":"method","visibility":"public","parameters":"error = nil","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Input#empty?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::H2::Owned::Input#failed": {"kind":"method","visibility":"public","parameters":"error","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Input#initialize": {"kind":"method","visibility":"public","parameters":"stream, length","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Input#length": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Input#read": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},

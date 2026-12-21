@@ -369,7 +369,8 @@ RSpec.describe CIScope do
       output, error, status = Open3.capture3({ "MISE_ENV" => "ci" }, "mise", "tasks", "--json")
       expect(status.success?).to be(true), error
       tasks = JSON.parse(output).to_h { |task| [task.fetch("name"), task] }
-      invoked = ->(text) { text.scan(/mise run "?([^\s";&|]+)/).flatten }
+      # Flags such as --skip-deps precede the task.
+      invoked = ->(text) { text.scan(/mise run (?:--[a-z-]+ )*"?([^\s";&|]+)/).flatten }
       closure = lambda do |name, seen = []|
         next seen if seen.include?(name)
 

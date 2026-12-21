@@ -1558,8 +1558,8 @@ runs it.
 `CONNECTRPC_ASYNC_H2_ENGINE=owned`. Their results are `async-h2c-owned` and
 `async-tls-owned`, complete entries that take the place of the common list and
 equal the engine's own: 145 pass, and `5.3.1/1–2` fail. The CI job
-`async_owned` runs it and `async:test:owned` on both Rubies without gating on
-their results.
+`async_owned` sets up in gating steps, then runs it and `async:test:owned` with
+`mise run --skip-deps` on both Rubies without gating on their results.
 
 ## Lifecycle campaign
 

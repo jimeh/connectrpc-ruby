@@ -226,7 +226,9 @@ module Bench
     ensure
       Thread.handle_interrupt(Object => :never) { stop_all }
       @result["elapsed_s"] = ((Bench.now - started) / 1e9).round(3)
-      role, engine = @specs.values.filter_map(&:engine).first&.first
+      # Only what a side reported and its check accepted: a run whose
+      # measured side never reported records no engine.
+      role, engine = @measured
       @result["engine"] = engine
       @result["engine_role"] = role
       @result["logs"] = logs
@@ -252,8 +254,16 @@ module Bench
       prepared = side.expect("prepared", deadline(@timing.prepare))
       @result["environments"][role.to_s] = prepared["environment"]
       @result["prepared_#{role}"] = prepared.except("environment", "event")
-      side.check_engine(prepared["environment"])
+      observe_engine(side, spec, prepared["environment"])
       prepared
+    end
+
+    # Checks the engine a side reports, and keeps the first that passes as
+    # the run's measured engine.
+    def observe_engine(side, spec, environment)
+      side.check_engine(environment)
+      role, = spec.engine&.first
+      @measured ||= [role, environment.fetch("h2_engine").fetch(role)] if role
     end
 
     def run_sides
@@ -408,7 +418,7 @@ module Bench
       side.send_command("cmd" => "prepare", "config" => config)
       reply = side.expect("first_call", deadline(@timing.prepare))
       environments << reply["environment"]
-      side.check_engine(reply["environment"])
+      observe_engine(side, spec, reply["environment"])
       side.finish(deadline(@timing.cleanup))
       release(role)
       reply.except("event", "environment")

@@ -132,7 +132,8 @@ module BenchHarnessSpec
   class StubSides
     attr_reader :works
 
-    # engine: the HTTP/2 engine the stub client must report, which it never does.
+    # engine: the HTTP/2 engine the stub client must report, which it does
+    # only when its config has "h2_engine".
     def initialize(server: {}, client: {}, hook: nil, engine: nil)
       @server = server
       @client = client
@@ -1544,7 +1545,9 @@ RSpec.describe "Benchmark harness" do
         File.readlines(runner.results_path).map { |line| JSON.parse(line) }.find { |record| record["type"] == "run" }
       end
       expect(runs.first).to include("engine" => nil, "status" => "passed")
-      expect(runs.last).to include("engine" => "upstream", "status" => "failed", "failure" => include(
+      # The side never reported its engine, so the run records none.
+      expect(runs.last).not_to have_key("engine_role")
+      expect(runs.last).to include("engine" => nil, "status" => "failed", "failure" => include(
         "side" => "stub client", "kind" => "engine",
         "message" => "its HTTP/2 client role uses the unreported engine, not the requested upstream"
       ))
@@ -1572,13 +1575,14 @@ RSpec.describe "Benchmark harness" do
     it "records the measured role with the engine of a run" do
       group = Bench::Matrix.group(id: "engine", kind: :warm, protocol: "connect", payload: "16b", concurrency: 1,
                                   entries: [Bench::Matrix.ruby_entry("threaded", false)])
-      runner = Bench::Runner.new(groups: [group], sides: BenchHarnessSpec::StubSides.new(engine: "upstream"),
-                                 out: File.join(work, "results"), settings: {}, log: nil, rounds: 1,
-                                 timing: BenchHarnessSpec::TIMING, seed: 1, primary_rounds: 1)
+      reported = { "h2_engine" => { "client" => "upstream", "server" => "upstream" } }
+      sides = BenchHarnessSpec::StubSides.new(engine: "upstream", client: reported)
+      runner = Bench::Runner.new(groups: [group], sides: sides, out: File.join(work, "results"), settings: {},
+                                 log: nil, rounds: 1, timing: BenchHarnessSpec::TIMING, seed: 1, primary_rounds: 1)
       runner.run
       records = File.readlines(runner.results_path).map { |line| JSON.parse(line) }
       run = records.find { |record| record["type"] == "run" }
-      expect(run).to include("engine" => "upstream", "engine_role" => "client")
+      expect(run).to include("status" => "passed", "engine" => "upstream", "engine_role" => "client")
     end
 
     # Under owned the client role stays on upstream, so the summary names

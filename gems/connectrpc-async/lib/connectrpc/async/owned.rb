@@ -36,8 +36,12 @@ module ConnectRPC
               return ::Protocol::HTTP::RefusedError.new(error.message) if error.code == CODES::REFUSED_STREAM
 
               ::Protocol::HTTP2::StreamError.new(error.message, error.code)
+            # A lost connection's cause is the socket's error, or the engine's
+            # own, such as its write watchdog's TimeoutError, which today's
+            # engine raises as an IOError.
             when HTTP2::ConnectionError
-              error.cause || connection_error(error)
+              cause = error.cause
+              cause.is_a?(HTTP2::Error) ? self.error(cause) : cause || connection_error(error)
             when HTTP2::Error then IOError.new(error.message)
             else error
             end
@@ -377,12 +381,10 @@ module ConnectRPC
 
           # The request body: content stays in the engine's buffer until read,
           # and reading it returns its credit. It lets go of its stream at its
-          # end, its first error, which every later read raises, and its close.
-          # A caller's own timeout or cancel interrupts a read and ends nothing.
+          # end, the stream's first error, which every later read raises, and
+          # its close. A caller's own timeout or cancel interrupts a read and
+          # ends nothing.
           class Input < ::Protocol::HTTP::Body::Readable
-            # What reading the stream raises once it can return nothing more.
-            TERMINAL = [::Protocol::HTTP::Error, IOError].freeze
-
             attr_reader :length
 
             def initialize(stream, length)
@@ -401,9 +403,12 @@ module ConnectRPC
               chunk = stream.read_input(@timeout)
               @stream = nil unless chunk
               chunk
-            rescue *TERMINAL => e
+            end
+
+            # Ends the body with the stream's `error`; returns it.
+            def failed(error)
               @stream = nil
-              raise @error = e
+              @error = error
             end
 
             def close(error = nil)
@@ -475,15 +480,18 @@ module ConnectRPC
                                      ->(status, fields = nil) { interim(status, fields) })
             end
 
+            # Every error raised here ends the body. Others, such as a caller's
+            # own timeout, pass through.
             def read_input(timeout)
               chunk = @engine.read(timeout: timeout)
               trailers unless chunk
               chunk
             rescue HTTP2::TimeoutError
               input_stalled
-              raise RequestBodyTimeout, "HTTP/2 request body made no progress within request_body_timeout"
+              raise @input.failed(RequestBodyTimeout.new("HTTP/2 request body made no progress within " \
+                                                         "request_body_timeout"))
             rescue HTTP2::Error => e
-              raise Owned.error(e)
+              raise @input.failed(Owned.error(e))
             end
 
             # The head, and the body in an output task this one waits for.
@@ -650,7 +658,7 @@ module ConnectRPC
 
             # Request trailers become the request's trailing headers at its end.
             def trailers
-              raise @trailer_error if @trailer_error
+              raise @input.failed(@trailer_error) if @trailer_error
 
               fields = @engine.trailers or return
               headers = @request.headers
@@ -672,6 +680,10 @@ module ConnectRPC
                                                                   CODES::ENHANCE_YOUR_CALM)
               @engine.reset(CODES::ENHANCE_YOUR_CALM)
             rescue HTTP2::Error
+              # Including ContentLengthError: content short of its
+              # content-length wins, since the engine raises that before it
+              # returns the fields. They never reach the application, and the
+              # body raises the short body's EOFError without a reset.
               nil
             end
 

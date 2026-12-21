@@ -177,12 +177,19 @@ files:
     engine: any
     except:
       - { match: "interrupts a deferring close that starts once retirement ends a wait", peer: raw }
+      - { match: "interrupts a deferring fallback body close within close(grace:)", prototype: true }
+      - { match: "interrupts a deferring fallback body close when the session owner is cancelled", prototype: true }
+      - { match: "releases the admission slot of a deferring fallback body close once", prototype: true }
+      - { match: "forces a body close that already deferred a cancellation only once", prototype: true }
+      - { match: "interrupts a deferring close that starts once retirement ends a body read", prototype: true }
+      - { match: "waits for the cleanup of a close that starts once retirement ends a body read", prototype: true }
   fallback_delivery_window_spec.rb:
     role: server
     peer: async-http
     engine: any
     except:
       - { match: "closes a fallback body that timed", peer: raw }
+      - { match: "holds a fallback's slot while its body closes after END_STREAM", prototype: true }
   get_spec.rb: { role: both, peer: own, engine: any }
   grpc_blocked_io_spec.rb: { role: both, peer: own, engine: any }
   grpc_bounds_spec.rb: { role: both, peer: own, engine: any }
@@ -232,6 +239,8 @@ files:
       - { match: "passes a list exactly at the limit", peer: async-http }
       - { match: "reports a 431 to neither the", peer: async-http }
       - { match: "rejects max_header_list_size", role: none, peer: none, engine: none }
+      - { match: "resets a running request whose trailers exceed the limit once", prototype: true }
+      - { match: "resets gRPC trailers over core's field limit once", prototype: true }
   header_list_spec.rb: { role: none, peer: none, engine: none }
   host_accept_spec.rb:
     role: none

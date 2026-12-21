@@ -2080,17 +2080,25 @@ behind the seam.
   example), `receive_window_spec.rb` with dynamic windows off,
   `connection_credit_spec.rb`, the server examples of `grpc_frames_spec.rb`,
   and the peer reset and output stop examples of `server_data_credit_spec.rb`.
+  The examples that guard the review corrections are in the set as well:
+  `owned_adapter_spec.rb` and `server_stream_end_spec.rb`, the two trailer
+  resets of `header_list_size_spec.rb`, the six `fallback_close_retirement_spec.rb`
+  examples that a stopped output's body close passes (a close within
+  `close(grace:)`, under a cancelled session owner, releasing an admission
+  slot, one deferred cancellation forced once, and the two closes that start
+  once retirement ends a body read), and "holds a fallback's slot while its
+  body closes after END_STREAM" (`fallback_delivery_window_spec.rb`).
   `connect_reset_spec.rb` has no server examples. A non-gating CI lane.
-- **Size:** `lib/connectrpc/async/owned.rb` has 546 lines of code and 70 of
-  comments (709 with blank lines), after the review corrections. `Connection`
+- **Size:** `lib/connectrpc/async/owned.rb` has 548 lines of code and 80 of
+  comments (721 with blank lines), after the review corrections. `Connection`
   takes 217 lines of code: 84 for the seam's connection methods and 133 for
   admission, dispatch, a request's cleanup, the end of serving and the work
-  queue. `Stream` takes 219: 157 write the response as today's
+  queue. `Stream` takes 220: 157 write the response as today's
   `ResponseOutput` does (the head, the body task, trailers, the body's close on
   failure, its stop under retirement, the gRPC field checks) and end the
   stream (refusal, resets, request trailers and their gRPC limit, release),
-  and 62 hold its state, read its input and build its request. The request
-  and its body take 37, the error mapping and flush handles 40, the observer
+  and 63 hold its state, read its input and build its request. The request
+  and its body take 37, the error mapping and flush handles 41, the observer
   18, and the refusal handle and field conversion 15. The gRPC field rules it shares with upstream live in
   `lib/connectrpc/async/grpc_fields.rb`.
 - **What it must know:**
@@ -2129,8 +2137,13 @@ behind the seam.
     flushes the terminal GOAWAY for at most one second, as the engine's
     `close` does, before the resource shuts the socket down; `close!` is
     `stop(error)` and `finish_close` is `close`.
-  - Writes use `timeout:`, and a peer's reset cancels an output task at most
-    once.
+  - Writes use `timeout:`, and on a live connection an output task is
+    cancelled at most once, by a peer's reset or an abnormal close. The
+    exception is upstream's too: during a forced raw abort
+    (`Resource#finished?`, whose retirement shuts the socket down before it
+    cancels the workers), `force_output` may cancel an output task a second
+    time, which can cut a frame write on the socket that is already shut
+    down.
     Engine errors become the protocol-http2 and protocol-http errors that the
     host already handles, so `ServerSession`, `Ingress` and `Application` did
     not change.
@@ -2138,9 +2151,15 @@ behind the seam.
     session's `REFUSAL` resets with CANCEL.
   - Request bodies are `Owned::Input`, which reads from the engine stream on
     demand, not `Ingress` ([D1](#d1-the-engine-seam)). It lets go of the
-    stream at its end, its first error and its close, as `Ingress#retire` and
-    `close` do; every read after an error raises that error again. A caller's
-    own timeout or cancel interrupts a read and ends nothing.
+    stream at its end, the stream's first error and its close, as
+    `Ingress#retire` and `close` do; every read after an error raises that
+    error again. Every error a read of the stream raises is the stream's, so
+    a connection the engine lost ends the body too. A caller's own timeout or
+    cancel interrupts a read and ends nothing.
+  - A lost connection's error carries its cause: the socket's error, which
+    passes through, or the engine's own, which is mapped. The write
+    watchdog's `TimeoutError` becomes the `IOError` that today's watchdog
+    raises, for the body and for `retirement_error`.
   - Content that ends short of its `content-length` raises today's
     `EOFError` ("Expected N bytes, M bytes short!") from the body, never a
     clean end, whether DATA or an empty END_STREAM DATA frame ended it.
@@ -2161,7 +2180,8 @@ behind the seam.
   - A gRPC request's trailers over `GRPCProtocol::FIELD_LIMIT` reset the
     stream with ENHANCE_YOUR_CALM as they arrive, as today, and the body's end
     raises instead of exposing them. The engine's `max_header_list_size` alone
-    admits them when it is set above 65,536.
+    admits them when it is set above 65,536. Content short of its
+    `content-length` takes precedence (see the differences below).
   - Connection errors that the engine's model detects itself, with no
     protocol-http2 cause (a flow-control violation, the control queue's
     overflow), reach `retirement_error` and the bodies as protocol-http2
@@ -2208,6 +2228,14 @@ behind the seam.
     `Rejection` drops the fields past the limit, so the adapter cannot tell it
     is gRPC. Fixing it changes the engine's API.
   - A request with two `content-type` fields gets 415 instead of 400.
+  - A gRPC request whose content ends short of its `content-length` and whose
+    trailers are over `GRPCProtocol::FIELD_LIMIT` is not reset with
+    ENHANCE_YOUR_CALM. The engine's `trailers` raises the short content's
+    error before it returns the fields, so the adapter cannot measure them:
+    the fields never reach the application, and the body raises the short
+    body's `EOFError`, so the request still fails. Today's engine resets the
+    stream as the trailers arrive. Measuring them would need an engine API
+    change. `owned_adapter_spec.rb` states it.
   - Malformed or duplicate `content-length` resets the stream with
     PROTOCOL_ERROR before dispatch (the `content-length` kind; two examples of
     `backend_headers_spec.rb` are not yet branched).
@@ -2224,7 +2252,7 @@ behind the seam.
   Body timeouts work on the write and the read, but not with today's deadline
   and sibling rules.
 - **Evidence** (2026-12-21, Ruby 3.4.12 unless stated): the prototype set
-  passes 68 of 68 on owned on 3.4.12 and 4.0.9, with the engine assertion on.
+  passes 79 of 79 on owned on 3.4.12 and 4.0.9, with the engine assertion on.
   `async:h2spec:owned`: 145 pass, 2 fail, 0 differences on both Rubies. Owned
   server conformance: Connect gzip 246 of 246 and identity 262 of 262 in
   each of 7 runs after the review corrections; gRPC 305 and 265 of 265
@@ -2280,8 +2308,10 @@ behind the seam.
   About 40 of them stop at a probe that `engine_probe/owned.rb` does not have
   yet (`around_request_cleanup`, `around_frame`, `on_stream_created`,
   `on_dispose` and others), and about 30 at a `FrameGate` that never sees its
-  frame, probably because the engine writes several frames at once
-  (inferred). Their behaviour on the owned engine is not known yet.
+  frame. The probe's `socket=` replaces the transport's socket but not the
+  one its frame output writes to, which correction batch 3 found when a gate
+  missed a PING's ACK; whether the gate is the only cause is not known. Their
+  behaviour on the owned engine is not known yet.
   `resource_retirement_ownership_spec.rb` does not finish within 300 seconds:
   one of its examples, a different one with each order, never ends, so the
   whole suite hangs there; the owned lane runs only the prototype set until

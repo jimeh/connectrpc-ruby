@@ -686,10 +686,20 @@ RSpec.describe "Hyper CI mapping" do
     steps = job.fetch("steps")
     owned = steps.select { |step| step["continue-on-error"] }
     expect(owned.map { |step| step.values_at("id", "run") })
-      .to eq([["owned_specs", "mise run async:test:owned"], ["owned_h2spec", "mise run async:h2spec:owned"]])
-    # The owned steps' own task dependencies would only warn about a broken setup.
+      .to eq([["owned_specs", "mise run --skip-deps async:test:owned"],
+              ["owned_h2spec", "mise run --skip-deps async:h2spec:owned"]])
+    # The owned steps' own task dependencies would only warn about a broken
+    # setup, so gating steps set up first and the owned steps run no setup:
+    # Mise's dry run of each lists its task alone.
     setup = steps.take_while { |step| !step["continue-on-error"] }.filter_map { |step| step["run"] }
     expect(setup).to include("mise run async:setup", "mise run setup:h2spec")
+    owned.each do |step|
+      task = step.fetch("run").split.last
+      command = step.fetch("run").split.insert(2, "--dry-run")
+      output, status = Open3.capture2e({ "MISE_ENV" => "ci" }, *command, chdir: root)
+      expect(status.success?).to be(true), output
+      expect(output.scan(/^\[([^\]]+)\]/).flatten.uniq).to eq([task])
+    end
     report = steps.find { |step| step["name"] == "Report owned engine results" }
     expect(report).to include("if" => "always()")
     expect(report.fetch("env")).to eq("SPECS" => "${{ steps.owned_specs.outcome }}",
@@ -745,7 +755,7 @@ RSpec.describe "Package bundle isolation in CI" do
         gemfile = step.dig("env", "BUNDLE_GEMFILE") || job.dig("env", "BUNDLE_GEMFILE")
         next [] unless gemfile && step["run"]
 
-        step["run"].scan(/mise run "?([^\s";&|]+)/).flatten.map { |task| "#{job_name}: #{task}" }
+        step["run"].scan(/mise run (?:--[a-z-]+ )*"?([^\s";&|]+)/).flatten.map { |task| "#{job_name}: #{task}" }
       end
     end
     expect(commands).to include("async_interop: async:interop:grpc", "falcon_interop: falcon:interop:grpc",
