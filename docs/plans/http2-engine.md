@@ -2158,7 +2158,7 @@ behind the seam.
     cancel interrupts a read and ends nothing.
   - A lost connection's error carries its cause: the socket's error, which
     passes through, or the engine's own, which is mapped. The write
-    watchdog's `TimeoutError` becomes the `IOError` that today's watchdog
+    watchdog's `TimeoutError` becomes an `IOError`, the class today's watchdog
     raises, for the body and for `retirement_error`.
   - Content that ends short of its `content-length` raises today's
     `EOFError` ("Expected N bytes, M bytes short!") from the body, never a

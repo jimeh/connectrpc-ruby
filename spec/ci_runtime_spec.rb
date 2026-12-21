@@ -696,7 +696,8 @@ RSpec.describe "Hyper CI mapping" do
     owned.each do |step|
       task = step.fetch("run").split.last
       command = step.fetch("run").split.insert(2, "--dry-run")
-      output, status = Open3.capture2e({ "MISE_ENV" => "ci" }, *command, chdir: root)
+      output, status = Open3.capture2e({ "MISE_ENV" => "ci", "MISE_QUIET" => "0", "MISE_SILENT" => "0" }, *command,
+                                       chdir: root)
       expect(status.success?).to be(true), output
       expect(output.scan(/^\[([^\]]+)\]/).flatten.uniq).to eq([task])
     end
