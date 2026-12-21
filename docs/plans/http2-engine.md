@@ -350,13 +350,13 @@ Server side, as phase 0c built it. The last column is the
 | `H2.server(io, resource:, admission:, stream_limit:, max_header_list_size:, windows:, clock:, control_timeout:, write_timeout:)` | `ServerSession#setup_connection` | `ServerConnection.new` with `Settings`, `Limits` and callbacks |
 | `setup` | same, bounded by `handshake_timeout` | `handshake` |
 | `start_control(parent)` | `ServerUpkeep#start`, before its timers | Starts the adapter's work task, which runs what callbacks defer; queued frames wait for `start` |
-| `start_reading` | `ServerSession#serve`, after `keep_up` | `start` |
+| `start_reading` | `ServerSession#serve`, after `keep_up` | `start`, and the adapter's reader task, which waits for the connection's end and decides what it means for the resource |
 | `each { \|request\| ... }` returning a response or `H2::REFUSAL` | same | `accept`, with a task per stream; `REFUSAL` resets with CANCEL, as an accepted stream cannot be refused with REFUSED_STREAM |
 | `goaway_notice(debug)`, `queue_ping(payload)`, `goaway(debug, code:)`, each returning a handle to wait on | `ServerUpkeep` | `goaway_notice`, `ping`, then `goaway`, or `abort` for a code other than `NO_ERROR`; the handle is a promise that a transient task resolves with `flush` |
 | `send_ping(payload)`, both roles | `KeepaliveMonitor` | `ping`, `flush` |
 | `open_stream_count`, `busy?`, `writer_tasks`, both roles | `Resource` | `stream_count`, `writers`, and the adapter's output tasks |
 | `cancel_processing`, `output_tasks`, both roles | `Resource` | The adapter's, over streams whose cancellation or output task is still live, including ones the engine already removed |
-| `reader_task`, both roles | `Resource` | `tasks` does not say which one it is; see [phase 0c](#phase-0c-the-seam-and-the-upstream-adapter) |
+| `reader_task`, both roles | `Resource` | The adapter's reader task, which outlasts the engine's `reader` until the end is decided, as today's reader does |
 | `final_goaway`, `goaway_received?`, both roles | `Resource` | `goaway` and `flush`; `goaway_received` |
 | `defer_close=`, `close!`, `finish_close(error)`, `read_budget`, both roles | `Resource` | `stop(error)` for `close!`, `close` for `finish_close`; `read_budget` gives the engine's `READ_BATCH` and `READ_SLICE`; the rest is the adapter's |
 | `engine`, `resource`, `retiring?`, both roles | Spec probe, admission, `Application` | The adapter's |
@@ -379,10 +379,10 @@ What an engine calls back:
 | --- | --- | --- |
 | `reserve_admission`, `refuse_admission`, `complete_admission` | `ServerSession` | `admit`; `on_close` and `wait.reset_written?`; the end of a dispatch task |
 | `stream_written`, `answers_pings?`, then for a PING `ping_violation?`, the ACK and `violate` | `ServerUpkeep` | `Observer#stream_writing`, `#ping_received` |
-| `stream_opened`, `frame_read`, `ping_acknowledged`, `changed` | `Resource` | `Observer#stream_opened`, `#frame_received`, `#ping_acknowledged`, `#capacity_changed` |
-| `track`, `maintain`, `abort`, and its retirement state | `Resource` | Dispatch tasks, `tasks`, `Observer#ended` |
+| `stream_opened`, `frame_read`, `ping_acknowledged`, `changed` | `Resource` | `Observer#stream_opened`, `#frame_received`, `#ping_acknowledged`, `#capacity_changed` and `#goaway_received` |
+| `track`, `maintain`, `abort`, `outlives_peer?`, `peer_departed!`, and its retirement state | `Resource` | Dispatch tasks, `tasks`, `Observer#ended` |
 | `finished?`, `raw_failed?` | `Resource` | The adapter's `retiring?`, as upstream's reads them. Phase 1b part 2 made `raw_failed?` public for it |
-| `Internal::EngineObserver` | The load soak | The same seven points (phase 0b) |
+| `Internal::EngineObserver` | The load soak | The same seven points (phase 0b). The server's two, `reset_received` and `credit_wait`, come from `Observer#reset_received` and `#credit_waiting` |
 
 The first version of these tables differed where the code showed it was wrong:
 
@@ -921,11 +921,23 @@ gains a client instance in phase 6, replacing
 connection (grpc-go's loopy writer) is a later option, not part of this plan:
 the guard model is what the existing specs and the write watchdog assume.
 
-Phase 1b built this with one difference. The engine's control queue and frame
-writes have a single limit, `frame_write_timeout`. Today's engine adds two
-values that its host supplies: a `control_timeout` that keepalive shortens, and
-100 ms for a control frame's own write. Neither is in the approved `Limits`, so
-[phase 2](#phases-2a-and-2b-server-parity) decides where they go.
+Today's engine has three bounds, and so has the owned one since phase 2a, as
+`Limits`: `frame_write_timeout` for a stream's frame, `control_write_timeout`
+for a control frame's own write (100 ms from the Async host), and
+`control_timeout` for a control frame from when it was queued (keepalive's
+timeout, or 20 seconds). A queued frame that waits for a write with a bound of
+its own fails the connection no earlier than that write would, and the frames
+behind a late write count again from its end, as in `ControlWriter`. One
+long-lived task watches each distinct length, so no write or queued frame arms a
+timer. The peer's TCP progress renews every write, where today's engine renews
+only a stream's.
+
+The windows grow as today: the engine's `BandwidthEstimator` is a generic copy of
+`BDPEstimator`, which stays beside it until the upstream engine is deleted
+([phase 8](#phase-8-delete-the-upstream-engine) for the client role). A sample
+queues the connection credit that is due and then its PING, whose round trip
+counts from its write. Growth queues a WINDOW_UPDATE for the connection, if its
+window is smaller, before the SETTINGS that raise the streams' windows.
 
 ### D5. The hardening policy set
 
@@ -1557,7 +1569,7 @@ the failed write, so the adapter can keep today's narrower rule.
 | `run { \|stream\| }` (server) | yes | `handshake`, `start`, a task per stream, then cancel and join those tasks and `close`. No more of those tasks run at once than our `max_concurrent_streams`; nil means no bound. nil, or the `ConnectionError`; nil also when `close` or `stop` without an error ended its handshake |
 | `handshake(timeout:)`, `start(parent:)`, `accept` | yes | The parts of `run` |
 | `reserve` (client) | no | A stream with no id; takes a slot, writes nothing. Raises `UnavailableError`; never waits |
-| `goaway(code = NO_ERROR, debug: "")` | no | Freezes and returns the cutoff, queues GOAWAY. Never raises a cutoff. After the connection ended without one, returns the highest stream id and does nothing else. The connection goes on, whatever the code; `abort` is the way to fail it |
+| `goaway(code = NO_ERROR, debug: "")` | no | Freezes and returns the cutoff, queues GOAWAY. Never raises a cutoff. After the connection ended without one, returns the highest stream id and does nothing else; that id still follows the streams the peer opened before it left, until the reader is done. The connection goes on, whatever the code; `abort` is the way to fail it |
 | `goaway_notice(debug: "")` | no | GOAWAY at 2^31-1; freezes nothing |
 | `ping(payload)` | no | Queues a PING; the ACK reaches the observer |
 | `flush(timeout: nil)` | yes | True once every frame queued so far is written or no longer needed, false if the connection ended first. Raises `TimeoutError` if `timeout` expires |
@@ -1622,9 +1634,9 @@ assigned; `write_headers` then raises `UnavailableError` and the result is
 `admit`, `reject`, stream callbacks and observer methods must not yield, sleep
 or do IO. They may call any non-yielding method. They run after the state
 change is complete and outside the write guard, except `Observer#frame_received`
-(before the frame is applied) and `#stream_writing` (under the guard). Each one
-is isolated: if one raises, the others still run, then the connection fails
-once with `INTERNAL_ERROR`.
+and `#reset_received` (before the frame is applied) and `#stream_writing` (under
+the guard). Each one is isolated: if one raises, the others still run, then the
+connection fails once with `INTERNAL_ERROR`.
 
 - `admit.(stream)` only decides. It runs at HEADERS time for a valid head
   within every limit. False refuses; the refusal is committed before any other
@@ -1638,19 +1650,21 @@ once with `INTERNAL_ERROR`.
   | `:malformed`, `:extended_connect` | `PROTOCOL_ERROR` | `PROTOCOL_ERROR` |
   | `:header_list_size` | `NO_ERROR` | `ENHANCE_YOUR_CALM` |
 
-- `Observer`: `frame_received`, `ping_received`, `ping_acknowledged`,
-  `goaway_received`, `stream_opened`, `stream_writing`, `capacity_changed`, and
-  `ended(error_or_nil)` exactly once. A base class, so new events do not break
-  existing observers. Phase 1b settled the arguments, which hold no
-  protocol-http2 object:
+- `Observer`: `frame_received`, `reset_received`, `ping_received`,
+  `ping_acknowledged`, `goaway_received`, `stream_opened`, `stream_writing`,
+  `credit_waiting`, `capacity_changed`, and `ended(error_or_nil)` exactly once.
+  A base class, so new events do not break existing observers. Phase 1b settled
+  the arguments, which hold no protocol-http2 object:
 
   | Method | Arguments |
   | --- | --- |
   | `frame_received` | Type number, stream id, payload length without CONTINUATION frames |
-  | `ping_received`, `ping_acknowledged` | The payload. `drain`'s own PING is reported as well |
+  | `reset_received` | Stream id and code of every whole RST_STREAM, right after `frame_received`, also for a closed or unknown stream. Added in phase 2a for the load soak |
+  | `ping_received`, `ping_acknowledged` | The payload. The answers to `drain`'s own PING and to the ones that measure bandwidth are reported as well |
   | `goaway_received` | Last stream id, code, debug data |
   | `stream_opened` | The `ServerStream` that `admit` took |
   | `stream_writing` | The stream, the frame's type number and length |
+  | `credit_waiting` | The `ServerStream` whose `write` is about to wait for credit, once per wait, outside the write guard. Added in phase 2a for the load soak |
   | `capacity_changed` | The new `stream_count`, which fell |
   | `ended` | The `ConnectionError`, or nil. Always the last event |
 
@@ -1677,8 +1691,14 @@ once with `INTERNAL_ERROR`.
   setting means. `Settings::DEFAULT` is ours: 100 streams, 64 KiB header list,
   push off.
 - `Limits`: local values that are not SETTINGS. In 1a: `connection_window`
-  65,535 and `control_frames` 1,024. 1b adds `frame_write_timeout`. Closed
-  stream memory stays internal (open question 5).
+  65,535 and `control_frames` 1,024. 1b adds `frame_write_timeout`. 2a adds
+  `control_timeout` and `control_write_timeout`, which are
+  `frame_write_timeout` unless given (nil means no bound), and
+  `receive_window_limit`, nil by default: only a value above
+  `initial_window_size` lets the receive windows grow. Closed stream memory
+  stays internal (open question 5).
+- Local settings are fixed at construction, but for `initial_window_size`, which
+  growth raises.
 - Both constructors take `clock:`, monotonic by default ([D5](#d5-the-hardening-policy-set)).
 
 #### API: the D1 seam on it
@@ -1691,6 +1711,7 @@ once with `INTERNAL_ERROR`.
 | `bound_input`, `bound_output`, `reclaim_input`, `finish_input` | `read(timeout:)`, `write(timeout:)`, `close_read` |
 | 400, 431, 501 | `reject`; plain CONNECT through `accept` |
 | `run_drain` | `goaway_notice`, `ping`, `flush`, `goaway`, `flush` |
+| `control_timeout:`, `write_timeout:`, `windows[:limit]` | `Limits#control_timeout`, `#frame_write_timeout`, `#receive_window_limit` |
 | `too_many_pings` | `abort(ENHANCE_YOUR_CALM, debug:)`, `flush` |
 | `Resource` raw-first retirement | Close the socket, `stop(error)`, join `tasks` and `writers` |
 | Pool retirement | `Observer#ended`, `reusable?` |
@@ -2130,8 +2151,9 @@ behind the seam.
     dependents, so an engine change selects `http2` and `async_owned`, not
     every Async consumer.
   - Callbacks never yield. What may wait (a refused stream's admission, a PING
-    violation, stopping an output task, ending the resource) goes to a queue
-    that the adapter's work task drains; `start_control` starts that task.
+    violation, stopping an output task) goes to a queue that the adapter's work
+    task drains; `start_control` starts that task. Since phase 2a, the adapter's
+    reader task ends the resource.
   - A GOAWAY or PING handle is a promise that a transient task resolves with
     `flush`. `goaway` with a code other than NO_ERROR is `abort`. Retirement
     flushes the terminal GOAWAY for at most one second, as the engine's
@@ -2243,11 +2265,11 @@ behind the seam.
     `accept` return nil, so `each` returns and the resource aborts the
     connection at once; today's engine waits for the peer's EOF. Read from the
     code, not reproduced (phase 2b, the work list).
-- **Not done (phase 2):** receive window growth (windows stay static), two-phase
-  drains, `ServerKeepalive` enforcement, `control_timeout` and the 100 ms
-  control write, the Rack fallback's delivery order, HEAD and its body close,
-  gRPC-Web, raw-first retirement beyond abort, and the receive window spec
-  probes listed under [phases 2a and 2b](#phases-2a-and-2b-server-parity).
+- **Not done (phase 2b):** the Rack fallback's delivery order, HEAD and its body
+  close, gRPC-Web, and raw-first retirement beyond abort. Receive window growth,
+  two-phase drains, `ServerKeepalive` enforcement, `control_timeout`, the 100 ms
+  control write and the receive window spec probes came in
+  [phase 2a](#phases-2a-and-2b-server-parity).
   The gRPC field limits on outgoing heads and trailers pass their examples.
   Body timeouts work on the write and the read, but not with today's deadline
   and sibling rules.
@@ -2268,13 +2290,13 @@ behind the seam.
 
 ### Phases 2a and 2b: server parity
 
-- **2a:** BDP receive windows, two-phase drains, `ServerKeepalive`
-  enforcement, connection observations.
+- **2a (built):** BDP receive windows, two-phase drains, `ServerKeepalive`
+  enforcement, connection observations, and the two host values that the
+  engine's `Limits` did not have: keepalive's `control_timeout`, and 100 ms for a
+  control frame's own write ([D4](#d4-flow-control-and-write-scheduling)).
 - **2b:** the full retirement seam, `request_body_timeout`,
   `response_body_timeout`, HEAD, gRPC trailers and gRPC-Web, the Rack fallback
-  delivery order, Falcon. Also the two host values that the engine's `Limits`
-  does not have: keepalive's `control_timeout`, and 100 ms for a control frame's
-  own write ([D4](#d4-flow-control-and-write-scheduling)).
+  delivery order, Falcon.
 - **Evidence:** the full Async and Falcon suites, including the #350 timer
   cases (`server_data_credit_spec.rb:139, 159`) and its retirement example,
   conformance and Go interop on both engines in CI after 2b; the owned lanes
@@ -2318,26 +2340,31 @@ behind the seam.
   fail on Ruby 3.4.12 and 4.0.9, the same examples on both. Each was read at
   its failure:
 
-  | Phase | Cause | Examples | Files |
-  | --- | --- | --- | --- |
-  | 2a | Receive window growth: windows stay static, and the probes above | 9 | `dynamic_receive_window_spec.rb` (7), `receive_window_spec.rb`, `server_keepalive_spec.rb` (growth SETTINGS) |
-  | 2a | Two-phase drains | 13 | `server_keepalive_spec.rb` (12), `wire_drain_spec.rb` |
-  | 2a | The too_many_pings GOAWAY of a read goes out in a second control write, after the ACKs | 1 | `server_keepalive_spec.rb` |
-  | 2b | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 14 | `server_keepalive_spec.rb` (10), `server_data_credit_spec.rb` (2), `host_fallback_spec.rb`, `fallback_delivery_window_spec.rb` |
-  | 2b | Keepalive's `control_timeout` and the 100 ms control write | 10 | `server_keepalive_spec.rb` |
-  | 2b | Rack fallback delivery and close errors, HEAD | 10 | `fallback_delivery_window_spec.rb` (7), `fallback_close_retirement_spec.rb` (2), `host_fallback_spec.rb` |
-  | 2b | Retirement beyond abort | 13 | `retirement_reader_spec.rb` (4), `resource_retirement_spec.rb` (3), `retirement_output_finish_spec.rb` (2), `resource_retirement_consumers_spec.rb` (2), `retirement_window_update_spec.rb`, `retirement_early_output_spec.rb` |
-  | 2b | A writer that enters after retirement is not refused: the engine has no writer entry for callers, which today's `synchronize` is | 4 | `resource_retirement_ownership_spec.rb` |
-  | 2b | Admission at HEADERS | 2 | `server_keepalive_spec.rb` |
-  | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | `header_list_size_spec.rb` |
-  | 2b | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | `soak_harness_spec.rb` |
-  | 2b | A forbidden request trailer is dropped, not reset | 1 | `server_request_fields_spec.rb` |
-  | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | `backend_headers_spec.rb` |
+  | Phase | Cause | Examples | Left after 2a | Files with examples left |
+  | --- | --- | --- | --- | --- |
+  | 2a, done | Receive window growth, and the probes above | 9 | 0 | |
+  | 2a, done | Two-phase drains | 13 | 0 | |
+  | 2a, done | The too_many_pings GOAWAY of a read goes out in the same control write as the ACKs | 1 | 0 | |
+  | 2a, done | Keepalive's `control_timeout` and the 100 ms control write | 10 | 0 | |
+  | 2b | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 14 | 3 | `server_data_credit_spec.rb` (2), `server_keepalive_spec.rb` |
+  | 2b | Rack fallback delivery and close errors, HEAD | 10 | 10 | `fallback_delivery_window_spec.rb` (7), `fallback_close_retirement_spec.rb` (2), `host_fallback_spec.rb` |
+  | 2b | Retirement beyond abort | 13 | 8 | `retirement_reader_spec.rb` (2), `retirement_output_finish_spec.rb` (2), `resource_retirement_consumers_spec.rb` (2), `retirement_window_update_spec.rb`, `retirement_early_output_spec.rb` |
+  | 2b | A writer that enters after retirement is not refused: the engine has no writer entry for callers, which today's `synchronize` is | 4 | 4 | `resource_retirement_ownership_spec.rb` |
+  | 2b | Admission at HEADERS | 2 | 1 | `server_keepalive_spec.rb` |
+  | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | 4 | `header_list_size_spec.rb` |
+  | 2b | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | 5 | `soak_harness_spec.rb` |
+  | 2b | A forbidden request trailer is dropped, not reset | 1 | 1 | `server_request_fields_spec.rb` |
+  | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | 2 | `backend_headers_spec.rb` |
+
+  2a leaves 38 of the 862 failing, the same ones on both Rubies. It fixed the 33
+  examples of its own rows and 17 of 2b's: 11 of the body timeouts, five of the
+  retirement and one admission example. The body timeout examples depend neither
+  on the shorter control bounds nor on the control writer waking before the
+  watchdog, as two perturbations show. Which part of 2a fixed them was not
+  isolated, so 2b still has to check the deadlines and sibling rules themselves.
 
   The examples that failed at a missing probe or a gate that never fired
-  now fail, where they still do, at the behaviour they test: drains wait out
-  the keepalive timeout or the grace, control frames wait 60 seconds behind
-  a held write instead of 20, and body bounds start twice. The outgoing gRPC
+  now fail, where they still do, at the behaviour they test. The outgoing gRPC
   field limits (12 examples), reader fairness (5), teardown outcomes and
   stream cleanup pass on owned. Three causes need a decision rather than
   code, and are findings, not bugs:

@@ -24,16 +24,16 @@ RSpec.describe "Owned HTTP/2 adapter" do
   # An owned server connection on `socket` and a stock client on `raw`, both
   # reading.
   def owned_pair(task, socket, raw, resource: stand_in_resource, clock: ConnectRPC::HTTP2::Timing::Monotonic,
-                 write_timeout: nil, max_header_list_size: 65_536)
+                 control_timeout: nil, max_header_list_size: 65_536, client_settings: AsyncHelpers::INTERNAL.settings(128))
     connection = EngineProbe::Owned.adapter.server(
       IO::Stream(socket), resource: resource, admission: nil, stream_limit: 100,
                           max_header_list_size: max_header_list_size,
                           windows: { stream: 65_535, connection: 65_535 },
-                          clock: clock, control_timeout: nil, write_timeout: write_timeout
+                          clock: clock, control_timeout: control_timeout, write_timeout: nil
     )
     setup = task.async { connection.setup }
     client = Async::HTTP::Protocol::HTTP2::Client.new(IO::Stream(raw))
-    client.send_connection_preface(AsyncHelpers::INTERNAL.settings(128))
+    client.send_connection_preface(client_settings)
     client.read_in_background(parent: task)
     setup.wait
     connection.start_reading
@@ -96,8 +96,8 @@ RSpec.describe "Owned HTTP/2 adapter" do
     end
   end
 
-  # The engine's write watchdog ends a connection whose frame write stalls,
-  # with an engine TimeoutError as the cause. The body and retirement get an
+  # The engine's write watchdog ends a connection whose control frame waits too
+  # long, with an engine TimeoutError as the cause. The body and retirement get an
   # IOError, as from upstream's watchdog, never an engine error, and the body
   # lets go of its stream. A caller's own timeout of a read ends nothing.
   it "gives a body and retirement an IOError once the write watchdog ends the connection" do
@@ -106,7 +106,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
       clock = ConnectionPeer::FakeClock.new
       aborted = Async::Promise.new
       client, connection = owned_pair(task, socket, raw, resource: stand_in_resource(aborted), clock: clock,
-                                                         write_timeout: 7)
+                                                         control_timeout: 7)
       timed_out = Async::Promise.new
       outcome = Async::Promise.new
       serving = task.async do
@@ -141,7 +141,8 @@ RSpec.describe "Owned HTTP/2 adapter" do
       wait_until(task, "the write watchdog's sleep") { clock.sleepers.any? { |sleeper| sleeper.due == 7 } }
       clock.advance(7)
       error, detached, again = task.with_timeout(2) { outcome.wait }
-      expect([error.class, error.message]).to eq([IOError, "A frame was not written within the frame write timeout"])
+      expect([error.class, error.message])
+        .to eq([IOError, "A control frame was not written within the control timeout"])
       expect([detached, again]).to eq([true, error])
       expect(task.with_timeout(2) { aborted.wait }).to be_an_instance_of(IOError)
     ensure
@@ -151,6 +152,48 @@ RSpec.describe "Owned HTTP/2 adapter" do
       connection&.close
       client&.close
       AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      bound&.close
+    end
+  end
+
+  # The load soak's observer (bench/lib/load_soak/probes.rb) counts these on the
+  # server too. A reset of a stream that already closed comes without one.
+  it "tells the engine observer of credit waits and of each reset the peer sends" do
+    internal = AsyncHelpers::INTERNAL
+    seen = Async::Queue.new
+    observer = Object.new.extend(internal::EngineObserver)
+    observer.define_singleton_method(:credit_wait) { |stream| seen.enqueue([:credit_wait, stream]) }
+    observer.define_singleton_method(:reset_received) { |*arguments| seen.enqueue([:reset_received, *arguments]) }
+    allow(internal).to receive(:engine_observer).and_return(observer)
+    reactor do |task|
+      bound, socket, raw = socket_pair
+      # Only the stream's credit runs out, and the client never returns it.
+      settings = [[Protocol::HTTP2::Settings::INITIAL_WINDOW_SIZE, 1_000]]
+      client, connection = owned_pair(task, socket, raw, client_settings: settings)
+      served = Async::Promise.new
+      serving = task.async do
+        connection.each do |request|
+          served.resolve(request.stream)
+          Protocol::HTTP::Response[200, {}, ["x" * 2_000]]
+        end
+      end
+      id = send_request(client, "/download")
+      stream = task.with_timeout(2) { served.wait }
+      expect(task.with_timeout(2) { seen.dequeue }).to eq([:credit_wait, stream])
+      expect(stream.end_stream_sent?).to be(false)
+      2.times do
+        reset = Protocol::HTTP2::ResetStreamFrame.new(id)
+        reset.pack(Protocol::HTTP2::Error::CANCEL)
+        client.write_frame(reset)
+      end
+      resets = Array.new(2) { task.with_timeout(2) { seen.dequeue } }
+      expect(resets).to eq([[:reset_received, connection, stream, Protocol::HTTP2::Error::CANCEL, false],
+                            [:reset_received, connection, nil, Protocol::HTTP2::Error::CANCEL, false]])
+    ensure
+      serving&.stop
+      connection&.close
+      client&.close
+      internal.raw_close(raw) if raw
       bound&.close
     end
   end

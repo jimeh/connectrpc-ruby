@@ -922,8 +922,8 @@ a supported setting. The gem reads it once, when it is required, and raises
 `ArgumentError` for a name it has no engine for. `upstream`, the default, serves
 both roles on async-http and protocol-http2 and loads no engine gem. `owned`
 serves the server role on [the engine gem](#http2-engine-development) through
-the `Owned` adapter and leaves the client role on `upstream`. It is phase 1b's
-prototype: what it does not do yet is listed in
+the `Owned` adapter and leaves the client role on `upstream`. What it does not do
+yet is listed in
 [the plan](plans/http2-engine.md#part-2-the-owned-adapter). The Async bundle
 has the engine gem as a path gem; the gemspec does not name it, and an
 installation without it raises a `LoadError` that names it when `owned` is
