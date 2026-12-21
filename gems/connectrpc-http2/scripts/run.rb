@@ -18,8 +18,8 @@ arguments = case command
             when "setup" then ["install"]
             when "test" then ["exec", "rspec", *ARGV]
             when "exec" then ["exec", *ARGV]
-            when "check", "build", "package", "interop" then ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
-            else abort "Usage: run.rb setup|test|check|build|package|interop|exec"
+            when "check", "build", "package", "interop", "fuzz" then ["exec", "ruby", "scripts/#{command}.rb", *ARGV]
+            else abort "Usage: run.rb setup|test|check|build|package|interop|fuzz|exec"
             end
 # `exec` leaves stdout to the command.
 output = command == "exec" ? $stderr : $stdout

@@ -647,6 +647,11 @@ depends = ["http2:setup", "setup:h2spec"]
 tools."github:summerwind/h2spec" = "2.6.0"
 run = "ruby scripts/h2spec.rb http2"
 
+[tasks."http2:fuzz"]
+description = "Run randomized HTTP/2 engine shutdowns (non-gating; args: seconds, first seed, runs)"
+depends = ["http2:setup"]
+run = "mise exec -- ruby gems/connectrpc-http2/scripts/run.rb fuzz"
+
 [tasks."http2:verify"]
 description = "Verify HTTP/2 engine specs, source and package"
 depends = ["http2:test", "http2:check", "http2:package"]

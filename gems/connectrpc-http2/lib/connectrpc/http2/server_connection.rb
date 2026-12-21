@@ -92,7 +92,10 @@ module ConnectRPC
       #
       # Once no stream can come any more, waits for the blocks that still run.
       # They are cancelled if the connection ends first, or this task is
-      # cancelled.
+      # cancelled. Each gets the cancels it needs before this returns: a block
+      # that defers one gets another once the connection is closed. Cancels of
+      # this task wait for that close. Two cut it short, as its timeout would,
+      # and end the wait for the blocks.
       #
       # If a block raises, its stream is reset with INTERNAL_ERROR and the
       # exception stays in that task, where Async logs it. Not so the
@@ -198,7 +201,8 @@ module ConnectRPC
       # for streams. They end with the ConnectionError, whose `cause` is `error`.
       #
       # May be called at any time, also more than once, and from a stream's task.
-      # A cancel of the caller waits until it is done.
+      # A cancel of the caller waits until it is done. Two cancels of the task
+      # in `run` cut it short, as `timeout` would.
       def close(error = nil, timeout: 1) = @engine.close(error, Timing.check(timeout, :timeout))
 
       # Only the part of `close` that does not touch the socket, for a caller that
@@ -285,13 +289,25 @@ module ConnectRPC
       # to end that write. The second cancel ends what else it deferred.
       #
       # Each cancel yields, and this task can be cancelled there any number of
-      # times. So the closing task makes them, which starts before the first.
+      # times. So the closing task makes the first ones, which starts before
+      # them. This task makes the second ones once the connection is closed,
+      # and waits for that despite its own cancels. Leaving early would leave a
+      # block that deferred running after `run`, and Async's cancel when this
+      # task ends can be its first. A cancel raised here is at least the second,
+      # which cuts the close short: a `close` that came first may have no
+      # timeout. Two cancels also end the wait for the blocks.
       def finish(blocks)
+        first = -> { blocks.keys.reject(&:cancel_deferred?).each(&:cancel) }
         ::Async::Task.current.defer_cancel do
-          @engine.close(nil, 1) do
-            blocks.keys.reject(&:cancel_deferred?).each(&:cancel)
+          @engine.despite_cancels do
+            # The first call makes the first cancels or leaves them to the
+            # closing task. Another call would add to those it still makes, and
+            # comes after a cancel, which cuts the close short.
+            given = first or @engine.cut_close
+            first = nil
+            @engine.close(nil, 1, &given)
+            blocks.keys.select(&:cancel_deferred?).each(&:cancel)
           end
-          blocks.keys.select(&:cancel_deferred?).each(&:cancel)
           @engine.changes.wait { blocks.empty? }
         end
       end

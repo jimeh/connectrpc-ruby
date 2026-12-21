@@ -1525,7 +1525,8 @@
   "gems/connectrpc-http2/lib/connectrpc/http2/engine/closing.rb": {
     "ConnectRPC::HTTP2::Engine::Closing#cancel_tasks": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Closing#close": {"kind":"method","visibility":"public","parameters":"error, timeout, &first","classification":"internal"},
-    "ConnectRPC::HTTP2::Engine::Closing#despite_cancels": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::Engine::Closing#cut_close": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::Engine::Closing#despite_cancels": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Closing#initialize_closing": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Closing#join": {"kind":"method","visibility":"private","parameters":"task","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Closing#launch": {"kind":"method","visibility":"private","parameters":"parent, &","classification":"internal"},

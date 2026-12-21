@@ -1098,6 +1098,16 @@ Two more tasks test the gem against other implementations, and CI runs both:
 stops reading needs small socket buffers (`connect(buffer: 16_384)`), and content
 of at most about 400 KB, because TCP is slow with such buffers.
 
+`mise run http2:fuzz` is not a gate, and CI does not run it. It serves random
+blocks and ends each connection with a random mix of cancels of `run`, closes,
+stops, drains, aborts, resets and disconnects. A run fails if it leaves a
+block waiting for its second cancel when `run` returns, or a block, task, writer
+or open socket behind at the end. It runs for 30 seconds from a random seed, some
+thousands of connections, and prints the seed of each failure:
+`mise run http2:fuzz -- SECONDS SEED RUNS` repeats one, such as `-- 10 1234 1`.
+Timing varies, so a seed repeats the calls but not always their interleaving.
+Run it after changing how the engine or `run` shuts down.
+
 `spec/frame_sequence_spec.rb` drives random frame sequences through the model
 and through `spec/support/reference_model.rb`, which is written from RFC 9113
 and the plan's tables, not from the model. When the two disagree, decide from

@@ -253,6 +253,58 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
       end
     end
 
+    it "cancels each of the connection's tasks, although the closing task is cancelled while it does" do
+      reactor do |task|
+        closer = nil
+        ended = Async::Condition.new
+        events = RuntimeHelpers::Events.new
+        # The closing task ends the connection, and then cancels the tasks.
+        events.handlers[:ended] = lambda do |*|
+          closer = Async::Task.current
+          ended.signal
+        end
+        pair = connect(observer: events)
+        expect(pair.connection.tasks.size).to eq(3)
+        # Wakes up at the first task cancel, which yields.
+        task.async do
+          ended.wait
+          closer.cancel
+        end
+        closing = task.async(finished: false) { pair.connection.close(timeout: 0) }
+        eventually("the close") { closing.finished? }
+        expect_closed(pair)
+      ensure
+        # So that a failure does not leave the closing task waiting for the others.
+        pair&.connection&.stop
+      end
+    end
+
+    it "closes the socket only once a caller that was writing is done, although the closing task is cancelled" do
+      reactor do |task|
+        hold = Async::Condition.new
+        events = RuntimeHelpers::Events.new
+        pair = connect(observer: events, limits: { frame_write_timeout: nil })
+        stream = open_stream(pair)
+        # Callbacks must not yield, but this one does: it keeps the caller in its
+        # write after the socket is shut down, which would wake it.
+        events.handlers[:stream_writing] = ->(*) { hold.wait }
+        writer = task.async(finished: false) { stream.write("x") }
+        reading = task.async { pair.peer.rest }
+        closing = task.async(finished: false) { pair.connection.close(timeout: 0) }
+        # The socket is shut down, and the closing task waits for the writer.
+        reading.wait
+        closing.children.to_a => [closer]
+        closer.cancel
+        expect([closer.running?, pair.io.closed?]).to eq([true, false])
+        hold.signal
+        closing.wait
+        expect { writer.wait }.to raise_error(http2::ConnectionError)
+        expect_closed(pair)
+      ensure
+        hold.signal
+      end
+    end
+
     it "ends at once when the connection is stopped meanwhile, whenever that is" do
       6.times do |turns|
         reactor do |task|
@@ -815,6 +867,160 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
         ensure
           never.signal
         end
+      end
+    end
+
+    # Serves stream 1 with a block that waits and stream 3 with one that defers
+    # its cancel, in a task of the spec's own. `cancelled` runs in the first
+    # block's task when that is cancelled. Returns the task, and whether the
+    # second block still ran when `run` returned.
+    def serve_deferring(pair, never, &cancelled)
+      deferring = left = nil
+      running = Async::Task.current.async(finished: false) do
+        pair.connection.run do |stream|
+          if stream.id == 1
+            begin
+              never.wait
+            rescue Async::Cancel
+              cancelled&.call
+              raise
+            end
+          else
+            deferring = Async::Task.current
+            deferring.defer_cancel { never.wait }
+          end
+        end
+      ensure
+        left = !deferring&.finished?
+      end
+      pair.peer.handshake
+      pair.peer.headers(1)
+      pair.peer.headers(3)
+      eventually("the blocks") { deferring }
+      [running, -> { left }]
+    end
+
+    it "gives each block both cancels before it returns, also when it is cancelled again while it closes" do
+      clock = ManualClock.new
+      never = Async::Condition.new
+      reactor do
+        pair = connect(handshake: false, clock: clock, limits: { frame_write_timeout: nil })
+        running, left = serve_deferring(pair, never)
+        running.cancel
+        eventually("the second that the peer has") { clock.pending == [1] }
+        # The first cancel is deferred, the second raised.
+        2.times { running.cancel }
+        clock.advance(1)
+        running.wait
+        expect(left.call).to be(false)
+      end
+    ensure
+      never.signal
+    end
+
+    it "makes every first cancel although it is cancelled while it makes them for another caller's close" do
+      clock = ManualClock.new
+      never = Async::Condition.new
+      reactor do |task|
+        pair = connect(handshake: false, clock: clock, limits: { frame_write_timeout: nil })
+        running, left = serve_deferring(pair, never) { 2.times { running.cancel } }
+        task.async(finished: false) { pair.connection.close }
+        eventually("the second that the peer has") { clock.pending == [1] }
+        running.cancel
+        clock.advance(1)
+        running.wait
+        expect(left.call).to be(false)
+      end
+    ensure
+      never.signal
+    end
+
+    it "makes every first cancel although its closing task is cancelled while it makes them" do
+      never = Async::Condition.new
+      reactor do
+        pair = connect(handshake: false, limits: { frame_write_timeout: nil })
+        own = nil
+        running, left = serve_deferring(pair, never) do
+          # The closing task, which makes the first cancels before it starts others.
+          (pair.connection.tasks - own) => [closer]
+          closer.cancel
+        end
+        own = pair.connection.tasks
+        running.cancel
+        pair.peer.rest
+        eventually("the close") { pair.io.closed? }
+        2.times { running.cancel }
+        running.wait
+        expect(left.call).to be(false)
+      end
+    ensure
+      never.signal
+    end
+
+    it "cuts short a close without a timeout once it is cancelled twice while it closes" do
+      reactor do |task|
+        writer = returned = nil
+        pair = connect(handshake: false, buffer: 16_384, limits: { frame_write_timeout: nil })
+        running = task.async(finished: false) do
+          pair.connection.run do |stream|
+            writer = Async::Task.current
+            # One header block, which holds the guard until all of it is written.
+            stream.write_headers([*PeerFrames::OK, ["x", "x" * 400_000]])
+          end
+        ensure
+          returned = true
+        end
+        pair.peer.handshake
+        pair.peer.headers(1)
+        await_blocked_write(pair)
+        # Waits for as long as the write does, which no timeout bounds.
+        closing = task.async(finished: false) { pair.connection.close(timeout: nil) }
+        running.cancel
+        eventually("the first cancel") { writer.cancel_deferred? }
+        2.times { running.cancel }
+        eventually("run") { returned }
+        expect(running).to be_cancelled
+        closing.wait
+        expect(writer).to be_finished
+        expect_closed(pair)
+      ensure
+        # Ends the write, should it still wait.
+        pair&.peer&.close
+      end
+    end
+
+    it "returns once it is cancelled twice while it closes, although a block ignores its cancels" do
+      clock = ManualClock.new
+      never = Async::Condition.new
+      released = false
+      stubborn = nil
+      reactor do |task|
+        returned = nil
+        pair = connect(handshake: false, clock: clock, limits: { frame_write_timeout: nil })
+        running = task.async(finished: false) do
+          pair.connection.run do
+            stubborn = Async::Task.current
+            begin
+              never.wait
+            rescue Async::Cancel
+              retry unless released
+            end
+          end
+        ensure
+          returned = true
+        end
+        pair.peer.handshake
+        pair.peer.headers(1)
+        eventually("the block") { stubborn }
+        running.cancel
+        eventually("the second that the peer has") { clock.pending == [1] }
+        2.times { running.cancel }
+        clock.advance(1)
+        eventually("run") { returned }
+        expect([running.cancelled?, stubborn.running?]).to eq([true, true])
+      ensure
+        released = true
+        stubborn&.cancel
       end
     end
 

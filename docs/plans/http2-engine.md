@@ -1511,7 +1511,7 @@ the failed write, so the adapter can keep today's narrower rule.
 | `flush(timeout: nil)` | yes | True once every frame queued so far is written or no longer needed, false if the connection ended first. Raises `TimeoutError` if `timeout` expires |
 | `abort(code, debug: "")` | no | Connection error: closes every stream, the GOAWAY is the last frame |
 | `drain(timeout:, debug: "")` | yes | Two-phase GOAWAY, then waits until no stream is open and the last frame of each is written or dropped, resets as well. A client sends one GOAWAY |
-| `close(error = nil, timeout: 1)` | yes | Does not wait for streams. Writes a final GOAWAY within `timeout`, stops and joins the engine's tasks, closes the IO. Idempotent. Never waits for the calling task |
+| `close(error = nil, timeout: 1)` | yes | Does not wait for streams. Writes a final GOAWAY within `timeout`, stops and joins the engine's tasks, closes the IO. Idempotent. Never waits for the calling task. Two cancels of `run`'s task while it shuts down cut a close in progress short, as its timeout would |
 | `stop(error = nil)` | yes | Partial shutdown: closes every stream and runs its `on_close`, then cancels the engine's tasks. No GOAWAY; leaves the IO alone |
 | `tasks`, `writers` | no | The engine's tasks; caller tasks writing or waiting for the write guard |
 | `reader` | no | The task that reads, also in `tasks`; nil before `start`. Added in phase 1b: `Resource` needs it to tell the peer's own close from a local abort, and to stop reading before a drain discards input |
@@ -1545,9 +1545,20 @@ has begun, how the peer leaves no longer matters, so `run` returns nil even if t
 cuts the blocked reply to a rejected request. And `drain` can return while the last
 frame of a stream is still being written, as the connection has ended by then.
 
-A block can also outlive `run` in one case: it defers its own cancel and then waits
-for something that the end of the connection does not end, and `run` is cancelled
-more than once. The block then can get one cancel, where it needs two.
+`run` gives each block the cancels it needs before it returns, however often its
+task is cancelled: a first one, and a second once the connection is closed for a
+block that deferred the first. When a `close` came first, `run` makes the first
+cancels while that close runs or after it. A block that is writing defers its
+first cancel. The second comes after the close, which shuts the socket down and
+waits until no caller is writing, so no cancel cuts a block's frame. Cancels of
+`run`'s task wait for that close, which a timeout bounds: one second for the close
+that `run` starts, or the timeout of a `close` that came first. That one may have
+none, so once its task has been cancelled twice while it shuts down, `run` cuts
+the close short, as its timeout would, and returns without waiting for the blocks
+to end. A block can outlive it then if it yields while it ends, as a write does
+that hands its turn on to the next writer, or for good if it ignores its cancels,
+such as one that rescues them or defers again after the second. Async cancels such
+a block once more when `run`'s task ends cancelled.
 
 A GOAWAY, or a lowered stream limit, can arrive between `reserve` and
 `write_headers`. The limit and connection are checked again before the id is
