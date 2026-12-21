@@ -97,7 +97,9 @@ These are fixed inputs to this plan.
    make a similar one and document it here, so that the engine stays compatible
    with the reference implementations of Connect and gRPC. The
    [closed-stream table](#frames-on-closed-streams) applies this in two more
-   places than decision 6 names.
+   places than decision 6 names. On 2026-12-21 Jim applied it to content that
+   ends short of its `content-length` (see
+   [the message model](#the-http-message-on-a-stream)).
 
 ## Goals
 
@@ -689,9 +691,31 @@ message, so each direction of a stream also has a message state (§8.1):
   response such as 400 "prior to closing or resetting the stream" (§8.1.1), so
   after a complete response the reset follows only if the request is still
   open. A client never accepts a malformed response.
-- **`content-length`** is compared with DATA payload without padding, at the
-  first excess byte or at the end of content, including before trailers. It is
-  not compared for responses to HEAD, for 204 and 304, or in a tunnel.
+- **`content-length`** is compared with DATA payload without padding. The
+  first excess byte makes the message malformed. It is not compared for
+  responses to HEAD, for 204 and 304, or in a tunnel.
+- **Content that ends short** of its `content-length`, at END_STREAM on DATA or
+  on trailers, is malformed under §8.1.1, but the engine resets nothing. The
+  message ends as usual, and the application's `read` raises
+  `ContentLengthError`, with both sizes, once it has returned the content that
+  came. Not resetting is Go's concession ([decision 7](#jims-decisions)).
+  x/net v0.60.0's server resets only for an excess (`processData`: "sender
+  tried to send more than declared Content-Length") and fails just the body's
+  read for a short end (`endStream`: "request declared a Content-Length of %d
+  but only wrote %d bytes"). Its client does the same for a response: the body's
+  read returns `io.ErrUnexpectedEOF` (`transportResponseBody.Read`), so the
+  engine applies the rule to both roles. Go's server gives only a formatted
+  error; Jim chose a class of its own on 2026-12-21, so that a caller can tell
+  this case apart without reading the message.
+  It matters for Connect: connect-go answers a server's early error by ending
+  its request at once, so a reset for the short request could overtake the
+  error response it had read. A head with END_STREAM and a nonzero
+  `content-length` stays malformed, as [phase 1a](#phase-1a-the-engine-gem-and-its-pure-model)
+  decided: an application that sees `headers_only?` may never read, and so
+  never learn that the length was wrong. The same message with an empty DATA
+  frame for its END_STREAM is now accepted, and the smuggling defence of phase
+  1a then rests on the application, or the adapter, treating the read's error
+  as fatal.
 - **CONNECT.** The engine accepts a valid plain CONNECT. A successful one
   turns the stream into a tunnel, where an ended direction does not end the
   other and the early-response rule does not apply. The Async host keeps
@@ -921,7 +945,7 @@ supplies it.
 | HPACK dynamic table | 4,096 bytes, the default; table size updates above it are a `COMPRESSION_ERROR` | RFC 7541 default | protocol-hpack `table_size_limit:` | existing |
 | HPACK input | Connection `COMPRESSION_ERROR` for an integer over nine continuation bytes or above 2^32-1, a truncated integer or string, a string literal over the field list limit, and more than two table size updates or one after a field | x/net `readVarInt` and `maxStrLen`; RFC 7541 §4.2 | `HeaderList::Decompressor` in the decode step | #354 (merged, current stack) |
 | Request field validation | RFC 9113 §8.2 and §8.3 rules, stream `PROTOCOL_ERROR` before dispatch. PR #366 sends no response first, even where Go answers 400, and the owned engine keeps that | net/http `checkValidHTTP2RequestHeaders` and httpguts; grpc-go `operateHeaders` | #356's validator, after decode and before admission | #356 (merged, current stack) |
-| `content-length` against DATA | Stream `PROTOCOL_ERROR` as soon as DATA exceeds it, or at the end of content if short, whether or not the application reads; exceptions in [the message model](#the-http-message-on-a-stream) | RFC 9113 §8.1.1; h2spec `8.1.2.6/1–2` | Stream, on receive | #351 |
+| `content-length` against DATA | Stream `PROTOCOL_ERROR` as soon as DATA exceeds it, whether or not the application reads. Content that ends short resets nothing, and its `read` raises `ContentLengthError`, as in Go. Exceptions in [the message model](#the-http-message-on-a-stream) | RFC 9113 §8.1.1; h2spec `8.1.2.6/1–2`; x/net `processData` and `endStream` | Stream, on receive | #351 |
 | Control frame queue | 1,024 queued frames, then the connection fails | x/net `maxQueuedControlFrames = 10000`; grpc-go throttles reads at 10,000 | `ControlWriter::MAX_PENDING` (unchanged) | existing |
 | PING enforcement | `ServerKeepalive` defaults (`min_time: 5`, third strike sends `too_many_pings`) | grpc-go `MinTime` 5 min, 2 strikes; the grpc gem 5 min, 2 strikes | `ServerUpkeep` (unchanged) | existing |
 | Empty and small non-final DATA frames | None until phase 3 shows what one adds over the scheduling checkpoint (open question 3) | h2: 100 empty frames per connection beyond a per-stream allowance, and a budget that small frames drain and large or released ones refill (see [reference implementations](#reference-implementations)) | Reader | new |
@@ -1059,8 +1083,12 @@ above stay, because they test the integration.
   both suites, 1,911 Async and 834 Falcon examples at `1f5eaee`.
 - **Seven examples change behaviour,** all with `content-length`: today a wrong
   length appears as an `EOFError` at the reader, and `+3`, `0xa` or `1_0` count
-  as a length, while the owned engine resets the stream (`ingress_spec.rb`,
-  `backend_headers_spec.rb`). Three examples of `connect_reset_spec.rb` send
+  as a length, while the owned engine resets the stream for an excess or a
+  length that is not plain digits (`ingress_spec.rb`,
+  `backend_headers_spec.rb`). A short length resets nothing on the owned engine
+  either: its `read` raises `ContentLengthError` after the content, so the two
+  short examples of `ingress_spec.rb` (`2` for `"a"`) see whatever error the
+  adapter makes of that. Three examples of `connect_reset_spec.rb` send
   HEADERS after a peer's reset and expect no replay and siblings that continue.
   The client's closed-stream rules keep both.
 - **Regression gates.** The request-head, GOAWAY and reset specs from #327 to
@@ -1434,6 +1462,7 @@ README marks the API as unstable for 0.x.
 | `ClientConnection`, `ClientStream` | 6a |
 | `Settings`, `Limits`, `Outcome`, `ErrorCode` (integer constants only) | 1a |
 | `Error`, `ConnectionError`, `StreamError`, `UnavailableError`, `StateError`, `TimeoutError` | 1a |
+| `ContentLengthError` | 1b, after part 1 (Jim, 2026-12-21) |
 
 All live in `ConnectRPC::HTTP2`. The pure model (`ConnectRPC::HTTP2::Model`) is
 internal. 1a implements it for both roles, plus the value types and errors.
@@ -1464,6 +1493,10 @@ Connection and stream classes are specified only, without stubs.
 - Once the peer's END_STREAM has arrived, `read` and `trailers` deliver the
   whole message, whichever side resets afterwards. A reset before it discards
   buffered content, and `read` raises `StreamError`.
+- Content that ended short of its `content-length` resets nothing. `read`
+  returns what came, then raises `ContentLengthError`, whose `declared` and
+  `received` give both sizes, and so does `trailers`
+  ([the message model](#the-http-message-on-a-stream)).
 - A stream that is reserved or unfinished holds a concurrency slot until
   `close`, so `close` belongs in an `ensure`. A client stream that we reset
   holds its slot until the RST_STREAM is written, because the server counts it
@@ -1610,7 +1643,8 @@ once with `INTERNAL_ERROR`.
   `timeout:`, or cancel a child task.
 - `run`: a block that raises resets its stream with `INTERNAL_ERROR` and the
   error surfaces in that task. Its own stream's `StreamError` and
-  `ConnectionError` are swallowed, so a peer cannot fill the log with resets.
+  `ConnectionError` are swallowed, so a peer cannot fill the log with resets,
+  and so is its `ContentLengthError`.
 - `ConnectionError` and `StreamError` have `code`, `remote?` and `cause`.
 - A received field value may start or end with SP or HTAB, which RFC 9113
   section 8.2.1 calls malformed. Go's httpguts accepts it, and so does #366.

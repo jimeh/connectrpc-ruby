@@ -121,21 +121,35 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
           peer, stream = open_stream(role, [*head, length[3]])
           peer.data(1, "ab", padding: 5)
           finish.call(peer)
-          expect([stream.state, stream.remote_ended?]).to eq([:half_closed_remote, true])
+          expect([stream.state, stream.remote_ended?, stream.incoming.error]).to eq([:half_closed_remote, true, nil])
         end
       end
 
+      it "treats the first excess byte as malformed and delivers nothing of it" do
+        peer, stream = open_stream(role, [*head, length[2]])
+        peer.data(1, "ab")
+        peer.data(1, "c")
+        expect_malformed(peer, stream)
+        expect(peer.events(:data, :remote_ended)).to eq([[:data, 1, "ab"]])
+      end
+
+      # A concession to Go: x/net's server fails only the body's read (its
+      # endStream), and its client's read returns io.ErrUnexpectedEOF.
       {
-        "the first excess byte" => ->(peer) { peer.data(1, "c") },
-        "a short end" => ->(peer) { peer.data(1, "", end_stream: true) },
-        "trailers before the end" => ->(peer) { peer.headers(1, trailers, end_stream: true) }
+        "DATA" => ->(peer) { peer.data(1, "", end_stream: true) },
+        "trailers" => ->(peer) { peer.headers(1, trailers, end_stream: true) }
       }.each do |name, send|
-        it "treats #{name} as malformed and delivers nothing of it" do
-          peer, stream = open_stream(role, [*head, length[name.include?("excess") ? 2 : 3]])
+        it "ends content short of its length at #{name} with END_STREAM without a reset, and records the error" do
+          peer, stream = open_stream(role, [*head, length[3]])
           peer.data(1, "ab")
           send.call(peer)
-          expect_malformed(peer, stream)
-          expect(peer.events(:data, :remote_ended)).to eq([[:data, 1, "ab"]])
+          expect([stream.state, stream.remote_ended?, stream.error]).to eq([:half_closed_remote, true, nil])
+          expect(peer.take_events).to eq([[:data, 1, "ab"], [:remote_ended, 1]])
+          expect(stream.incoming.error).to be_an_instance_of(ConnectRPC::HTTP2::ContentLengthError)
+            .and have_attributes(declared: 3, received: 2,
+                                 message: "Content ended after 2 bytes, short of its content-length of 3")
+          expect_resets(peer)
+          expect_open(peer)
         end
       end
     end

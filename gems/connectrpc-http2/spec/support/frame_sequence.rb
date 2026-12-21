@@ -50,7 +50,7 @@ module FrameSequence
       @streams.values.map do |stream|
         outcome = stream.outcome
         [stream.id, stream.state, outcome.result, outcome.code, outcome.early?, outcome.headers_received?,
-         stream.remote_ended?, outcome.unprocessed?]
+         stream.remote_ended?, outcome.unprocessed?, !stream.incoming.error.nil?]
       end
     end
 
@@ -381,6 +381,7 @@ module FrameSequence
     def record(operation, covered)
       covered[[operation.first, @reference.kind(operation[1])]] += 1 if operation[1].is_a?(Integer) && operation[1] != 0
       @reference.apply(operation)
+      covered[:short_end] += 1 if @reference.streams.values.any?(&:short)
       operation
     end
 
@@ -562,7 +563,11 @@ module FrameSequence
   def self.without(sequence, index) = sequence[0...index] + sequence[(index + 1)..]
 
   # Frame types and stream kinds the generator should have met, but did not.
+  # Also, on a server, content that ended short of its content-length: about
+  # 1% of sequences have some. A client gets fewer than 0.5%, too few to
+  # require, so messages_spec.rb covers its rule.
   def self.unreached(role, covered)
-    %i[receive_headers receive_data receive_reset receive_window_update].product(KINDS.fetch(role)) - covered.keys
+    kinds = %i[receive_headers receive_data receive_reset receive_window_update].product(KINDS.fetch(role))
+    [*kinds, *(:short_end if role == :server)] - covered.keys
   end
 end

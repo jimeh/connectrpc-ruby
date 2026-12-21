@@ -17,6 +17,8 @@ import (
 type raw struct {
 	net.Conn
 	*http2.Framer
+	// The fields of the last HEADERS frame that ended a stream.
+	trailers []hpack.HeaderField
 }
 
 func (p *peer) raw(ctx context.Context, settings ...http2.Setting) (*raw, error) {
@@ -27,16 +29,17 @@ func (p *peer) raw(ctx context.Context, settings ...http2.Setting) (*raw, error)
 	if deadline, ok := ctx.Deadline(); ok {
 		connection.SetDeadline(deadline)
 	}
-	r := &raw{connection, http2.NewFramer(connection, connection)}
+	r := &raw{Conn: connection, Framer: http2.NewFramer(connection, connection)}
 	r.ReadMetaHeaders = hpack.NewDecoder(4096, nil)
 	_, err = io.WriteString(connection, http2.ClientPreface)
 	return r, errors.Join(err, r.WriteSettings(settings...))
 }
 
-func (r *raw) open(path string, padding uint8, ended bool) error {
+func (r *raw) open(path string, padding uint8, ended bool, extra ...[2]string) error {
 	var block bytes.Buffer
 	encoder := hpack.NewEncoder(&block)
-	for _, field := range [][2]string{{":method", "POST"}, {":scheme", "http"}, {":path", path}, {":authority", "x"}} {
+	fields := [][2]string{{":method", "POST"}, {":scheme", "http"}, {":path", path}, {":authority", "x"}}
+	for _, field := range append(fields, extra...) {
 		encoder.WriteField(hpack.HeaderField{Name: field[0], Value: field[1]})
 	}
 	return r.WriteHeaders(http2.HeadersFrameParam{
@@ -56,6 +59,7 @@ func (r *raw) next() (string, bool, error) {
 			return string(frame.Data()), frame.StreamEnded(), nil
 		case *http2.MetaHeadersFrame:
 			if frame.StreamEnded() {
+				r.trailers = frame.Fields
 				return "", true, nil
 			}
 		case *http2.SettingsFrame:
@@ -123,4 +127,37 @@ func smallWindows(ctx context.Context, p *peer) error {
 			}
 		}
 	}
+}
+
+// Content that ends short of its content-length is not reset, as x/net's
+// server does not reset it: the server's read fails, and it still answers.
+func shortContent(ctx context.Context, p *peer) error {
+	r, err := p.raw(ctx)
+	if err != nil {
+		return err
+	}
+	defer r.Close()
+	if err := errors.Join(r.open("/echo", 0, false, [2]string{"content-length", "10"}),
+		r.WriteData(1, true, []byte("abc"))); err != nil {
+		return err
+	}
+	var content strings.Builder
+	for {
+		text, ended, err := r.next()
+		if err != nil {
+			return err
+		}
+		content.WriteString(text)
+		if ended {
+			break
+		}
+	}
+	var failure string
+	for _, field := range r.trailers {
+		if field.Name == "x-echo-error" {
+			failure = field.Value
+		}
+	}
+	return errors.Join(equal("content", content.String(), "abc"),
+		equal("error", failure, "Content ended after 3 bytes, short of its content-length of 10"))
 }

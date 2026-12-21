@@ -267,6 +267,35 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "reading" do
     end
   end
 
+  describe "content that ends short of its content-length" do
+    # Go's concession: x/net's server fails the body's read and resets nothing.
+    { "DATA" => ->(peer) { peer.data(1, "", end_stream: true) },
+      "trailers" => ->(peer) { peer.headers(1, [%w[x-sum 1]], end_stream: true) } }.each do |name, ending|
+      it "raises from read after its content when #{name} end it, and the response still completes" do
+        reactor do
+          pair = connect
+          stream = open_stream(pair, fields: [*PeerFrames::REQUEST, %w[content-length 10]])
+          pair.peer.data(1, "abc")
+          ending.call(pair.peer)
+          # The PING's answer follows every frame the server wrote before it.
+          pair.peer.ping("12345678")
+          expect(pair.peer.take(:ping_ack)).to eq([[:ping_ack, "12345678"]])
+          expect(stream.read).to eq("abc")
+          message = "Content ended after 3 bytes, short of its content-length of 10"
+          raised = nil
+          expect { stream.read }.to raise_error(http2::ContentLengthError, message) { |error| raised = error }
+          expect { stream.read }.to(raise_error { |error| expect(error).to be(raised) })
+          expect { stream.trailers }.to(raise_error { |error| expect(error).to be(raised) })
+          expect(raised).to have_attributes(declared: 10, received: 3)
+          stream.write("rejected", end_stream: true)
+          pair.peer.ping("12345678")
+          expect(pair.peer.take(:ping_ack)).to eq([[:data, 1, "rejected", true], [:ping_ack, "12345678"]])
+          expect(stream.wait).to have_attributes(result: :complete, early?: false, reset_written?: false)
+        end
+      end
+    end
+  end
+
   it "resets an unfinished stream on close: NO_ERROR after a complete response, or else CANCEL" do
     reactor do
       pair = connect

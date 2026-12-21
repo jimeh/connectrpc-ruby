@@ -33,7 +33,9 @@ module ConnectRPC
 
       # Up to 16 KiB of content, or nil at its end. Lets the peer send as much
       # again. Content that arrived before the peer's END_STREAM is still
-      # returned after a reset, and dropped if the reset came first.
+      # returned after a reset, and dropped if the reset came first. Content
+      # that ended short of its content-length raises ContentLengthError after
+      # its last byte, and the stream goes on, as in Go.
       def read(timeout: nil)
         await_content(timeout)
         raise StateError, "The stream's content is no longer read" if @unwanted
@@ -43,11 +45,14 @@ module ConnectRPC
           return bytes
         end
         raise_error unless @state.remote_ended?
+        raise_error(short) if short
       end
 
       # The request's trailers, or nil if it had none. They are known once its
-      # last frame arrived, also before its content was read.
+      # last frame arrived, also before its content was read. Raises what `read`
+      # does for content that ended short.
       def trailers
+        raise_error(short) if short
         return @state.trailers if @state.remote_ended?
 
         raise_error if @state.error
@@ -158,11 +163,12 @@ module ConnectRPC
       end
 
       # Whether a call on this stream raised `error`.
-      def raised?(error) = [@state.error, model.error, @lost].any? { |own| error.equal?(own) }
+      def raised?(error) = [@state.error, model.error, @lost, short].any? { |own| error.equal?(own) }
 
       private
 
       def model = @engine.model
+      def short = @state.incoming.error
       def readable? = @unwanted || !@buffer.empty? || @state.remote_ended? || @state.closed?
 
       def await_content(timeout)

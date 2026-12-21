@@ -33,10 +33,14 @@ failed = connection.run do |stream|
   next stream.reset(ConnectRPC::HTTP2::ErrorCode::CONNECT_ERROR) if method&.last == "CONNECT"
 
   stream.write_headers([[":status", "200"]])
-  while (bytes = stream.read(timeout: 60))
-    stream.write(bytes, timeout: 60)
+  begin
+    while (bytes = stream.read(timeout: 60))
+      stream.write(bytes, timeout: 60)
+    end
+    stream.write_trailers(stream.trailers || [])
+  rescue ConnectRPC::HTTP2::ContentLengthError => e
+    stream.write_trailers([["x-short", (e.declared - e.received).to_s]])
   end
-  stream.write_trailers(stream.trailers || [])
 end
 puts failed.code if failed
 connection.handshake(timeout: 5)

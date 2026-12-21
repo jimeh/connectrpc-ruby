@@ -22,18 +22,27 @@ module ConnectRPC
         end
 
         attr_reader :phase
+        # The error that reading received content raises after its last byte,
+        # when it ended short of its content-length. nil otherwise.
+        attr_reader :error
 
         def initialize(phase = :head, expected = nil)
           @phase = phase
           @expected = expected
           @size = 0
+          @error = nil
         end
 
         def done? = @phase == :done
         def streaming? = @phase == :content || @phase == :tunnel
 
-        # Whether `bytes` more content, the last of it if `ended`, stays
-        # within the content-length, or a bodiless response's zero.
+        # Whether `bytes` more content stays within the content-length, or a
+        # bodiless response's zero.
+        def fits?(bytes) = @expected.nil? || @size + bytes <= @expected
+
+        # Whether `bytes` more content, the last of it if `ended`, matches the
+        # content-length exactly: what we send, and a head that ends the
+        # message.
         def accepts?(bytes, ended)
           return true unless @expected
 
@@ -42,7 +51,13 @@ module ConnectRPC
         end
 
         def add(bytes) = @size += bytes
-        def finish = @phase = :done
+
+        def finish
+          @phase = :done
+          return unless @expected && @size < @expected
+
+          @error = ContentLengthError.new(declared: @expected, received: @size)
+        end
       end
     end
   end

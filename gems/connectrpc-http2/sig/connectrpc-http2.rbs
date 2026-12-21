@@ -24,6 +24,12 @@ module ConnectRPC
       def remote?: () -> bool
     end
 
+    class ContentLengthError < Error
+      attr_reader declared: Integer
+      attr_reader received: Integer
+      def initialize: (declared: Integer, received: Integer) -> void
+    end
+
     class UnavailableError < Error
     end
 

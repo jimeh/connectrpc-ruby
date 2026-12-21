@@ -101,10 +101,18 @@ class EchoServer
     return content(stream, head, "Hello\n") if stream.headers_only?
 
     stream.write_headers(head)
+    stream.write_trailers(copy(stream))
+  end
+
+  # Echoes the request's content, and returns its trailers to send back, or
+  # the error for content that ended short of its content-length.
+  def copy(stream)
     while (bytes = stream.read(timeout: 60))
       stream.write(bytes, timeout: 60)
     end
-    stream.write_trailers((stream.trailers || []).map { |name, value| ["x-echo-#{name}", value] })
+    (stream.trailers || []).map { |name, value| ["x-echo-#{name}", value] }
+  rescue HTTP2::ContentLengthError => e
+    [["x-echo-error", e.message]]
   end
 
   def tunnel(stream)

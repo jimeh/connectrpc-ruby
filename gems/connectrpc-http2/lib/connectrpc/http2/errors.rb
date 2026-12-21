@@ -29,6 +29,20 @@ module ConnectRPC
     # One stream was reset or refused. The connection is not affected.
     class StreamError < CodedError; end
 
+    # The peer's content ended short of its content-length. The stream was
+    # not reset, as in Go, so a response can still follow. Content past the
+    # length is a StreamError instead.
+    class ContentLengthError < Error
+      # The content-length, and the bytes of content that arrived.
+      attr_reader :declared, :received
+
+      def initialize(declared:, received:)
+        super("Content ended after #{received} bytes, short of its content-length of #{declared}")
+        @declared = declared
+        @received = received
+      end
+    end
+
     # The connection cannot take this new stream, now or ever. Nothing was sent.
     class UnavailableError < Error; end
 

@@ -22,13 +22,17 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
   Stream = Struct.new(:id, :verb, :state, :sent, :received, :result, :code, :early, :peer_headers, :remote_ended,
                       :send_window, :receive_window, :expected, :got, :bodiless, :handed, :by,
-                      :silent, :reset_unwritten, :unread, :discarding, :released, :end_told, keyword_init: true) do
+                      :silent, :reset_unwritten, :unread, :discarding, :released, :end_told, :short,
+                      keyword_init: true) do
     def live? = %i[open half_closed_local half_closed_remote].include?(state)
     # Whether anyone can still ask for its outcome.
     def held? = live? || !released
 
     def unprocessed? = %i[refused unsent].include?(result) && !peer_headers
-    def facts = [id, state, result, code, !early.nil? && early, !peer_headers.nil?, !remote_ended.nil?, unprocessed?]
+
+    def facts
+      [id, state, result, code, !early.nil? && early, !peer_headers.nil?, !remote_ended.nil?, unprocessed?, !short.nil?]
+    end
   end
 
   attr_reader :streams, :reserved, :events, :highest, :state, :code, :queue, :connection_receive, :connection_send,
@@ -198,7 +202,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return reset_locally(stream, PROTOCOL) if stream.received == :head || (stream.bodiless && size.positive?)
 
     stream.got += size
-    return reset_locally(stream, PROTOCOL) if wrong_length?(stream, end_stream)
+    return reset_locally(stream, PROTOCOL) if over_length?(stream)
 
     stream.unread += size unless stream.discarding
     remote_end(stream, end_stream) do
@@ -501,7 +505,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return reset_locally(stream, CALM) if shape == :oversized
     return response_head(stream, shape, end_stream, details) if stream.received == :head
 
-    valid = shape == :trailers && end_stream && stream.received == :content && !wrong_length?(stream, true)
+    valid = shape == :trailers && end_stream && stream.received == :content
     valid ? remote_end(stream, true) : reset_locally(stream, PROTOCOL)
   end
 
@@ -514,15 +518,20 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     # RFC 9110 section 9.3.6: any 2xx response to CONNECT, 204 included.
     stream.bodiless = stream.received != :tunnel && (stream.verb == :head || [204, 304].include?(status))
     stream.expected = details[:length]
-    return reset_locally(stream, PROTOCOL) if end_stream && wrong_length?(stream, true)
+    # A head that ends the message before its content-length stays malformed.
+    return reset_locally(stream, PROTOCOL) if end_stream && short?(stream)
 
     remote_end(stream, end_stream) { tell(stream, :headers) }
   end
 
-  def wrong_length?(stream, ended)
-    return false if stream.expected.nil? || stream.bodiless || stream.received == :tunnel
+  # Section 8.1.1 calls content that does not match its content-length
+  # malformed. The excess is, as soon as it arrives. Content that ends short
+  # is Go's concession: no reset, and reading it fails after its last byte.
+  def over_length?(stream) = length_checked?(stream) && stream.got > stream.expected
+  def short?(stream) = length_checked?(stream) && stream.got < stream.expected
 
-    stream.got > stream.expected || (ended && stream.got != stream.expected)
+  def length_checked?(stream)
+    !stream.expected.nil? && !stream.bodiless && stream.received != :tunnel
   end
 
   # Both directions are tunnels after a 2xx response to CONNECT.
@@ -536,6 +545,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
     tunnel = tunnel?(stream)
     stream.remote_ended = true
+    stream.short = true if short?(stream)
     decide(stream, stream.state == :open) if !server? && !tunnel
     closes = stream.state == :half_closed_local
     stream.state = closes ? :closed : :half_closed_remote

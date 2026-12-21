@@ -1587,7 +1587,10 @@
   "gems/connectrpc-http2/lib/connectrpc/http2/errors.rb": {
     "ConnectRPC::HTTP2::CodedError#code": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::HTTP2::CodedError#initialize": {"kind":"method","visibility":"public","parameters":"message, code: nil, remote: false","classification":"internal"},
-    "ConnectRPC::HTTP2::CodedError#remote?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
+    "ConnectRPC::HTTP2::CodedError#remote?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::ContentLengthError#declared": {"kind":"attribute","visibility":"public","classification":"supported"},
+    "ConnectRPC::HTTP2::ContentLengthError#initialize": {"kind":"method","visibility":"public","parameters":"declared:, received:","classification":"internal"},
+    "ConnectRPC::HTTP2::ContentLengthError#received": {"kind":"attribute","visibility":"public","classification":"supported"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/fields.rb": {
     "ConnectRPC::HTTP2::Fields.path?": {"kind":"method","visibility":"private","parameters":"method, scheme, path","classification":"internal"},
@@ -1779,7 +1782,9 @@
     "ConnectRPC::HTTP2::Model::Message#accepts?": {"kind":"method","visibility":"public","parameters":"bytes, ended","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Message#add": {"kind":"method","visibility":"public","parameters":"bytes","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Message#done?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Message#error": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Message#finish": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Message#fits?": {"kind":"method","visibility":"public","parameters":"bytes","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Message#initialize": {"kind":"method","visibility":"public","parameters":"phase = :head, expected = nil","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Message#phase": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Message#streaming?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
@@ -1971,6 +1976,7 @@
     "ConnectRPC::HTTP2::ServerStream#receive": {"kind":"method","visibility":"public","parameters":"content","classification":"internal"},
     "ConnectRPC::HTTP2::ServerStream#register": {"kind":"method","visibility":"private","parameters":"event, &block","classification":"internal"},
     "ConnectRPC::HTTP2::ServerStream#reset": {"kind":"method","visibility":"public","parameters":"code = ErrorCode::CANCEL","classification":"supported"},
+    "ConnectRPC::HTTP2::ServerStream#short": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::ServerStream#trailers": {"kind":"method","visibility":"public","parameters":"","classification":"supported"},
     "ConnectRPC::HTTP2::ServerStream#transmit": {"kind":"method","visibility":"private","parameters":"&","classification":"internal"},
     "ConnectRPC::HTTP2::ServerStream#wait": {"kind":"method","visibility":"public","parameters":"timeout: nil","classification":"supported"},

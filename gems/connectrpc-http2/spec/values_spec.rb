@@ -65,10 +65,10 @@ RSpec.describe ConnectRPC::HTTP2 do
     end
 
     it "rescues every error as Error, but none of the others as coded ones" do
-      names = %i[ConnectionError StreamError UnavailableError StateError TimeoutError]
+      names = %i[ConnectionError StreamError ContentLengthError UnavailableError StateError TimeoutError]
       errors = names.map { |name| described_class.const_get(name) }
       expect(errors).to all(be < described_class::Error)
-      expect(errors.map { |error| error.method_defined?(:code) }).to eq([true, true, false, false, false])
+      expect(errors.map { |error| error.method_defined?(:code) }).to eq([true, true, false, false, false, false])
       expect(described_class::Error.superclass).to eq(StandardError)
     end
   end

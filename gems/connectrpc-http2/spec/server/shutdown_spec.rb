@@ -776,6 +776,25 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
       end
     end
 
+    it "swallows the error of its own content that ended short, which the peer caused" do
+      reactor do
+        tasks = []
+        raised = nil
+        pair = connect do |stream|
+          tasks << Async::Task.current
+          stream.read
+        rescue http2::ContentLengthError => e
+          raise raised = e
+        end
+        # No content at all, then an empty DATA frame ends it.
+        pair.peer.headers(1, [*PeerFrames::REQUEST, %w[content-length 1]])
+        pair.peer.data(1, "", end_stream: true)
+        expect(pair.peer.take_one).to eq([:rst_stream, 1, codes::CANCEL])
+        expect(tasks.first.wait).to be_nil
+        expect(raised&.message).to eq("Content ended after 0 bytes, short of its content-length of 1")
+      end
+    end
+
     it "returns the error that ended the connection, after it cancelled the blocks" do
       reactor do
         log = []
