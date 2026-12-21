@@ -14,10 +14,16 @@ module ConnectRPC
       # CONTINUATION frames.
       def frame_received(type, stream_id, length); end
 
+      # Every whole RST_STREAM frame the peer sent, right after `frame_received`
+      # and before it is applied, also for a stream that is closed or was never
+      # open. ServerStream#on_reset reports only what a stream still sees.
+      def reset_received(stream_id, code); end
+
       # The peer's PING. The connection answers it.
       def ping_received(payload); end
 
-      # The answer to a PING from `ping`, or from `drain`.
+      # The answer to a PING from `ping`, from `drain`, or from the engine itself
+      # when Limits#receive_window_limit lets the windows grow.
       def ping_acknowledged(payload); end
 
       def goaway_received(last_stream_id, code, debug); end
@@ -28,6 +34,10 @@ module ConnectRPC
       # A frame of `stream` is about to be written, for which the caller holds
       # the write guard. Resets and window updates are not reported.
       def stream_writing(stream, type, length); end
+
+      # A `write` on `stream` is about to wait for flow-control credit. Called once
+      # for each wait, so again if another write took the credit first.
+      def credit_waiting(stream); end
 
       # `stream_count` fell, to this number.
       def capacity_changed(stream_count); end

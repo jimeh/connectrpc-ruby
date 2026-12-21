@@ -30,7 +30,9 @@ RSpec.describe ConnectRPC::HTTP2 do
 
   describe ConnectRPC::HTTP2::Limits do
     it "defaults to the initial window, 1,024 control frames and 60 seconds, and checks its ranges" do
-      expect(described_class.new.to_h).to eq(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60)
+      expect(described_class.new.to_h)
+        .to eq(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60, control_timeout: 60,
+               control_write_timeout: 60, receive_window_limit: nil)
       expect(described_class.new(connection_window: 0x7fff_ffff, control_frames: 1).control_frames).to eq(1)
       [65_534, 0x8000_0000, nil].each do |value|
         expect { described_class.new(connection_window: value) }.to raise_error(ArgumentError, /connection_window/)
@@ -38,12 +40,25 @@ RSpec.describe ConnectRPC::HTTP2 do
       [0, nil].each do |value|
         expect { described_class.new(control_frames: value) }.to raise_error(ArgumentError, /control_frames/)
       end
-      [0, 1.5, nil].each do |value|
-        expect(described_class.new(frame_write_timeout: value).frame_write_timeout).to eq(value)
+      [nil, 1, 0x7fff_ffff].each do |value|
+        expect(described_class.new(receive_window_limit: value).receive_window_limit).to eq(value)
       end
-      [-1, Float::INFINITY, Float::NAN, "1"].each do |value|
-        expect { described_class.new(frame_write_timeout: value) }.to raise_error(ArgumentError, /frame_write_timeout/)
+      [0, 0x8000_0000, 1.0].each do |value|
+        expect { described_class.new(receive_window_limit: value) }.to raise_error(ArgumentError, /window_limit/)
       end
+      %i[frame_write_timeout control_timeout control_write_timeout].each do |name|
+        [0, 1.5, nil].each { |value| expect(described_class.new(name => value).public_send(name)).to eq(value) }
+        [-1, Float::INFINITY, Float::NAN, "1"].each do |value|
+          expect { described_class.new(name => value) }.to raise_error(ArgumentError, /#{name}/)
+        end
+      end
+    end
+
+    it "takes the control timeouts from frame_write_timeout in new, and keeps them in with" do
+      timeouts = ->(limits) { [limits.frame_write_timeout, limits.control_timeout, limits.control_write_timeout] }
+      expect(timeouts[described_class.new(frame_write_timeout: nil)]).to eq([nil, nil, nil])
+      limits = described_class.new(frame_write_timeout: 5, control_write_timeout: nil)
+      expect([timeouts[limits], timeouts[limits.with(frame_write_timeout: 7)]]).to eq([[5, 5, nil], [7, 5, nil]])
     end
   end
 

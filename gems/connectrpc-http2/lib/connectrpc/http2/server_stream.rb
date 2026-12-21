@@ -192,6 +192,7 @@ module ConnectRPC
           return frame.length if frame
 
           deadline ||= @engine.sends.deadline(timeout)
+          @engine.credit_waiting(self) unless ready.call
           @engine.sends.wait(deadline, &ready) or raise TimeoutError, "The peer did not take more content in time"
         end
       end

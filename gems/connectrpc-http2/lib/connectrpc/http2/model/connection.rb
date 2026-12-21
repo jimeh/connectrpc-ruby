@@ -58,7 +58,6 @@ module ConnectRPC
 
           @role = role
           @sink = sink
-          @limits = limits
           @local = LocalSettings.new(settings)
           @peer_settings = Settings.new
           @peer_preface = @failing = @closed = false
@@ -67,7 +66,7 @@ module ConnectRPC
           # stream. The stream can be released before the write ends.
           @committed = @committing = nil
           initialize_streams
-          initialize_windows
+          initialize_windows(limits.connection_window)
           # The sink may not be ready yet, so it is not told about these.
           @control = ControlQueue.new(limits.control_frames)
           changes = queue_settings(settings)
@@ -87,8 +86,8 @@ module ConnectRPC
           end
         end
 
-        # Our settings, as last queued.
-        def settings = @local.latest
+        # Our settings, as last written.
+        def settings = @local.current
 
         # The largest frame payload the peer may send now, for Framer#read_frame.
         def receive_frame_size = @local.enforced(:max_frame_size)
@@ -193,20 +192,43 @@ module ConnectRPC
           enqueue { goaway_frame(ErrorCode::NO_ERROR, debug) }
         end
 
-        def ping(payload)
+        # The block, if any, runs when the frame is about to be written.
+        def ping(payload, &writing)
           raise ArgumentError, "A PING payload is a String of 8 bytes" unless payload.is_a?(String) &&
                                                                               payload.bytesize == 8
 
           payload = payload.b.freeze
           enqueue do
+            writing&.call
             frame = ::Protocol::HTTP2::PingFrame.new
             frame.pack(payload)
             frame
           end
         end
 
+        # Queues a PING that measures the bandwidth. The connection credit that is
+        # due goes first, as Go's peers do: one that polices PINGs counts them
+        # against such frames.
+        def probe(payload, &)
+          grant_connection_credit(@receive_credit) unless @receive_credit_queued || @granted_credit.positive?
+          ping(payload, &)
+        end
+
+        # Raises every stream's receive window to `window`, and the connection's
+        # if it is smaller. That goes first, so that the peer can use the others.
+        def grow_receive_windows(window)
+          if window > @connection_window
+            increase = window - @connection_window
+            @connection_window = window
+            @receive_credit += increase
+            # A frame that is queued already takes the rest when it is written.
+            grant_connection_credit(@receive_credit_queued ? increase : @receive_credit)
+          end
+          change_settings(@local.latest.with(initial_window_size: window))
+        end
+
         # Queues settings to replace the current ones. Internal: the public API
-        # fixes them at construction.
+        # fixes them at construction, but for the growing window.
         def change_settings(settings)
           changes = queue_settings(settings)
           enqueue { settings_frame(settings, changes) }
@@ -239,7 +261,8 @@ module ConnectRPC
         end
 
         # Writing `frame` raised `error`. It may be partly on the wire, so the
-        # connection is lost.
+        # connection is lost. The block, if any, runs once it is, before the
+        # frame is settled.
         def write_failed(frame, error)
           lost = lost_error(error)
           if !@control.writing?(frame) && (stream = take_committed(frame))
@@ -247,6 +270,8 @@ module ConnectRPC
             stream.record.write_failed(lost, request_head: request_head)
           end
           close_connection(lost)
+          yield if block_given?
+        ensure
           @control.complete(frame, written: false)
           settle_frame(stream) if stream
         end
@@ -272,9 +297,13 @@ module ConnectRPC
           @next_id = 1
         end
 
-        def initialize_windows
+        def initialize_windows(connection_window)
           @send_window = @receive_window = 65_535
-          @receive_credit = @limits.connection_window - @receive_window
+          # The peer's window, the credit it has not been given yet, and what is
+          # in queued frames of a fixed amount add up to this.
+          @connection_window = connection_window
+          @receive_credit = @connection_window - @receive_window
+          @granted_credit = 0
           @encoder = FieldEncoder.new
           @decoder = FieldDecoder.new
         end

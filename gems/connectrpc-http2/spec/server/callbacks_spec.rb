@@ -17,10 +17,14 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
     options = { observer: logging_observer(call), admit: logging_admit(call),
                 reject: ->(_) { call.call(:reject, [%w[:status 431], %w[x-reply rejected]]) } }
     reactor do
-      pair = connect(**options) do |stream|
+      pair = connect(peer_settings: { 4 => 0 }, **options) do |stream|
         stream.write_headers([*PeerFrames::OK, ["x-id", stream.id.to_s]])
         stream.read
-        stream.close_write
+        begin
+          stream.write("x", timeout: 0)
+        rescue ConnectRPC::HTTP2::TimeoutError
+          stream.close_write
+        end
       end
       pair.connection.ping("12345678")
       send_every_event(pair.peer)
@@ -122,6 +126,51 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
       3.times { |index| stream.on_close { throw :halt, seen.push(index).last } }
       expect(catch(:halt) { pair.connection.abort(codes::NO_ERROR) }).to eq(2)
       expect([seen, events.seen.last]).to eq([[0, 1, 2], [:ended, pair.connection.error]])
+    end
+  end
+
+  it "reports every RST_STREAM before it is applied, whatever became of its stream" do
+    reactor do
+      events = RuntimeHelpers::Events.new
+      pair = connect(observer: events)
+      stream = open_stream(pair)
+      outcomes = []
+      events.handlers[:reset_received] = ->(*) { outcomes << stream.outcome.result }
+      2.times { pair.peer.rst_stream(1, codes::NO_ERROR) }
+      # Never opened, which ends the connection.
+      pair.peer.rst_stream(3, 0xffff_ffff)
+      expect(pair.peer.take_last(:goaway)[2]).to eq(codes::PROTOCOL_ERROR)
+      reports = events.named(:frame_received, :reset_received).last(6)
+      expect(reports).to eq([[1, codes::NO_ERROR], [1, codes::NO_ERROR], [3, 0xffff_ffff]].flat_map do |id, code|
+        [[:frame_received, 3, id, 4], [:reset_received, id, code]]
+      end)
+      expect(outcomes).to eq([nil, :peer_reset, :peer_reset])
+    end
+  end
+
+  it "reports each wait for credit: none with some, and another if a sibling took it before the write's turn" do
+    reactor do |task|
+      events = RuntimeHelpers::Events.new
+      pair = connect(observer: events, peer_settings: { 4 => 1 }, buffer: 16_384, limits: { frame_write_timeout: nil })
+      open_windows(pair)
+      stream = open_stream(pair)
+      blocking = open_stream(pair, 3)
+      waits = -> { events.named(:credit_waiting).count { |_, waiting| waiting.equal?(stream) } }
+      stream.write("a")
+      expect(waits.call).to eq(0)
+      writers = %w[b c].map { |content| task.async(finished: false) { stream.write(content) } }
+      expect(waits.call).to eq(2)
+      pair.peer.window_update(3, 400_000)
+      blocked = block_writer(pair, blocking)
+      pair.peer.window_update(1, 1)
+      eventually("both to wait for their turn") { pair.connection.writers.size == 3 }
+      pair.peer.take_one while blocked.running?
+      eventually("one to write") { writers.one?(&:finished?) }
+      eventually("the other to wait again") { pair.connection.writers.empty? }
+      expect(waits.call).to eq(3)
+      pair.peer.window_update(1, 1)
+      writers.each(&:wait)
+      expect(waits.call).to eq(3)
     end
   end
 

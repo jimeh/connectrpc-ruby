@@ -237,6 +237,36 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "lifecycle" do
       expect([peer.model.state, stream.outcome.reset_written?]).to eq([:closed, false])
       expect(peer.model.settled).to eq(peer.model.queued)
     end
+
+    it "runs its block once the connection is lost, before the frame is settled, and settles it whatever that raises" do
+      peer = server
+      peer.ping("12345678")
+      frame = peer.model.publish
+      seen = nil
+      expect do
+        peer.model.write_failed(frame, failure) do
+          seen = [peer.model.state, peer.model.queued - peer.model.settled]
+          raise "from a callback"
+        end
+      end.to raise_error("from a callback")
+      expect([seen, peer.model.queued - peer.model.settled]).to eq([[:closed, 1], 0])
+    end
+
+    # The writer can see that the peer left before the reader has read what the
+    # peer sent. A cutoff that was sent stands.
+    it "leaves the last stream id to follow what the peer still opened, without a cutoff" do
+      { nil => 5, 1 => 1 }.each do |cutoff, last|
+        peer = server
+        peer.headers(1)
+        peer.model.goaway if cutoff
+        peer.ping("12345678")
+        peer.model.write_failed(peer.model.publish, failure)
+        expect(peer.model.goaway).to eq(1)
+        [5, 3].each { |id| peer.headers(id) }
+        expect(peer.model.goaway).to eq(last)
+        expect([peer.model.stream_count, peer.events(:admit).size]).to eq([0, 1])
+      end
+    end
   end
 
   it "records END_STREAM as written when its frame completes" do

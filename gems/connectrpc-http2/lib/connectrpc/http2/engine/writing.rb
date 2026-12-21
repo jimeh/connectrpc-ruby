@@ -32,13 +32,11 @@ module ConnectRPC
 
         private
 
-        def initialize_writing(timeout)
+        def initialize_writing(limits)
           @guard = ::Async::Semaphore.new(1)
           @writers = {}.compare_by_identity
           @owed = ::Async::Condition.new
-          return unless timeout
-
-          @watchdog = WriteWatchdog.new(@transport, clock: @clock, timeout: timeout,
+          @watchdog = WriteWatchdog.new(@transport, clock: @clock, limits: limits,
                                                     pending: -> { @model.queued - @model.settled })
         end
 
@@ -51,10 +49,9 @@ module ConnectRPC
 
         # The model already counts the frame as sent, so it is written or the
         # connection ends.
-        def write_frame(frame, stream) # rubocop:disable Metrics/MethodLength -- every way out of one write
+        def write_frame(frame, stream)
           announce(frame, stream) if stream
-          @watchdog&.started
-          @transport.write(frame)
+          put(frame, stream)
           @model.complete(frame)
           done = true
         rescue Exception => e # rubocop:disable Lint/RescueException -- a cancel can cut the frame too
@@ -62,9 +59,23 @@ module ConnectRPC
           raise
         ensure
           # There is no exception after a `throw` from the observer.
-          @model.write_failed(frame, error || IOError.new("The write was abandoned")) unless done
-          # Before the guard is released, which runs the next writer at once.
-          @watchdog&.finished
+          fail_write(frame, error || IOError.new("The write was abandoned")) unless done
+        end
+
+        # The callbacks run before whoever waits for the frame learns that it is
+        # lost, so that they find the connection's end known.
+        def fail_write(frame, error)
+          @model.write_failed(frame, error) do
+            @callbacks.writer = nil
+            run_callbacks
+          end
+        end
+
+        def put(frame, stream)
+          @watchdog.started(control: stream.nil?)
+          @transport.write(frame)
+        ensure
+          @watchdog.finished
         end
 
         def announce(frame, stream)
@@ -95,19 +106,25 @@ module ConnectRPC
         end
 
         def write_owed
-          transmit { @model.publish } while @model.queued?
+          while @model.queued?
+            overdue = @watchdog.overdue and return time_out(overdue)
+
+            transmit { @model.publish }
+          end
         end
 
-        def watch_writes
-          @watchdog.wait
-          begin
-            lose(TimeoutError.new("A frame was not written within the frame write timeout"))
-          ensure
-            @transport.shutdown
-          end
+        def watch_writes(watch)
+          time_out(watch.wait)
         ensure
           # Also when this task was cancelled, as nothing bounds a write from now on.
           lose(IOError.new("The connection's write watchdog stopped")) unless ended?
+        end
+
+        # Shuts the socket down, as a write can be blocked on it.
+        def time_out(message)
+          lose(TimeoutError.new(message))
+        ensure
+          @transport.shutdown
         end
       end
     end

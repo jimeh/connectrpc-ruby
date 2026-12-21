@@ -161,7 +161,7 @@ module ConnectRPC
         end
 
         def return_connection_credit
-          return if @receive_credit_queued || @receive_credit < @limits.connection_window / 4
+          return if @receive_credit_queued || @receive_credit < @connection_window / 4
 
           @receive_credit_queued = true
           enqueue { connection_credit_frame }
@@ -174,6 +174,20 @@ module ConnectRPC
           @receive_credit = 0
           @receive_window += credit
           window_update_frame(0, credit)
+        end
+
+        # Queues a WINDOW_UPDATE of `credit` bytes and no more, unlike the one
+        # above. The window grows when it is written, as with any other.
+        def grant_connection_credit(credit)
+          return if credit.zero?
+
+          @receive_credit -= credit
+          @granted_credit += credit
+          enqueue do
+            @granted_credit -= credit
+            @receive_window += credit
+            window_update_frame(0, credit)
+          end
         end
 
         def window_update_frame(id, increment)

@@ -80,10 +80,16 @@ module ConnectRPC
       attr_reader connection_window: Integer
       attr_reader control_frames: Integer
       attr_reader frame_write_timeout: Numeric?
+      attr_reader control_timeout: Numeric?
+      attr_reader control_write_timeout: Numeric?
+      attr_reader receive_window_limit: Integer?
 
-      def self.new: (?connection_window: Integer, ?control_frames: Integer,
-                     ?frame_write_timeout: Numeric?) -> instance
-      def with: (?connection_window: Integer, ?control_frames: Integer, ?frame_write_timeout: Numeric?) -> self
+      def self.new: (?connection_window: Integer, ?control_frames: Integer, ?frame_write_timeout: Numeric?,
+                     ?control_timeout: Numeric?, ?control_write_timeout: Numeric?,
+                     ?receive_window_limit: Integer?) -> instance
+      def with: (?connection_window: Integer, ?control_frames: Integer, ?frame_write_timeout: Numeric?,
+                 ?control_timeout: Numeric?, ?control_write_timeout: Numeric?,
+                 ?receive_window_limit: Integer?) -> self
     end
 
     # How a stream ended. The engine builds it; `result` is nil while undecided.
@@ -113,11 +119,13 @@ module ConnectRPC
     # Override the events you need. The methods must not yield, sleep or do IO.
     class Observer
       def frame_received: (Integer type, Integer stream_id, Integer length) -> void
+      def reset_received: (Integer stream_id, Integer code) -> void
       def ping_received: (String payload) -> void
       def ping_acknowledged: (String payload) -> void
       def goaway_received: (Integer last_stream_id, Integer code, String debug) -> void
       def stream_opened: (ServerStream stream) -> void
       def stream_writing: (ServerStream stream, Integer type, Integer length) -> void
+      def credit_waiting: (ServerStream stream) -> void
       def capacity_changed: (Integer stream_count) -> void
       def ended: (ConnectionError? error) -> void
     end

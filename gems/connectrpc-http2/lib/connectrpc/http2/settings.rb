@@ -46,19 +46,40 @@ module ConnectRPC
     #   and PING replies, resets, window updates) before the connection fails.
     # - `frame_write_timeout`: how many seconds one frame may take to reach the
     #   socket before the connection fails, or nil. On Linux a TCP peer that
-    #   still takes bytes gets the same time again. Queued control frames have
-    #   to be written within it as well.
-    Limits = Data.define(:connection_window, :control_frames, :frame_write_timeout) do
-      def initialize(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60)
-        unless connection_window.is_a?(Integer) && connection_window.between?(65_535, 0x7fff_ffff)
-          raise ArgumentError, "connection_window must be an integer from 65535 to 2147483647"
-        end
+    #   still takes bytes gets the same time again.
+    # - `control_write_timeout`: the same for one control frame.
+    # - `control_timeout`: how many seconds a control frame may take to be
+    #   written from when it was queued, or nil. While it waits for a frame that
+    #   has a bound of its own, that one counts instead.
+    # - `receive_window_limit`: lets the receive windows grow up to this many
+    #   bytes, as far as the measured bandwidth can use them. They stay as they
+    #   are with nil, or a value not above Settings#initial_window_size.
+    #
+    # The two control timeouts are `frame_write_timeout` unless given. That is
+    # decided in `new`, so `with(frame_write_timeout:)` leaves them as they were.
+    Limits = Data.define(:connection_window, :control_frames, :frame_write_timeout, :control_timeout,
+                         :control_write_timeout, :receive_window_limit) do
+      def initialize(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60,
+                     control_timeout: frame_write_timeout, control_write_timeout: frame_write_timeout,
+                     receive_window_limit: nil)
+        check_window(connection_window, :connection_window, 65_535)
+        check_window(receive_window_limit, :receive_window_limit, 1) unless receive_window_limit.nil?
         unless control_frames.is_a?(Integer) && control_frames.positive?
           raise ArgumentError, "control_frames must be a positive integer"
         end
 
         Timing.check(frame_write_timeout, :frame_write_timeout)
+        Timing.check(control_timeout, :control_timeout)
+        Timing.check(control_write_timeout, :control_write_timeout)
         super
+      end
+
+      private
+
+      def check_window(value, name, least)
+        return if value.is_a?(Integer) && value.between?(least, 0x7fff_ffff)
+
+        raise ArgumentError, "#{name} must be an integer from #{least} to 2147483647"
       end
     end
   end
