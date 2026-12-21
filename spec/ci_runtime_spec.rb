@@ -148,14 +148,16 @@ RSpec.describe "CI check mapping" do
   let(:control_jobs) { %w[scope ci_result] }
   let(:jobs) { all_jobs.except(*hyper_jobs, *control_jobs) }
 
-  it "preserves all 27 existing checks and adds browser, metrics, health, Sentry, HTTP/2 and lowest-allowed leaves" do
+  it "preserves all 27 existing checks and adds browser, metrics, health, Sentry, HTTP/2, owned engine and " \
+     "lowest-allowed leaves" do
     expect(all_jobs.keys).to include(*hyper_jobs)
     core = %w[static specs package interop conformance]
     backend = %w[async_specs async_interop]
     falcon = %w[falcon_specs falcon_interop]
     metrics = %w[prometheus yabeda]
     expect(jobs.keys).to match_array([*core, "rails", "floors", *backend, "rack", "testing", "rbs", *falcon, "otel",
-                                      *metrics, "health", "sentry", "http2", "browser_grpc_web", "examples"])
+                                      *metrics, "health", "sentry", "http2", "async_owned", "browser_grpc_web",
+                                      "examples"])
     count = lambda do |names|
       jobs.slice(*names).values.sum do |job|
         matrix = job.dig("strategy", "matrix") || {}
@@ -169,7 +171,7 @@ RSpec.describe "CI check mapping" do
     expect(count.call(["rack"])).to eq(2)
     expect(count.call(["testing"])).to eq(2)
     expect(count.call(["rbs"])).to eq(2)
-    added = [*metrics, "health", "sentry", "http2", "browser_grpc_web", "examples", "floors"]
+    added = [*metrics, "health", "sentry", "http2", "async_owned", "browser_grpc_web", "examples", "floors"]
     expect(count.call(jobs.keys - added)).to eq(27)
     expect(count.call(["otel"])).to eq(2)
     expect(count.call(["browser_grpc_web"])).to eq(2)
@@ -177,8 +179,9 @@ RSpec.describe "CI check mapping" do
     expect(count.call(["health"])).to eq(2)
     expect(count.call(["sentry"])).to eq(2)
     expect(count.call(["http2"])).to eq(2)
+    expect(count.call(["async_owned"])).to eq(2)
     expect(count.call(["floors"])).to eq(10)
-    expect(count.call(jobs.keys - ["examples"])).to eq(49)
+    expect(count.call(jobs.keys - ["examples"])).to eq(51)
     expect(all_jobs.keys).to include(*control_jobs)
     jobs.each do |name, job|
       expect(job.fetch("needs")).to eq("scope")
@@ -675,6 +678,40 @@ RSpec.describe "Hyper CI mapping" do
                                "--tag \"~dns_shim\"", "--tag interop")
   end
 
+  # Phase 1b evidence for the owned HTTP/2 engine: reported on every leg, never
+  # gating, while its setup and the clean workspace still gate.
+  it "runs the owned engine's prototype specs and h2spec without gating on their results" do
+    job = jobs.fetch("async_owned")
+    expect(job).not_to have_key("continue-on-error")
+    steps = job.fetch("steps")
+    owned = steps.select { |step| step["continue-on-error"] }
+    expect(owned.map { |step| step.values_at("id", "run") })
+      .to eq([["owned_specs", "mise run --skip-deps async:test:owned"],
+              ["owned_h2spec", "mise run --skip-deps async:h2spec:owned"]])
+    # The owned steps' own task dependencies would only warn about a broken
+    # setup, so gating steps set up first and the owned steps run no setup:
+    # Mise's dry run of each lists its task alone. Mise colors its output
+    # when CI is set, so color is off for the parse.
+    setup = steps.take_while { |step| !step["continue-on-error"] }.filter_map { |step| step["run"] }
+    expect(setup).to include("mise run async:setup", "mise run setup:h2spec")
+    mise_output = { "MISE_ENV" => "ci", "MISE_QUIET" => "0", "MISE_SILENT" => "0", "NO_COLOR" => "1" }
+    owned.each do |step|
+      task = step.fetch("run").split.last
+      command = step.fetch("run").split.insert(2, "--dry-run")
+      output, status = Open3.capture2e(mise_output, *command, chdir: root)
+      expect(status.success?).to be(true), output
+      expect(output.scan(/^\[([^\]]+)\]/).flatten.uniq).to eq([task])
+    end
+    report = steps.find { |step| step["name"] == "Report owned engine results" }
+    expect(report).to include("if" => "always()")
+    expect(report.fetch("env")).to eq("SPECS" => "${{ steps.owned_specs.outcome }}",
+                                      "H2SPEC" => "${{ steps.owned_h2spec.outcome }}")
+    expect(report.fetch("run")).to include("::warning", "$GITHUB_STEP_SUMMARY")
+    expect(steps.last.fetch("run")).to include("git status --porcelain")
+    expect(steps.last).to include("if" => "always()")
+    expect(steps.last).not_to have_key("continue-on-error")
+  end
+
   it "keeps the hyper tool and peer contexts aligned between local and CI tasks" do
     local, ci = %w[hyper:tools hyper:peer].map do |name|
       [nil, "ci"].map do |mode|
@@ -720,7 +757,7 @@ RSpec.describe "Package bundle isolation in CI" do
         gemfile = step.dig("env", "BUNDLE_GEMFILE") || job.dig("env", "BUNDLE_GEMFILE")
         next [] unless gemfile && step["run"]
 
-        step["run"].scan(/mise run "?([^\s";&|]+)/).flatten.map { |task| "#{job_name}: #{task}" }
+        step["run"].scan(/mise run (?:--[a-z-]+ )*"?([^\s";&|]+)/).flatten.map { |task| "#{job_name}: #{task}" }
       end
     end
     expect(commands).to include("async_interop: async:interop:grpc", "falcon_interop: falcon:interop:grpc",

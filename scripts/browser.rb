@@ -150,6 +150,9 @@ if $PROGRAM_NAME == __FILE__
   when "generation:build" then BrowserTools.generate
   when "generation:check" then BrowserTools.generate(check: true)
   when "test"
+    require_relative "h2_engine"
+    # The fixture serves a Falcon host and an Async host to the browser.
+    H2Engine.check!("browser fixture", roles: %w[server], host: %w[falcon async])
     BrowserTools.bundle
     exec(RbConfig.ruby, File.join(BrowserTools::ROOT, "gems/connectrpc-otel/scripts/run.rb"), "browser", *ARGV)
   else raise "Usage: browser.rb setup|generation:build|generation:check|test"

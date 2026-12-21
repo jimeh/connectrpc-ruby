@@ -97,7 +97,9 @@ module IngressPeer
     [accepted, accepting]
   end
 
-  def ingress_stream(client_connection, server_connection, direction, length: nil)
+  # The sending stream, the receiving one and its body. A request that the
+  # receiver should never dispatch has neither: `dispatched: false`.
+  def ingress_stream(client_connection, server_connection, direction, length: nil, dispatched: true)
     response = client_connection.create_response
     headers = [[":method", "POST"], [":scheme", "http"], [":authority", "localhost"], [":path", "/body"]]
     headers << ["content-length", length.to_s] if length && direction == :request
@@ -110,6 +112,8 @@ module IngressPeer
       incoming.stream.send_headers(headers)
       client_connection.read_response(response)
       [incoming.stream, response.stream, response.body]
+    elsif !dispatched
+      [response.stream, nil, nil]
     else
       incoming = engine_probe(server_connection).next_request
       [response.stream, incoming.stream, incoming.body]

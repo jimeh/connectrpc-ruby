@@ -438,11 +438,11 @@ RSpec.describe "HTTP/2 server header list size" do
         raw_headers(client, head, pseudo("/close", "HEAD"), end_stream: true)
         wait_until(task, "the HEAD body's close") { closing.resolved? }
         connection = streams["/close"].connection
-        expect(connection.guard_waiting?).to be(false)
+        expect(guard_waiters(connection).positive?).to be(false)
 
         held = client.connection.next_stream_id
         raw_headers(client, held, [*pseudo("/held"), *pads(10)], end_stream: true)
-        wait_until(task, "the 431 worker to wait for the frame guard") { connection.guard_waiting? }
+        wait_until(task, "the 431 worker to wait for the frame guard") { guard_waiters(connection).positive? }
         stream = engine_probe(connection).stream(held)
         raw_reset(client, held)
         wait_until(task, "the 431 stream's reset") { !engine_probe(connection).stream_ids.include?(held) }
@@ -488,7 +488,7 @@ RSpec.describe "HTTP/2 server header list size" do
 
         held = client.connection.next_stream_id
         raw_headers(client, held, [*pseudo("/held"), *pads(10)], end_stream: true)
-        wait_until(task, "the 431 worker to wait for the frame guard") { connection.guard_waiting? }
+        wait_until(task, "the 431 worker to wait for the frame guard") { guard_waiters(connection).positive? }
 
         fits = client.connection.next_stream_id
         raw_headers(client, fits, pseudo("/fits"), end_stream: true)

@@ -533,7 +533,7 @@ module ConnectRPC
 
         # Whether this side has started retiring the connection, unlike a
         # connection only closed by protocol state.
-        def retirement_started? = !!@resource&.finished? || !!@resource&.send(:raw_failed?)
+        def retirement_started? = !!@resource&.finished? || !!@resource&.raw_failed?
 
         # A new ReadBudget for the reader; nil never yields.
         def read_budget = nil
@@ -870,8 +870,7 @@ module ConnectRPC
         def grpc? = !!@grpc
 
         def grpc_fields(headers)
-          size = headers.sum { |key, value| key.bytesize + value.bytesize + 32 }
-          if size > GRPCProtocol::FIELD_LIMIT
+          if GRPCFields.oversized?(headers)
             @grpc_error = Error.new(:resource_exhausted, "gRPC field block exceeds byte limit")
             raise GRPCHeaderError.new("gRPC field block exceeds byte limit", ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
           end
@@ -1343,17 +1342,13 @@ module ConnectRPC
         # and enqueues it, and is answered with 431.
         def exceeded_request(fields)
           pseudo = fields.select { |name, _value| name.start_with?(":") }
-          if enqueued? || grpc_content_type?(fields.content_type) || RequestFields.validate(pseudo) != :valid
+          if enqueued? || GRPCFields.content_type(fields.content_type) || RequestFields.validate(pseudo) != :valid
             header_list_exceeded!
           end
 
           @header_list_exceeded = true
           pseudo
         end
-
-        # gRPC and gRPC-Web content types, as `Stream` detects them, over
-        # opaque bytes.
-        def grpc_content_type?(value) = !value.nil? && value.b.downcase.start_with?("application/grpc")
 
         # HPACK labels literals UTF-8. Preserve opaque bytes for the gRPC
         # content-type check and HTTP parsers without mutating table entries.
@@ -2439,6 +2434,8 @@ module ConnectRPC
 
         def finished? = @aborted
         def finishing? = @finishing
+        # Whether retirement has failed the raw socket, or it is closed.
+        def raw_failed? = !!@raw_failed || !!@raw&.closed?
 
         # Whether the peer left a drain once its streams closed, so the drain
         # alone ends the connection.
@@ -2684,8 +2681,6 @@ module ConnectRPC
         rescue IOError, SystemCallError
           nil
         end
-
-        def raw_failed? = !!@raw_failed || !!@raw&.closed?
 
         # Retirement starts, failing raw TCP, before the owner notification
         # can yield; a caller cancelled in that notification cannot leave it

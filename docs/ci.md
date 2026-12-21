@@ -36,6 +36,7 @@ Windows job wait for other jobs, because they need the cross-built gems:
 | Health service | 3.4.12, 4.0.9 | `mise run health:verify` |
 | Sentry tracing | 3.4.12, 4.0.9 | `mise run sentry:verify` |
 | HTTP/2 engine | 3.4.12, 4.0.9 | `mise run http2:verify`, `mise run http2:interop`, `mise run http2:h2spec` |
+| Async on the owned HTTP/2 engine (non-gating) | 3.4.12, 4.0.9 | `mise run async:test:owned`, `mise run async:h2spec:owned` |
 | Browser gRPC-Web | 3.4.12, 4.0.9 | `mise run browser:verify`, then `async:conformance:web`, `falcon:conformance:web` and `rack:conformance:web` |
 | Runnable examples | 4.0.9 | `mise run example:verify` |
 | Hyper specs, interop and package | 3.4.12, 4.0.9 | `mise run hyper:verify` |
@@ -138,7 +139,10 @@ as a `.github/` path.
 The HTTP/2 engine's release PR needs no such set. It changes the engine's own
 manifest, which has a path rule, and its changelog and version file, which are
 package files. Together they run Static, Specs, RBS, HTTP/2 engine and the jobs
-of every package that bundles the engine (none today).
+that name the engine, now `async_owned`. The Async bundle has the engine as a
+path gem that only `CONNECTRPC_ASYNC_H2_ENGINE=owned` loads, so
+`CIScope::OPT_IN_PATHS` keeps an engine change from selecting every Async
+dependent.
 
 `CI result` runs with `if: always()` after every job and is the check to
 require. It runs `mise run ci:result`
@@ -648,6 +652,14 @@ mise installs as in the h2spec workflow.
 The gem is unreleased, so it has no `floors` leaf. It is a
 [release unit](releasing.md#release-units) of its own whose releases are off, and
 `rbs:package` checks its installed signatures without core.
+
+The `async_owned` job runs the Async server prototype's specs
+(`async:test:owned`) and h2spec (`async:h2spec:owned`) on the owned engine, once
+per pinned Ruby, with the Async bundle. Both steps continue on error: a
+summary step writes their outcomes to the job summary and a warning for each
+one that failed, and the job passes. Setup, cancellation and the clean
+workspace check still fail it. The lane becomes required after phase 2b of
+[the engine plan](plans/http2-engine.md#phases-2a-and-2b-server-parity).
 
 ## Optional Sentry lane
 

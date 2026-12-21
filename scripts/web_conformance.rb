@@ -5,6 +5,7 @@ require "json"
 require "open3"
 require "rbconfig"
 require_relative "../conformance/web_ledger"
+require_relative "h2_engine"
 
 root = File.expand_path("..", __dir__)
 host = ARGV.shift || "async"
@@ -12,6 +13,7 @@ selector = ARGV.shift
 raise "Usage: web_conformance.rb async|falcon|rack [exact-name]" unless %w[async falcon
                                                                            rack].include?(host) && ARGV.empty?
 
+engine = H2Engine.check!("#{host} web conformance", roles: %w[server], host: host)
 ledger = Conformance::WebLedger.new(host: host, selected: selector)
 version, status = Open3.capture2("connectconformance", "--version")
 raise "Wrong conformance runner" unless status.success? && version.strip == "connectconformance v1.0.6"
@@ -21,7 +23,7 @@ directory = File.join(root, "vendor/conformance/results", stamp)
 FileUtils.mkdir_p(directory)
 environment = { "CONNECTRPC_CONFORMANCE_WEB" => "1", "CONNECTRPC_NATIVE_HOST" => host,
                 "CONFORMANCE_TELEMETRY" => File.join(directory, "telemetry.jsonl"),
-                "CONFORMANCE_DIAGNOSTICS" => File.join(directory, "adapter-stderr.log") }
+                "CONFORMANCE_DIAGNOSTICS" => File.join(directory, "adapter-stderr.log"), **engine.env }
 command = ["connectconformance", "--mode", "server", "--conf", File.join(root, "conformance/profile-web-#{host}.yaml"),
            "--vv"]
 command.push("--run", selector) if selector
@@ -54,5 +56,6 @@ rescue StandardError
   raise
 end
 File.write(File.join(directory, "summary.json"), "#{JSON.pretty_generate(summary)}\n")
+engine.confirm!
 puts "Web #{host}: #{summary.fetch(:executed)} executed; #{summary.fetch(:passed)} passed; artifacts #{directory}"
 exit(process.success? && summary.fetch(:failed).zero? ? 0 : 1)

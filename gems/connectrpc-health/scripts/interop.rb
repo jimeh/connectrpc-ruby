@@ -5,6 +5,10 @@
 # health server with the same script.
 require "open3"
 require "tmpdir"
+require_relative "../../../scripts/h2_engine"
+
+# It serves the Async host and a Falcon cluster.
+h2_engine = H2Engine.check!("gRPC health interop", roles: %w[server], host: %w[async falcon])
 require "connectrpc/health"
 require "connectrpc/async"
 require "connectrpc/falcon"
@@ -126,3 +130,4 @@ Dir.mktmpdir("health-interop-", File.join(root, "vendor/grpc")) do |fixtures|
     end
   end
 end
+h2_engine.confirm!

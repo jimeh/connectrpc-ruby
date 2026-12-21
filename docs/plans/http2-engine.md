@@ -349,20 +349,29 @@ Server side, as phase 0c built it. The last column is the
 | --- | --- | --- |
 | `H2.server(io, resource:, admission:, stream_limit:, max_header_list_size:, windows:, clock:, control_timeout:, write_timeout:)` | `ServerSession#setup_connection` | `ServerConnection.new` with `Settings`, `Limits` and callbacks |
 | `setup` | same, bounded by `handshake_timeout` | `handshake` |
-| `start_control(parent)` | `ServerUpkeep#start`, before its timers | Nothing: queued frames wait for `start` |
+| `start_control(parent)` | `ServerUpkeep#start`, before its timers | Starts the adapter's work task, which runs what callbacks defer; queued frames wait for `start` |
 | `start_reading` | `ServerSession#serve`, after `keep_up` | `start` |
-| `each { \|request\| ... }` returning a response or `H2::REFUSAL` | same | `accept`, with a task per stream |
-| `goaway_notice(debug)`, `queue_ping(payload)`, `goaway(debug, code:)`, each returning a handle to wait on | `ServerUpkeep` | `goaway_notice`, `ping`, then `goaway`, or `abort` for a code other than `NO_ERROR`; `flush` for the handle |
+| `each { \|request\| ... }` returning a response or `H2::REFUSAL` | same | `accept`, with a task per stream; `REFUSAL` resets with CANCEL, as an accepted stream cannot be refused with REFUSED_STREAM |
+| `goaway_notice(debug)`, `queue_ping(payload)`, `goaway(debug, code:)`, each returning a handle to wait on | `ServerUpkeep` | `goaway_notice`, `ping`, then `goaway`, or `abort` for a code other than `NO_ERROR`; the handle is a promise that a transient task resolves with `flush` |
 | `send_ping(payload)`, both roles | `KeepaliveMonitor` | `ping`, `flush` |
 | `open_stream_count`, `busy?`, `writer_tasks`, both roles | `Resource` | `stream_count`, `writers`, and the adapter's output tasks |
 | `cancel_processing`, `output_tasks`, both roles | `Resource` | The adapter's, over streams whose cancellation or output task is still live, including ones the engine already removed |
 | `reader_task`, both roles | `Resource` | `tasks` does not say which one it is; see [phase 0c](#phase-0c-the-seam-and-the-upstream-adapter) |
 | `final_goaway`, `goaway_received?`, both roles | `Resource` | `goaway` and `flush`; `goaway_received` |
-| `defer_close=`, `close!`, `finish_close(error)`, `read_budget`, both roles | `Resource` | `stop(error)` for `close!`; the rest is the adapter's |
+| `defer_close=`, `close!`, `finish_close(error)`, `read_budget`, both roles | `Resource` | `stop(error)` for `close!`, `close` for `finish_close`; `read_budget` gives the engine's `READ_BATCH` and `READ_SLICE`; the rest is the adapter's |
 | `engine`, `resource`, `retiring?`, both roles | Spec probe, admission, `Application` | The adapter's |
-| Stream: `connection`, `closed?`, `declared_length`, `exchange=`, `bound_input`, `bound_output`, `processing_cancellation`, `detach_cancellation`, `dispatch_finished?`, and the marker module `H2::ServerStream` | `ServerSession`, `Application`, `Internal.headers`, `RackGuard` | `read(timeout:)`, `write(timeout:)`, `on_close`, `on_reset`, and the adapter's |
-| Stream: `reclaim_input`, `finish_input`, `input_stalled` | `Ingress` | `read`, `close_read`, `reset` |
+| Stream: `connection`, `closed?`, `declared_length`, `exchange=`, `bound_input`, `bound_output`, `processing_cancellation`, `detach_cancellation`, `dispatch_finished?`, and the marker module `H2::ServerStream` | `ServerSession`, `Application`, `Internal.headers`, `RackGuard` | `read(timeout:)`, `write(timeout:)`, `on_close`, `on_reset`, and the adapter's. `Owned::Stream#id` too, which only the spec probe and `server_data_credit_spec.rb` read |
+| Stream: `reclaim_input`, `finish_input`, `input_stalled` | `Ingress`; on `Owned`, its own request body | `read`, `close_read`, `reset`; see below |
 | Request: `stream`, `interim_response` | `ServerSession`, `Application`, `RackGuard` | The adapter's; `write_headers` with an interim head |
+
+Owned request bodies are `Owned::Input`, which reads from the engine stream
+on demand, not `Ingress`. The engine's buffer already holds the stream's
+credit until the application reads, as `Ingress` does on upstream, so feeding
+`Ingress` from it would buffer every byte twice, and a task that pumped the
+engine into `Ingress` would return credit before the application consumed it
+([D4](#d4-flow-control-and-write-scheduling)). `Owned::Stream` keeps
+`reclaim_input` (nothing to do), `finish_input` and `input_stalled`, so the
+seam's names hold on both engines.
 
 What an engine calls back:
 
@@ -372,6 +381,7 @@ What an engine calls back:
 | `stream_written`, `answers_pings?`, then for a PING `ping_violation?`, the ACK and `violate` | `ServerUpkeep` | `Observer#stream_writing`, `#ping_received` |
 | `stream_opened`, `frame_read`, `ping_acknowledged`, `changed` | `Resource` | `Observer#stream_opened`, `#frame_received`, `#ping_acknowledged`, `#capacity_changed` |
 | `track`, `maintain`, `abort`, and its retirement state | `Resource` | Dispatch tasks, `tasks`, `Observer#ended` |
+| `finished?`, `raw_failed?` | `Resource` | The adapter's `retiring?`, as upstream's reads them. Phase 1b part 2 made `raw_failed?` public for it |
 | `Internal::EngineObserver` | The load soak | The same seven points (phase 0b) |
 
 The first version of these tables differed where the code showed it was wrong:
@@ -468,7 +478,8 @@ Three consequences for the adapter:
 `CONNECTRPC_ASYNC_H2_ENGINE` once, when the gem is required: `upstream` (the
 default until the flip) or `owned`. A name that no role has an engine for raises
 `ArgumentError` from the require, as does any other value, the empty string
-included. So until phase 1b `owned` fails every run that loads the gem. A
+included. Since phase 1b, `owned` runs the server role on the engine gem and
+the client role on `upstream`; before it, `owned` failed every run. A
 warning is not enough: conformance, h2spec and the browser fixture send stderr
 to a file, so a pass on upstream would look like a pass on the owned engine.
 Once one role has an owned engine, the other uses `upstream`, and the tools
@@ -715,7 +726,8 @@ message, so each direction of a stream also has a message state (§8.1):
   never learn that the length was wrong. The same message with an empty DATA
   frame for its END_STREAM is now accepted, and the smuggling defence of phase
   1a then rests on the application, or the adapter, treating the read's error
-  as fatal.
+  as fatal. The Async adapter does: `Owned::Input` raises it as today's
+  `EOFError` from every read ([part 2](#part-2-the-owned-adapter)).
 - **CONNECT.** The engine accepts a valid plain CONNECT. A successful one
   turns the stream into a tunnel, where an ended direction does not end the
   other and the early-response rule does not apply. The Async host keeps
@@ -863,9 +875,11 @@ Cases the closed-stream table does not name:
 
 ### D4. Flow control and write scheduling
 
-**Ingress stays consumption-bounded (#19).** The owned stream feeds
-[`Ingress`](../../gems/connectrpc-async/lib/connectrpc/async/ingress.rb)
-exactly as `Stream#process_data` does (`connection.rb:844-866`). Stream credit
+**Ingress stays consumption-bounded (#19).** The owned engine's stream buffer
+does what
+[`Ingress`](../../gems/connectrpc-async/lib/connectrpc/async/ingress.rb) does
+for `Stream#process_data` (`connection.rb:844-866`), and the request body reads
+from it on demand ([D1](#d1-the-engine-seam)). Stream credit
 returns only for bytes the application consumed or the engine discarded
 (padding) on a stream that can still receive, once a quarter of the stream
 window is due, as grpc-go's `inFlow.onRead`. A closed or half-closed (remote)
@@ -1081,16 +1095,21 @@ above stay, because they test the integration.
   fails when a loaded example has no classification or a rule matches nothing,
   so a new spec file needs an entry. Phase 0a measured role and peer by tracing
   both suites, 1,911 Async and 834 Falcon examples at `1f5eaee`.
-- **Seven examples change behaviour,** all with `content-length`: today a wrong
-  length appears as an `EOFError` at the reader, and `+3`, `0xa` or `1_0` count
-  as a length, while the owned engine resets the stream for an excess or a
-  length that is not plain digits (`ingress_spec.rb`,
+- **Nine examples carry the `content-length` kind:** today a wrong length
+  appears as an `EOFError` at the reader, and `+3`, `0xa` or `1_0` count as a
+  length, while the owned engine resets the stream for an excess or a length
+  that is not plain digits, which it never dispatches (`ingress_spec.rb`,
   `backend_headers_spec.rb`). A short length resets nothing on the owned engine
-  either: its `read` raises `ContentLengthError` after the content, so the two
-  short examples of `ingress_spec.rb` (`2` for `"a"`) see whatever error the
-  adapter makes of that. Three examples of `connect_reset_spec.rb` send
+  either: its `read` raises `ContentLengthError` after the content, which the
+  adapter raises as today's `EOFError`. The short examples of `ingress_spec.rb`
+  (`2` for `"a"`, and `3` for `""`, which only an empty END_STREAM DATA frame
+  ends) assert that on the owned engine: no reset, and every read after the
+  content raises. Three examples of `connect_reset_spec.rb` send
   HEADERS after a peer's reset and expect no replay and siblings that continue.
-  The client's closed-stream rules keep both.
+  The client's closed-stream rules keep both. Phase 1b added three kinds,
+  `peer-reset-discard` and `connection-credit`, with two `ingress_spec.rb`
+  examples each, and `credit-coalescing`, with one
+  ([part 2](#part-2-the-owned-adapter)).
 - **Regression gates.** The request-head, GOAWAY and reset specs from #327 to
   #339 and #352, the credit reproducers from #156 and #350
   (`spec/support/response_credit_examples.rb`), and the fallback delivery
@@ -1821,7 +1840,9 @@ cover production code and are inferred unless marked measured.
   `stream_cleanup_spec.rb` and `teardown_outcome_spec.rb`. The unit
   examples of `BDPEstimator`, `WriteWatchdog` and the pinned reader lifecycle,
   and `upstream_contract_spec.rb`, test today's engine only and stay
-  `engine: upstream`.
+  `engine: upstream`. Examples of the owned adapter's own seams, which no
+  peer can drive on today's engine, are `engine: owned` and run only when it
+  is selected.
 - **Outside the two suites.** These still reach into the upstream engine and
   have to move before they run on the owned one: wire holds in the
   OpenTelemetry gem's `completion_spec.rb`, `native_spec.rb` and
@@ -2059,8 +2080,27 @@ behind the seam.
   example), `receive_window_spec.rb` with dynamic windows off,
   `connection_credit_spec.rb`, the server examples of `grpc_frames_spec.rb`,
   and the peer reset and output stop examples of `server_data_credit_spec.rb`.
+  The examples that guard the review corrections are in the set as well:
+  `owned_adapter_spec.rb` and `server_stream_end_spec.rb`, the two trailer
+  resets of `header_list_size_spec.rb`, the six `fallback_close_retirement_spec.rb`
+  examples that a stopped output's body close passes (a close within
+  `close(grace:)`, under a cancelled session owner, releasing an admission
+  slot, one deferred cancellation forced once, and the two closes that start
+  once retirement ends a body read), and "holds a fallback's slot while its
+  body closes after END_STREAM" (`fallback_delivery_window_spec.rb`).
   `connect_reset_spec.rb` has no server examples. A non-gating CI lane.
-- **Size:** 150 to 300 lines (about the size of phase 0c's adapter).
+- **Size:** `lib/connectrpc/async/owned.rb` has 548 lines of code and 80 of
+  comments (721 with blank lines), after the review corrections. `Connection`
+  takes 217 lines of code: 84 for the seam's connection methods and 133 for
+  admission, dispatch, a request's cleanup, the end of serving and the work
+  queue. `Stream` takes 220: 157 write the response as today's
+  `ResponseOutput` does (the head, the body task, trailers, the body's close on
+  failure, its stop under retirement, the gRPC field checks) and end the
+  stream (refusal, resets, request trailers and their gRPC limit, release),
+  and 63 hold its state, read its input and build its request. The request
+  and its body take 37, the error mapping and flush handles 41, the observer
+  18, and the refusal handle and field conversion 15. The gRPC field rules it shares with upstream live in
+  `lib/connectrpc/async/grpc_fields.rb`.
 - **What it must know:**
   - Phase 0c's list [for phase 1b](#phase-0c-the-seam-and-the-upstream-adapter)
     still applies, except that `reader` now exists.
@@ -2078,6 +2118,153 @@ behind the seam.
     adapter maps `ConnectionError` as well as `StreamError`.
 - **Unblocks:** phase 2. If the prototype cannot meet the h2spec target or
   the spec list, stop and report before phase 2.
+- **Built:** `CONNECTRPC_ASYNC_H2_ENGINE=owned` serves the server role on the
+  engine gem through `Internal::H2::Owned` (`lib/connectrpc/async/owned.rb`)
+  and leaves the client role on `upstream`. Decisions made on the way:
+  - The selector requires the engine gem only when `owned` is selected. The
+    gemspec does not name it; the Async Gemfile has it as a path gem, so
+    `async:package` checks that an installed archive runs without it and that
+    `owned` then fails with a `LoadError` naming it. Falcon's Gemfile does not
+    have it: Falcon runs the owned engine in no phase before 2b, and the tools
+    refuse it. `CIScope::OPT_IN_PATHS` keeps the path gem out of Async's
+    dependents, so an engine change selects `http2` and `async_owned`, not
+    every Async consumer.
+  - Callbacks never yield. What may wait (a refused stream's admission, a PING
+    violation, stopping an output task, ending the resource) goes to a queue
+    that the adapter's work task drains; `start_control` starts that task.
+  - A GOAWAY or PING handle is a promise that a transient task resolves with
+    `flush`. `goaway` with a code other than NO_ERROR is `abort`. Retirement
+    flushes the terminal GOAWAY for at most one second, as the engine's
+    `close` does, before the resource shuts the socket down; `close!` is
+    `stop(error)` and `finish_close` is `close`.
+  - Writes use `timeout:`, and on a live connection an output task is
+    cancelled at most once, by a peer's reset or an abnormal close. The
+    exception is upstream's too: during a forced raw abort
+    (`Resource#finished?`, whose retirement shuts the socket down before it
+    cancels the workers), `force_output` may cancel an output task a second
+    time, which can cut a frame write on the socket that is already shut
+    down.
+    Engine errors become the protocol-http2 and protocol-http errors that the
+    host already handles, so `ServerSession`, `Ingress` and `Application` did
+    not change.
+  - The engine refuses no stream it has accepted with REFUSED_STREAM, so the
+    session's `REFUSAL` resets with CANCEL.
+  - Request bodies are `Owned::Input`, which reads from the engine stream on
+    demand, not `Ingress` ([D1](#d1-the-engine-seam)). It lets go of the
+    stream at its end, the stream's first error and its close, as
+    `Ingress#retire` and `close` do; every read after an error raises that
+    error again. Every error a read of the stream raises is the stream's, so
+    a connection the engine lost ends the body too. A caller's own timeout or
+    cancel interrupts a read and ends nothing.
+  - A lost connection's error carries its cause: the socket's error, which
+    passes through, or the engine's own, which is mapped. The write
+    watchdog's `TimeoutError` becomes an `IOError`, the class today's watchdog
+    raises, for the body and for `retirement_error`.
+  - Content that ends short of its `content-length` raises today's
+    `EOFError` ("Expected N bytes, M bytes short!") from the body, never a
+    clean end, whether DATA or an empty END_STREAM DATA frame ended it.
+  - A stream that closes before `accept` returns it (a peer's HEADERS and
+    RST_STREAM read together, as in a rapid reset) leaves the connection's
+    stream table at once. An accepted stream stays until its worker, and so
+    its response output, finished.
+  - A stream that completed normally keeps its output task: only an abnormal
+    close stops it, so a body whose `close` yields after END_STREAM finishes
+    before delivery is reported, as in `ResponseOutput#finish_body`. A
+    worker that retirement cancels stops its output as upstream's
+    `stop_output` does: once, and once more if that started the body's
+    close, so that a close deferring cancellation is forced through once, and
+    it waits for the output before it finishes.
+  - Delivery comes from the stream's `wait`: `reset_written?` for a refusal,
+    `end_written?` for a response. The exchange finishes in an `ensure`, also
+    when the worker is cancelled while it waits.
+  - A gRPC request's trailers over `GRPCProtocol::FIELD_LIMIT` reset the
+    stream with ENHANCE_YOUR_CALM as they arrive, as today, and the body's end
+    raises instead of exposing them. The engine's `max_header_list_size` alone
+    admits them when it is set above 65,536. Content short of its
+    `content-length` takes precedence (see the differences below).
+  - Connection errors that the engine's model detects itself, with no
+    protocol-http2 cause (a flow-control violation, the control queue's
+    overflow), reach `retirement_error` and the bodies as protocol-http2
+    errors, through the same mapping as stream calls.
+  - An item of the work queue that raises ends the work task, which Async
+    reports as before, and a new task takes the items after it.
+  - `retiring?` reads `Resource#raw_failed?`, which became public for it; the
+    upstream connection reads it the same way ([D1](#d1-the-engine-seam)).
+  - Both engines check a gRPC request's field block size against
+    `GRPCProtocol::FIELD_LIMIT` and detect `application/grpc` content types,
+    compared as opaque bytes, through `Internal::GRPCFields`. Upstream's
+    detection on a received head (`Stream#receive_initial_headers`, both
+    roles) keeps its own comparison of the decoded values, since `downcase`
+    raises on a value that is not valid UTF-8 and the opaque comparison
+    would not, which would change upstream's errors.
+  - The spec probe's connection window is 65,536, so a probe connection sends
+    `WINDOW_UPDATE(1)` at once (`connection-credit` below). With 65,535, a
+    peer that spends the whole RFC window before any credit is published gets
+    a FLOW_CONTROL_ERROR, because the engine counts only credit it has
+    written.
+  - The engine gem changed one message: a padding error reads "The padding
+    exceeds the frame". The prototype example "keeps native malformed-padding
+    errors for request input" (`ingress_spec.rb`) matches the error with
+    `/padding/`, which upstream's message meets and "Padding exceeds the
+    frame" does not.
+- **Approved behaviour changes,** three kinds more in the inventory:
+  `peer-reset-discard` (a peer's RST_STREAM before END_STREAM, NO_ERROR
+  included, ends the request body with that error and drops what was not read;
+  two `ingress_spec.rb` examples), `connection-credit` (a connection window
+  above 65,535 is sent at once; two examples) and `credit-coalescing` (a
+  stream WINDOW_UPDATE takes all the credit due when it is written, so up to
+  a quarter of the window can stay unsent, as in x/net; one example,
+  "accounts padding-only request credit", which expects the credit sent and
+  pending to add up to 131,072 with less than 16,384 pending). Each example
+  branches on `engine_change?` and states the owned engine's expectation.
+- **Client-visible differences** beyond those kinds, each a phase 2 decision:
+  - The session's `REFUSAL` (a retiring connection or session, or full
+    admission at dispatch) resets with CANCEL, which clients do not retry.
+    Recommendation: let the engine refuse an accepted stream that has written
+    nothing, or move these refusals into `admit`. Phase 2b work that must be
+    done before phase 4 (the work list).
+  - A gRPC request over the header list limit whose `content-type` comes after
+    the limit gets 431 instead of RST_STREAM(ENHANCE_YOUR_CALM): the engine's
+    `Rejection` drops the fields past the limit, so the adapter cannot tell it
+    is gRPC. Fixing it changes the engine's API.
+  - A request with two `content-type` fields gets 415 instead of 400.
+  - A gRPC request whose content ends short of its `content-length` and whose
+    trailers are over `GRPCProtocol::FIELD_LIMIT` is not reset with
+    ENHANCE_YOUR_CALM. The engine's `trailers` raises the short content's
+    error before it returns the fields, so the adapter cannot measure them:
+    the fields never reach the application, and the body raises the short
+    body's `EOFError`, so the request still fails. Today's engine resets the
+    stream as the trailers arrive. Measuring them would need an engine API
+    change. `owned_adapter_spec.rb` states it.
+  - Malformed or duplicate `content-length` resets the stream with
+    PROTOCOL_ERROR before dispatch (the `content-length` kind; two examples of
+    `backend_headers_spec.rb` are not yet branched).
+  - A peer's GOAWAY on a connection with no open streams makes the engine's
+    `accept` return nil, so `each` returns and the resource aborts the
+    connection at once; today's engine waits for the peer's EOF. Read from the
+    code, not reproduced (phase 2b, the work list).
+- **Not done (phase 2):** receive window growth (windows stay static), two-phase
+  drains, `ServerKeepalive` enforcement, `control_timeout` and the 100 ms
+  control write, the Rack fallback's delivery order, HEAD and its body close,
+  gRPC-Web, the gRPC field limits on outgoing heads and trailers (incoming
+  request trailers are checked), raw-first retirement beyond abort, and the
+  spec probes listed under [phases 2a and 2b](#phases-2a-and-2b-server-parity).
+  Body timeouts work on the write and the read, but not with today's deadline
+  and sibling rules.
+- **Evidence** (2026-12-21, Ruby 3.4.12 unless stated): the prototype set
+  passes 79 of 79 on owned on 3.4.12 and 4.0.9, with the engine assertion on.
+  `async:h2spec:owned`: 145 pass, 2 fail, 0 differences on both Rubies. Owned
+  server conformance: Connect gzip 246 of 246 and identity 262 of 262 in
+  each of 7 runs after the review corrections; gRPC 305 and 265 of 265
+  before them. The full owned `async:test`, file by file: 156 failures on
+  3.4.12 and 157 on 4.0.9, grouped below. Upstream `async:verify` and
+  `falcon:verify` pass unchanged. A leak check of clean closes, client
+  resets, vanished clients and aborts shows no growth over 1,000 rounds.
+  Before the review corrections, a 20-second owned load soak passed the
+  transport and Async lanes and reported the four refused lanes as not run,
+  and the bench, interleaved upstream and owned over `host-connect-1k-c8` and
+  `host-grpc-1k-c8`, h2c and TLS, found that owned serves 1.5% to 9.2% more
+  calls per second at 1.4% to 8.4% less host CPU per call.
 
 ### Phases 2a and 2b: server parity
 
@@ -2096,6 +2283,65 @@ behind the seam.
   or are rebuilt are `ReceiveWindows` (209 measured lines), `BDPEstimator`
   (96), `WriteWatchdog` (107), `ResponseOutput` (95), and `HeadBody` with
   `RequestStream` (192), about 700 in all, plus adapter code.
+- **Work list from phase 1b.** The dual-engine server set is 861 examples. On
+  the owned engine 147 of them fail on Ruby 3.4.12 and 148 on 4.0.9; the
+  difference is in `resource_retirement_ownership_spec.rb`, which each run
+  left at a different example (below). By cause, on 3.4.12:
+
+  | Phase | Cause | Examples | Files |
+  | --- | --- | --- | --- |
+  | 2a | Receive window growth | 8 | `dynamic_receive_window_spec.rb` |
+  | 2a | Two-phase drains | 20 | `server_keepalive_spec.rb` (graceful drains), `wire_drain_spec.rb` |
+  | 2a | PING enforcement and a PING after the final GOAWAY | 6 | `server_keepalive_spec.rb` |
+  | 2b | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 37 | `server_keepalive_spec.rb` (write and body progress), `server_data_credit_spec.rb`, `host_fallback_spec.rb` |
+  | 2b | Rack fallback delivery order, HEAD | 18 | `fallback_close_retirement_spec.rb`, `fallback_delivery_window_spec.rb`, `host_fallback_spec.rb` |
+  | 2b | Retirement beyond abort, teardown failures | 21 | `resource_retirement*_spec.rb`, `retirement_*_spec.rb`, `teardown_outcome_spec.rb`, `stream_cleanup_spec.rb` |
+  | 2b | Outgoing gRPC field limits | 12 | `grpc_outgoing_fields_spec.rb` |
+  | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | `header_list_size_spec.rb` |
+  | 2b | Admission at HEADERS (probes) | 5 | `server_keepalive_spec.rb` |
+  | 2b | Reader fairness fixtures | 7 | `reader_fairness_spec.rb` |
+  | 2b | The lifecycle campaign's sampler, which reads today's engine | 5 | `soak_harness_spec.rb` |
+  | 2b | A forbidden request trailer is dropped, not reset | 1 | `server_request_fields_spec.rb` |
+  | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | `backend_headers_spec.rb` |
+  | 2a | `announced_stream_window` probe | 1 | `receive_window_spec.rb` |
+
+  About 40 of them stop at a probe that `engine_probe/owned.rb` does not have
+  yet (`around_request_cleanup`, `around_frame`, `on_stream_created`,
+  `on_dispose` and others), and about 30 at a `FrameGate` that never sees its
+  frame. The probe's `socket=` replaces the transport's socket but not the
+  one its frame output writes to, which correction batch 3 found when a gate
+  missed a PING's ACK; whether the gate is the only cause is not known. Their
+  behaviour on the owned engine is not known yet.
+  `resource_retirement_ownership_spec.rb` does not finish within 300 seconds:
+  one of its examples, a different one with each order, never ends, so the
+  whole suite hangs there; the owned lane runs only the prototype set until
+  then. Its count in the table is of the examples that ran. Outside the set, seven
+  client-role examples whose server is now the owned Host fail
+  (`retirement_reader_spec.rb`, `dynamic_receive_window_spec.rb`,
+  `connection_credit_spec.rb`), so their inventory entries need a look in 2a,
+  as do an `upstream_contract_spec.rb` example and the probe's own
+  `server_stream`, which the owned engine cannot build without a peer's
+  HEADERS.
+
+  Also for 2b: a peer's GOAWAY on a connection with no open streams ends
+  `accept`, so the resource aborts at once instead of waiting for the peer's
+  EOF as today's engine does (read from the code, not reproduced).
+
+  Two phase 2b items must be done before [phase 4](#phase-4-gono-go-and-the-server-flip)
+  flips the default:
+
+  - The session's `REFUSAL` resets with CANCEL on the owned engine, not
+    REFUSED_STREAM, so clients do not retry a refused request.
+  - An example of `resource_retirement_ownership_spec.rb` does not end on the
+    owned engine.
+
+  The owned Connect conformance flake, `request-exceeds-server-limit` (server
+  stream), came from the engine's former reset for a request body short of
+  its declared `content-length`: connect-go ends the request short after it
+  reads the error response, and the reset could overtake that response.
+  Since #381 the engine resets only for content past the declared length,
+  and `Owned::Input` raises today's `EOFError` for a short end. Seven owned
+  identity runs since then pass 262 of 262.
 
 ### Phase 3: hardening on the owned engine
 

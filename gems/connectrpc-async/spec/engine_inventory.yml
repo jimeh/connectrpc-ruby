@@ -14,19 +14,37 @@
 #              stock connection), raw (the spec writes or reads frames itself),
 #              or none (no HTTP/2 peer connection, such as a bare socket)
 #   engine:    any (must pass on each engine that has the role), upstream
-#              (tests code that is deleted with the upstream engine), or none
+#              (tests code that is deleted with the upstream engine), owned
+#              (tests the owned engine's adapter; runs only when owned is
+#              selected), or none
 #   prototype: true for the server prototype's set (phase 1b)
 #   change:    an approved behaviour change the owned engine makes to it
 #
 # Role, engine and prototype select examples as the RSpec tags h2_role, h2_engine and
-# h2_prototype; docs/development.md lists the selections. An example with
+# h2_prototype; docs/development.md lists the selections. Change is the tag
+# h2_change, with which an example states the owned engine's expectation. An example with
 # engine any and role server or both also fails unless the selected engine
 # served every server connection it made, and there was at least one.
 changes:
   content-length: >-
-    The owned engine resets the stream with PROTOCOL_ERROR when DATA does not
-    add up to content-length, or when the field is not plain decimal digits.
-    Today the reader gets EOFError, and Integer() forms such as +3 and 0xa pass.
+    The owned engine resets the stream with PROTOCOL_ERROR only for DATA past
+    content-length, or a field that is not plain decimal digits, which it never
+    dispatches. Content that ends short is not reset, as in Go, and its reader
+    gets EOFError, as today. Today content past the length gets EOFError too,
+    and Integer() forms such as +3 and 0xa pass.
+  peer-reset-discard: >-
+    A peer's RST_STREAM before its END_STREAM, NO_ERROR included, ends the
+    request body with that StreamError on the owned engine, which drops the
+    bytes not read yet (D9). Today the reader gets them and then EOF.
+  connection-credit: >-
+    The owned engine sends a connection window above the RFC's 65,535 in a
+    WINDOW_UPDATE at once, the byte that reaches 65,536 included, as grpc-go
+    does. Today that credit waits until a quarter of the window is used.
+  credit-coalescing: >-
+    The owned engine takes the stream credit due when it writes the
+    WINDOW_UPDATE, not when it queues it, so a frame can carry more than a
+    quarter of the window, and up to a quarter can stay unsent until the next
+    one, as x/net does. Today the credit returns in exact quarters.
 files:
   application_spec.rb: { role: none, peer: none, engine: none }
   backend_headers_spec.rb:
@@ -159,12 +177,19 @@ files:
     engine: any
     except:
       - { match: "interrupts a deferring close that starts once retirement ends a wait", peer: raw }
+      - { match: "interrupts a deferring fallback body close within close(grace:)", prototype: true }
+      - { match: "interrupts a deferring fallback body close when the session owner is cancelled", prototype: true }
+      - { match: "releases the admission slot of a deferring fallback body close once", prototype: true }
+      - { match: "forces a body close that already deferred a cancellation only once", prototype: true }
+      - { match: "interrupts a deferring close that starts once retirement ends a body read", prototype: true }
+      - { match: "waits for the cleanup of a close that starts once retirement ends a body read", prototype: true }
   fallback_delivery_window_spec.rb:
     role: server
     peer: async-http
     engine: any
     except:
       - { match: "closes a fallback body that timed", peer: raw }
+      - { match: "holds a fallback's slot while its body closes after END_STREAM", prototype: true }
   get_spec.rb: { role: both, peer: own, engine: any }
   grpc_blocked_io_spec.rb: { role: both, peer: own, engine: any }
   grpc_bounds_spec.rb: { role: both, peer: own, engine: any }
@@ -214,6 +239,8 @@ files:
       - { match: "passes a list exactly at the limit", peer: async-http }
       - { match: "reports a 431 to neither the", peer: async-http }
       - { match: "rejects max_header_list_size", role: none, peer: none, engine: none }
+      - { match: "resets a running request whose trailers exceed the limit once", prototype: true }
+      - { match: "resets gRPC trailers over core's field limit once", prototype: true }
   header_list_spec.rb: { role: none, peer: none, engine: none }
   host_accept_spec.rb:
     role: none
@@ -285,9 +312,16 @@ files:
       - { match: "preserves request Content-Length 2 for \"a\"", change: content-length }
       - { match: "preserves request Content-Length 0 for \"a\"", change: content-length }
       - { match: "preserves request Content-Length \"+3\" for \"abc\"", change: content-length }
+      - { match: "preserves request Content-Length 3 for \"\"", change: content-length }
+      - { match: "drains queued request payload before peer NO_ERROR EOF", change: peer-reset-discard }
+      - { match: "wakes a blocked request reader on peer reset 0 and", change: peer-reset-discard }
+      - { match: "returns request stream and connection credit once a quarter", change: connection-credit }
+      - { match: "rejects request connection over-credit", change: connection-credit }
+      - { match: "accounts padding-only request credit", change: credit-coalescing }
       - { match: "preserves response Content-Length 2 for \"a\"", role: client, prototype: false, change: content-length }
       - { match: "preserves response Content-Length 0 for \"a\"", role: client, prototype: false, change: content-length }
       - { match: "preserves response Content-Length \"+3\" for \"abc\"", role: client, prototype: false, change: content-length }
+      - { match: "preserves response Content-Length 3 for \"\"", role: client, prototype: false, change: content-length }
       - { match: "/\\bresponse\\b/", role: client, prototype: false }
   interceptors_spec.rb:
     role: both
@@ -325,6 +359,7 @@ files:
       - { match: "keeps Context uncancelled after a client", peer: raw }
       - { match: "cancels every connection's Context before a", peer: raw }
       - { match: "publishes peer CANCEL before teardown resumes", peer: raw }
+  owned_adapter_spec.rb: { role: server, peer: raw, engine: owned, prototype: true }
   owner_exit_spec.rb:
     role: none
     peer: none
@@ -484,6 +519,7 @@ files:
       - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none }
       - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none }
   server_request_fields_spec.rb: { role: server, peer: raw, engine: any }
+  server_stream_end_spec.rb: { role: server, peer: raw, engine: any, prototype: true }
   soak_harness_spec.rb:
     role: both
     peer: own

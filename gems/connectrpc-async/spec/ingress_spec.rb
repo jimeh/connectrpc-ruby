@@ -5,6 +5,39 @@ require_relative "support/ingress_peer"
 RSpec.describe "Native HTTP/2 bounded ingress" do
   include IngressPeer
 
+  # The content-length change: the owned engine resets the stream with
+  # PROTOCOL_ERROR for content past the length, and at its HEADERS for a field
+  # that is not plain digits, which it then never dispatches: the next request
+  # is the next one dispatched. Content that ends short is not reset, as in Go,
+  # and reading it raises, also when only an empty DATA frame ended it.
+  def expect_content_length_change(task, connections, wire, length, bytes)
+    client_connection, server_connection, sender = connections
+    digits = length.to_s.match?(/\A[0-9]+\z/)
+    outgoing, _incoming, body = ingress_stream(client_connection, server_connection, :request, length: length,
+                                                                                               dispatched: digits)
+    ingress_data(sender, outgoing.id, bytes, padding: 3, finish: true) if digits
+    ingress_barrier(task, sender, wire)
+    unless digits
+      expect(wire[:resets][outgoing.id]).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+      sibling, incoming, = ingress_stream(client_connection, server_connection, :request)
+      return expect(incoming.id).to eq(sibling.id)
+    end
+    return expect_short_content(wire, outgoing, body, bytes) if bytes.bytesize < length
+
+    expect(wire[:resets][outgoing.id]).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+    expect { body.each.to_a }.to raise_error(Protocol::HTTP2::StreamError) { |error|
+      expect(error.code).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+    }
+  end
+
+  def expect_short_content(wire, outgoing, body, bytes)
+    expect(wire[:resets]).not_to have_key(outgoing.id)
+    received = +""
+    expect { loop { received << (body.read or break) } }.to raise_error(EOFError, /short/)
+    expect(received).to eq(bytes)
+    expect { body.read }.to raise_error(EOFError, /short/)
+  end
+
   %i[request response].each do |direction|
     it "keeps a nonreading #{direction} bounded while a same-connection sibling and PING complete" do
       reactor do |task|
@@ -62,10 +95,19 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           512.times { ingress_data(sender, outgoing.id, "", padding: 255) }
           ingress_barrier(task, sender, wire)
           expect(ingress_backlog(body)).to eq([0, 0])
-          # Discarded padding returns in quarters of the 65,536-byte window,
-          # every 64 frames of 256 bytes.
-          expect(wire[:credit][outgoing.id]).to eq(16_384 * 8)
-          expect(stream_probe(incoming).receive_window).to eq(65_536)
+          if engine_change?("credit-coalescing")
+            # The credit-coalescing change: each WINDOW_UPDATE takes all the
+            # credit due when it is written, and less than a quarter of the
+            # window can wait for the next one.
+            pending = stream_probe(incoming).pending_credit
+            expect(wire[:credit][outgoing.id] + pending).to eq(16_384 * 8)
+            expect(pending).to be < 16_384
+          else
+            # Discarded padding returns in quarters of the 65,536-byte window,
+            # every 64 frames of 256 bytes.
+            expect(wire[:credit][outgoing.id]).to eq(16_384 * 8)
+            expect(stream_probe(incoming).receive_window).to eq(65_536)
+          end
           ingress_data(sender, outgoing.id, "abc", padding: 7, finish: true)
           ingress_barrier(task, sender, wire)
           expect(body.length).to eq(3)
@@ -103,14 +145,16 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           sibling, _stream, sibling_body = ingress_stream(client_connection, server_connection, direction)
           # The pinned connection window starts at 65535. Withhold automatic
           # connection replenishment so this raw peer can exhaust it
-          # independently of either stream.
-          expect(engine_probe(receiver).receive_window).to eq(65_535)
+          # independently of either stream. With the connection-credit change
+          # the byte that reaches the 65,536-byte target is already sent.
+          window = engine_change?("connection-credit") ? 65_536 : 65_535
+          expect(engine_probe(receiver).receive_window).to eq(window)
           engine_probe(receiver).withhold_connection_credit
           3.times { ingress_data(sender, outgoing.id, "a" * 16_384) }
-          ingress_data(sender, outgoing.id, "a" * 16_383)
+          ingress_data(sender, outgoing.id, "a" * (window - 49_152))
           ingress_barrier(task, sender, wire)
           expect(engine_probe(receiver).receive_window).to eq(0)
-          expect(wire[:credit][0]).to eq(0)
+          expect(wire[:credit][0]).to eq(window - 65_535)
           ingress_data(sender, sibling.id, "!")
           ingress_wait(task, "connection GOAWAY", state: -> { wire }) { wire[:goaway] }
           expect(wire[:goaway][1]).to eq(Protocol::HTTP2::Error::FLOW_CONTROL_ERROR)
@@ -147,10 +191,16 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
       end
     end
 
-    [[0, "", nil], [2, "a", "short"], [0, "a", "over"], ["+3", "abc", nil]].each do |length, bytes, error|
+    [[0, "", nil], [2, "a", "short"], [3, "", "short"], [0, "a", "over"],
+     ["+3", "abc", nil]].each do |length, bytes, error|
       it "preserves #{direction} Content-Length #{length.inspect} for #{bytes.inspect}" do
         reactor do |task|
           ingress_pair(task, direction) do |client_connection, server_connection, sender, _receiver, wire|
+            if engine_change?("content-length")
+              next expect_content_length_change(task, [client_connection, server_connection, sender], wire, length,
+                                                bytes)
+            end
+
             outgoing, _incoming, body = ingress_stream(client_connection, server_connection, direction, length: length)
             ingress_data(sender, outgoing.id, bytes, padding: 3, finish: true)
             ingress_barrier(task, sender, wire)
@@ -204,7 +254,13 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
             ingress_barrier(task, sender, wire)
             result = reader.wait
             case code
-            when Protocol::HTTP2::Error::NO_ERROR then expect(result).to be_nil
+            when Protocol::HTTP2::Error::NO_ERROR
+              # The peer-reset-discard change: the reset before END_STREAM is the body's error.
+              if engine_change?("peer-reset-discard")
+                expect(result).to be_a(Protocol::HTTP2::StreamError).and(have_attributes(code: code))
+              else
+                expect(result).to be_nil
+              end
             when Protocol::HTTP2::Error::REFUSED_STREAM then expect(result).to be_a(Protocol::HTTP::RefusedError)
             else expect(result).to be_a(Protocol::HTTP2::StreamError)
             end
@@ -226,8 +282,15 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           ingress_barrier(task, sender, wire)
           outgoing.send_reset_stream(Protocol::HTTP2::Error::NO_ERROR)
           ingress_barrier(task, sender, wire)
-          expect(body.each.to_a.join).to eq("queued payload")
-          expect(body.read).to be_nil
+          if engine_change?("peer-reset-discard")
+            # The reset dropped the payload, and is the body's error.
+            expect { body.read }.to raise_error(Protocol::HTTP2::StreamError) { |error|
+              expect(error.code).to eq(Protocol::HTTP2::Error::NO_ERROR)
+            }
+          else
+            expect(body.each.to_a.join).to eq("queued payload")
+            expect(body.read).to be_nil
+          end
           # Any peer reset ends the call for the peer, NO_ERROR included.
           expect(token.reason).to eq(:canceled) if token
           expect(ingress_detached?(body)).to be(true)
@@ -286,17 +349,21 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           # connection window starts at 65,535, so its pending credit includes
           # the byte that reaches 65,536.
           expect(engine_probe(receiver).receive_window_target).to eq(65_536)
+          # With the connection-credit change that byte went out at once, and
+          # the connection's quarter comes with the stream's.
+          early = engine_change?("connection-credit") ? 1 : 16_384
+          late = engine_change?("connection-credit") ? 16_385 : 16_384
           ingress_data(sender, outgoing.id, "a" * 16_383)
           ingress_barrier(task, sender, wire)
-          expect(wire[:credit].slice(0, outgoing.id)).to eq(0 => 16_384)
+          expect(wire[:credit].slice(0, outgoing.id)).to eq(0 => early)
           expect(body.read).to eq("a" * 16_383)
           ingress_barrier(task, sender, wire)
-          expect(wire[:credit].slice(0, outgoing.id)).to eq(0 => 16_384)
+          expect(wire[:credit].slice(0, outgoing.id)).to eq(0 => early)
           ingress_data(sender, outgoing.id, "b")
           ingress_barrier(task, sender, wire)
           expect(body.read).to eq("b")
           ingress_barrier(task, sender, wire)
-          expect(wire[:credit].slice(0, outgoing.id)).to eq(0 => 16_384, outgoing.id => 16_384)
+          expect(wire[:credit].slice(0, outgoing.id)).to eq(0 => late, outgoing.id => 16_384)
         end
       end
     end
@@ -320,8 +387,8 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
           end
           held.dequeue
           reading = task.async { body.read }
-          ingress_wait(task, "the read to wait for the frame guard", state: -> { receiver.guard_waiting? }) do
-            receiver.guard_waiting?
+          ingress_wait(task, "the read to wait for the frame guard", state: -> { guard_waiters(receiver).positive? }) do
+            guard_waiters(receiver).positive?
           end
           # DATA on the same stream owes no new credit, so the reader applies
           # it and the sibling's without queueing behind that read.

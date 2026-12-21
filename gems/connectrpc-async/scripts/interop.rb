@@ -3,6 +3,9 @@
 require "open3"
 require "fileutils"
 require "tmpdir"
+require_relative "../../../scripts/h2_engine"
+
+h2_engine = H2Engine.check!("Async connect-go interop", roles: %w[client server])
 require "connectrpc/async"
 require "connectrpc/bindings/google_protobuf"
 
@@ -246,3 +249,4 @@ Dir.mktmpdir("interop-", File.join(root, "vendor/async")) do |fixtures|
   end
 end
 puts "Independent connect-go HTTP/2: both directions/codecs, h2c/TLS/mTLS and four typed wire-tail drains passed"
+h2_engine.confirm!

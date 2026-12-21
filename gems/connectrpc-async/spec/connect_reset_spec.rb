@@ -1325,7 +1325,9 @@ RSpec.describe "Connect calls reset by the peer" do
       call = early_calls(origin).fetch("Connect unary")
       refused_alone(origin, call) do |run|
         second = run.task.async(finished: false) { call.call(run.transport) }
-        wait_until(run.task, "second call waits for the frame guard") { run.resource.connection.guard_waiting? }
+        wait_until(run.task, "second call waits for the frame guard") do
+          guard_waiters(run.resource.connection).positive?
+        end
         queued << true
         goaway_handled(run)
         run.gate.release.enqueue(true)

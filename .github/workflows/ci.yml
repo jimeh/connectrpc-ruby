@@ -1241,6 +1241,79 @@ jobs:
             exit 1
           fi
 
+  async_owned:
+    name: Async on the owned HTTP/2 engine (non-gating) / Ruby ${{ matrix.ruby }}
+    needs: scope
+    if: contains(fromJSON(needs.scope.outputs.jobs), 'async_owned')
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        ruby: ["3.4.12", "4.0.9"]
+    env:
+      CI_EXPECTED_RUBY_VERSION: ${{ matrix.ruby }}
+      BUNDLE_GEMFILE: ${{ github.workspace }}/gems/connectrpc-async/Gemfile
+      BUNDLE_PATH: ${{ github.workspace }}/vendor/async/bundle
+      BUNDLE_USER_HOME: ${{ github.workspace }}/vendor/async/bundler
+      BUNDLE_COOLDOWN: "3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ruby/setup-ruby@7f797815d8adceb1c412e7abefdd1ab4abc47a5f # v1.335.0
+        with:
+          ruby-version: ${{ matrix.ruby }}
+          bundler: "4.0.23"
+          bundler-cache: true
+          cache-version: bundler-4.0.23-v1
+      - uses: jdx/mise-action@82a612c5ab8bcda7cc5db6b7e81a8e7584c3dc6e # v5.2.3
+        with:
+          version: "2026.10.19"
+          add_shims_to_path: false
+          env: false
+          export_path: false
+          install: false
+          cache: false
+      # The owned engine's phase 1b evidence (docs/plans/http2-engine.md). Its
+      # results are reported, not gating; setup, cancellation, timeouts and the
+      # clean workspace still gate. Setup runs in its own steps first, and the
+      # owned steps skip their task dependencies, which there would only warn.
+      - name: Run async:setup
+        run: mise run async:setup
+      - name: Run setup:h2spec
+        run: mise run setup:h2spec
+      - name: Run async:test:owned
+        id: owned_specs
+        continue-on-error: true
+        run: mise run --skip-deps async:test:owned
+      - name: Run async:h2spec:owned
+        id: owned_h2spec
+        continue-on-error: true
+        run: mise run --skip-deps async:h2spec:owned
+      - name: Report owned engine results
+        if: always()
+        env:
+          SPECS: ${{ steps.owned_specs.outcome }}
+          H2SPEC: ${{ steps.owned_h2spec.outcome }}
+        run: |
+          {
+            echo "### Owned HTTP/2 engine, Ruby ${{ matrix.ruby }} (non-gating)"
+            echo "- async:test:owned: ${SPECS}"
+            echo "- async:h2spec:owned: ${H2SPEC}"
+          } >> "$GITHUB_STEP_SUMMARY"
+          for result in "async:test:owned=${SPECS}" "async:h2spec:owned=${H2SPEC}"; do
+            if [ "${result#*=}" != "success" ]; then
+              echo "::warning title=Owned HTTP/2 engine::${result%%=*} ${result#*=} on Ruby ${{ matrix.ruby }}"
+            fi
+          done
+      - name: Check workspace stayed clean
+        if: always()
+        run: |
+          if [ -n "$(git status --porcelain --untracked-files=all)" ]; then
+            git status --short --untracked-files=all
+            exit 1
+          fi
+
   browser_grpc_web:
     name: Browser gRPC-Web / Ruby ${{ matrix.ruby }}
     needs: scope
@@ -1373,6 +1446,7 @@ jobs:
       - hyper_gems
       - hyper_windows
       - http2
+      - async_owned
       - browser_grpc_web
       - examples
     if: always()

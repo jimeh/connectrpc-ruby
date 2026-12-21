@@ -837,7 +837,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           # Without server PINGs or age grace, only the control frame bound,
           # counted from the GOAWAY being queued, ends the connection.
           wait_until(task, "heads-up GOAWAY waits for the frame guard") do
-            fixture.resource.connection.guard_waiting?
+            guard_waiters(fixture.resource.connection).positive?
           end
           await_due(task, fixture.clock, 120)
           fixture.clock.advance(19)
@@ -868,7 +868,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           await_due(task, fixture.clock, 100)
           fixture.clock.advance(10)
           wait_until(task, "heads-up GOAWAY waits for the frame guard") do
-            fixture.resource.connection.guard_waiting?
+            guard_waiters(fixture.resource.connection).positive?
           end
           # Longer than the ACK fallback, while the heads-up cannot be written.
           fixture.clock.advance(6)
@@ -2389,7 +2389,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
               framer.write_frame(frame)
             end
           end
-          wait_until(task, "the first ACK waits for the frame guard") { connection.guard_waiting? }
+          wait_until(task, "the first ACK waits for the frame guard") { guard_waiters(connection).positive? }
           release = Async::Promise.new
           holding = Async::Promise.new
           holder = task.async do
@@ -2437,7 +2437,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           fixture.log[:feeds]["sibling"].enqueue("two")
           gate.started.dequeue
           send_ping(client, "bdp00001")
-          wait_until(task, "the ACK waits for the frame guard") { connection.guard_waiting? }
+          wait_until(task, "the ACK waits for the frame guard") { guard_waiters(connection).positive? }
           release = Async::Promise.new
           holding = Async::Promise.new
           holder = task.async do
@@ -2586,7 +2586,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           gate.started.dequeue
           closing = task.async { fixture.host.close(grace: 120) }
           wait_until(task, "heads-up GOAWAY waits for the frame guard") do
-            fixture.resource.connection.guard_waiting?
+            guard_waiters(fixture.resource.connection).positive?
           end
           await_due(task, fixture.clock, 20)
           fixture.clock.advance(20)
@@ -2678,7 +2678,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           # held write's bound.
           closing = task.async { fixture.host.close(grace: 5) }
           wait_until(task, "heads-up GOAWAY waits for the frame guard") do
-            fixture.resource.connection.guard_waiting?
+            guard_waiters(fixture.resource.connection).positive?
           end
           fixture.clock.advance(49.9)
           await_due(task, fixture.clock, 60)
@@ -2835,7 +2835,9 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           written = probe.written
           await_due(task, clock, 60)
           send_ping(fixture.client, "bdp00001")
-          wait_until(task, "PING ACK waits for the frame guard") { fixture.resource.connection.guard_waiting? }
+          wait_until(task, "PING ACK waits for the frame guard") do
+            guard_waiters(fixture.resource.connection).positive?
+          end
           await_due(task, clock, 20)
           read_slowly(task, fixture)
           clock.advance(30)

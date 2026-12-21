@@ -25,6 +25,7 @@ module EngineProbe
       def connection?(object) = INTERNAL::Connection === object # rubocop:disable Style/CaseEquality -- any traced self
       def stream?(object) = object.is_a?(INTERNAL::Stream)
       def server?(connection) = connection.is_a?(INTERNAL::ServerConnection)
+      def body?(_object) = false
 
       def server(io, settings, parent:)
         connection = INTERNAL::ServerConnection.new(IO::Stream(io))
@@ -62,6 +63,9 @@ module EngineProbe
       # second hook wraps the first rather than replacing it.
       def intercept(object, &) = object.extend(Module.new(&))
     end
+
+    # Today's engine has no CHANGES: every expectation is its own.
+    CHANGES = [].freeze
 
     # A connection of either role.
     class ConnectionProbe
@@ -311,6 +315,30 @@ module EngineProbe
       # The output is built when the response is sent, so hook its class.
       def hook_output(&)
         hook { define_method(:output_class) { Class.new(super(), &) } }
+      end
+    end
+
+    # A request or response body: async-http's Writable, or one of ours.
+    class BodyProbe
+      def initialize(body)
+        @body = body
+      end
+
+      # The chunks queued and not read yet.
+      def chunks
+        queue = @body.instance_variable_get(:@queue)
+        # Stock Writable uses Thread::Queue. Drain/requeue only in this intended-red
+        # observation, after a wire barrier and with no consumer running.
+        return queue.instance_variable_get(:@chunks) unless queue.is_a?(Thread::Queue)
+
+        Array.new(queue.size) { queue.pop(true) }.tap { |values| values.each { |value| queue.push(value) } }
+      end
+
+      # Whether the body let go of its stream, so nothing can return credit on it.
+      def detached? = @body.instance_variable_get(:@stream).nil?
+
+      def reader_waiting?
+        @body.instance_variable_get(:@queue).instance_variable_get(:@changed).waiting?
       end
     end
   end

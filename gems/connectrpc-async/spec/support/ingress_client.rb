@@ -48,18 +48,7 @@ module IngressClient
   end
 
   # Whether the body let go of its stream, so nothing can return credit on it.
-  def ingress_detached?(body) = body.instance_variable_get(:@stream).nil?
-
-  def ingress_reader_waiting?(body)
-    body.instance_variable_get(:@queue).instance_variable_get(:@changed).waiting?
-  end
-
-  def ingress_chunks(body)
-    queue = body.instance_variable_get(:@queue)
-    # Stock Writable uses Thread::Queue. Drain/requeue only in this intended-red
-    # observation, after a wire barrier and with no consumer running.
-    return queue.instance_variable_get(:@chunks) unless queue.is_a?(Thread::Queue)
-
-    Array.new(queue.size) { queue.pop(true) }.tap { |values| values.each { |value| queue.push(value) } }
-  end
+  def ingress_detached?(body) = EngineProbe.for_body(body).detached?
+  def ingress_reader_waiting?(body) = EngineProbe.for_body(body).reader_waiting?
+  def ingress_chunks(body) = EngineProbe.for_body(body).chunks
 end

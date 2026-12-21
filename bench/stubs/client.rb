@@ -37,7 +37,8 @@ module Bench
     # first call's load and build brackets. With "dials_path" the adapter
     # records its dials as the Go driver does (each per-call dial naming its
     # call) and reports the port of the connection a call actually used, as
-    # the driver's GotConn hook does.
+    # the driver's GotConn hook does. "h2_engine" is reported as the
+    # process's HTTP/2 engines.
     # A failed call's error with the local port it used, which the Go
     # driver also records for failed calls.
     class CallError < ConnectRPC::Error
@@ -62,6 +63,7 @@ module Bench
         @steps["load"] = [started, Bench.now]
         facts = { "stub" => "client" }
         facts["gems"] = { "stub-drift" => "2.0" } if @plant == "version_drift" && config["call_id"] == 2
+        facts["h2_engine"] = config["h2_engine"] if config.key?("h2_engine")
         facts
       end
 

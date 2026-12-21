@@ -26,7 +26,20 @@ module Bench
                  pending_at_drain pending_at_expiry closing_at_drain closing_at_expiry].freeze
       BOTH = %w[resets fallback_requests fallback_reset eof after_eof closed drains].freeze
 
+      # The lanes, controls included, that the owned server engine cannot run,
+      # and why. They are refused and reported as not run, never as passed.
+      OWNED_UNSUPPORTED = {
+        "controls-async" => "its controls count engine observation points (server_wait, resets, fallback_reset) " \
+                            "that the owned engine does not report",
+        "controls-falcon" => "the owned engine does not serve Falcon",
+        "falcon" => "the owned engine does not serve Falcon",
+        "rack" => "the owned engine does not serve Falcon's Rack fallback"
+      }.freeze
+
       module_function
+
+      # Lane => why the requested engine cannot run it.
+      def unsupported(engine) = engine == "owned" ? OWNED_UNSUPPORTED : {}
 
       def roles(lane)
         (lane == "rack" ? %w[server] : %w[server relay]) + LANES.fetch(lane)

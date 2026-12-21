@@ -197,6 +197,15 @@ depends = ["async:setup", "setup:h2spec"]
 tools."github:summerwind/h2spec" = "2.6.0"
 run = "ruby scripts/h2spec.rb async"
 
+# The Async host on the owned HTTP/2 engine (docs/plans/http2-engine.md, phase
+# 1b), against its own complete baselines (async-h2c-owned, async-tls-owned).
+[tasks."async:h2spec:owned"]
+description = "Compare Async h2c and TLS on the owned HTTP/2 engine against its strict h2spec baseline"
+depends = ["async:setup", "setup:h2spec"]
+tools."github:summerwind/h2spec" = "2.6.0"
+env = { CONNECTRPC_ASYNC_H2_ENGINE = "owned" }
+run = "ruby scripts/h2spec.rb async"
+
 [tasks."falcon:h2spec"]
 description = "Compare Falcon h2c and TLS against the strict h2spec baseline"
 depends = ["falcon:setup", "setup:h2spec"]
@@ -313,6 +322,15 @@ run = "mise exec -- ruby gems/connectrpc-async/scripts/run.rb setup"
 description = "Run optional HTTP/2 backend product specs"
 depends = ["async:setup"]
 run = "mise exec -- ruby gems/connectrpc-async/scripts/run.rb test"
+
+# The server prototype's set (h2_prototype) on the owned HTTP/2 engine
+# (docs/plans/http2-engine.md, phase 1b). Extra arguments go to RSpec; spec
+# paths are relative to gems/connectrpc-async.
+[tasks."async:test:owned"]
+description = "Run the HTTP/2 server prototype specs on the owned engine (accepts gem-relative spec paths/options)"
+depends = ["async:setup"]
+env = { CONNECTRPC_ASYNC_H2_ENGINE = "owned" }
+run = "mise exec -- ruby gems/connectrpc-async/scripts/run.rb test --tag h2_prototype"
 
 # The Async property specs (*_fuzz_spec.rb, :fuzz) alone with the fixed seed;
 # async:test also runs them. Spec paths are relative to gems/connectrpc-async.

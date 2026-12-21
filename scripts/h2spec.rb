@@ -5,6 +5,7 @@ require "json"
 require "rbconfig"
 require "tmpdir"
 require_relative "h2spec/report"
+require_relative "h2_engine"
 
 module H2Spec
   ROOT = File.expand_path("..", __dir__)
@@ -15,14 +16,32 @@ module H2Spec
   module_function
 
   def main(packages)
+    @engines = engine_checks(packages)
+    directory = prepare
+    dry = dry_run(directory)
+    data = JSON.parse(File.read(File.join(__dir__, "h2spec/baseline.json")))
+    passed = parallel(packages.product(%w[h2c tls])) { |package, mode| run(directory, package, mode, dry, data) }
+    @engines.each_value(&:confirm!)
+    passed
+  end
+
+  # Checks the packages, then the engine selection of each but the engine
+  # package's, which serves h2spec without connectrpc-async.
+  def engine_checks(packages)
     unless packages.any? && packages == (PACKAGES & packages)
       abort "Expected one or more of #{PACKAGES.join(', ')}, in that order"
     end
 
-    directory = prepare
-    dry = dry_run(directory)
-    data = JSON.parse(File.read(File.join(__dir__, "h2spec/baseline.json")))
-    parallel(packages.product(%w[h2c tls])) { |package, mode| run(directory, package, mode, dry, data) }
+    (packages - %w[http2]).to_h do |package|
+      [package, H2Engine.check!("h2spec #{package}", roles: %w[server], host: package)]
+    end
+  end
+
+  # Each selection other than the default has complete baselines of its own,
+  # such as async-h2c-owned.
+  def target_name(package, mode)
+    engine = H2Engine.selection.fetch("server") unless package == "http2"
+    [package, mode, (engine if engine && engine != H2Engine::DEFAULT)].compact.join("-")
   end
 
   def parallel(targets)
@@ -45,8 +64,8 @@ module H2Spec
 
   # The listener and h2spec share a fresh process group. A stuck reactor,
   # child or close cannot outlive the target deadline.
-  def supervise(command, output, errors, seconds)
-    pid = Process.spawn(*command, pgroup: true, in: File::NULL, out: output, err: errors)
+  def supervise(command, output, errors, seconds, env: {})
+    pid = Process.spawn(env, *command, pgroup: true, in: File::NULL, out: output, err: errors)
     waiter = Process.detach(pid)
     raise "deadline after #{seconds}s" unless waiter.join(seconds)
     raise "#{command.first}: #{waiter.value}" unless waiter.value.success?
@@ -70,7 +89,8 @@ module H2Spec
   def observe(directory, package, mode, dry)
     command = [RbConfig.ruby, File.join(ROOT, "gems/connectrpc-#{package}/scripts/run.rb"),
                "exec", "ruby", File.join(__dir__, "h2spec", LISTENERS[package]), package, mode, directory]
-    supervise(command, File.join(directory, "exit"), File.join(directory, "listener.log"), 180)
+    supervise(command, File.join(directory, "exit"), File.join(directory, "listener.log"), 180,
+              env: @engines&.[](package)&.env(mode) || {})
     read_results(directory, dry)
   end
 
@@ -90,8 +110,8 @@ module H2Spec
     differences.each { |change| warn "#{target}: #{change}" }
   end
 
-  def run(root, package, mode, dry, data) # rubocop:disable Metrics/MethodLength
-    target = "#{package}-#{mode}"
+  def run(root, package, mode, dry, data) # rubocop:disable Metrics/MethodLength, Metrics/AbcSize
+    target = target_name(package, mode)
     directory = File.join(root, target)
     report = { target: target, ruby: RUBY_VERSION }
     Dir.mkdir(directory)

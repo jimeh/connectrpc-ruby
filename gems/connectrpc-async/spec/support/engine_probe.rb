@@ -3,6 +3,7 @@
 require_relative "helpers"
 require_relative "engine_inventory"
 require_relative "engine_probe/upstream"
+require_relative "engine_probe/owned"
 
 # What a spec may ask or make of an HTTP/2 connection or stream that only its
 # engine knows: open streams, windows, queued frames, reader and writer state,
@@ -11,7 +12,7 @@ require_relative "engine_probe/upstream"
 # so one spec runs on every engine. Each engine has one file in engine_probe/
 # that knows its internals; Upstream's documents what each method promises.
 module EngineProbe
-  ENGINES = [Upstream].freeze
+  ENGINES = [Upstream, Owned].freeze
   # The variable that selects the engine.
   VARIABLE = AsyncHelpers::INTERNAL::H2::VARIABLE
 
@@ -73,6 +74,9 @@ module EngineProbe
       engine::ConnectionProbe.new(connection)
     end
 
+    # A request or response body of ours. Upstream's are every other kind.
+    def for_body(body) = (ENGINES.find { |candidate| candidate.body?(body) } || Upstream)::BodyProbe.new(body)
+
     def for_stream(stream)
       engine = ENGINES.find { |candidate| candidate.stream?(stream) }
       engine or raise ArgumentError, "no HTTP/2 engine of ours made #{stream.class}"
@@ -93,6 +97,14 @@ module EngineProbe
     # reader], [:disposing, connection, error], or nil.
     def lifecycle(event) = selected.lifecycle(event)
 
+    # Whether the selected server engine makes the approved change `name`
+    # (engine_inventory.yml's changes) to the example with `metadata`. A client
+    # example keeps upstream's expectations: that role has one engine.
+    def change?(metadata, name)
+      metadata[:h2_change] == name && %i[server both].include?(metadata[:h2_role]) &&
+        selected::CHANGES.include?(name)
+    end
+
     # Why `names`, the engines that served an example, are no evidence that
     # `fields`, its inventory entry, holds on `expected`; nil when they are.
     def mismatch(fields, names, expected = self.expected)
@@ -103,11 +115,17 @@ module EngineProbe
       "expected the #{expected} engine, but #{others.join(' and ')} served a connection" if others.any?
     end
 
+    # Examples of the owned adapter itself run only when it is selected.
+    def exclude_unselected(config)
+      config.filter_run_excluding(h2_engine: :owned) unless expected == Owned::NAME
+    end
+
     # Tags each example with its inventory fields and, for one that applies to
     # every engine's server, fails it unless `expected` served it throughout.
     # A file outside the inventory, such as a soak control, is left alone.
     def configure(config, inventory)
       config.include(self)
+      exclude_unselected(config)
       config.define_derived_metadata do |metadata|
         next unless metadata.key?(:example_group)
 
@@ -159,8 +177,16 @@ module EngineProbe
 
   # One of the server engine's fixed bounds, and its replacement for this
   # example; see Upstream::BOUNDS.
-  def engine_bound(name) = EngineProbe.selected::BOUNDS.fetch(name).then { |owner, constant| owner.const_get(constant) }
+  # An owner may be named, for an engine that is not always loaded.
+  def engine_bound(name)
+    EngineProbe.selected::BOUNDS.fetch(name).then { |owner, constant| Object.const_get(owner.to_s).const_get(constant) }
+  end
+
   def stub_engine_bound(name, value) = stub_const(EngineProbe.selected::BOUNDS.fetch(name).join("::"), value)
+
+  # Whether the selected server engine makes the approved change `name` to
+  # the running example, which then states the engine's own expectation.
+  def engine_change?(name) = EngineProbe.change?(RSpec.current_example.metadata, name)
 
   # The PING payload with which the engine measures bandwidth.
   def bandwidth_ping = EngineProbe.selected::BANDWIDTH_PING

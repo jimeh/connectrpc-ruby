@@ -121,8 +121,16 @@ RSpec.describe CIScope do
     it "pulls every package that path-depends on Async, with their floors, browser and examples" do
       expect(select(change("gems/connectrpc-async/lib/connectrpc/async/connection.rb")))
         .to have_attributes(jobs: %w[static specs package floors async_specs async_interop rbs falcon_specs
-                                     falcon_interop otel prometheus health sentry browser_grpc_web examples],
+                                     falcon_interop otel prometheus health sentry async_owned browser_grpc_web
+                                     examples],
                             floors: %w[async falcon otel prometheus health sentry])
+    end
+
+    # Only CONNECTRPC_ASYNC_H2_ENGINE=owned loads the engine through Async's bundle.
+    it "runs the owned engine job, not Async's dependents, for an HTTP/2 engine change" do
+      expect(graph.affected("connectrpc-http2")).to eq(["connectrpc-http2"])
+      expect(select(change("gems/connectrpc-http2/lib/connectrpc/http2/server_connection.rb")))
+        .to have_attributes(mode: "scoped", jobs: %w[static specs rbs http2 async_owned], floors: [])
     end
 
     it "selects the core jobs for a Rack change through the root Gemfile, with its dependents" do
@@ -153,7 +161,7 @@ RSpec.describe CIScope do
         files = [change(unit.changelog, status: changelog), change(unit.manifest_file),
                  version_bump(unit.version_files.first)]
         expect(described_class.select(files, graph))
-          .to have_attributes(mode: "scoped", jobs: %w[static specs rbs http2], floors: [])
+          .to have_attributes(mode: "scoped", jobs: %w[static specs rbs http2 async_owned], floors: [])
       end
       expect(select(change(unit.manifest_file)).jobs).to eq(%w[static specs])
       # The edit that turns its releases on is not a release PR.
@@ -274,8 +282,13 @@ RSpec.describe CIScope do
           File.binread(path).scan(%r{(?:\.\./|gems/)(connectrpc-[a-z0-9-]+)}).flatten
               .select { |target| graph.node?(target) && target != name }.map { |target| [file, target] }
         end
-        outside = references.reject { |_file, target| graph.closure(name).include?(target) }
+        # An opt-in path dependency has a job that names both packages instead.
+        opt_in = CIScope::OPT_IN_PATHS.fetch(name, [])
+        outside = references.reject { |_file, target| (graph.closure(name) + opt_in).include?(target) }
         expect(outside).to be_empty, "#{name}: #{outside.inspect}"
+        opt_in.each do |target|
+          expect(CIScope::JOBS.values).to include(include(name, target)), "no job runs #{name} with #{target}"
+        end
       end
     end
   end
@@ -356,7 +369,8 @@ RSpec.describe CIScope do
       output, error, status = Open3.capture3({ "MISE_ENV" => "ci" }, "mise", "tasks", "--json")
       expect(status.success?).to be(true), error
       tasks = JSON.parse(output).to_h { |task| [task.fetch("name"), task] }
-      invoked = ->(text) { text.scan(/mise run "?([^\s";&|]+)/).flatten }
+      # Flags such as --skip-deps precede the task.
+      invoked = ->(text) { text.scan(/mise run (?:--[a-z-]+ )*"?([^\s";&|]+)/).flatten }
       closure = lambda do |name, seen = []|
         next seen if seen.include?(name)
 

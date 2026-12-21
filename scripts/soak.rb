@@ -4,6 +4,7 @@ require "fileutils"
 require "json"
 require "rbconfig"
 require "time"
+require_relative "h2_engine"
 
 # Supervises each named package's long-running lifecycle campaign (`async`,
 # `falcon` or both, in order) as a child process in its own process group. At
@@ -30,9 +31,14 @@ module Soak
 
     def main(*arguments)
       packages = packages(arguments)
+      # Each campaign runs the Async client and Host or the Falcon host.
+      @engines = packages.to_h do |package|
+        [package, H2Engine.check!("#{package} lifecycle campaign", roles: %w[client server], host: package)]
+      end
       settings = self.settings
       statuses = packages.to_h { |package| [package, run(package, settings, arguments.drop(packages.size))] }
       report(statuses) if packages.size > 1
+      @engines.each_value(&:confirm!)
       exit(statuses.values.all?("passed") ? 0 : 1)
     end
 
@@ -71,8 +77,12 @@ module Soak
       directory
     end
 
+    # What a campaign's processes need to report their HTTP/2 engines.
+    def engine_env(package) = @engines&.[](package)&.env || {}
+
     def supervise(package, directory, settings, arguments)
-      environment = { "CONNECTRPC_SOAK_REPORT" => directory, "CONNECTRPC_SOAK_SEED" => settings[:seed].to_s }
+      environment = { "CONNECTRPC_SOAK_REPORT" => directory, "CONNECTRPC_SOAK_SEED" => settings[:seed].to_s,
+                      **engine_env(package) }
       command = [RbConfig.ruby, File.join(ROOT, "gems/connectrpc-#{package}/scripts/run.rb"), "soak", *arguments]
       started = monotonic
       pid = Process.spawn(environment, *command, pgroup: true, in: File::NULL)

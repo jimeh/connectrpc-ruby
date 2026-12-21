@@ -140,6 +140,25 @@ RSpec.describe H2Spec do
     end
   end
 
+  # An engine's target never inherits the common outcomes it would otherwise
+  # repeat or contradict.
+  it "takes an engine target's complete entry instead of the common one" do
+    data = { "common" => { "pass" => [passed], "fail" => [failed] }, "async-h2c" => { "pass" => [] },
+             "async-h2c-owned" => { "pass" => [passed, failed], "fail" => [] } }
+    expect(described_class.target_baseline(data, "async-h2c-owned")).to eq(passed => "pass", failed => "pass")
+    expect(described_class.target_baseline(data, "async-h2c")).to eq(passed => "pass", failed => "fail")
+    expect { described_class.target_baseline(data, "async-tls-owned") }.to raise_error(KeyError)
+  end
+
+  it "keeps the owned engine's Async baselines complete and equal to the engine's own" do
+    data = JSON.parse(File.read(File.expand_path("../scripts/h2spec/baseline.json", __dir__)))
+    engine = described_class.target_baseline(data, "http2-h2c")
+    %w[async-h2c-owned async-tls-owned].each do |target|
+      expect(described_class.target_baseline(data, target)).to eq(engine)
+    end
+    expect(engine.select { |_, outcome| outcome == "fail" }.keys).to eq(%w[http2/5.3.1/1 http2/5.3.1/2])
+  end
+
   it "rejects duplicate or malformed IDs in the shared baseline" do
     expect { described_class.baseline("pass" => [passed], "fail" => [passed]) }.to raise_error(/duplicate/)
     expect { described_class.baseline("pass" => ["generic/1"], "fail" => []) }.to raise_error(/invalid/)

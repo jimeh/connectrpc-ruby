@@ -140,6 +140,10 @@ module Bench
       return problems << ruby_problem if ruby_problem
 
       packages.each do |package, roles|
+        if (refusal = Engine.refusal(@engine, package))
+          problems << refusal
+          next
+        end
         unless Dir.exist?(File.join(ROOT, BUNDLE_DIRS.fetch(package), "ruby", abi))
           problems << "the #{package} bundle for Ruby #{@ruby} is missing; run `#{setup_command(package)}`"
           next
@@ -164,7 +168,7 @@ module Bench
       command, chdir, env = ruby_command(package, "preflight", package.to_s)
       output, status = Open3.capture2e(env, *command, chdir: chdir)
       if status.success?
-        mismatch = Engine.mismatch(roles.to_h { |role| [role, @engine] },
+        mismatch = Engine.mismatch(roles.to_h { |role| [role, Engine.for_role(@engine, role)] },
                                    JSON.parse(output[/^h2_engine (.+)$/, 1] || "null"))
         return mismatch && "the #{package} package on Ruby #{@ruby}: #{mismatch}"
       end
@@ -191,7 +195,7 @@ module Bench
     # What an entry's measured side must report (SideSpec#engine).
     def requested_engine(entry)
       role = Matrix.engine_role(entry)
-      role && { role => @engine }
+      role && { role => Engine.for_role(@engine, role) }
     end
 
     # One line per selected group and requested plant that some of the

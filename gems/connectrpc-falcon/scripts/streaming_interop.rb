@@ -1,5 +1,8 @@
 # frozen_string_literal: true
 
+require_relative "../../../scripts/h2_engine"
+
+h2_engine = H2Engine.check!("Falcon streaming interop", roles: %w[client server], host: "falcon")
 require "connectrpc/falcon"
 require "connectrpc/bindings/google_protobuf"
 require "open3"
@@ -78,3 +81,4 @@ Dir.mktmpdir("streaming-interop-", File.join(root, "vendor/falcon")) do |fixture
     end
   end
 end
+h2_engine.confirm!

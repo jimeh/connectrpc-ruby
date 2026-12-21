@@ -2,6 +2,10 @@
 
 require "open3"
 require "tmpdir"
+require_relative "h2_engine"
+
+h2_engine = H2Engine.check!("#{ARGV.fetch(0, 'async')} gRPC interop", roles: %w[client server],
+                                                                      host: ARGV.fetch(0, "async"))
 require "connectrpc/async"
 require "connectrpc/bindings/google_protobuf"
 root = File.expand_path("..", __dir__)
@@ -252,3 +256,4 @@ Dir.mktmpdir("grpc-interop-", File.join(root, "vendor/grpc")) do |fixtures| # ru
     end
   end
 end
+h2_engine.confirm!
