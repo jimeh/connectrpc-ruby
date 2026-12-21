@@ -46,7 +46,7 @@ module ConnectRPC
           error = shorter(frame, fields + 1) and return error
           return if frame.payload.getbyte(0) + fields + 1 <= frame.length
 
-          protocol_error("Padding exceeds the frame")
+          protocol_error("The padding exceeds the frame")
         end
 
         # RFC 9218 section 7.1.

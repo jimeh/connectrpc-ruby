@@ -10,8 +10,26 @@ module Bench
     NAMES = %w[upstream owned].freeze
     DEFAULT = "upstream"
     ROLES = %w[client server].freeze
+    # The engine each role runs for a requested name, as connectrpc-async's
+    # selector maps it: owned has no client engine yet.
+    SELECTIONS = {
+      "upstream" => { "client" => "upstream", "server" => "upstream" }.freeze,
+      "owned" => { "client" => "upstream", "server" => "owned" }.freeze
+    }.freeze
+    # Packages whose bundle has no engine gem for a requested name.
+    UNSERVED = { "owned" => { falcon: "which serves the Async host only" }.freeze }.freeze
 
     module_function
+
+    # Why `package` cannot run the engine `name`, or nil.
+    def refusal(name, package)
+      reason = UNSERVED.fetch(name, {})[package]
+      reason && "the #{package} package does not run the #{name} engine, #{reason}; " \
+                "leave out the Falcon entries or request #{DEFAULT}"
+    end
+
+    # The engine `role` runs when `name` is requested.
+    def for_role(name, role) = SELECTIONS.fetch(name).fetch(role)
 
     # Role => engine name in this process, or nil without connectrpc-async.
     # A revision without the selector has only the upstream engine.

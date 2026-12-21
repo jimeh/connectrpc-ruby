@@ -3,6 +3,9 @@
 require "open3"
 require "fileutils"
 require "tmpdir"
+require_relative "../../../scripts/h2_engine"
+
+h2_engine = H2Engine.check!("Falcon connect-go interop", roles: %w[client server], host: "falcon")
 require "connectrpc/falcon"
 require "async/service/configuration"
 require "async/container/forked"
@@ -220,3 +223,4 @@ unless ARGV.include?("--web-head-only")
   puts "Independent connect-go Falcon HTTP/2: both directions/codecs, h2c/TLS/mTLS " \
        "and four typed wire-tail drains passed"
 end
+h2_engine.confirm!

@@ -9,6 +9,17 @@ require_relative "../../../scripts/release_train"
 require_relative "support/activation"
 
 root = File.expand_path("../../..", __dir__)
+# Run where connectrpc-http2 is not installed.
+OWNED_WITHOUT_ENGINE = <<~RUBY
+  ENV["CONNECTRPC_ASYNC_H2_ENGINE"] = "owned"
+  begin
+    require "connectrpc/async"
+    abort "CONNECTRPC_ASYNC_H2_ENGINE=owned loaded without connectrpc-http2"
+  rescue LoadError => e
+    abort "Unclear owned engine error: \#{e.message}" unless
+      e.message.include?("connectrpc-http2") && e.message.include?("CONNECTRPC_ASYNC_H2_ENGINE=owned")
+  end
+RUBY
 version = ReleaseTrain.new(root).version
 local_requirement = ReleaseTrain.new(root).requirement
 archives = %w[connectrpc connectrpc-async].map { |name| File.join(root, "vendor/async/pkg/#{name}-#{version}.gem") }
@@ -61,7 +72,7 @@ expected = %w[LICENSE README.md lib/connectrpc/async.rb lib/connectrpc/async/ver
               lib/connectrpc/async/http1_transport.rb lib/connectrpc/async/http1_exchange.rb
               lib/connectrpc/async/http1_connection.rb lib/connectrpc/async/http1_stream.rb
               lib/connectrpc/async/http1_observation.rb lib/connectrpc/async/upstream_contract.rb
-              lib/connectrpc/async/list_unlink.rb].sort
+              lib/connectrpc/async/list_unlink.rb lib/connectrpc/async/owned.rb].sort
 abort "Backend manifest changed" unless backend.contents.sort == expected
 expected_dependencies = {
   "connectrpc" => local_requirement, "async-http" => "~> 0.105.0", "async" => ">= 2.46.0, < 3",
@@ -88,8 +99,10 @@ Dir.mktmpdir("connectrpc-license-") do |temporary|
     end
   end
 end
+# The owned HTTP/2 engine is a development path gem of this bundle, which an
+# installed connectrpc-async does without.
 specifications = Bundler.load.specs.reject do |spec|
-  %w[connectrpc connectrpc-async bundler].include?(spec.name)
+  %w[connectrpc connectrpc-async connectrpc-http2 bundler].include?(spec.name)
 end
 artifacts = specifications.map do |spec|
   abort "Missing offline archive #{spec.full_name}" unless File.file?(spec.cache_file)
@@ -111,7 +124,8 @@ Bundler.with_unbundled_env do
     end
     environment = { "GEM_HOME" => File.join(temporary, "home"), "GEM_PATH" => File.join(temporary, "home"),
                     "RUBYOPT" => nil, "RUBYLIB" => nil, "RUBYGEMS_GEMDEPS" => nil,
-                    "CONNECTRPC_ASYNC_INSTALLED" => "1", **Activation.environment(installed: true) }
+                    "CONNECTRPC_ASYNC_INSTALLED" => "1", "CONNECTRPC_ASYNC_H2_ENGINE" => nil,
+                    **Activation.environment(installed: true) }
     ENV.each_key { |name| environment[name] = nil if name.start_with?("BUNDLE_", "BUNDLER_") }
     commands = [
       [RbConfig.ruby, "-S", "gem", "install", "--norc", archives.first, "--local", "--no-document"],
@@ -124,6 +138,9 @@ Bundler.with_unbundled_env do
         [RbConfig.ruby, "-e", "#{order.map { |name| "require #{name.dump}" }.join('; ')}; " \
                               "abort 'Keepalive alias lost' unless ConnectRPC::Async::Keepalive.equal?(ConnectRPC::Keepalive)"]
       end,
+      # The default selection loads no engine gem, and owned names the gem it lacks.
+      [RbConfig.ruby, "-e", 'require "connectrpc/async"; abort "Engine gem loaded" if defined?(ConnectRPC::HTTP2)'],
+      [RbConfig.ruby, "-e", OWNED_WITHOUT_ENGINE],
       [RbConfig.ruby, "-S", "gem", "install", "--norc", "google-protobuf", "--version", "4.36.2", "--local",
        "--no-document"],
       [RbConfig.ruby, "-S", "gem", "install", "--norc", "webrick", "--version", "1.9.2", "--local", "--no-document"],

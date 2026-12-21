@@ -39,7 +39,7 @@ class EngineInventory
   # The RSpec metadata that selects an example by its classification.
   def self.tags(fields)
     { h2_engine: fields.fetch("engine").to_sym, h2_role: fields.fetch("role").to_sym,
-      h2_prototype: fields.fetch("prototype") }
+      h2_prototype: fields.fetch("prototype"), h2_change: fields.fetch("change") }
   end
 
   # The classification of an RSpec example, given its metadata.

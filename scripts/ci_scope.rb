@@ -46,11 +46,19 @@ module CIScope # rubocop:disable Metrics/ModuleLength
     "hyper_gems" => %w[connectrpc-hyper],
     "hyper_windows" => %w[connectrpc-hyper],
     "http2" => %w[connectrpc-http2],
+    # The Async server role on the owned engine, non-gating.
+    "async_owned" => %w[connectrpc-async connectrpc-http2],
     # Browser tasks run from the OTel bundle, then the Async, Falcon and Rack web conformance.
     "browser_grpc_web" => %w[connectrpc-otel connectrpc-async connectrpc-falcon connectrpc-rack],
     # Rack, Async and Falcon example bundles plus the Rails 8.1 lane.
     "examples" => %w[connectrpc-rack connectrpc-on-rails connectrpc-async connectrpc-falcon]
   }.freeze
+
+  # Path dependencies that only an opt-in development selection loads: a
+  # change to one selects the jobs that name it, not its dependent's whole
+  # closure. connectrpc-async loads connectrpc-http2 only for
+  # CONNECTRPC_ASYNC_H2_ENGINE=owned, which async_owned runs.
+  OPT_IN_PATHS = { "connectrpc-async" => %w[connectrpc-http2] }.freeze
 
   # Lowest-allowed matrix leaf => package, in matrix order.
   FLOORS = {
@@ -268,7 +276,8 @@ module CIScope # rubocop:disable Metrics/ModuleLength
       @directories = directories
       @edges = directories.to_h do |name, directory|
         targets = self.class.gemfiles(directory).flat_map { |file| self.class.path_sources(file) }
-        [name, (targets.map { |target| package_at(target) }.uniq - [name, ROOT_PACKAGE]).sort]
+        excluded = [name, ROOT_PACKAGE, *OPT_IN_PATHS.fetch(name, [])]
+        [name, (targets.map { |target| package_at(target) }.uniq - excluded).sort]
       end
     end
 

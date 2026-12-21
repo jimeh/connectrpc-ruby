@@ -18,8 +18,9 @@ module ConnectRPC
       # - `start_control(parent)` starts the tasks that write control frames.
       #   Frames may be queued before it. `start_reading` starts the reader.
       # - `each { |request| response or REFUSAL }` is the dispatch loop. REFUSAL
-      #   resets the stream with REFUSED_STREAM. HEADERS-time admission refuses
-      #   first, so only a retiring connection or session answers with it.
+      #   resets the stream with REFUSED_STREAM, or CANCEL on the owned engine.
+      #   HEADERS-time admission refuses first, so only a retiring connection or
+      #   session answers with it.
       # - `goaway_notice(debug)`, `queue_ping(payload)` and
       #   `goaway(debug, code:)` queue a frame without yielding. Each returns a
       #   handle whose `wait` is true once that frame is written, or false if it
@@ -65,10 +66,17 @@ module ConnectRPC
         # Each role's engine, by the requested name. A name that no role has an
         # engine for fails the require: a run that used upstream instead could
         # pass as evidence for the engine it asked for.
-        SELECTIONS = { "upstream" => { client: :upstream, server: :upstream }.freeze }.freeze
+        SELECTIONS = {
+          "upstream" => { client: :upstream, server: :upstream }.freeze,
+          # The server role on the connectrpc-http2 engine (owned.rb); the
+          # client role has no owned engine yet.
+          "owned" => { client: :upstream, server: :owned }.freeze
+        }.freeze
 
         # Returned by the session's dispatch instead of a response: the
-        # stream is reset with REFUSED_STREAM, which a client may retry.
+        # stream is reset with REFUSED_STREAM, which a client may retry. The
+        # owned engine refuses no stream it has accepted, so it resets it with
+        # CANCEL instead, which a client does not retry.
         REFUSAL = Object.new.freeze
 
         # Marks the stream of a server request as an engine's.
@@ -80,8 +88,25 @@ module ConnectRPC
           def self.server(io, **) = ServerConnection.new(io).configure(**)
         end
 
+        ENGINES = SELECTIONS.fetch(ENV.fetch(VARIABLE, "upstream")) do |name|
+          raise ArgumentError, "#{VARIABLE} must be #{SELECTIONS.keys.join(' or ')}, not #{name.inspect}"
+        end
+
+        # The owned engine is a separate gem, which connectrpc-async does not
+        # depend on, and is loaded only when it is selected.
+        if ENGINES.value?(:owned)
+          begin
+            require "connectrpc/http2"
+          rescue LoadError => e
+            raise unless e.path == "connectrpc/http2"
+
+            raise LoadError, "#{VARIABLE}=owned needs the connectrpc-http2 gem, which is not installed"
+          end
+          require_relative "owned"
+        end
+
         # What builds a server connection of each engine.
-        SERVERS = { upstream: Upstream }.freeze
+        SERVERS = { upstream: Upstream, owned: (Owned if ENGINES.value?(:owned)) }.compact.freeze
 
         class << self
           # The engine of `role`, :client or :server, in this process.
@@ -89,10 +114,6 @@ module ConnectRPC
 
           # A server connection of the selected engine on `io`.
           def server(io, **) = SERVERS.fetch(engine(:server)).server(io, **)
-        end
-
-        ENGINES = SELECTIONS.fetch(ENV.fetch(VARIABLE, "upstream")) do |name|
-          raise ArgumentError, "#{VARIABLE} must be #{SELECTIONS.keys.join(' or ')}, not #{name.inspect}"
         end
       end
     end

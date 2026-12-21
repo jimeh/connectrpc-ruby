@@ -6,6 +6,7 @@ require "open3"
 require "rbconfig"
 require_relative "../conformance/native_ledger"
 require_relative "../conformance/grpc_ledger"
+require_relative "h2_engine"
 
 http1 = ENV["CONNECTRPC_CONFORMANCE_HTTP1"] == "1"
 require_relative "../conformance/http1_ledger" if http1
@@ -45,6 +46,9 @@ end
 if host == "falcon" && directions.include?("client")
   raise "Native client profile must run once through its actual Async transport"
 end
+
+# The Ruby side runs the selected HTTP/2 engine for each direction it plays.
+engine = H2Engine.check!("#{host} native conformance", roles: directions, host: http1 ? "http1" : host)
 
 ledger_type = if per_call
                 Conformance::NativePerCallLedger
@@ -126,7 +130,7 @@ runs.each do |profile, direction|
   artifacts = File.join(root, "vendor/conformance/results", run_stamp(host, protocol, per_call, profile, direction))
   telemetry = native_telemetry(artifacts)
   command = native_command(root, profile, direction, selector, protocol)
-  raw, process = Open3.capture2e(native_environment(telemetry, host, artifacts, per_call), *command)
+  raw, process = Open3.capture2e(native_environment(telemetry, host, artifacts, per_call).merge(engine.env), *command)
   File.write(File.join(artifacts, "runner.log"), raw)
   puts raw
   begin
@@ -146,4 +150,5 @@ runs.each do |profile, direction|
     success = false
   end
 end
+engine.confirm!
 exit(success ? 0 : 1)

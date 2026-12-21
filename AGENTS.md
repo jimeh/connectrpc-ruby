@@ -144,9 +144,10 @@ platform gem with rb-sys-dock in a disposable copy (digest-pinned images,
 and the release; `ReleaseTrain::PLATFORMS` makes the candidate check them.
 
 Unreleased HTTP/2 engine: `gems/connectrpc-http2/` holds the standalone engine
-of [the plan](docs/plans/http2-engine.md); read its D3 and D9 first. No other gem
-may depend on it or load it until the plan's phase that says so, and it stays out
-of `ReleaseTrain` and `APICheck::PACKAGES`: it is its own release unit in
+of [the plan](docs/plans/http2-engine.md); read its D3 and D9 first. No gemspec
+may depend on it; only connectrpc-async may load it, when
+`CONNECTRPC_ASYNC_H2_ENGINE=owned` is selected (its `Owned` adapter, through the
+D1 seam). It stays out of `ReleaseTrain` and `APICheck::PACKAGES`: it is its own release unit in
 `scripts/release_unit.rb`, with releases off. Do not turn them on without
 separate authorization (see [releasing](docs/releasing.md)). Its
 `lib/` names no RPC, gRPC, Rack or `Protocol::HTTP` concept; `boundary_spec.rb`

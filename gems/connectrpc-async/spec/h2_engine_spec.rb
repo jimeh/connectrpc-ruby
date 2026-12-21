@@ -31,12 +31,32 @@ RSpec.describe "HTTP/2 engine selector" do
     end
   end
 
-  # No role has an owned engine, and a run on upstream must not pass as one.
-  ["owned", "", "bogus", "Upstream"].each do |value|
+  it "runs the server role on the owned engine and keeps the client on upstream with owned requested" do
+    output = require_with("owned")
+    expect(output.scan({ client: :upstream, server: :owned }.inspect).size).to eq(2), output
+  end
+
+  # A run on upstream must not pass as one on an engine nobody has.
+  ["", "bogus", "Upstream"].each do |value|
     it "fails the require with #{value.inspect} requested" do
       output = require_with(value)
-      expect(output).to include("ArgumentError", "#{h2::VARIABLE} must be upstream, not #{value.inspect}")
+      expect(output).to include("ArgumentError", "#{h2::VARIABLE} must be upstream or owned, not #{value.inspect}")
       expect(output).not_to include("loaded")
     end
+  end
+
+  # connectrpc-async does not depend on the engine gem.
+  it "names the missing gem and the selection when owned is requested without connectrpc-http2" do
+    hide = '$LOAD_PATH.reject! { |entry| entry.include?("connectrpc-http2") }'
+    output = require_perturbed("connectrpc/async", "#{hide}; ENV[#{h2::VARIABLE.dump}] = \"owned\"")
+    expect(output).to include("#{h2::VARIABLE}=owned needs the connectrpc-http2 gem, which is not installed")
+      .and include("LoadError")
+    expect(output).not_to include("loaded")
+  end
+
+  it "loads no engine gem with the default selection" do
+    output = require_perturbed("connectrpc/async", "ENV.delete(#{h2::VARIABLE.dump})",
+                               after: "p defined?(ConnectRPC::HTTP2)")
+    expect(output).to include("loaded\nnil\n")
   end
 end

@@ -97,9 +97,11 @@ module H2Spec # rubocop:disable Metrics/ModuleLength
   end
 
   # A package with an entry of its own has the same outcomes in both modes, and
-  # shares none with the others.
+  # shares none with the others. So does a target of an engine other than the
+  # default, such as async-h2c-owned.
   def target_baseline(data, target)
-    own = data[target.partition("-").first]
+    package, _, rest = target.partition("-")
+    own = data[package] || (data.fetch(target) if rest.count("-").positive?)
     return baseline(own) if own
 
     baseline(data.fetch("common").merge(data.fetch(target)) { |_, common, extra| common + extra })

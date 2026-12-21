@@ -52,7 +52,9 @@ module Bench
         @events.group_by { |e| e["lane"] }.each do |lane, events|
           next unless lane
 
-          if lane.start_with?("controls")
+          if (refused = events.find { |event| event["type"] == "unsupported" })
+            @out << "#{lane} was not run on the #{refused['engine']} engine: #{refused['message']}."
+          elsif lane.start_with?("controls")
             counts = events.first["counts"]
             @out << "Separate #{lane} observations were `#{counts.to_json}`." if counts
           else
@@ -124,7 +126,8 @@ module Bench
         return "failed or incomplete" if @partial || !failures.empty?
 
         Replay.new(@events).check
-        "passed"
+        refused = @events.select { |event| event["type"] == "unsupported" }.map { |event| event["lane"] }
+        refused.empty? ? "passed" : "passed, except #{refused.join(', ')}, which were not run"
       rescue RuntimeError, SideFailure, IndexError, TypeError, ArgumentError, NoMethodError
         "incomplete"
       end

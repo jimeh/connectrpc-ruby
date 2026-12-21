@@ -917,9 +917,33 @@ engine served every server connection it made.
 
 `CONNECTRPC_ASYNC_H2_ENGINE` requests the engine. It is development tooling, not
 a supported setting. The gem reads it once, when it is required, and raises
-`ArgumentError` for a name it has no engine for. Only `upstream`, the default,
-exists so far: `owned` is the planned engine's name and fails every run that
-loads the gem.
+`ArgumentError` for a name it has no engine for. `upstream`, the default, serves
+both roles on async-http and protocol-http2 and loads no engine gem. `owned`
+serves the server role on [the engine gem](#http2-engine-development) through
+the `Owned` adapter and leaves the client role on `upstream`. It is phase 1b's
+prototype: what it does not do yet is listed in
+[the plan](plans/http2-engine.md#part-2-the-owned-adapter). The Async bundle
+has the engine gem as a path gem; the gemspec does not name it, and an
+installation without it raises a `LoadError` that names it when `owned` is
+selected.
+
+The probe of each engine is in `engine_probe/`, and `EngineProbe::ENGINES` lists
+them. An example of the dual-engine server set whose expectation differs by
+engine names a `change:` kind in the inventory, which tags it `h2_change`, and
+branches on `engine_change?(kind)`. The `changes:` map at the top of
+`spec/engine_inventory.yml` describes each kind. Two tasks run the owned engine:
+
+```sh
+mise run async:test:owned      # the prototype set on the owned engine
+mise run async:h2spec:owned    # h2spec against the Async host on the owned engine
+```
+
+Tools that start a ConnectRPC host or client check the selection before any
+expensive setup (`scripts/h2_engine.rb`). They print
+`HTTP/2 engine: server=NAME client=NAME` to stderr, refuse `owned` when they run
+the client role or a Falcon or HTTP/1 host, and fail when a process they start
+reports another engine than the one selected. Under `owned`, native conformance
+needs `async server`.
 
 ### Async property tests
 
@@ -1079,7 +1103,9 @@ See the [health guide](../gems/connectrpc-health/README.md).
 [the plan](plans/http2-engine.md) introduces in phases. It is unreleased, and
 no other gem depends on it or loads it. It is its own
 [release unit](releasing.md#turn-the-engines-releases-on) with releases off, so
-its version stays 0.0.0 until its first release PR. Today it holds a protocol
+its version stays 0.0.0 until its first release PR. Only connectrpc-async may
+load it, when `CONNECTRPC_ASYNC_H2_ENGINE=owned` selects it
+([selections](#http2-engine-probes-and-selections)). Today it holds a protocol
 model for both roles and a server on sockets. `mise run http2:setup` installs its
 bundle under `vendor/http2`. `http2:verify` runs the `test`, `check`, `build` and
 `package` leaves, with coverage under `coverage/http2/<Ruby>/`.
@@ -1526,6 +1552,13 @@ check that RFC 9113 dropped ([target](plans/http2-engine.md#h2spec-target)). The
 `h2spec` task and its workflow leave this engine out, as the engine's own CI job
 runs it.
 
+`mise run async:h2spec:owned` runs the Async h2c and TLS targets with
+`CONNECTRPC_ASYNC_H2_ENGINE=owned`. Their results are `async-h2c-owned` and
+`async-tls-owned`, complete entries that take the place of the common list and
+equal the engine's own: 145 pass, and `5.3.1/1–2` fail. The CI job
+`async_owned` runs it and `async:test:owned` on both Rubies without gating on
+their results.
+
 ## Lifecycle campaign
 
 For event frequencies under sustained load, see the local
@@ -1779,9 +1812,13 @@ really uses for its role. The preflight refuses a package that uses another one,
 and a run fails, naming the side, if its measured side does. A run record has
 `engine` when its measured side uses connectrpc-async's HTTP/2: the Async client
 variants, including the fleet's `async-idle` and `async-streams`, `async-host`
-and `falcon-h2`. Only `upstream` exists today, so
-`--engine owned` is refused before any run. `bench:load-soak` takes the same
-option.
+and `falcon-h2`. `owned` serves the server role only, so under it a server side
+reports `owned` and a client side `upstream`, and the preflight expects that
+pair. It refuses the Falcon package, whose bundle has no engine gem, so select
+groups without Falcon entries. `bench:load-soak` takes the same option. Under
+`owned` it refuses the Falcon and Rack lanes and the controls, whose counters
+the owned engine does not produce yet, and its summary lists them as not run,
+so the soak does not pass.
 
 `--plant ROLE=KIND` (repeatable, development only) injects a fault into every
 selected run to check that the harness catches it on real sides:

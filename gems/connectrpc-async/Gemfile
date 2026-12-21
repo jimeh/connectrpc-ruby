@@ -4,6 +4,9 @@ source "https://rubygems.org", cooldown: 3
 
 gemspec
 gem "connectrpc", path: "../.."
+# The owned HTTP/2 engine, which CONNECTRPC_ASYNC_H2_ENGINE=owned selects. The
+# gemspec does not name it: an installed connectrpc-async runs without it.
+gem "connectrpc-http2", path: "../connectrpc-http2", require: false
 
 # Runtime dependencies float within gemspec constraints; only tools stay exact.
 group :development, :test do

@@ -158,7 +158,7 @@ RSpec.describe "Rack fallback delivery over HTTP/2" do
         waiter = staged_call(task, client, origin, :waiting, get: true)
         connection = probe[:streams][:after_head].connection
         wait_until(task, "the second response to wait for the frame guard") do
-          probe[:streams][:waiting] && connection.guard_waiting?
+          probe[:streams][:waiting] && guard_waiters(connection).positive?
         end
         held, waiting = client.streams.values
         reset(waiting)

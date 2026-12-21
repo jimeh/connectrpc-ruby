@@ -93,7 +93,7 @@ RSpec.describe "HTTP/2 server DATA credit" do
           holding_guard(task, connection) do
             send_chunk.resolve(true)
             wait_until(task, "DATA writer queued") do
-              engine_probe(connection).writer_tasks.include?(writer) && connection.guard_waiting?
+              engine_probe(connection).writer_tasks.include?(writer) && guard_waiters(connection).positive?
             end
             queued = windows(stream)
             case cause
@@ -175,7 +175,7 @@ RSpec.describe "HTTP/2 server DATA credit" do
             end
             queued, winner = bodies.keys.sort_by { |name| client.wire.data_bytes[streams[name].id] }
             expect(engine_probe(connection).send_window).to eq(credit - 1)
-            expect(connection).to be_guard_waiting
+            expect(guard_waiters(connection)).to be_positive
             expect(closes.values).to all(be_empty)
 
             # The clock releases both timers. Observe their exit before

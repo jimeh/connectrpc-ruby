@@ -26,8 +26,14 @@ module Bench
           @out.sync = true
           settings = @settings.merge(ruby: RUBY_VERSION).merge(Report::SETTINGS)
           record("environment", Environment.run(machine: "local", settings: settings))
-          %i[async falcon].each { |pkg| supervise("controls-#{pkg}") { controls(pkg) } }
-          Report::LANES.each { |lane, clients| supervise(lane) { workload(clients) } }
+          unsupported = Report.unsupported(@settings.fetch(:engine, Engine::DEFAULT))
+          %i[async falcon].each do |pkg|
+            lane = "controls-#{pkg}"
+            unsupported.key?(lane) ? refuse(lane, unsupported[lane]) : supervise(lane) { controls(pkg) }
+          end
+          Report::LANES.each_key do |lane|
+            unsupported.key?(lane) ? refuse(lane, unsupported[lane]) : supervise(lane) { workload(Report::LANES[lane]) }
+          end
           record("passed")
         end
       ensure
@@ -38,6 +44,13 @@ module Bench
 
       def record(type, fields = {})
         @out.puts(JSON.generate(Sanitize.deep(fields.merge("type" => type, "lane" => @lane, "at" => Bench.now))))
+      end
+
+      # A lane the requested engine cannot run: recorded, never run.
+      def refuse(lane, reason)
+        @lane = lane
+        warn "Refusing #{lane}: #{reason}"
+        record("unsupported", "message" => reason, "engine" => @settings.fetch(:engine, Engine::DEFAULT))
       end
 
       def supervise(lane)
@@ -72,7 +85,7 @@ module Bench
                               [[Sides::PEER, "soak"], ROOT, @launcher.go_env(:driver)]
                             end
         # The controls side ("spec") reports no environment.
-        engine = { role => env[Engine::VARIABLE] } if package && Engine::ROLES.include?(role)
+        engine = { role => Engine.for_role(env[Engine::VARIABLE], role) } if package && Engine::ROLES.include?(role)
         spec = SideSpec.new(name: "#{@lane}-#{role}", role: role, command: command, env: env, chdir: dir, config: {},
                             engine: engine)
         side = @sides[role] = SideProcess.new(spec, @work)

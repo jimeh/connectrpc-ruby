@@ -3,6 +3,9 @@
 require "open3"
 require "fileutils"
 require "tmpdir"
+require_relative "../../../scripts/h2_engine"
+
+h2_engine = H2Engine.check!("Async streaming interop", roles: %w[client server])
 require "connectrpc/async"
 require "connectrpc/bindings/google_protobuf"
 require "google/protobuf/wrappers_pb"
@@ -95,3 +98,4 @@ Dir.mktmpdir("streaming-interop-", File.join(root, "vendor/async")) do |fixtures
     end
   end
 end
+h2_engine.confirm!

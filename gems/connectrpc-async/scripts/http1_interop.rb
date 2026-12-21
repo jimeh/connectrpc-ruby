@@ -3,6 +3,9 @@
 require "open3"
 require "fileutils"
 require "tmpdir"
+require_relative "../../../scripts/h2_engine"
+
+h2_engine = H2Engine.check!("Async HTTP/1.1 interop", roles: %w[client], host: "http1")
 require "connectrpc/async"
 require "connectrpc/bindings/google_protobuf"
 require "google/protobuf/wrappers_pb"
@@ -59,3 +62,4 @@ Dir.mktmpdir("http1-client-interop-", File.join(root, "vendor/async")) do |fixtu
     end
   end
 end
+h2_engine.confirm!

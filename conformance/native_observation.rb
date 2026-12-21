@@ -17,6 +17,24 @@ module Conformance
   end
   ConnectRPC::Async.const_get(:Internal)::RequestStream.prepend(NativeHeaderArrival)
 
+  # The same boundary on the owned HTTP/2 engine (CONNECTRPC_ASYNC_H2_ENGINE=owned):
+  # the adapter's HEADERS callback, before admission.
+  module OwnedHeaderArrival
+    private
+
+    def admit(engine_stream)
+      fields = engine_stream.headers
+      name = fields.assoc("x-test-case-name")&.last
+      if name
+        Telemetry.record("native_server_wire_headers", name: name, stream: engine_stream.id,
+                                                       path: fields.assoc(":path")&.last)
+      end
+      super
+    end
+  end
+  owned = ConnectRPC::Async.const_get(:Internal)::H2
+  owned::Owned::Connection.prepend(OwnedHeaderArrival) if owned.const_defined?(:Owned, false)
+
   module WebHTTP1Arrival
     def next_request
       request = super

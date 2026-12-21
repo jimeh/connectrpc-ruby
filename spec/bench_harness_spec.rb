@@ -1500,7 +1500,8 @@ RSpec.describe "Benchmark harness" do
 
     after { FileUtils.rm_rf(work) }
 
-    it "sets the engine on every Ruby side and expects it only where connectrpc-async's HTTP/2 is measured" do
+    # Owned has no client engine: its client sides run, and must report, upstream.
+    it "sets the engine on every Ruby side and expects each role's engine where connectrpc-async's HTTP/2 runs" do
       sides = Bench::Sides.new(ruby: RUBY_VERSION, certificates: certificates, engine: "owned")
       expected = Hash.new { |hash, key| hash[key] = [] }
       Bench::Matrix.all.each do |group|
@@ -1515,7 +1516,7 @@ RSpec.describe "Benchmark harness" do
         end
       end
       expect(expected).to match(
-        { "client" => "owned" } => contain_exactly("threaded", "per-call", "threaded-observed", "async-transport"),
+        { "client" => "upstream" } => contain_exactly("threaded", "per-call", "threaded-observed", "async-transport"),
         { "server" => "owned" } => contain_exactly("async-host", "falcon-h2"),
         nil => contain_exactly("hyper-pooled", "hyper-per-call", "hyper-pooled-observed", "net-http", "falcon",
                                "falcon-h1", "falcon-h1-rack")
@@ -1553,7 +1554,7 @@ RSpec.describe "Benchmark harness" do
       File.write(File.join(work, "ruby"), <<~SH)
         #!/bin/sh
         if [ "$1" = "-v" ]; then echo "ruby #{RUBY_VERSION} (stub)"; exit 0; fi
-        echo 'h2_engine {"client":"owned","server":"upstream"}'
+        echo 'h2_engine {"client":"upstream","server":"upstream"}'
       SH
       File.chmod(0o755, File.join(work, "ruby"))
       sides = Bench::Sides.new(ruby: RUBY_VERSION, engine: "owned")
@@ -1562,6 +1563,10 @@ RSpec.describe "Benchmark harness" do
                 "not the requested owned"
       expect(sides.unready({ core: %w[client server] })).to include(refusal)
       expect(sides.unready({ core: %w[client] }).grep(/engine/)).to eq([])
+      expect(sides.unready({ falcon: %w[server] })).to include(
+        "the falcon package does not run the owned engine, which serves the Async host only; " \
+        "leave out the Falcon entries or request upstream"
+      )
     end
 
     it "names the engine in the summary, and still renders results without the field" do
