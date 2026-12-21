@@ -2295,13 +2295,13 @@ behind the seam.
   needed a change to either, and one prepend only records the body each
   response's output reads. A probe that injects a frame write's failure
   runs inside the engine's handling of it, and gRPC trailers go through the
-  adapter's own output. Most hooks wrap a method of the engine's or the
-  adapter's objects, and not only public ones: `around_read`, `after_data`
-  and `on_credit_wait` wrap private engine methods, and `around_frame`,
-  `after_flush`, `on_frame_read`, `on_stream_created` and
-  `on_credit_returned` its transport, dispatch and model, which are
-  internal. A change to those breaks the probe. Two go further than a
-  wrapped method:
+  adapter's own output. The probe file may use the engine's internals (Jim,
+  2026-12-21), so an engine refactor can break it. Most hooks wrap a method:
+  `around_read`, `after_data` and `on_credit_wait` a private one of the
+  engine, and `around_frame`, `after_flush`, `on_frame_read`,
+  `on_stream_created` and `on_credit_returned` one of its internal
+  transport, dispatch or model. Others, such as `socket=` and
+  `queued_control_frames`, read or set instance variables. Two go further:
 
   - `queue_refusal` pushes a RST_STREAM onto the model's control queue. An
     engine method such as `refuse(stream_id)`, which reports whether the
