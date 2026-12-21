@@ -94,8 +94,9 @@ module EngineProbe
 
     # What a TracePoint event says about a connection the spec cannot reach
     # yet: [:reader_starting, connection], [:reader_started, connection,
-    # reader], [:disposing, connection, error], or nil.
-    def lifecycle(event) = selected.lifecycle(event)
+    # reader], [:disposing, connection, error], or nil. Every engine is asked,
+    # since a client connection is upstream's whichever server engine runs.
+    def lifecycle(event) = ENGINES.lazy.filter_map { |engine| engine.lifecycle(event) }.first
 
     # Whether the selected server engine makes the approved change `name`
     # (engine_inventory.yml's changes) to the example with `metadata`. A client
@@ -184,6 +185,9 @@ module EngineProbe
   # the running example, which then states the engine's own expectation.
   def engine_change?(name) = EngineProbe.change?(RSpec.current_example.metadata, name)
 
-  # The PING payload with which the engine measures bandwidth.
-  def bandwidth_ping = EngineProbe.selected::BANDWIDTH_PING
+  # The PING payload with which `role`'s engine measures bandwidth. The client
+  # has one engine until the plan's phase 6, so a client example's is upstream's.
+  def bandwidth_ping(role = RSpec.current_example.metadata[:h2_role])
+    (role == :client ? Upstream : EngineProbe.selected)::BANDWIDTH_PING
+  end
 end

@@ -157,8 +157,12 @@ module EngineProbe
       def writer_tasks = @connection.writer_tasks
       def waiting_writers = engine.instance_variable_get(:@guard).waiting.size
 
-      # The block runs as a writer that commits no frame.
+      # The block runs as a writer that commits no frame. As on upstream, the
+      # writer holding the guard enters again at once.
       def hold_writes
+        return yield if engine.instance_variable_get(:@callbacks).writer.equal?(Fiber.current)
+        raise IOError, "HTTP/2 connection closed" if @connection.resource&.finished?
+
         engine.transmit do
           yield
           nil
