@@ -29,6 +29,9 @@ module ConnectRPC
           # engine see, for an engine error.
           def self.error(error)
             case error
+            # Today's engine raises EOFError for content that ends short.
+            when HTTP2::ContentLengthError
+              EOFError.new("Expected #{error.declared} bytes, #{error.declared - error.received} bytes short!")
             when HTTP2::StreamError
               return ::Protocol::HTTP::RefusedError.new(error.message) if error.code == CODES::REFUSED_STREAM
 
@@ -118,6 +121,7 @@ module ConnectRPC
             end
 
             def start_control(parent)
+              @control_parent = parent
               task = ::Async::Task.new(parent, finished: false) { work }
               @resource.maintain(task, control: true)
               task.run
@@ -195,6 +199,10 @@ module ConnectRPC
             # and :stop. Never yields.
             def later(*item) = @work.push(item)
 
+            # Releases a stream that closed before `accept` returned it, which
+            # no worker will finish.
+            def forget(stream) = @live.delete(stream.engine)
+
             private
 
             # The engine's view of a stream that a callback reports, as the
@@ -268,6 +276,7 @@ module ConnectRPC
                 end
               rescue Exception => e # rubocop:disable Lint/RescueException -- cancellation also ends the exchange
                 error = e
+                stream.force_output if e.is_a?(::Async::Cancel) && @resource.finished?
                 raise unless e.is_a?(StandardError)
 
                 stream.fail(e)
@@ -276,6 +285,8 @@ module ConnectRPC
               end
             end
 
+            # A refusal is delivered once its reset is written, a response once
+            # its END_STREAM is.
             def finish_request(stream, request, response, written, error, refused) # rubocop:disable Metrics/ParameterLists
               begin
                 response&.close(error || stream.unsent_error)
@@ -286,14 +297,16 @@ module ConnectRPC
               end
             ensure
               begin
-                ended = stream.finish
-                delivered = written && cleaned && (refused || ended) && !@resource.finished?
-                stream.exchange&.finish(delivered, error)
+                sent = stream.finish(refused)
               ensure
-                stream.dispatched!
-                @live.delete(stream.engine)
-                @admission&.send(:complete_admission, stream)
-                @resource.changed
+                begin
+                  stream.exchange&.finish(written && cleaned && sent && !@resource.finished?, error)
+                ensure
+                  stream.dispatched!
+                  @live.delete(stream.engine)
+                  @admission&.send(:complete_admission, stream)
+                  @resource.changed
+                end
               end
             end
 
@@ -310,6 +323,8 @@ module ConnectRPC
                                             @resource.finishing?
             end
 
+            # An item that raises ends this task, as it would anyway, and a new
+            # one takes the items after it.
             def work
               while (item = @work.dequeue)
                 kind, value = item
@@ -320,10 +335,13 @@ module ConnectRPC
                 when :stop then value.stop_output
                 end
               end
+            rescue StandardError
+              start_control(@control_parent) unless @resource.finished?
+              raise
             end
 
             def ended(error)
-              reason = error&.cause || error
+              reason = error && Owned.error(error)
               reason ||= EOFError.new("The peer closed the connection") unless goaway_received?
               if @defer_close
                 @resource.changed
@@ -358,33 +376,40 @@ module ConnectRPC
           end
 
           # The request body: content stays in the engine's buffer until read,
-          # and reading it returns its credit.
+          # and reading it returns its credit. It lets go of its stream at its
+          # end, its first error, which every later read raises, and its close.
+          # A caller's own timeout or cancel interrupts a read and ends nothing.
           class Input < ::Protocol::HTTP::Body::Readable
+            # What reading the stream raises once it can return nothing more.
+            TERMINAL = [::Protocol::HTTP::Error, IOError].freeze
+
             attr_reader :length
 
             def initialize(stream, length)
               super()
               @stream = stream
               @length = length
-              @done = false
             end
 
             def bound_progress(_clock, seconds) = @timeout = seconds
-            def empty? = @done
+            def empty? = @stream.nil? && !@error
 
             def read
-              return if @done
+              raise @error if @error
 
-              chunk = @stream.read_input(@timeout)
-              @done = true unless chunk
+              stream = @stream or return
+              chunk = stream.read_input(@timeout)
+              @stream = nil unless chunk
               chunk
+            rescue *TERMINAL => e
+              @stream = nil
+              raise @error = e
             end
 
             def close(error = nil)
-              return if @closed
-
-              @closed = @done = true
-              @stream.finish_input(self, error)
+              stream = @stream
+              @stream = nil
+              stream&.finish_input(self, error)
               super
             end
           end
@@ -405,6 +430,7 @@ module ConnectRPC
               @declared_length = Integer(length, 10) if length
               @grpc = GRPCFields.content_type(engine.headers.assoc("content-type")&.last) == :grpc
               engine.on_reset { cancel_processing }
+              engine.on_end { reject_trailers } if @grpc
               engine.on_close { |outcome| closed(outcome) }
             end
 
@@ -482,6 +508,7 @@ module ConnectRPC
                 body.close(e)
                 raise
               end
+              @closing = ::Async::Promise.new
               @output_task = ::Async::Task.new(::Async::Task.current, finished: false) { output(body, trailer) }
               @output_task.run
               @output_task.wait
@@ -506,11 +533,12 @@ module ConnectRPC
                 ::Protocol::HTTP2::StreamClosed.new("HTTP/2 stream closed before the response was sent")
             end
 
-            # Releases the engine stream, and returns whether its END_STREAM was
-            # written.
-            def finish
+            # Releases the engine stream, and returns whether its RST_STREAM,
+            # for a refusal, or else its END_STREAM was written.
+            def finish(refused)
               @engine.close
-              @engine.wait.end_written?
+              outcome = @engine.wait
+              refused ? outcome.reset_written? : outcome.end_written?
             rescue HTTP2::Error
               false
             end
@@ -528,7 +556,39 @@ module ConnectRPC
               task.cancel
             end
 
+            # A worker cancelled by retirement stops its output as upstream's
+            # does: once, and once more if that started the body's close, so
+            # that a close deferring cancellation is forced through once. It
+            # waits for the output to settle, then raises the first
+            # interruption of that wait.
+            def force_output
+              task = @output_task
+              return if !task || task.finished? || task.current?
+
+              closing = @closing.resolved?
+              stop_once(task)
+              begin
+                @closing.wait
+              rescue Exception => e # rubocop:disable Lint/RescueException -- the output still settles first
+                interruption ||= e
+                retry
+              end
+              stop_once(task) unless closing
+              Internal.join_complete(task)
+              raise interruption if interruption
+            end
+
             private
+
+            # Forces a cancellation that the task already deferred, or else
+            # one that it defers now.
+            def stop_once(task)
+              return if task.finished?
+
+              deferring = task.cancel_deferred?
+              task.cancel
+              task.cancel if !deferring && task.cancel_deferred?
+            end
 
             def interim(status, fields)
               write_head([[":status", status.to_s], *Owned.fields(fields || {})], false)
@@ -558,6 +618,7 @@ module ConnectRPC
               failure = e
               raise
             ensure
+              @closing.resolve(true)
               if failure
                 body.close(failure.is_a?(HTTP2::Error) ? Owned.error(failure) : failure)
                 fail(failure)
@@ -589,6 +650,8 @@ module ConnectRPC
 
             # Request trailers become the request's trailing headers at its end.
             def trailers
+              raise @trailer_error if @trailer_error
+
               fields = @engine.trailers or return
               headers = @request.headers
               headers.trailer!
@@ -599,10 +662,28 @@ module ConnectRPC
               end
             end
 
+            # gRPC trailers over its field limit are reset as they arrive, as
+            # today, and the request's end raises instead of exposing them.
+            def reject_trailers
+              fields = @engine.trailers
+              return unless fields && GRPCFields.oversized?(fields)
+
+              @trailer_error = ::Protocol::HTTP2::StreamError.new("gRPC field block exceeds byte limit",
+                                                                  CODES::ENHANCE_YOUR_CALM)
+              @engine.reset(CODES::ENHANCE_YOUR_CALM)
+            rescue HTTP2::Error
+              nil
+            end
+
+            # A complete stream's output finishes its body's close itself. A
+            # stream that closes before `accept` returned it has no worker.
             def closed(outcome)
               @closed = true
               @close_error = outcome.error && Owned.error(outcome.error)
-              cancel_processing unless outcome.result == :complete
+              @connection.forget(self) unless @accepted
+              return if outcome.result == :complete
+
+              cancel_processing
               @connection.later(:stop, self) if @output_task && !@output_task.finished?
             end
           end

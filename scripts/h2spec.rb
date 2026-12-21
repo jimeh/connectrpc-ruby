@@ -90,7 +90,7 @@ module H2Spec
     command = [RbConfig.ruby, File.join(ROOT, "gems/connectrpc-#{package}/scripts/run.rb"),
                "exec", "ruby", File.join(__dir__, "h2spec", LISTENERS[package]), package, mode, directory]
     supervise(command, File.join(directory, "exit"), File.join(directory, "listener.log"), 180,
-              env: @engines&.[](package)&.env || {})
+              env: @engines&.[](package)&.env(mode) || {})
     read_results(directory, dry)
   end
 

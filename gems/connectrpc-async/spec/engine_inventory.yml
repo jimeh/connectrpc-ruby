@@ -14,7 +14,9 @@
 #              stock connection), raw (the spec writes or reads frames itself),
 #              or none (no HTTP/2 peer connection, such as a bare socket)
 #   engine:    any (must pass on each engine that has the role), upstream
-#              (tests code that is deleted with the upstream engine), or none
+#              (tests code that is deleted with the upstream engine), owned
+#              (tests the owned engine's adapter; runs only when owned is
+#              selected), or none
 #   prototype: true for the server prototype's set (phase 1b)
 #   change:    an approved behaviour change the owned engine makes to it
 #
@@ -25,9 +27,11 @@
 # served every server connection it made, and there was at least one.
 changes:
   content-length: >-
-    The owned engine resets the stream with PROTOCOL_ERROR when DATA does not
-    add up to content-length, or when the field is not plain decimal digits.
-    Today the reader gets EOFError, and Integer() forms such as +3 and 0xa pass.
+    The owned engine resets the stream with PROTOCOL_ERROR only for DATA past
+    content-length, or a field that is not plain decimal digits, which it never
+    dispatches. Content that ends short is not reset, as in Go, and its reader
+    gets EOFError, as today. Today content past the length gets EOFError too,
+    and Integer() forms such as +3 and 0xa pass.
   peer-reset-discard: >-
     A peer's RST_STREAM before its END_STREAM, NO_ERROR included, ends the
     request body with that StreamError on the owned engine, which drops the
@@ -299,6 +303,7 @@ files:
       - { match: "preserves request Content-Length 2 for \"a\"", change: content-length }
       - { match: "preserves request Content-Length 0 for \"a\"", change: content-length }
       - { match: "preserves request Content-Length \"+3\" for \"abc\"", change: content-length }
+      - { match: "preserves request Content-Length 3 for \"\"", change: content-length }
       - { match: "drains queued request payload before peer NO_ERROR EOF", change: peer-reset-discard }
       - { match: "wakes a blocked request reader on peer reset 0 and", change: peer-reset-discard }
       - { match: "returns request stream and connection credit once a quarter", change: connection-credit }
@@ -307,6 +312,7 @@ files:
       - { match: "preserves response Content-Length 2 for \"a\"", role: client, prototype: false, change: content-length }
       - { match: "preserves response Content-Length 0 for \"a\"", role: client, prototype: false, change: content-length }
       - { match: "preserves response Content-Length \"+3\" for \"abc\"", role: client, prototype: false, change: content-length }
+      - { match: "preserves response Content-Length 3 for \"\"", role: client, prototype: false, change: content-length }
       - { match: "/\\bresponse\\b/", role: client, prototype: false }
   interceptors_spec.rb:
     role: both
@@ -344,6 +350,7 @@ files:
       - { match: "keeps Context uncancelled after a client", peer: raw }
       - { match: "cancels every connection's Context before a", peer: raw }
       - { match: "publishes peer CANCEL before teardown resumes", peer: raw }
+  owned_adapter_spec.rb: { role: server, peer: raw, engine: owned, prototype: true }
   owner_exit_spec.rb:
     role: none
     peer: none
@@ -503,6 +510,7 @@ files:
       - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none }
       - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none }
   server_request_fields_spec.rb: { role: server, peer: raw, engine: any }
+  server_stream_end_spec.rb: { role: server, peer: raw, engine: any, prototype: true }
   soak_harness_spec.rb:
     role: both
     peer: own

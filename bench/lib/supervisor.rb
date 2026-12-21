@@ -226,7 +226,9 @@ module Bench
     ensure
       Thread.handle_interrupt(Object => :never) { stop_all }
       @result["elapsed_s"] = ((Bench.now - started) / 1e9).round(3)
-      @result["engine"] = @specs.values.filter_map(&:engine).first&.values&.first
+      role, engine = @specs.values.filter_map(&:engine).first&.first
+      @result["engine"] = engine
+      @result["engine_role"] = role
       @result["logs"] = logs
     end
 

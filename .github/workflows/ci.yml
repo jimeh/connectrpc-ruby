@@ -1276,7 +1276,12 @@ jobs:
           cache: false
       # The owned engine's phase 1b evidence (docs/plans/http2-engine.md). Its
       # results are reported, not gating; setup, cancellation, timeouts and the
-      # clean workspace still gate.
+      # clean workspace still gate. Setup runs in its own steps first: as the
+      # owned steps' task dependencies it would only warn.
+      - name: Run async:setup
+        run: mise run async:setup
+      - name: Run setup:h2spec
+        run: mise run setup:h2spec
       - name: Run async:test:owned
         id: owned_specs
         continue-on-error: true

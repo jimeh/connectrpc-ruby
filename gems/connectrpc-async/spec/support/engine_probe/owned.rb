@@ -160,17 +160,17 @@ module EngineProbe
         @body = body
       end
 
-      def chunks = buffer.instance_variable_get(:@chunks)
-      # Closed in the engine: nothing returns credit on it any more.
-      def detached? = engine_stream.instance_variable_get(:@state).closed?
+      # A body that let go of its stream retains nothing.
+      def chunks = engine_stream ? buffer.instance_variable_get(:@chunks) : []
+      def detached? = @body.instance_variable_get(:@stream).nil?
 
       def reader_waiting?
-        !engine_stream.instance_variable_get(:@arrivals)&.instance_variable_get(:@waiting).to_h.empty?
+        !engine_stream&.instance_variable_get(:@arrivals)&.instance_variable_get(:@waiting).to_h.empty?
       end
 
       private
 
-      def engine_stream = @body.instance_variable_get(:@stream).engine
+      def engine_stream = @body.instance_variable_get(:@stream)&.engine
       def buffer = engine_stream.instance_variable_get(:@buffer)
     end
   end

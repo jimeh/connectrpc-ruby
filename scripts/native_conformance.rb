@@ -130,7 +130,9 @@ runs.each do |profile, direction|
   artifacts = File.join(root, "vendor/conformance/results", run_stamp(host, protocol, per_call, profile, direction))
   telemetry = native_telemetry(artifacts)
   command = native_command(root, profile, direction, selector, protocol)
-  raw, process = Open3.capture2e(native_environment(telemetry, host, artifacts, per_call).merge(engine.env), *command)
+  # Each run's Ruby side reports its own engine.
+  environment = native_environment(telemetry, host, artifacts, per_call).merge(engine.env("#{profile}-#{direction}"))
+  raw, process = Open3.capture2e(environment, *command)
   File.write(File.join(artifacts, "runner.log"), raw)
   puts raw
   begin

@@ -43,13 +43,13 @@ RSpec.describe H2Engine do
 
   describe H2Engine::Check do
     # A Ruby child that defines the selector, as connectrpc-async's h2.rb does.
-    def child(check, server)
+    def child(check, server, label = nil)
       script = <<~RUBY
         module ConnectRPC; module Async; module Internal; module H2
           def self.engine(role) = { client: :upstream, server: :#{server} }.fetch(role)
         end; end; end; end
       RUBY
-      _output, error, status = Open3.capture3(check.env, RbConfig.ruby, "-e", script)
+      _output, error, status = Open3.capture3(check.env(label), RbConfig.ruby, "-e", script)
       expect(status.success?).to be(true), error
     end
 
@@ -60,6 +60,19 @@ RSpec.describe H2Engine do
         .to output("h2spec: HTTP/2 engine: server=owned client=upstream\n").to_stderr
       child(check, "owned")
       expect { check.confirm! }.to output(/confirmed by 1 process\n/).to_stderr
+    end
+
+    # h2spec serves h2c and TLS from separate processes: one's report is no
+    # evidence for the other.
+    it "fails a run in which one serving process of several reported nothing" do
+      select_engine("owned")
+      check = H2Engine.check!("h2spec", roles: %w[server])
+      child(check, "owned", "h2c")
+      check.env("tls")
+      expect { check.confirm! }
+        .to raise_error(SystemExit).and output(%r{the tls process reported no HTTP/2 engine}).to_stderr
+      child(check, "owned", "tls")
+      expect { check.confirm! }.to output(/confirmed by 2 processes\n/).to_stderr
     end
 
     it "fails a run whose process reported another engine, or that no process reported" do

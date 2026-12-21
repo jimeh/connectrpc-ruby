@@ -1569,14 +1569,33 @@ RSpec.describe "Benchmark harness" do
       )
     end
 
-    it "names the engine in the summary, and still renders results without the field" do
+    it "records the measured role with the engine of a run" do
+      group = Bench::Matrix.group(id: "engine", kind: :warm, protocol: "connect", payload: "16b", concurrency: 1,
+                                  entries: [Bench::Matrix.ruby_entry("threaded", false)])
+      runner = Bench::Runner.new(groups: [group], sides: BenchHarnessSpec::StubSides.new(engine: "upstream"),
+                                 out: File.join(work, "results"), settings: {}, log: nil, rounds: 1,
+                                 timing: BenchHarnessSpec::TIMING, seed: 1, primary_rounds: 1)
+      runner.run
+      records = File.readlines(runner.results_path).map { |line| JSON.parse(line) }
+      run = records.find { |record| record["type"] == "run" }
+      expect(run).to include("engine" => "upstream", "engine_role" => "client")
+    end
+
+    # Under owned the client role stays on upstream, so the summary names
+    # each measured role's engine, never the requested name for every side.
+    it "names the requested engine and each measured role's engine in the summary" do
       path = File.join(work, "results.jsonl")
-      summaries = [{}, { "engine" => "upstream" }].map do |settings|
-        File.write(path, "#{JSON.generate('type' => 'run_environment', 'settings' => settings)}\n")
+      runs = [%w[server owned], %w[client upstream], %w[server owned]].map do |role, engine|
+        { "type" => "run", "engine_role" => role, "engine" => engine }
+      end
+      summaries = [[{}, []], [{ "engine" => "upstream" }, []], [{ "engine" => "owned" }, runs]].map do |settings, rows|
+        records = [{ "type" => "run_environment", "settings" => settings }, *rows]
+        File.write(path, records.map { |record| "#{JSON.generate(record)}\n" }.join)
         Bench::Summary.render(path)
       end
       expect(summaries.first).not_to include("HTTP/2 engine")
-      expect(summaries.last).to include("- HTTP/2 engine of the connectrpc-async sides: upstream")
+      expect(summaries[1]).to include("- HTTP/2 engine requested: upstream; measured: none reported")
+      expect(summaries.last).to include("- HTTP/2 engine requested: owned; measured: client upstream, server owned")
     end
   end
 

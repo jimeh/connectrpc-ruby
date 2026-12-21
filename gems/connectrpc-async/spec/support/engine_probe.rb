@@ -115,11 +115,17 @@ module EngineProbe
       "expected the #{expected} engine, but #{others.join(' and ')} served a connection" if others.any?
     end
 
+    # Examples of the owned adapter itself run only when it is selected.
+    def exclude_unselected(config)
+      config.filter_run_excluding(h2_engine: :owned) unless expected == Owned::NAME
+    end
+
     # Tags each example with its inventory fields and, for one that applies to
     # every engine's server, fails it unless `expected` served it throughout.
     # A file outside the inventory, such as a soak control, is left alone.
     def configure(config, inventory)
       config.include(self)
+      exclude_unselected(config)
       config.define_derived_metadata do |metadata|
         next unless metadata.key?(:example_group)
 

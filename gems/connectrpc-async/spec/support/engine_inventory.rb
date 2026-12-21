@@ -9,7 +9,7 @@ class EngineInventory
   VALUES = {
     "role" => %w[server client both none],
     "peer" => %w[own async-http raw none],
-    "engine" => %w[any upstream none],
+    "engine" => %w[any upstream owned none],
     "prototype" => [true, false]
   }.freeze
   DEFAULTS = { "role" => nil, "peer" => nil, "engine" => nil, "prototype" => false, "change" => nil }.freeze

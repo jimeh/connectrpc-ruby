@@ -129,6 +129,26 @@ RSpec.describe Bench::LoadSoak::Report do
     expect(described_class.unsupported("upstream")).to eq({})
   end
 
+  # The owned server engine has no observer for peer resets or credit waits,
+  # so its zeros would read as measured. Its client side keeps its counts.
+  it "marks the server counters the owned engine cannot produce unavailable" do
+    owned = lines.map do |line|
+      event = JSON.parse(line)
+      if event["type"] == "prepared" && event["lane"] == "async" && event["role"] == "server"
+        event["environment"] = event["environment"].merge("h2_engine" => { "client" => "upstream",
+                                                                           "server" => "owned" })
+      end
+      event.to_json
+    end
+    async = described_class.render(owned).split("\n## async").last.split("\n## ").first
+    server, driver = async.split("### driver")
+    rows = server.lines.grep(/^\| `(?:fallback_reset|after_eof|credit\.[^`]+)`/)
+    expect(rows.size).to be >= 4
+    expect(rows).to all(match(/\| unavailable on the owned engine \|/))
+    expect(server.lines.grep(/^\| `eof`/)).to all(match(%r{\| \d+ / \d+ \|}))
+    expect(driver).not_to include("unavailable")
+  end
+
   it "omits unsupported Rack gauges even in legacy snapshots" do
     rack = described_class.render(lines).split("## rack").last
     expect(rack).to include("Drain took", "`requests`")

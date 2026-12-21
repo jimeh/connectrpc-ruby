@@ -913,7 +913,9 @@ mise run async:test -- --tag h2_engine:upstream                 # today's engine
 Combine one selecting tag with excluding ones: RSpec runs an example that has
 any of several selecting tags, and keeps only the last of two filters on the
 same tag. An example in the dual-engine server set fails unless the selected
-engine served every server connection it made.
+engine served every server connection it made. A file whose entry says
+`engine: owned` tests the owned engine's adapter, and runs only when `owned` is
+selected.
 
 `CONNECTRPC_ASYNC_H2_ENGINE` requests the engine. It is development tooling, not
 a supported setting. The gem reads it once, when it is required, and raises

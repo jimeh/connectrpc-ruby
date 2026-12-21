@@ -11,9 +11,9 @@ require "tmpdir"
 # selection on stderr, so machine-read stdout stays as it was.
 #
 #   check = H2Engine.check!("h2spec", roles: %w[server], host: "async")
-#   Process.spawn(check.env, ...)   # Ruby children report their engines
+#   Process.spawn(check.env("h2c"), ...)   # Ruby children report their engines
 #   ...
-#   check.confirm!                  # each report, and this process, agree
+#   check.confirm!                         # each report, and this process, agree
 module H2Engine
   VARIABLE = "CONNECTRPC_ASYNC_H2_ENGINE"
   DEFAULT = "upstream"
@@ -101,18 +101,27 @@ module H2Engine
       @tool = tool
       @roles = roles
       @reports = Dir.mktmpdir("h2-engine-")
+      @labels = []
       at_exit { FileUtils.remove_entry(@reports) if File.directory?(@reports) }
     end
 
-    # The environment of a Ruby child that should report its engines.
-    def env
+    # The environment of a Ruby child that should report its engines. A
+    # `label` names one of several serving processes, each of which must
+    # report for itself.
+    def env(label = nil)
+      directory = @reports
+      if label
+        @labels |= [label]
+        directory = File.join(@reports, label)
+        FileUtils.mkdir_p(directory)
+      end
       { "RUBYOPT" => [ENV.fetch("RUBYOPT", nil), "-r#{REPORTER}"].compact.join(" "),
-        "CONNECTRPC_H2_ENGINE_REPORTS" => @reports }
+        "CONNECTRPC_H2_ENGINE_REPORTS" => directory }
     end
 
     # Each engine reported, as [source, role => name].
     def observations
-      children = Dir.glob(File.join(@reports, "*.engines")).map do |file|
+      children = Dir.glob(File.join(@reports, "**", "*.engines")).map do |file|
         ["process #{File.basename(file, '.engines')}", File.read(file).split.to_h { |pair| pair.split("=", 2) }]
       end
       own = H2Engine.observed
@@ -121,17 +130,25 @@ module H2Engine
 
     # Fails unless every process that loaded connectrpc-async runs the
     # selected engine for the tool's roles, and, for a selection other than
-    # the default, one of them did.
+    # the default, one of them did, and each labelled one did.
     def confirm!
       seen = observations
       seen.each { |source, engines| check(source, engines) }
-      if seen.empty? && H2Engine.name != DEFAULT
-        abort "#{@tool}: no process reported its HTTP/2 engine, so the run is no evidence for #{H2Engine.name}"
-      end
+      silent = H2Engine.name != DEFAULT && silence(seen)
+      abort "#{@tool}: #{silent} HTTP/2 engine, so the run is no evidence for #{H2Engine.name}" if silent
       warn "#{@tool}: #{H2Engine.banner} confirmed by #{seen.size} process#{'es' unless seen.size == 1}"
     end
 
     private
+
+    def silence(seen)
+      return "no process reported its" if seen.empty?
+
+      label = @labels.find { |each| unreported?(each) }
+      "the #{label} process reported no" if label
+    end
+
+    def unreported?(label) = Dir.glob(File.join(@reports, label, "*.engines")).empty?
 
     def check(source, engines)
       role, engine = H2Engine.selection.slice(*@roles).find { |key, value| engines[key] != value }

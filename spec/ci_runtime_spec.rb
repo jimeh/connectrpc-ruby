@@ -687,6 +687,9 @@ RSpec.describe "Hyper CI mapping" do
     owned = steps.select { |step| step["continue-on-error"] }
     expect(owned.map { |step| step.values_at("id", "run") })
       .to eq([["owned_specs", "mise run async:test:owned"], ["owned_h2spec", "mise run async:h2spec:owned"]])
+    # The owned steps' own task dependencies would only warn about a broken setup.
+    setup = steps.take_while { |step| !step["continue-on-error"] }.filter_map { |step| step["run"] }
+    expect(setup).to include("mise run async:setup", "mise run setup:h2spec")
     report = steps.find { |step| step["name"] == "Report owned engine results" }
     expect(report).to include("if" => "always()")
     expect(report.fetch("env")).to eq("SPECS" => "${{ steps.owned_specs.outcome }}",

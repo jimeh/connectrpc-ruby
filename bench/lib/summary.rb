@@ -91,6 +91,15 @@ module Bench
 
     private
 
+    # Each measured role's engine, as its runs recorded it: a requested owned
+    # engine leaves the client role on upstream.
+    def measured_engines
+      pairs = @records.filter_map do |record|
+        [record["engine_role"], record["engine"]] if record["type"] == "run" && record["engine_role"]
+      end
+      pairs.empty? ? "none reported" : pairs.uniq.sort.map { |role, engine| "#{role} #{engine}" }.join(", ")
+    end
+
     def entry_figures(group, entry)
       runs = passed(group, entry)
       { calls: runs.map { |run| throughput(run) }, cpu: runs.map { |run| cpu_per_thousand(run) },
@@ -142,7 +151,7 @@ module Bench
            "#{Array(env['load_average']).join(' ')}")
       line("- Ruby #{@rubies.join(', ')}; YJIT #{settings['yjit'] ? 'on' : 'off'} unless a group says otherwise; " \
            "pinning #{(settings['pinning'] || {}).map { |role, cpus| "#{role} #{cpus}" }.join(', ')}")
-      line("- HTTP/2 engine of the connectrpc-async sides: #{settings['engine']}") if settings["engine"]
+      line("- HTTP/2 engine requested: #{settings['engine']}; measured: #{measured_engines}") if settings["engine"]
       line("- Warm-up #{settings['warmup_s']} s, window #{settings['window_s']} s, drain #{settings['drain_s']} s; " \
            "rounds #{settings['rounds']} (primary #{settings['primary_rounds']}); seed #{settings['seed']}")
       fleet_limits

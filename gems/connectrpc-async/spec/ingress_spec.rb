@@ -6,21 +6,36 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
   include IngressPeer
 
   # The content-length change: the owned engine resets the stream with
-  # PROTOCOL_ERROR, at its HEADERS for a field that is not plain digits, which
-  # it then never dispatches.
-  def expect_content_length_reset(task, connections, wire, length, bytes)
+  # PROTOCOL_ERROR for content past the length, and at its HEADERS for a field
+  # that is not plain digits, which it then never dispatches: the next request
+  # is the next one dispatched. Content that ends short is not reset, as in Go,
+  # and reading it raises, also when only an empty DATA frame ended it.
+  def expect_content_length_change(task, connections, wire, length, bytes)
     client_connection, server_connection, sender = connections
     digits = length.to_s.match?(/\A[0-9]+\z/)
     outgoing, _incoming, body = ingress_stream(client_connection, server_connection, :request, length: length,
                                                                                                dispatched: digits)
     ingress_data(sender, outgoing.id, bytes, padding: 3, finish: true) if digits
     ingress_barrier(task, sender, wire)
-    expect(wire[:resets][outgoing.id]).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
-    return unless body
+    unless digits
+      expect(wire[:resets][outgoing.id]).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+      sibling, incoming, = ingress_stream(client_connection, server_connection, :request)
+      return expect(incoming.id).to eq(sibling.id)
+    end
+    return expect_short_content(wire, outgoing, body, bytes) if bytes.bytesize < length
 
+    expect(wire[:resets][outgoing.id]).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
     expect { body.each.to_a }.to raise_error(Protocol::HTTP2::StreamError) { |error|
       expect(error.code).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
     }
+  end
+
+  def expect_short_content(wire, outgoing, body, bytes)
+    expect(wire[:resets]).not_to have_key(outgoing.id)
+    received = +""
+    expect { loop { received << (body.read or break) } }.to raise_error(EOFError, /short/)
+    expect(received).to eq(bytes)
+    expect { body.read }.to raise_error(EOFError, /short/)
   end
 
   %i[request response].each do |direction|
@@ -176,13 +191,14 @@ RSpec.describe "Native HTTP/2 bounded ingress" do
       end
     end
 
-    [[0, "", nil], [2, "a", "short"], [0, "a", "over"], ["+3", "abc", nil]].each do |length, bytes, error|
+    [[0, "", nil], [2, "a", "short"], [3, "", "short"], [0, "a", "over"],
+     ["+3", "abc", nil]].each do |length, bytes, error|
       it "preserves #{direction} Content-Length #{length.inspect} for #{bytes.inspect}" do
         reactor do |task|
           ingress_pair(task, direction) do |client_connection, server_connection, sender, _receiver, wire|
             if engine_change?("content-length")
-              next expect_content_length_reset(task, [client_connection, server_connection, sender], wire, length,
-                                               bytes)
+              next expect_content_length_change(task, [client_connection, server_connection, sender], wire, length,
+                                                bytes)
             end
 
             outgoing, _incoming, body = ingress_stream(client_connection, server_connection, direction, length: length)
