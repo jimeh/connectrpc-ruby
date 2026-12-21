@@ -2346,7 +2346,8 @@ behind the seam.
     of an unsent body as code 0; today's engine reports STREAM_CLOSED (5).
   - `support/server_keepalive_examples.rb:1558`: at HEADERS refusal the
     owned engine returns 40,000 bytes of connection credit where today's
-    returns 32,768, which fits the approved `connection-credit` change if Jim extends it.
+    returns 32,768, which fits the approved `connection-credit` change if Jim
+    extends it.
 
   `header_list_size_spec.rb:433` and `:480` wait for a worker that writes
   the 431 under the frame guard; the owned engine writes it through its own
