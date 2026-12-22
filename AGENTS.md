@@ -65,7 +65,9 @@ development locks are ignored: bundles resolve the newest allowed versions, and
 the constraint policy in [development](docs/development.md) before changing a
 gemspec requirement; only tool Gemfile pins stay exact. The non-gating
 `canary:*` tasks (daily `canary.yml`) run the Async/Falcon suites with the
-remaining patch pins lifted; a green run is the evidence for bumping a pin.
+remaining patch pins lifted; a green run is the evidence for bumping a pin. The
+non-gating `canary:newest:*` tasks (daily `canary-newest.yml`) keep the pins and
+run them on the async-family releases users get today, without the cooldown.
 Original project work is MIT licensed. Gems pin `allowed_push_host` to
 `https://rubygems.org` and require MFA; only the tag-triggered
 `.github/workflows/release.yml` publishes (see [releasing](docs/releasing.md)).

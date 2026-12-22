@@ -19,7 +19,8 @@ module ScheduledAlert # rubocop:disable Metrics/ModuleLength
     ".github/workflows/ci.yml" => "Scheduled CI run failing",
     ".github/workflows/soak.yml" => "Scheduled lifecycle campaign failing",
     ".github/workflows/fuzz.yml" => "Scheduled fuzz campaign failing",
-    ".github/workflows/canary.yml" => "Scheduled pins-lifted canary failing"
+    ".github/workflows/canary.yml" => "Scheduled pins-lifted canary failing",
+    ".github/workflows/canary-newest.yml" => "Scheduled newest-releases canary failing"
   }.freeze
   FAILING = %w[failure timed_out startup_failure cancelled].freeze
   PASSED_JOBS = %w[success skipped neutral].freeze

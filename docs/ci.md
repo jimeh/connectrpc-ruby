@@ -235,6 +235,30 @@ age rule. See [development](development.md#pins-lifted-canary). Like the CI
 schedule, GitHub disables this scheduled workflow after 60 days without
 repository activity.
 
+## Newest-releases canary
+
+[`canary-newest.yml`](../.github/workflows/canary-newest.yml) runs daily at
+05:47 UTC and on manual dispatch only, so it never gates a pull request or
+`main`. Its matrix runs `mise run canary:newest:async` and
+`mise run canary:newest:falcon` on Ruby 3.4.12, with the pins-lifted canary's
+pinned actions, environment, read-only token and 60-minute job timeout.
+
+Every other bundle waits three days before it takes a new release, so other CI
+can miss a release that already breaks users. This workflow resolves the
+async-family gems without that cooldown, within the published gemspec ranges, as
+a user's `bundle install` does. Every other gem keeps the cooldown. It then runs
+the upstream contract spec and the rest of the suite. It tests the code on
+`main`, not the last published gems.
+
+The job summary lists the resolved family versions, marks those that a bundle
+under the cooldown does not resolve, and gives the result of each phase. A
+failed `resolve` phase means no spec ran. See
+[development](development.md#newest-releases-canary) for what each result means.
+A failing scheduled run opens or updates its own
+[scheduled run alert](#scheduled-run-alerts) issue, so an open pins-lifted alert
+cannot hide it. GitHub disables this scheduled workflow after 60 days without
+repository activity.
+
 ## HTTP/2 conformance baseline
 
 [The h2spec workflow](../.github/workflows/h2spec.yml) runs only on manual
@@ -312,8 +336,8 @@ disables this scheduled workflow after 60 days without repository activity.
 ## Scheduled run alerts
 
 [`scheduled-alerts.yml`](../.github/workflows/scheduled-alerts.yml) watches the
-scheduled runs of CI, the lifecycle campaign, the fuzz campaign and the
-pins-lifted canary, the only workflows with a `schedule` trigger. It runs on every completion of those
+scheduled runs of CI, the lifecycle campaign, the fuzz campaign, the
+pins-lifted canary and the newest-releases canary, the only workflows with a `schedule` trigger. It runs on every completion of those
 workflows on a branch named `main`, but its `Scheduled run alert` job runs only
 for `schedule` events, so push, dispatch and pull request completions show up as
 skipped alert runs. A pull request run reaches the workflow only from a branch
@@ -323,7 +347,8 @@ REST API.
 
 Each workflow has at most one open alert issue, labelled `ci-alert`, with a
 fixed title: `Scheduled CI run failing`, `Scheduled lifecycle campaign failing`,
-`Scheduled fuzz campaign failing` or `Scheduled pins-lifted canary failing`. The script keys titles by workflow
+`Scheduled fuzz campaign failing`, `Scheduled pins-lifted canary failing` or
+`Scheduled newest-releases canary failing`. The script keys titles by workflow
 path, so renaming a workflow keeps its issue. A duplicate that a race opens is
 closed by a later completion, as described below.
 
@@ -369,7 +394,7 @@ completion of that workflow corrects both: it keeps the oldest open issue and
 closes each newer one as a duplicate of it, even when it has nothing else to
 write, and a success closes the issue.
 
-The lifecycle campaign, the fuzz campaign and the canary, like CI, put the
+The lifecycle campaign, the fuzz campaign and both canaries, like CI, put the
 event name in their
 concurrency group, so a manual dispatch on `main` does not cancel a running
 scheduled run. Cancelling a scheduled run by hand still counts as a failing

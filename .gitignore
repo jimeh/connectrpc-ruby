@@ -37,3 +37,6 @@ Gemfile.floors
 # Generated pins-lifted canary (CONNECTRPC_DEPENDENCY_CANARY=1) wrappers and locks.
 Gemfile.canary
 Gemfile.canary.lock
+# Generated newest-releases canary (CONNECTRPC_DEPENDENCY_CANARY=newest) wrappers and locks.
+Gemfile.newest
+Gemfile.newest.lock

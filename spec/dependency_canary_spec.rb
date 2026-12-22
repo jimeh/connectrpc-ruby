@@ -3,6 +3,7 @@
 require "stringio"
 require "tmpdir"
 require_relative "../scripts/canary_driver"
+require_relative "../scripts/release_unit"
 
 RSpec.shared_context "canary environment" do
   def with_environment(values)
@@ -107,6 +108,45 @@ RSpec.describe DependencyCanary do
       lift = described_class.lifts.fetch([package, "async-http"])
       expect(lift.to_a).to eq([package, "async-http", requirement("~> 0.105.0"), requirement(">= 0.105.0", "< 1")])
       expect(described_class.lifts.keys.select { |key| key.first == package }).to eq([[package, "async-http"]])
+    end
+  end
+
+  describe "newest-releases mode" do
+    def newest(&) = with_environment(described_class::ENVIRONMENT => "newest", DependencyFloors::ENVIRONMENT => nil, &)
+
+    it "uses its own wrapper and bundle state, and the launcher commands and floors rejection" do
+      Dir.mktmpdir("connectrpc-newest-") do |directory|
+        newest do
+          wrapper = described_class.gemfile(File.join(directory, "Gemfile"))
+          expect(wrapper).to eq(File.join(directory, "Gemfile.newest"))
+          expect(File.read(wrapper)).to include("for CONNECTRPC_DEPENDENCY_CANARY=newest. Do not edit")
+          expect(described_class.bundle_settings("/repo/vendor/async")).to eq(
+            "BUNDLE_PATH" => "/repo/vendor/async/newest/bundle",
+            "BUNDLE_USER_HOME" => "/repo/vendor/async/newest/bundler"
+          )
+          %w[exec test canary].each { |command| expect { described_class.allow!(command) }.not_to raise_error }
+          # A plain install would put the cooldown's versions into this lane's lock.
+          %w[setup build].each do |command|
+            expect { described_class.allow!(command) }
+              .to raise_error(/#{command} is not part of the newest-releases canary lane \(exec\|test\|canary\)/)
+          end
+        end
+      end
+      with_environment(described_class::ENVIRONMENT => "newest", DependencyFloors::ENVIRONMENT => "1") do
+        expect { described_class.allow!("test") }.to raise_error(/CANARY=newest and .*FLOORS=1 cannot be combined/)
+      end
+    end
+
+    it "keeps the pins of published packages and lifts those of unpublished ones" do
+      newest do
+        expect(described_class.lift_declaration("connectrpc-async", "async-http", ["~> 0.105.0"])).to be_nil
+        expect(described_class.lift_declaration("connectrpc-http2", "protocol-hpack", ["~> 1.5.1"]))
+          .to eq(requirement(">= 1.5.1", "< 2").as_list)
+      end
+    end
+
+    it "treats exactly the gems of release units whose releases are off as unpublished" do
+      expect(described_class::UNPUBLISHED).to match_array(ReleaseUnit.all.reject(&:enabled?).flat_map(&:gems))
     end
   end
 
@@ -402,6 +442,55 @@ RSpec.describe CanaryDriver do
         passed = described_class.summary_markdown("connectrpc-async", phases.first(1))
         expect(File.read(path)).to eq("#{markdown}\n#{passed}\n")
       end
+    end
+  end
+
+  describe ".run! in newest-releases mode" do
+    # Runs the driver with each phase's command recorded and answered by `outcomes`.
+    def drive(outcomes)
+      commands = []
+      allow(described_class::Bounded).to receive(:run) do |command, **|
+        commands << command
+        described_class::Bounded::Outcome.new(*outcomes.fetch(commands.size - 1), false, false)
+      end
+      result = output = nil
+      Dir.mktmpdir("connectrpc-newest-summary-") do |directory|
+        path = File.join(directory, "summary.md")
+        with_environment(DependencyCanary::ENVIRONMENT => "newest", DependencyFloors::ENVIRONMENT => nil,
+                         "BUNDLE_VERSION" => "4.0.23", "GITHUB_STEP_SUMMARY" => path) do
+          expect { result = described_class.run!("connectrpc-async") }
+            .to output(satisfy { |text| output = text }).to_stdout
+        end
+        return [result, commands, output, File.read(path)]
+      end
+    end
+
+    it "skips the specs and says why when the bundle did not resolve" do
+      result, commands, output, summary = drive([["log\nbundle lock failed: no such gem\n", 1]])
+      expect(result).to be(false)
+      expect(commands).to eq([[RbConfig.ruby, File.expand_path("../scripts/newest_releases.rb", __dir__)]])
+      expect(output).to include("== Newest-releases canary resolve phase (600s deadline)",
+                                "Newest-releases canary result for connectrpc-async:")
+      expect(summary).to include("### Newest-releases canary result: connectrpc-async",
+                                 "| resolve | failed | bundle lock failed: no such gem |",
+                                 "| contract | skipped | no bundle, because the resolve phase did not pass |",
+                                 "| suite | skipped | no bundle, because the resolve phase did not pass |")
+    end
+
+    it "names the last output when the resolve phase hangs" do
+      hang = described_class::Bounded::Outcome.new("$ bundle install\nInstalling io-event 1.22.3\n\n", nil, true, false)
+      expect(described_class.report_phase(hang, "resolve").to_a)
+        .to eq(["resolve", :timeout, [described_class::TIMED_OUT, "last output: Installing io-event 1.22.3"]])
+    end
+
+    it "runs both spec phases on the frozen bundle once it resolved, and stops each after 25 failures" do
+      passed = ["2 examples, 0 failures", 0]
+      result, commands, = drive([["", 0], passed, passed])
+      expect(result).to be(true)
+      expect(commands.drop(1).map(&:first)).to eq([{ "BUNDLE_FROZEN" => "true" }] * 2)
+      expect(commands.drop(1).map { |command| command.last(2) })
+        .to eq([["spec/upstream_contract_spec.rb", "--fail-fast=25"],
+                ["**/upstream_contract_spec.rb", "--fail-fast=25"]])
     end
   end
 
