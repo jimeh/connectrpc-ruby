@@ -57,7 +57,7 @@ class FuzzRun
       # still be ending, as `run` does not wait for them once cancelled twice.
       @outlived = blocks.count { |block| block.running? && block.cancel_deferred? }
     end
-    pair.peer.handshake(4 => 1_000_000)
+    pair.peer.handshake(4 => 1_000_000, 5 => [16_384, 1_000_000].sample(random: @random))
     open_windows(pair)
     kinds.size.times { |index| pair.peer.headers((2 * index) + 1) }
     @random.rand(0..12).times { task.yield }

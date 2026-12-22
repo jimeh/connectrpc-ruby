@@ -480,9 +480,9 @@ module EngineProbe
       # with. A write that loses the credit to a sibling waits unseen.
       def on_credit_wait(&block)
         hook_engine do
-          define_method(:write_data) do |chunk, last, timeout|
+          define_method(:write_data) do |*arguments|
             block.call unless model.send_credit?(@state) || !@state.sending?
-            super(chunk, last, timeout)
+            super(*arguments)
           end
         end
       end

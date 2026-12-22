@@ -3,8 +3,8 @@
 RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
   http2 = ConnectRPC::HTTP2
 
-  def blocked(**)
-    pair = connect(peer_settings: { 4 => 0x7fff_ffff }, buffer: 16_384, **)
+  def blocked(frame_size: 16_384, **)
+    pair = connect(peer_settings: { 4 => 0x7fff_ffff, 5 => frame_size }, buffer: 16_384, **)
     open_windows(pair)
     stream = open_stream(pair)
     [pair, stream, block_writer(pair, stream)]
@@ -92,6 +92,33 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
       end
     end
 
+    # The largest DATA frame holds the guard for longer than any other write of
+    # a stream, so it is what a control frame can wait for the longest.
+    it "gives a control frame that waits for the largest DATA frame the time of that frame" do
+      clock = ManualClock.new
+      reactor do
+        pair, _, writer = blocked(clock: clock, frame_size: 1_000_000,
+                                  limits: { frame_write_timeout: 5, control_write_timeout: 1, control_timeout: 2 })
+        pair.peer.ping("12345678")
+        eventually("the frame's deadline") { clock.pending.include?(2) }
+        # Twice the control frame's bound, with a peer that goes on reading.
+        2.times do
+          clock.advance(2)
+          pair.connection.reader.yield
+          before = transport_progress(pair)
+          pair.peer.io.readpartial(8_192) until transport_progress(pair).first > before.first
+          await_blocked_write(pair)
+        end
+        clock.advance(2)
+        pair.connection.reader.yield
+        expect([pair.connection.error, writer.running?]).to eq([nil, true])
+        # Then it stops, and only the DATA frame's own bound ends the connection.
+        2.times { clock.advance(5) && pair.connection.reader.yield }
+        expect { writer.wait }.to raise_error(http2::ConnectionError)
+        expect(pair.connection.error.cause.message).to match(/frame write timeout/)
+      end
+    end
+
     it "leaves no timer behind for a control frame that is written at once" do
       clock = ManualClock.new
       reactor do
@@ -131,6 +158,37 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
       end
     end
 
+    it "sends the content that it was given, whatever the caller does with the string meanwhile" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 10 })
+        stream = open_stream(pair)
+        content = +"0123456789abcde"
+        writer = task.async { stream.write(content, end_stream: true) }
+        expect(pair.peer.take_one).to eq([:data, 1, "0123456789", false])
+        content.clear
+        pair.peer.window_update(1, 100)
+        expect(pair.peer.take_one).to eq([:data, 1, "abcde", true])
+        writer.wait
+      end
+    end
+
+    it "runs no method of the caller's string, which could wait between reading credit and spending it" do
+      own = Module.new do
+        %i[byteslice bytesize empty?].each { |name| define_method(name) { |*| raise "ran #{name}" } }
+      end
+      string = Class.new(String) { prepend own }
+      reactor do
+        pair = connect
+        stream = open_stream(pair)
+        stream.write(string.new("changeable"))
+        stream.write(string.new("frozen").freeze)
+        stream.write((+"extended").extend(own).freeze, end_stream: true)
+        expect(pair.peer.take_one).to eq([:data, 1, "changeable", false])
+        expect(pair.peer.take_one).to eq([:data, 1, "frozen", false])
+        expect(pair.peer.take_one).to eq([:data, 1, "extended", true])
+      end
+    end
+
     it "lists the tasks that write or wait for it, and gives them turns in order" do
       reactor do |task|
         pair, _, writer = blocked
@@ -148,6 +206,35 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
           sizes[id] += bytes.bytesize
         end
         expect(writer).to be_running
+      end
+    end
+  end
+
+  describe "a peer that allows large frames" do
+    it "gets other frames after each 256 KiB of content" do
+      reactor do
+        events = RuntimeHelpers::Events.new
+        pair, _, writer = blocked(frame_size: 1_000_000, observer: events)
+        pair.peer.ping("12345678")
+        eventually("the PING") { events.named(:ping_received).any? }
+        frames = pair.peer.take(:ping_ack)
+        expect(frames.map { |name, _, bytes| [name, bytes&.bytesize] }).to eq([[:data, 262_144], [:ping_ack, nil]])
+        expect(pair.peer.take_one[2].bytesize).to eq(400_000 - 262_144)
+        writer.wait
+      end
+    end
+
+    it "gets none over a smaller size once that is acknowledged" do
+      reactor do
+        pair, _, writer = blocked(frame_size: 1_000_000)
+        pair.peer.settings(5 => 16_384)
+        eventually("the settings") { pair.connection.peer_settings.max_frame_size == 16_384 }
+        frames = pair.peer.take(:settings_ack)
+        expect(frames.map { |name, _, bytes| [name, bytes&.bytesize] }).to eq([[:data, 262_144], [:settings_ack, nil]])
+        sizes = []
+        sizes << pair.peer.take_one[2].bytesize until sizes.sum == 400_000 - 262_144
+        expect(sizes).to all(be <= 16_384)
+        writer.wait
       end
     end
   end

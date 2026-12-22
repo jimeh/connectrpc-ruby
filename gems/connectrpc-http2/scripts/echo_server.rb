@@ -80,7 +80,7 @@ class EchoServer
     case target
     when %r{\A/status/} then stream.write_headers([[":status", target.delete_prefix("/status/")]], end_stream: true)
     when %r{\A/reset/} then stream.reset(number_in(target))
-    when %r{\A/content/} then content(stream, head, "x" * number_in(target))
+    when %r{\A/content/} then counted(stream, head, number_in(target))
     when "/resets" then content(stream, head, @resets.to_s)
     when "/early" then content(stream, head, "early")
     else
@@ -91,6 +91,12 @@ class EchoServer
   end
 
   def number_in(target) = Integer(target[/\d+\z/])
+
+  # Content in which each byte tells its place, so that a peer sees a gap.
+  def counted(stream, head, size)
+    body = (0..250).to_a.pack("C*") * size.fdiv(251).ceil
+    content(stream, [*head, ["content-length", size.to_s]], body.byteslice(0, size))
+  end
 
   def content(stream, head, body)
     stream.write_headers(head)

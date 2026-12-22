@@ -139,6 +139,7 @@ module FrameSequence
       @sent_tables << values[:tables]
       values.fetch(:windows, []).each { |size| pairs << [4, size] }
       pairs << [3, values[:max_streams]] if values.key?(:max_streams)
+      pairs << [5, values[:frame]] if values.key?(:frame)
       receive(FRAMES::SettingsFrame, 0) { |frame| frame.pack(pairs) }
     end
 
@@ -468,6 +469,7 @@ module FrameSequence
       values = {}
       values[:windows] = Array.new(one(1, 1, 2)) { one(0, 10, 30_000, 65_535, 1_000_000, (2**31) - 1) } if chance?(0.4)
       values[:max_streams] = one(0, 1, 2, 100) if chance?(0.3)
+      values[:frame] = one(16_384, 20_000, 50_000, (2**24) - 1) if chance?(0.3)
       values[:tables] = Array.new(@random.rand(1..3)) { one(0, 100, 4096, 10_000) } if chance?(0.3)
       values
     end

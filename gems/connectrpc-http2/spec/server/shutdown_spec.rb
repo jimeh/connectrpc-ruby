@@ -471,6 +471,32 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "shutdown" do
       end
     end
 
+    it "returns true when a frame was no longer needed, although the write of the next one blocks" do
+      # Larger than the sockets hold.
+      reply = [*PeerFrames::OK, ["x-large", "x" * 400_000]]
+      reactor do |task|
+        events = RuntimeHelpers::Events.new
+        pair = connect(peer_settings: { 4 => 1_000_000, 5 => 1_000_000 }, buffer: 16_384, observer: events,
+                       limits: { frame_write_timeout: nil }, reject: ->(_) { reply })
+        open_windows(pair)
+        stream = open_stream(pair)
+        refused = open_stream(pair, 3)
+        writer = block_writer(pair, stream, size: 250_000)
+        refused.reset
+        flush = task.async { pair.connection.flush }
+        # The peer's reset makes ours unnecessary. The reply comes after it.
+        pair.peer.rst_stream(3)
+        pair.peer.headers(5, [%w[:method GET]], end_stream: true)
+        eventually("the request") { events.named(:frame_received).any? { |_, _, id| id == 5 } }
+        expect(flush).to be_running
+        expect(pair.peer.take_one).to match([:data, 1, anything, false])
+        writer.wait
+        eventually("the flush", seconds: 2) { flush.finished? }
+        expect(flush.wait).to be(true)
+        await_blocked_write(pair)
+      end
+    end
+
     it "covers exactly one GOAWAY when called in a task started right after it" do
       reactor do |task|
         pair = connect(peer_settings: { 4 => 1_000_000 }, buffer: 16_384,

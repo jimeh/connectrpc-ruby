@@ -70,13 +70,12 @@ module ConnectRPC
       # Limits#frame_write_timeout.
       def write(bytes, end_stream: false, timeout: nil)
         Timing.check(timeout, :timeout)
+        # The caller may change its string while this waits for credit, and
+        # methods of its own on it could wait while a frame is committed.
+        bytes = String.new(bytes).freeze
         check { model.check_sending(@state, bytes.bytesize, end_stream) }
         offset = 0
-        while offset < bytes.bytesize
-          chunk = bytes.byteslice(offset, Model::Sending::DATA_SIZE)
-          last = end_stream && offset + chunk.bytesize == bytes.bytesize
-          offset += write_data(chunk, last, timeout)
-        end
+        offset += write_data(bytes, offset, end_stream, timeout) while offset < bytes.bytesize
         close_write if end_stream && bytes.empty?
       end
 
@@ -181,14 +180,14 @@ module ConnectRPC
         end
       end
 
-      # Writes one frame of `chunk` and returns its size. A sibling can take the
-      # connection's credit before it is this writer's turn. It then waits
-      # again, with the same deadline.
-      def write_data(chunk, last, timeout) # rubocop:disable Metrics/AbcSize -- one loop
+      # Writes one frame of `bytes` from `offset` on and returns its size. A
+      # sibling can take the connection's credit before it is this writer's turn.
+      # It then waits again, with the same deadline.
+      def write_data(bytes, offset, ended, timeout) # rubocop:disable Metrics/AbcSize -- one loop
         ready = -> { model.send_credit?(@state) || !@state.sending? }
         deadline = nil
         loop do
-          frame = transmit { model.commit_data(@state, chunk, end_stream: last) } if ready.call
+          frame = transmit { model.commit_data(@state, bytes, offset, end_stream: ended) } if ready.call
           return frame.length if frame
 
           deadline ||= @engine.sends.deadline(timeout)

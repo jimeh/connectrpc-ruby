@@ -22,6 +22,7 @@ var echoChecks = []check{
 		return pingPong(ctx, p, "X-Echo-X-Sum", "42")
 	}},
 	{"8 streams with 1 MiB both ways", manyStreams},
+	{"1 MiB in large frames", largeFrames},
 	{"an interim response", interim},
 	{"HEAD, 204 and 304", withoutContent},
 	{"a CONNECT tunnel", tunnel},
@@ -117,6 +118,24 @@ func manyStreams(ctx context.Context, p *peer) error {
 		failed = errors.Join(failed, <-results)
 	}
 	return failed
+}
+
+// The other checks keep the default, which is the least frame size there is.
+func largeFrames(ctx context.Context, p *peer) error {
+	transport := p.transport()
+	transport.MaxReadFrameSize = 1 << 20
+	defer transport.CloseIdleConnections()
+	large := &peer{origin: p.origin, tls: p.tls, client: &http.Client{Transport: transport}}
+	response, body, err := large.get(ctx, "/content/1048576")
+	if err != nil {
+		return err
+	}
+	for i := range len(body) {
+		if body[i] != byte(i%251) {
+			return fmt.Errorf("content differs at byte %d", i)
+		}
+	}
+	return errors.Join(equal("content-length", response.ContentLength, 1<<20), equal("size", len(body), 1<<20))
 }
 
 func interim(ctx context.Context, p *peer) error {

@@ -108,8 +108,17 @@ module ConnectRPC
           while @model.queued?
             overdue = @watchdog.overdue and return time_out(overdue)
 
-            transmit { @model.publish }
+            transmit { publish }
           end
+        end
+
+        # The next control frame. Its write can block, so whoever waits for a
+        # frame that is dropped on the way to it learns of that now.
+        def publish
+          settled = @model.settled
+          @model.publish
+        ensure
+          @changes.wake if @model.settled != settled
         end
 
         def watch_writes(watch)
