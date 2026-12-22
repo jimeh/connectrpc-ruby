@@ -728,8 +728,11 @@ module ConnectRPC
             # own timeout, pass through.
             def read_input(timeout)
               chunk = @engine.read(timeout: timeout)
-              # The engine still returns the content of a message that ended.
-              raise @input.failed(@trailer_error) if @trailer_error
+              # The engine still returns the content of a message that ended. As
+              # today, a forbidden trailer takes it back and an oversized one does not.
+              if @trailer_error && (chunk.nil? || @trailer_error.code == CODES::PROTOCOL_ERROR)
+                raise @input.failed(@trailer_error)
+              end
 
               trailers unless chunk
               chunk

@@ -1300,7 +1300,9 @@ serves: the `h2_owned` examples, h2spec, server conformance and gRPC-Web, and
 the Go peers. The upstream jobs already run the rest, such as the client role,
 HTTP/1 and the packages. `health` and `browser_grpc_web` run their owned engine
 part as one more step. The manual h2spec workflow has the engine as a
-matrix dimension.
+matrix dimension. On 2026-12-22 the four owned jobs took 21 runner-minutes in run
+[51084559157](https://github.com/jimeh/connectrpc-ruby/actions/runs/51084559157)
+(Async 6 and 7, Falcon 4 each).
 
 The engine gem also needs its own job for its suite, on both Rubies.
 
@@ -2338,7 +2340,7 @@ behind the seam.
     when the worker is cancelled while it waits.
   - A gRPC request's trailers over `GRPCProtocol::FIELD_LIMIT` reset the
     stream with ENHANCE_YOUR_CALM as they arrive, as today, and the body's end
-    raises instead of exposing them. The engine's `max_header_list_size` alone
+    raises instead of exposing them, where today it ends cleanly without them. The engine's `max_header_list_size` alone
     admits them when it is set above 65,536. Content short of its
     `content-length` takes precedence (see the differences below).
   - Connection errors that the engine's model detects itself, with no
@@ -2615,7 +2617,9 @@ behind the seam.
       `ErrAbortHandler`. Today it stays unanswered until its connection retires
       (`abandoned-request`, approved by Jim, 2026-12-22; four Falcon examples).
     - The 400 has no content. Today's has a `text/plain` body with the name of
-      protocol-http's error class.
+      protocol-http's error class. A request with two `content-type` fields of which
+      only the second is gRPC's also gets it when it is over gRPC's field limit,
+      where today's is reset with ENHANCE_YOUR_CALM.
     - Header fields that protocol-http fails to parse with another error get that
       400 too. Two `authorization` fields, one of them not valid UTF-8, raise
       `Encoding::CompatibilityError`, which ends the whole connection today.
@@ -2708,7 +2712,7 @@ behind the seam.
 
   Part 3 fixed 10 of those 12, and the two that hold a 431's worker are now
   today's engine's own, so none is left. The lanes now run every server example
-  on owned, 944 for Async and 342 for Falcon: 1,254 shared by both engines, of
+  on owned, 945 for Async and 342 for Falcon: 1,255 shared by both engines, of
   which 17 state an approved change, and 32 of the owned engine's own.
 
   Phase 3 inherits two bounds to judge. Unwritten 431s are bounded only by

@@ -683,6 +683,9 @@ RSpec.describe "Owned HTTP/2 adapter" do
       reactor do |task|
         bound, socket, raw = socket_pair
         client, connection = owned_pair(task, socket, raw, max_header_list_size: 131_072)
+        answers = Async::Queue.new
+        client.define_singleton_method(:receive_headers) { |_frame| answers.enqueue(:response) }
+        client.define_singleton_method(:receive_reset_stream) { |_frame| answers.enqueue(:reset) }
         outcome = Async::Promise.new
         serving = task.async do
           connection.each do |request|
@@ -696,7 +699,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
             end
             exposed = request.headers.to_a.map(&:last) & fields.map(&:last)
             outcome.resolve([chunks, error, request.headers.trailer?, exposed])
-            nil
+            Protocol::HTTP::Response[200, {}, nil]
           end
         end
         id = send_request(client, "/upload", [*head, %w[content-length 10]])
@@ -709,6 +712,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
         chunks, error, trailer, exposed = task.with_timeout(2) { outcome.wait }
         expect([chunks, error.class, error.message]).to eq([["body"], EOFError, "Expected 10 bytes, 6 bytes short!"])
         expect([trailer, exposed]).to eq([false, []])
+        expect(task.with_timeout(2) { answers.dequeue }).to eq(:response)
       ensure
         serving&.stop
         connection&.close

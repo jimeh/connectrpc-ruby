@@ -193,6 +193,21 @@ RSpec.describe "HTTP/2 server request fields" do
     end
   end
 
+  it "gives a reader that comes after oversized gRPC trailers' reset the content before them" do
+    with_peer(max_header_list_size: 131_072) do |task, peer|
+      head = [method, scheme, authority, %w[:path /held], %w[content-type application/grpc]]
+      id = start_request(peer, head, end_stream: false)
+      raw_data(peer, id, "buffered")
+      wait_until(task, "the fallback call") { calls.any? }
+      raw_headers(peer, id, [["x-large", "p" * 65_536]], end_stream: true)
+      expect_reset(task, peer, id, KeepaliveClient::ENHANCE_YOUR_CALM)
+      release.resolve(true)
+      expect(finished.wait).to eq("buffered")
+    ensure
+      release.resolve(true)
+    end
+  end
+
   it "gives a reader that comes after a forbidden trailer's reset none of the content" do
     with_peer do |task, peer|
       id = start_request(peer, request_headers("/held"), end_stream: false)

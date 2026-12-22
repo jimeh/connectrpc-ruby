@@ -488,10 +488,10 @@ module EngineProbe
         end
         output = -> { @stream.output_task }
         hook do
-          define_method(:fail) do |error|
-            next super(error) unless output.call&.current?
+          define_method(:fail) do |error, **options|
+            next super(error, **options) unless output.call&.current?
 
-            block.call(-> { super(error) })
+            block.call(-> { super(error, **options) })
           end
         end
       end
