@@ -42,6 +42,36 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
     held_close(Protocol::HTTP::Body::Buffered.wrap(["page"]), closes, closing, release)
   end
 
+  # Logs the class of the close's error, and then how that close, which waits
+  # for `release`, ended.
+  def logged_close(body, log, release)
+    body.define_singleton_method(:close) do |error = nil|
+      log << error.class.name
+      release.wait
+      log << :closed
+      super(error)
+    rescue Async::Cancel
+      log << :cancelled
+      raise
+    end
+    body
+  end
+
+  # A HEAD response's body, whose close holds the connection's frame guard until
+  # `released`.
+  def guarding_body(stream, closing, released)
+    probe = engine_probe(stream.connection)
+    body = Protocol::HTTP::Body::Buffered.wrap(["unused"])
+    body.define_singleton_method(:close) do |error = nil|
+      probe.hold_writes do
+        closing.enqueue(true)
+        released.wait
+      end
+      super(error)
+    end
+    body
+  end
+
   def with_host(fallback, **)
     host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, **).start
     clients = []
@@ -61,8 +91,8 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
   # the connection's frame guard and keeps it until the stream closes, whose
   # error it records in `closed_with`. The output then announces that it is
   # finishing, and waits for the guard to write END_STREAM. With
-  # `output_cancelled`, a cancelled holder keeps the guard until the output's
-  # wait for it is cancelled too.
+  # `output_cancelled`, the holder instead keeps the guard until the output's
+  # wait for it is cancelled, even if the holder is cancelled first.
   def hold_guard(parent, stream, entered, closed_with = [], output_cancelled: nil)
     closed = Async::Promise.new
     holder = nil
@@ -75,7 +105,7 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
       holder ||= parent.async do
         engine_probe(stream.connection).hold_writes do
           entered.enqueue(:guard_held)
-          closed.wait
+          (output_cancelled || closed).wait
         rescue Async::Cancel
           raise unless output_cancelled
 
@@ -177,9 +207,9 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
     end
   end
 
-  # A HEAD response closes its body while it holds the frame guard. A reset
-  # stream's output closes its body without waiting for that guard, so a
-  # sibling HEAD body whose close waits for that body cannot stall both.
+  # A reset stream's output closes its body without waiting for the frame
+  # guard, so a sibling HEAD body whose close holds the guard and waits for that
+  # body cannot stall both.
   it "closes a reset fallback body while a sibling HEAD body's close holds the frame guard" do
     reactor do |task|
       closes = []
@@ -196,13 +226,10 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
         get_closed.resolve(true)
         super(error)
       end
-      sibling = Protocol::HTTP::Body::Buffered.wrap(["unused"])
-      sibling.define_singleton_method(:close) do |error = nil|
-        head_closing.enqueue(true)
-        get_closed.wait
-        super(error)
+      fallback = lambda do |request|
+        body = request.method == "HEAD" ? guarding_body(request.stream, head_closing, get_closed) : stalled
+        Protocol::HTTP::Response[200, {}, body]
       end
-      fallback = ->(request) { Protocol::HTTP::Response[200, {}, request.method == "HEAD" ? sibling : stalled] }
       with_host(fallback) do |_, connect|
         connection = connect.call
         response = connection.call(page)
@@ -248,14 +275,10 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           get_closed.resolve(true)
           super(error)
         end
-        sibling = Protocol::HTTP::Body::Buffered.wrap(["unused"])
-        sibling.define_singleton_method(:close) do |error = nil|
-          head_closing.enqueue(true)
-          get_closed.wait
-          super(error)
-        end
         fallback = lambda do |request|
-          next Protocol::HTTP::Response[200, {}, sibling] if request.method == "HEAD"
+          if request.method == "HEAD"
+            next Protocol::HTTP::Response[200, {}, guarding_body(request.stream, head_closing, get_closed)]
+          end
 
           fail_on.call(failing, request.stream)
           gated = failing.method(:read)
@@ -315,13 +338,10 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           get_closed.resolve(true)
           super(error)
         end
-        sibling = Protocol::HTTP::Body::Buffered.wrap(["unused"])
-        sibling.define_singleton_method(:close) do |error = nil|
-          head_closing.enqueue(true)
-          get_closed.wait
-          super(error)
+        fallback = lambda do |request|
+          body = request.method == "HEAD" ? guarding_body(request.stream, head_closing, get_closed) : stalled
+          Protocol::HTTP::Response[200, {}, body]
         end
-        fallback = ->(request) { Protocol::HTTP::Response[200, {}, request.method == "HEAD" ? sibling : stalled] }
         host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, idle_timeout: nil,
                                            keepalive: ConnectRPC::Async::ServerKeepalive.new(time: nil)).start
         clock = ConnectionPeer::FakeClock.new
@@ -343,6 +363,46 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
         get_closed.resolve(true) unless get_closed.resolved?
         close_keepalive_client(client) if client
         host&.close(grace: 0)
+      end
+    end
+
+    # What ended the stream has ended the body's write, and does not stop the
+    # close that follows as well.
+    { "timed out" => nil, "the client reset" => KeepaliveClient::CANCEL }.each do |event, code|
+      it "lets the close of a body that #{event} finish, and holds its admission slot until then" do
+        reactor do |task|
+          log = []
+          release = Async::Promise.new
+          body = logged_close(Protocol::HTTP::Body::Buffered.wrap(["page"]), log, release)
+          fallback = ->(request) { Protocol::HTTP::Response[200, {}, (body if request.method == "GET")] }
+          host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, idle_timeout: nil, max_requests: 1,
+                                             keepalive: ConnectRPC::Async::ServerKeepalive.new(time: nil)).start
+          clock = ConnectionPeer::FakeClock.new
+          host_session(host).instance_variable_set(:@clock, clock)
+          client = keepalive_client(task, host.port, settings: { KeepaliveClient::INITIAL_WINDOW_SIZE => 0 })
+          get = page_request(client, "GET")
+          await_due(task, clock, 60)
+          ping_through(task, client, "waiting0")
+          code ? raw_reset(client, get, code) : clock.advance(60)
+          wait_until(task, "the close") { log.any? }
+          refused = page_request(client, "DELETE")
+          wait_until(task, "a refusal") { client.wire.resets[refused] == KeepaliveClient::REFUSED_STREAM }
+          expect(log.size).to eq(1)
+          unless code
+            expect([log.first, client.wire.resets[get]])
+              .to eq(["ConnectRPC::Async::Internal::ResponseBodyTimeout", KeepaliveClient::CANCEL])
+          end
+          release.resolve(true)
+          wait_until(task, "an admitted request") do
+            ping_through(task, client, format("next%04d", page_request(client, "DELETE")))
+            client.wire.headers.keys.max > refused
+          end
+          expect(log.last).to eq(:closed)
+        ensure
+          release.resolve(true)
+          close_keepalive_client(client) if client
+          host&.close(grace: 0)
+        end
       end
     end
   end
@@ -376,9 +436,11 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
         release.resolve(true)
         streams = []
         gates = []
+        reset_read = Async::Promise.new
         fallback = lambda do |request|
           stream = request.stream
           streams << stream
+          engine_probe(stream.connection).on_reset_received { reset_read.resolve(true) }
           gates << hold_after_flush(stream.connection) do |frame|
             frame.is_a?(frame_class) && frame.end_stream? && frame.stream_id == stream.id
           end
@@ -393,7 +455,8 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           reset = Protocol::HTTP2::ResetStreamFrame.new(response.stream.id)
           reset.pack(Protocol::HTTP2::Error::CANCEL)
           connection.write_frame(reset)
-          wait_until(task, "the server to read the reset") { streams.first.closed? }
+          reset_read.wait
+          wait_until(task, "the reset to close the stream") { streams.first.closed? }
           gates.first.release.enqueue(true)
           closing.dequeue
           expect(closes.size).to eq(1)
@@ -402,6 +465,189 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
           expect(streams.first).to be_closed
         ensure
           body&.close
+        end
+      end
+    end
+  end
+
+  # A field that the close adds, such as one for what the body did, still goes
+  # out, as the HEADERS follow the close.
+  it "sends a header field that the close of a HEAD response's body adds" do
+    reactor do
+      headers = Protocol::HTTP::Headers.new
+      body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+      body.define_singleton_method(:close) do |error = nil|
+        headers.add("x-closed", "yes")
+        super(error)
+      end
+      with_host(->(_) { Protocol::HTTP::Response[200, headers, body] }) do |_, connect|
+        head = Protocol::HTTP::Request["HEAD", "/page", {}, nil, scheme: "http", authority: "127.0.0.1"]
+        expect(connect.call.call(head).headers.to_a).to include(%w[x-closed yes])
+      end
+    end
+  end
+
+  # What the client is sent while a body's close waits, up to the ACK of a PING.
+  describe "resets around the close" do
+    include KeepaliveClient
+
+    def with_raw_client(task, fallback)
+      host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
+      client = keepalive_client(task, host.port)
+      yield client, host
+    ensure
+      close_keepalive_client(client)
+      host&.close(grace: 0)
+    end
+
+    # The request's content follows, unless this ends it.
+    def raw_request(client, end_stream: false)
+      id = client.connection.next_stream_id
+      raw_headers(client, id, request_headers("/page"), end_stream: end_stream)
+      id
+    end
+
+    # RFC 9113 section 8.1: the client need not send the rest of a request that
+    # the application closed, once it has the whole response. The body's close
+    # may itself wait for that client.
+    moments = { "before its response ends" => true, "while its response's body closes" => false }
+    ends.to_a.product(moments.to_a).each do |(frame_name, (_, body_for)), (moment, early)|
+      it "resets a request that the application closed #{moment} with NO_ERROR at once (END_STREAM #{frame_name})" do
+        reactor do |task|
+          closes = []
+          closing = Async::Queue.new
+          release = Async::Promise.new
+          input = nil
+          fallback = lambda do |request|
+            input = request.body
+            input.close if early
+            headers = Protocol::HTTP::Headers.new
+            Protocol::HTTP::Response[200, headers, instance_exec(headers, closes, closing, release, &body_for)]
+          end
+          with_raw_client(task, fallback) do |client|
+            id = raw_request(client)
+            closing.dequeue
+            unless early
+              ping_through(task, client, "endstrea")
+              expect(client.wire.resets).to eq({})
+              input.close
+            end
+            ping_through(task, client, "finished")
+            expect([client.wire.resets, closes]).to eq([{ id => KeepaliveClient::NO_ERROR }, [nil]])
+          ensure
+            release.resolve(true)
+          end
+        end
+      end
+    end
+
+    # The response is whole then, but its stream is open until the client ends
+    # the request, or the server resets it. A client that leaves a drain before
+    # that lost a stream.
+    { "its request is open" => false, "its reset is unwritten" => false, "its reset is written" => true }
+      .each do |state, drained|
+      it "ends a drain with #{drained} when the client leaves after END_STREAM while #{state}" do
+        reactor do |task|
+          closes = []
+          closing = Async::Queue.new
+          release = Async::Promise.new
+          held = Async::Promise.new
+          proceed = Async::Promise.new
+          request = nil
+          fallback = lambda do |incoming|
+            request = incoming
+            Protocol::HTTP::Response[200, {}, held_body(closes, closing, release)]
+          end
+          with_raw_client(task, fallback) do |client, host|
+            id = raw_request(client)
+            closing.dequeue
+            connection = request.stream.connection
+            case state
+            when "its reset is unwritten"
+              engine_probe(connection).around_frame do |frame, write|
+                if frame.is_a?(Protocol::HTTP2::ResetStreamFrame)
+                  held.resolve(true)
+                  proceed.wait
+                end
+                write.call
+              end
+              task.async do
+                request.body.close
+              rescue IOError
+                nil # Today's engine writes the reset here, to a retired connection.
+              end
+              held.wait
+            when "its reset is written"
+              request.body.close
+              wait_until(task, "the reset") { client.wire.resets == { id => KeepaliveClient::NO_ERROR } }
+            end
+            expect([connection.open_streams?, connection.open_stream_count]).to eq(drained ? [false, 0] : [true, 1])
+            resource = connection.resource
+            draining = task.async { host.close(grace: 5) }
+            wait_until(task, "the drain") { resource.draining }
+            AsyncHelpers::INTERNAL.raw_close(client.raw)
+            wait_until(task, "the client's departure") { resource.peer_departed? || resource.finished? }
+            proceed.resolve(true)
+            release.resolve(true)
+            expect(draining.wait).to be(drained)
+          ensure
+            proceed.resolve(true)
+            release.resolve(true)
+          end
+        end
+      end
+    end
+
+    failures.each do |name, (error_class, _, fail_on)|
+      it "resets the stream of a body whose #{name} failed only once its close returned" do
+        reactor do |task|
+          closes = []
+          closing = Async::Queue.new
+          release = Async::Promise.new
+          fallback = lambda do |request|
+            body = held_body(closes, closing, release)
+            fail_on.call(body, request.stream)
+            Protocol::HTTP::Response[200, {}, body]
+          end
+          with_raw_client(task, fallback) do |client|
+            id = raw_request(client, end_stream: true)
+            closing.dequeue
+            ping_through(task, client, "closing0")
+            expect([client.wire.resets, closes.map(&:class)]).to eq([{}, [error_class]])
+            release.resolve(true)
+            wait_until(task, "the reset") { client.wire.resets == { id => Protocol::HTTP2::Error::INTERNAL_ERROR } }
+          ensure
+            release.resolve(true)
+          end
+        end
+      end
+    end
+
+    # The body was read to its end, so there is no output left to stop.
+    it "lets the close of a body whose trailers were refused finish after the client's reset" do
+      reactor do |task|
+        log = []
+        release = Async::Promise.new
+        fallback = lambda do |request|
+          stream_probe(request.stream).grpc!
+          headers = Protocol::HTTP::Headers.new
+          body = logged_close(Protocol::HTTP::Body::Buffered.wrap(["page"]), log, release)
+          # Over the limit of a gRPC field block.
+          body.define_singleton_method(:read) do
+            super().tap { |chunk| headers.add("large", "x" * 65_536) unless chunk }
+          end
+          Protocol::HTTP::Response[200, headers, body]
+        end
+        with_raw_client(task, fallback) do |client|
+          id = raw_request(client, end_stream: true)
+          wait_until(task, "the close") { log.any? }
+          raw_reset(client, id)
+          ping_through(task, client, "wasreset")
+          release.resolve(true)
+          wait_until(task, "the close's end") { log.size == 2 }
+          expect(log).to eq(["ConnectRPC::Error", :closed])
+        ensure
+          release.resolve(true)
         end
       end
     end

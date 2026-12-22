@@ -44,10 +44,10 @@ RSpec.describe "Owned HTTP/2 adapter" do
   end
 
   # Returns the stream id. With `fields`, a POST whose body follows.
-  def send_request(client, path, fields = nil)
+  def send_request(client, path, fields = nil, method: fields ? "POST" : "GET")
     id = client.next_stream_id
     frame = Protocol::HTTP2::HeadersFrame.new(id, fields ? 0 : Protocol::HTTP2::END_STREAM)
-    frame.pack(client.encode_headers([[":method", fields ? "POST" : "GET"], [":scheme", "http"],
+    frame.pack(client.encode_headers([[":method", method], [":scheme", "http"],
                                       [":authority", "127.0.0.1"], [":path", path], *fields]))
     client.write_frame(frame)
     id
@@ -104,7 +104,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
   # with `fields`, which ends after `content` if that is given, and the client
   # gives a stream `credit` bytes. Returns what closed the body, and the frames
   # written since retirement started.
-  def retire_during(task, body, reason, fields: nil, content: nil, credit: 65_535)
+  def retire_during(task, body, reason, fields: nil, content: nil, credit: 65_535, **)
     bound, socket, raw = socket_pair
     resource = stand_in_resource
     settings = { Protocol::HTTP2::Settings::INITIAL_WINDOW_SIZE => credit }
@@ -128,7 +128,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
         Protocol::HTTP::Response[200, {}, body]
       end
     end
-    id = send_request(client, "/late", fields)
+    id = send_request(client, "/late", fields, **)
     if content
       frame = Protocol::HTTP2::DataFrame.new(id, Protocol::HTTP2::END_STREAM)
       frame.pack(content)
@@ -173,6 +173,166 @@ RSpec.describe "Owned HTTP/2 adapter" do
       body.define_singleton_method(:read) { retire.call(lost: true) }
       error, = retire_during(task, body, nil) { |start, _| retire = start }
       expect(error).to be_a(Protocol::HTTP2::StreamClosed)
+    end
+  end
+
+  # The engine takes the stream as complete once END_STREAM is committed. Another
+  # task's step can report that while the write still blocks, before it fails.
+  it "closes a response body with the socket's error when END_STREAM fails after its stream closed" do
+    reactor do |task|
+      bound, socket, raw = socket_pair
+      client, connection = owned_pair(task, socket, raw)
+      blocked = Async::Promise.new
+      release = Async::Promise.new
+      EngineProbe::Owned::ConnectionProbe.new(connection).around_frame do |frame, write|
+        next write.call unless frame.is_a?(Protocol::HTTP2::DataFrame) && frame.end_stream?
+
+        blocked.resolve(true)
+        release.wait
+        raise Errno::EPIPE
+      end
+      closes = []
+      closed = Async::Promise.new
+      body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+      body.define_singleton_method(:close) { |error = nil| closes << error and closed.resolve(true) }
+      stream = nil
+      serving = task.async do
+        connection.each do |request|
+          stream = request.stream
+          Protocol::HTTP::Response[200, {}, body]
+        end
+      end
+      send_request(client, "/page")
+      blocked.wait
+      client.send_ping("nextstep")
+      wait_until(task, "the stream's end") { stream.closed? }
+      release.resolve(true)
+      task.with_timeout(2) { closed.wait }
+      expect(closes.map(&:class)).to eq([Errno::EPIPE])
+    ensure
+      serving&.stop
+      connection&.close
+      client&.close
+      AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      bound&.close
+    end
+  end
+
+  # Our own reset closes the stream first, so the engine reports the client's to
+  # the connection only.
+  it "closes a response body with the client's reset that follows our own while END_STREAM is still being written" do
+    reactor do |task|
+      bound, socket, raw = socket_pair
+      client, connection = owned_pair(task, socket, raw)
+      blocked = Async::Promise.new
+      release = Async::Promise.new
+      EngineProbe::Owned::ConnectionProbe.new(connection).around_frame do |frame, write|
+        if frame.is_a?(Protocol::HTTP2::DataFrame) && frame.end_stream?
+          blocked.resolve(true)
+          release.wait
+        end
+        write.call
+      end
+      closed = Async::Promise.new
+      body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+      body.define_singleton_method(:close) { |error = nil| closed.resolve([error]) }
+      input = nil
+      serving = task.async do
+        connection.each do |request|
+          input = request.body
+          Protocol::HTTP::Response[200, {}, body]
+        end
+      end
+      id = send_request(client, "/page", [])
+      blocked.wait
+      input.close(IOError.new("input failed"))
+      expect(connection.open_streams?).to be(true)
+      reset = Protocol::HTTP2::ResetStreamFrame.new(id)
+      reset.pack(Protocol::HTTP2::Error::CANCEL)
+      client.write_frame(reset)
+      wait_until(task, "the client's reset") { !connection.open_streams? }
+      release.resolve(true)
+      error, = task.with_timeout(2) { closed.wait }
+      expect(error).to be_a(Protocol::HTTP2::StreamError)
+      expect(error.code).to eq(Protocol::HTTP2::Error::CANCEL)
+    ensure
+      release&.resolve(true)
+      serving&.stop
+      connection&.close
+      client&.close
+      AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      bound&.close
+    end
+  end
+
+  # The body's read returns in the turn that reads the reset, so its output finds
+  # the stream closed, and closes the body, before the stop that the reset queued.
+  it "lets a response body's close finish that a peer reset's stop comes too late for" do
+    reactor do |task|
+      bound, socket, raw = socket_pair
+      client, connection = owned_pair(task, socket, raw)
+      reading = Async::Promise.new
+      chunk = Async::Promise.new
+      release = Async::Promise.new
+      EngineProbe::Owned::ConnectionProbe.new(connection).on_reset_received { chunk.resolve("page") }
+      log = []
+      body = Protocol::HTTP::Body::Readable.new
+      body.define_singleton_method(:read) { reading.resolve(true) && chunk.wait }
+      body.define_singleton_method(:close) do |error = nil|
+        log << error.class
+        release.wait
+        log << :closed
+      rescue Async::Cancel
+        log << :cancelled
+      end
+      serving = task.async { connection.each { Protocol::HTTP::Response[200, {}, body] } }
+      id = send_request(client, "/page")
+      reading.wait
+      reset = Protocol::HTTP2::ResetStreamFrame.new(id)
+      reset.pack(Protocol::HTTP2::Error::CANCEL)
+      client.write_frame(reset)
+      wait_until(task, "the close") { log.any? }
+      # Written after the turn that handles what the reset queued.
+      connection.goaway_notice("flush").wait
+      release.resolve(true)
+      wait_until(task, "the close's end") { log.size == 2 }
+      expect(log).to eq([Protocol::HTTP2::StreamError, :closed])
+    ensure
+      serving&.stop
+      connection&.close
+      client&.close
+      AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      bound&.close
+    end
+  end
+
+  # Both as on today's engine, where the failed output task would also fail a
+  # shared example.
+  { "is open" => 2, "was closed" => 0 }.each do |request, code|
+    it "resets a complete response whose body fails to close with code #{code} if the request #{request}" do
+      reactor do |task|
+        bound, socket, raw = socket_pair
+        client, connection = owned_pair(task, socket, raw)
+        resets = []
+        client.define_singleton_method(:receive_reset_stream) { |frame| resets << frame.unpack }
+        body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+        body.define_singleton_method(:close) { |_error = nil| raise "close failed" }
+        serving = task.async do
+          connection.each do |incoming|
+            incoming.body.close if code.zero?
+            Protocol::HTTP::Response[200, {}, body]
+          end
+        end
+        send_request(client, "/page", [])
+        wait_until(task, "the reset") { resets.any? }
+        expect(resets).to eq([code])
+      ensure
+        serving&.stop
+        connection&.close
+        client&.close
+        AsyncHelpers::INTERNAL.raw_close(raw) if raw
+        bound&.close
+      end
     end
   end
 
@@ -224,12 +384,73 @@ RSpec.describe "Owned HTTP/2 adapter" do
     end
   end
 
-  it "writes no head for a response that a handler returns once retirement started" do
+  %w[GET HEAD].each do |method|
+    it "writes no head for a #{method} response that a handler returns once retirement started" do
+      reactor do |task|
+        body = Protocol::HTTP::Body::Buffered.wrap("late")
+        error, frames = retire_during(task, body, IOError.new("retired"), method: method) { |start, _| start.call }
+        expect(error).to be_a(AsyncHelpers::INTERNAL::UnusableConnection)
+        expect(frames.grep(Protocol::HTTP2::HeadersFrame) + frames.grep(Protocol::HTTP2::DataFrame)).to eq([])
+      end
+    end
+  end
+
+  # Serves one request with the response that the block makes, and returns what
+  # its exchange finished with: whether it was delivered, and an error.
+  def exchange_result(task, resource: stand_in_resource, method: "GET")
+    bound, socket, raw = socket_pair
+    client, connection = owned_pair(task, socket, raw, resource: resource)
+    finished = Async::Promise.new
+    exchange = Struct.new(:http_status).new
+    exchange.define_singleton_method(:finish) { |completed, error = nil| finished.resolve([completed, error]) }
+    serving = task.async do
+      connection.each do |request|
+        request.stream.exchange = exchange
+        yield request, client
+      end
+    end
+    send_request(client, "/page", method: method)
+    task.with_timeout(2) { finished.wait }
+  ensure
+    serving&.stop
+    connection&.close
+    client&.close
+    AsyncHelpers::INTERNAL.raw_close(raw) if raw
+    bound&.close
+  end
+
+  # Neither the application nor the connection failed then.
+  it "reports no error for a response whose END_STREAM retirement cuts" do
     reactor do |task|
-      body = Protocol::HTTP::Body::Buffered.wrap("late")
-      error, frames = retire_during(task, body, IOError.new("retired")) { |start, _| start.call }
-      expect(error).to be_a(AsyncHelpers::INTERNAL::UnusableConnection)
-      expect(frames.grep(Protocol::HTTP2::HeadersFrame) + frames.grep(Protocol::HTTP2::DataFrame)).to eq([])
+      resource = stand_in_resource
+      result = exchange_result(task, resource: resource) do |request, _|
+        EngineProbe::Owned::ConnectionProbe.new(request.stream.connection).around_frame do |frame, write|
+          next write.call unless frame.is_a?(Protocol::HTTP2::DataFrame) && frame.end_stream?
+
+          resource.define_singleton_method(:finished?) { true }
+          raise Errno::EPIPE
+        end
+        Protocol::HTTP::Response[200, {}, ["page"]]
+      end
+      expect(result).to eq([false, nil])
+    end
+  end
+
+  # The close of a HEAD response's body, before the HEADERS, waits for the reset.
+  it "reports no error for a response whose stream the client resets before it starts" do
+    reactor do |task|
+      result = exchange_result(task, method: "HEAD") do |request, client|
+        stream = request.stream
+        body = Protocol::HTTP::Body::Buffered.wrap("page")
+        body.define_singleton_method(:close) do |_error = nil|
+          reset = Protocol::HTTP2::ResetStreamFrame.new(stream.id)
+          reset.pack(Protocol::HTTP2::Error::CANCEL)
+          client.write_frame(reset)
+          Async::Task.current.yield until stream.closed?
+        end
+        Protocol::HTTP::Response[200, {}, body]
+      end
+      expect(result).to eq([false, nil])
     end
   end
 

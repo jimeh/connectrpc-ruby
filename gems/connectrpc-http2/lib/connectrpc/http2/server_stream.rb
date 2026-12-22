@@ -66,8 +66,9 @@ module ConnectRPC
       end
 
       # Returns once all of `bytes` is in the socket. `timeout` bounds each wait
-      # for the peer to take more, not the writing of a frame: see
-      # Limits#frame_write_timeout.
+      # for the peer to take more: from the first moment without credit until a
+      # frame goes out, also when other streams take the credit in between. It
+      # never ends the writing of a frame: see Limits#frame_write_timeout.
       def write(bytes, end_stream: false, timeout: nil)
         Timing.check(timeout, :timeout)
         # The caller may change its string while this waits for credit, and
@@ -182,22 +183,32 @@ module ConnectRPC
 
       # Writes one frame of `bytes` from `offset` on and returns its size. A
       # sibling can take the connection's credit before it is this writer's turn.
-      # It then waits again, with the same deadline.
-      def write_data(bytes, offset, ended, timeout) # rubocop:disable Metrics/AbcSize -- one loop
+      # It then waits again, with the same bound.
+      def write_data(bytes, offset, ended, timeout) # rubocop:disable Metrics -- one loop with its bound
         ready = -> { model.send_credit?(@state) || !@state.sending? }
-        deadline = nil
+        bound = nil
         loop do
-          frame = transmit { model.commit_data(@state, bytes, offset, end_stream: ended) } if ready.call
+          frame = transmit(bound) { model.commit_data(@state, bytes, offset, end_stream: ended) } if ready.call
           return frame.length if frame
 
-          deadline ||= @engine.sends.deadline(timeout)
-          @engine.credit_waiting(self) unless ready.call
-          @engine.sends.wait(deadline, &ready) or raise TimeoutError, "The peer did not take more content in time"
+          if timeout && !bound
+            bound = Timing::Bound.new(@engine.clock, timeout, &ready)
+            bound.start
+          end
+          await_credit(bound, ready)
         end
+      ensure
+        bound&.stop
       end
 
-      def transmit(&)
-        @engine.transmit(self) { check(&) }
+      def await_credit(bound, ready)
+        @engine.credit_waiting(self) unless ready.call
+        @engine.sends.wait(condition: bound&.condition) { ready.call || bound&.expired? }
+        raise bound.error unless ready.call
+      end
+
+      def transmit(bound = nil, &)
+        @engine.transmit(self, bound) { check(&) }
       rescue *Transport::ERRORS
         # The write failed. If it was the stream's last frame, only the
         # connection has the error.

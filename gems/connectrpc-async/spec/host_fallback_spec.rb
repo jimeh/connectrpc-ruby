@@ -167,7 +167,7 @@ RSpec.describe "Host native fallback" do
   # rack.response_finished callbacks, so ConnectRPC::Rack finishes aborted.
   [
     [Protocol::HTTP2::Error::CANCEL, Protocol::HTTP2::Error::CANCEL],
-    # A NO_ERROR reset closes the stream without an error of its own.
+    # A NO_ERROR reset closes the stream without an error of its own today.
     [Protocol::HTTP2::Error::NO_ERROR, Protocol::HTTP2::Error::STREAM_CLOSED]
   ].each do |code, reported|
     it "closes an unsent fallback body with an error when the client resets with code #{code} first" do
@@ -194,7 +194,7 @@ RSpec.describe "Host native fallback" do
         wait_until(task, "fallback body close") { !closes.empty? }
         expect(closes.size).to eq(1)
         expect(closes.first).to be_a(Protocol::HTTP2::StreamError)
-        expect(closes.first.code).to eq(reported)
+        expect(closes.first.code).to eq(engine_change?("peer-reset-code") ? code : reported)
       ensure
         call&.stop
         connection&.close
@@ -251,6 +251,38 @@ RSpec.describe "Host native fallback" do
           clock.advance(1)
           wait_until(task, "CANCEL") { client.wire.resets[stream] == KeepaliveClient::CANCEL }
           expect(resource).not_to be_finished
+        end
+      end
+    end
+
+    # The CANCEL that follows the first expiry wakes the second reader.
+    it "gives every reader of a request body that stalled for 60 s the same timeout" do
+      reactor do |task|
+        bodies = Async::Queue.new
+        done = Async::Promise.new
+        fallback = lambda do |request|
+          bodies.enqueue(request.body)
+          done.wait
+          nil
+        end
+        with_fallback_host(task, fallback) do |client, clock, _|
+          raw_headers(client, client.connection.next_stream_id, request_headers("/page"))
+          body = bodies.dequeue
+          read = lambda do
+            body.read
+          rescue StandardError => e
+            e
+          end
+          readers = [60, 90].map do |due|
+            clock.advance(30) if due == 90
+            task.async { read.call }.tap { await_due(task, clock, due) }
+          end
+          clock.advance(30)
+          first, *others = [*readers.map(&:wait), read.call]
+          expect(first.class.name).to eq("ConnectRPC::Async::Internal::RequestBodyTimeout")
+          expect(others).to all(be(first))
+        ensure
+          done.resolve(true)
         end
       end
     end

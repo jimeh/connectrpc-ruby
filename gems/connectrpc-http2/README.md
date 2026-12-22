@@ -79,7 +79,10 @@ If the content ended short of its `content-length`, `read` raises
 `trailers`. The stream goes on, so the block can still respond.
 
 `timeout:` bounds a wait for the peer and raises `ConnectRPC::HTTP2::TimeoutError`.
-For `write` that is each wait until the peer takes more content.
+For `write` that is each wait for the peer to take more content: from the first
+moment without flow-control credit until a frame goes out, also when other streams
+of the connection take the credit in between. A frame that is being written is never
+cut by it.
 
 `outcome` says how the stream ended, as far as that is known. `wait` returns it
 once the stream closed and its last frame was written or dropped.

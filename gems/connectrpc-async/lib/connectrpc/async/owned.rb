@@ -7,8 +7,7 @@ module ConnectRPC
         # The server role on the connectrpc-http2 engine, loaded only when
         # CONNECTRPC_ASYNC_H2_ENGINE=owned (docs/plans/http2-engine.md). It
         # implements the seam above in terms of ServerConnection and ServerStream.
-        # Not yet here: HEAD, gRPC-Web, the Rack fallback's delivery order and body
-        # timeouts with today's deadlines.
+        # Not yet here: gRPC-Web, and what the plan's phase 2b still lists.
         #
         # Engine callbacks never yield, so whatever may wait runs in a task:
         # refuse_admission, violate and stopping an output task in the work task,
@@ -107,6 +106,7 @@ module ConnectRPC
               @admission = admission
               @io = io
               @live = {}
+              @closers = {}.compare_by_identity
               @work = ::Async::Queue.new
               @end = ::Async::Promise.new
               @observer = Internal.engine_observer
@@ -186,6 +186,14 @@ module ConnectRPC
               @h2.open? ? @live.each_value.count(&:open?) : 0
             end
 
+            # Whether that is above zero. The host asks after each change, so this
+            # stops at the first open stream.
+            def open_streams?
+              return true if @lost && !@decided
+
+              @h2.open? && @live.each_value.any?(&:open?)
+            end
+
             def busy? = @h2.stream_count.positive? || !@h2.writers.empty? || !output_tasks.empty?
 
             def cancel_processing
@@ -196,7 +204,19 @@ module ConnectRPC
               @live.values.filter_map { |stream| stream.output_task unless stream.output_task&.finished? }
             end
 
-            def writer_tasks = [*@h2.writers, *@h2.tasks]
+            def writer_tasks = [*@h2.writers, *@h2.tasks, *@closers.keys]
+
+            # Runs a response body's close on the current dispatch worker. That
+            # counts as a writer, so retirement forces a cancel that the close
+            # defers.
+            def closing
+              worker = ::Async::Task.current
+              @closers[worker] = true
+              yield
+            ensure
+              @closers.delete(worker)
+            end
+
             # Lasts until the resource knows what the end of the connection means.
             def reader_task = @reader_task || @h2.reader
 
@@ -224,6 +244,9 @@ module ConnectRPC
             # Whether the host started retirement, which fails the socket first. The
             # engine only learns of that when it uses the socket, or from close!.
             def retired? = !!@resource&.finished? || !!@resource&.raw_failed?
+
+            # Whether retirement had started when the engine's connection ended.
+            def ended_by_retirement? = !!@ended_by_retirement
 
             # For a connection without a host; see the spec probe.
             def close(error = nil) = @h2.close(error)
@@ -260,6 +283,7 @@ module ConnectRPC
             # connection then. The engine's reader can go on before the reader task
             # runs, so what it knows is noted here.
             def ended(error)
+              @ended_by_retirement = retired?
               lost = @live.each_value.any?(&:open?)
               unless goaway_received? && !lost
                 reason = Owned.error(error) || EOFError.new("The peer closed the connection")
@@ -275,7 +299,7 @@ module ConnectRPC
             def reset_received(stream_id, code)
               stream = @live[stream_id]
               if stream&.closed?
-                stream.settled!
+                stream.late_reset(code)
                 @resource&.changed
                 stream = nil
               end
@@ -365,9 +389,8 @@ module ConnectRPC
                     stream.exchange.http_status = response&.status if stream.exchange
                     settle_progress
                     unless stream.closed?
-                      delivered = response
-                      response = nil
-                      written = stream.respond(delivered, request.head?)
+                      stream.respond(response, request.head?)
+                      written = true
                     end
                   end
                 end
@@ -378,7 +401,7 @@ module ConnectRPC
 
                 stream.fail(e)
               ensure
-                finish_request(stream, request, response, written, error, refused)
+                finish_request(stream, request, (response unless stream.body_taken?), written, error, refused)
               end
             end
 
@@ -573,10 +596,12 @@ module ConnectRPC
               chunk
             end
 
-            # Ends the body with the stream's `error`; returns it.
+            # Ends the body with the stream's `error`, unless another reader
+            # already did with its own. Returns the one that counts.
             def failed(error)
               @stream = nil
-              @error = error
+              @error ||= error
+              @error
             end
 
             def close(error = nil)
@@ -602,11 +627,16 @@ module ConnectRPC
               length = engine.headers.assoc("content-length")&.last
               @declared_length = Integer(length, 10) if length
               @grpc = GRPCFields.content_type(engine.headers.assoc("content-type")&.last) == :grpc
-              engine.on_reset do
+              engine.on_reset do |code|
+                # Also once END_STREAM is committed, when the outcome does not tell.
+                @reset ||= Owned.error(peer_reset(code)) unless end_stream_sent?
                 settled!
                 cancel_processing
               end
-              engine.on_end { reject_trailers } if @grpc
+              engine.on_end do
+                @request_ended = true
+                reject_trailers if @grpc
+              end
               engine.on_close { |outcome| closed(outcome) }
             end
 
@@ -614,13 +644,14 @@ module ConnectRPC
             def grpc? = @grpc
             def closed? = @closed
 
-            # Until its last frame is written, unless the peer reset it.
+            # Until its last frame is written, unless the peer reset it. After an
+            # END_STREAM with the request still open, that is our reset.
             def open?
               return true unless @closed
               return false if @settled
 
               outcome = @engine.outcome
-              !outcome.end_written? && !outcome.reset_written?
+              !outcome.reset_written? && !(@request_ended && outcome.end_written?)
             end
 
             # Waits until the last frame of a closed stream is written or dropped.
@@ -632,7 +663,16 @@ module ConnectRPC
             # The peer waits for no more frames of this stream.
             def settled! = @settled = true
 
-            def end_stream_sent? = @engine.outcome.end_written?
+            # The peer's reset of a closed stream, which `on_reset` leaves out after
+            # our own. It still cut off an END_STREAM that is being written.
+            def late_reset(code)
+              outcome = @engine.outcome
+              @reset ||= Owned.error(peer_reset(code)) if outcome.result == :complete && !outcome.end_written?
+              settled!
+            end
+
+            # Whether END_STREAM was written before any peer reset.
+            def end_stream_sent? = !@reset && @engine.outcome.end_written?
             def processing_cancellation = @cancellation&.token
             def detach_cancellation = @cancellation = nil
 
@@ -651,7 +691,11 @@ module ConnectRPC
             def input_stalled = @engine.reset(CODES::CANCEL)
 
             def finish_input(_input, error)
-              error ? @engine.reset(CODES::INTERNAL_ERROR) : @engine.close_read
+              @input_closed = error.nil?
+              return @engine.reset(CODES::INTERNAL_ERROR) if error
+
+              @engine.close_read
+              reset_if_finished
             rescue HTTP2::Error
               nil
             end
@@ -678,44 +722,48 @@ module ConnectRPC
               trailers unless chunk
               chunk
             rescue HTTP2::TimeoutError
+              # First, as the reset runs listeners, which can read the body.
+              error = @input.failed(RequestBodyTimeout.new("HTTP/2 request body made no progress within " \
+                                                           "request_body_timeout"))
               input_stalled
-              raise @input.failed(RequestBodyTimeout.new("HTTP/2 request body made no progress within " \
-                                                         "request_body_timeout"))
+              raise error
             rescue HTTP2::Error => e
               raise @input.failed(engine_error(e))
             end
 
-            # The head, and the body in an output task this one waits for.
-            # Returns whether END_STREAM was committed. The body closes whatever
-            # happens.
+            # Writes the response: the head, and then the body in an output task that
+            # this one waits for. Until `body_taken?`, closing the body is left to
+            # the caller, whatever raises here. A stream that closes before its
+            # response starts is no failure.
             def respond(response, head)
-              return write_head([[":status", "500"]], true) if response.nil?
+              return start_response([[":status", "500"]], true) if response.nil?
 
               body = response.body
               fields = [[":status", response.status.to_s]]
               length = body&.length
               fields << ["content-length", length.to_s] if length
-              unless body && !head
-                response.close
-                return write_head(fields + Owned.fields(response.headers.header), true)
+              header = response.headers.header
+              if body.nil? || head
+                check_writable
+                close_on_worker { response.close }
+                # Read only now, as the close can add fields.
+                return start_response(fields + Owned.fields(header), true)
               end
 
               trailer = response.headers.trailer!
-              begin
-                write_head(fields.concat(Owned.fields(response.headers.header)), false)
-              rescue Exception => e # rubocop:disable Lint/RescueException -- the body still closes
-                body.close(e)
-                raise
-              end
-              @closing = ::Async::Promise.new
-              @output_task = ::Async::Task.new(::Async::Task.current, finished: false) { output(body, trailer) }
-              @output_task.run
-              @output_task.wait
-              @ended_write
+              start_response(fields + Owned.fields(header), false)
+              return close_on_worker { body.close(unsent_error) } if @closed
+
+              run_output(body, trailer)
             end
+
+            # Whether the response's body has left the dispatch worker: its output
+            # owns it, or its close has started.
+            def body_taken? = !!@body_taken
 
             def refuse = @engine.reset(CODES::CANCEL)
 
+            # Ends the stream with a reset, unless it is closed.
             def fail(error)
               code = if @grpc && error.is_a?(ConnectRPC::Error) && error.code == "resource_exhausted"
                        CODES::ENHANCE_YOUR_CALM
@@ -727,9 +775,24 @@ module ConnectRPC
               nil
             end
 
-            def unsent_error
-              @close_error || @connection.resource&.retirement_error ||
+            # Why a response that this stream did not carry was not sent: what ended
+            # the stream or its connection, or else the `failure` to end it.
+            def unsent_error(failure = nil)
+              unsent_cause || (failure unless @closed) ||
                 ::Protocol::HTTP2::StreamClosed.new("HTTP/2 stream closed before the response was sent")
+            end
+
+            # The peer's reset, the error of the retiring connection, or the
+            # stream's own. The outcome can gain that one after the stream closed,
+            # when writing its last frame fails.
+            def unsent_cause
+              return @reset if @reset
+
+              outcome = @engine.outcome
+              undecided = !@closed || outcome.result == :complete
+              return @connection.resource&.retirement_error if @retired || (undecided && @connection.retired?)
+
+              outcome.error && Owned.error(outcome.error)
             end
 
             # Releases the engine stream, and returns whether its RST_STREAM,
@@ -737,7 +800,7 @@ module ConnectRPC
             def finish(refused)
               @engine.close
               outcome = @engine.wait
-              refused ? outcome.reset_written? : outcome.end_written?
+              refused ? outcome.reset_written? : end_stream_sent?
             rescue HTTP2::Error
               false
             end
@@ -804,43 +867,79 @@ module ConnectRPC
               check_writable
               check_grpc(fields)
               @engine.write_headers(fields, end_stream: ended)
-              @ended_write = ended
+              reset_if_finished if ended
             rescue HTTP2::Error => e
               raise engine_error(e)
             end
 
+            def start_response(fields, ended)
+              write_head(fields, ended)
+            rescue StandardError
+              raise unless @closed && %i[peer_reset local_reset].include?(@engine.outcome.result)
+            end
+
+            # Once END_STREAM is written and the application has closed the
+            # request, the client need not send the rest of it.
+            def reset_if_finished
+              @engine.reset(CODES::NO_ERROR) if @input_closed && @engine.outcome.end_written?
+            end
+
+            def close_on_worker(&)
+              @body_taken = true
+              @connection.closing(&)
+            end
+
+            def run_output(body, trailer)
+              @closing = ::Async::Promise.new
+              task = ::Async::Task.new(::Async::Task.current, finished: false) { output(body, trailer) }
+              @body_taken = true
+              @output_task = task
+              task.run
+              task.wait
+            end
+
+            # A body that fails closes with its failure before the stream is reset.
+            # One that ends closes after END_STREAM, and learns whether that was
+            # written.
             def output(body, trailer)
               while (chunk = body.read)
                 write(chunk)
               end
-              # The end of a body has nothing to write on a connection that ended or
-              # retires, and is no failure, as today. The body learns why.
-              if @connection.retiring?
-                unsent = unsent_error
-              else
-                write_end(Owned.fields(trailer))
+            rescue Exception => e # rubocop:disable Lint/RescueException -- a body cut short never ends the response
+              begin
+                # A reset that came before, the output's own included, has ended the
+                # output already, so its stop, which may still be queued, must not
+                # cut the close short.
+                @stopped ||= @closed
+                close_body(body, e)
+              ensure
+                fail(e)
               end
-            rescue ::Async::Cancel, StandardError => e
+              raise
+            else
+              finish_body(body, trailer)
+              nil
+            end
+
+            # An escape of the END_STREAM write wins over one of the close.
+            def finish_body(body, trailer)
+              write_end(Owned.fields(trailer))
+            rescue Exception => e # rubocop:disable Lint/RescueException -- the body still closes before it propagates
               failure = e
               raise
             ensure
-              @closing.resolve(true)
-              if failure
-                body.close(failure.is_a?(HTTP2::Error) ? engine_error(failure) : failure)
-                fail(failure)
-              else
-                body.close(unsent)
+              begin
+                # The output has ended, so a later reset does not stop the close.
+                @stopped = true
+                close_body(body, (unsent_error(failure) unless end_stream_sent?))
+              rescue Exception # rubocop:disable Lint/RescueException -- the END_STREAM write's escape propagates instead
+                raise unless failure
               end
             end
 
-            def write_end(trailer)
-              if trailer.empty?
-                @engine.close_write
-              else
-                check_grpc(trailer)
-                @engine.write_trailers(trailer)
-              end
-              @ended_write = true
+            def close_body(body, error)
+              @closing.resolve(true)
+              body.close(error)
             end
 
             def write(chunk)
@@ -854,15 +953,35 @@ module ConnectRPC
               raise engine_error(e)
             end
 
+            # Ends the response with END_STREAM or `trailer`. A stream that closed,
+            # or a connection that retired, before that is no failure.
+            def write_end(trailer)
+              return if @closed || @connection.retiring?
+
+              if trailer.empty?
+                @engine.close_write
+              else
+                check_grpc(trailer)
+                @engine.write_trailers(trailer)
+              end
+              reset_if_finished
+            rescue HTTP2::Error => e
+              started = @engine.outcome.result == :complete
+              return if started ? @connection.ended_by_retirement? : @closed || @connection.retiring?
+
+              raise engine_error(e)
+            end
+
+            def peer_reset(code)
+              HTTP2::StreamError.new("Stream reset by the peer with code #{code}", code: code, remote: true)
+            end
+
             def check_grpc(fields)
               return unless @grpc
 
               values = {}
               fields.each { |name, value| (values[name] ||= []) << value }
               GRPCProtocol.check_fields!(values)
-            rescue ConnectRPC::Error => e
-              @engine.reset(CODES::ENHANCE_YOUR_CALM) if e.code == "resource_exhausted"
-              raise
             end
 
             # Request trailers become the request's trailing headers at its end.
@@ -912,7 +1031,6 @@ module ConnectRPC
               # closes the engine. Retirement, which ended it, is still why, and
               # may not have its error yet.
               @retired = outcome.result == :connection_lost && @connection.retired?
-              @close_error = outcome.error && Owned.error(outcome.error) unless @retired
               # A lost one is still there when the connection reports its end.
               @connection.forget(self) unless @accepted || outcome.result == :connection_lost
               return if outcome.result == :complete

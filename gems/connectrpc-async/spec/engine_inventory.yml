@@ -37,6 +37,10 @@ changes:
     A peer's RST_STREAM before its END_STREAM, NO_ERROR included, ends the
     request body with that StreamError on the owned engine, which drops the
     bytes not read yet (D9). Today the reader gets them and then EOF.
+  peer-reset-code: >-
+    A response body that a peer's NO_ERROR reset left unsent closes with a
+    StreamError of that code on the owned engine, which keeps the reset's own
+    code. Today it gets StreamClosed, whose code is STREAM_CLOSED.
   connection-credit: >-
     The owned engine sends a connection window above the RFC's 65,535 in a
     WINDOW_UPDATE at once, the byte that reaches 65,536 included, as grpc-go
@@ -183,21 +187,18 @@ files:
     role: server
     peer: async-http
     engine: any
+    prototype: true
     except:
       - { match: "interrupts a deferring close that starts once retirement ends a wait", peer: raw }
-      - { match: "interrupts a deferring fallback body close within close(grace:)", prototype: true }
-      - { match: "interrupts a deferring fallback body close when the session owner is cancelled", prototype: true }
-      - { match: "releases the admission slot of a deferring fallback body close once", prototype: true }
-      - { match: "forces a body close that already deferred a cancellation only once", prototype: true }
-      - { match: "interrupts a deferring close that starts once retirement ends a body read", prototype: true }
-      - { match: "waits for the cleanup of a close that starts once retirement ends a body read", prototype: true }
   fallback_delivery_window_spec.rb:
     role: server
     peer: async-http
     engine: any
+    prototype: true
     except:
       - { match: "closes a fallback body that timed", peer: raw }
-      - { match: "holds a fallback's slot while its body closes after END_STREAM", prototype: true }
+      - { match: "lets the close of a body that", peer: raw }
+      - { match: "resets around the close", peer: raw }
   get_spec.rb: { role: both, peer: own, engine: any }
   grpc_blocked_io_spec.rb: { role: both, peer: own, engine: any }
   grpc_bounds_spec.rb: { role: both, peer: own, engine: any }
@@ -277,8 +278,10 @@ files:
     role: server
     peer: async-http
     engine: any
+    prototype: true
     except:
-      - { match: "Host native fallback rejects a non-callable", role: none, peer: none, engine: none }
+      - { match: "Host native fallback rejects a non-callable", role: none, peer: none, engine: none, prototype: false }
+      - { match: "when the client resets with code 0 first", change: peer-reset-code }
       - { match: "routes RPC to core and every", role: both, peer: own }
       - { match: "Host native fallback fails only a", role: both, peer: own }
       - { match: "Host native fallback response write progress", peer: raw }
@@ -526,9 +529,7 @@ files:
     role: server
     peer: raw
     engine: any
-    except:
-      - { match: "preserves both windows on peer reset", prototype: true }
-      - { match: "preserves both windows on output stop", prototype: true }
+    prototype: true
   server_keepalive_spec.rb:
     role: server
     peer: raw
@@ -541,8 +542,6 @@ files:
       - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none, prototype: false }
       - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none, prototype: false }
       - { match: "refuses a stream at HEADERS, before reading its DATA", change: connection-credit }
-      # Phase 2b's: today's rule for siblings that share the connection's credit.
-      - { match: "keeps a wait's bound when a sibling spends", prototype: false }
   server_request_fields_spec.rb: { role: server, peer: raw, engine: any }
   server_stream_end_spec.rb: { role: server, peer: raw, engine: any, prototype: true }
   soak_harness_spec.rb:

@@ -39,7 +39,7 @@ module EngineProbe
     # the peer's GOAWAY ended with no stream open.
     ANSWERS_GOAWAY = true
     # The approved changes of engine_inventory.yml that this engine makes.
-    CHANGES = %w[content-length peer-reset-discard connection-credit credit-coalescing].freeze
+    CHANGES = %w[content-length peer-reset-discard peer-reset-code connection-credit credit-coalescing].freeze
     # The request whose HEADERS `server_stream` writes for its peer.
     REQUEST = [[":method", "POST"], [":scheme", "http"], [":authority", "localhost"], [":path", "/"]].freeze
 
@@ -187,8 +187,9 @@ module EngineProbe
       end
 
       # Every way to a frame: what a response writes, by the adapter and by the
-      # engine's stream under it, and the host's control frames. None of the
-      # frames reaches the socket. A write is refused with what ended the
+      # engine's stream under it, and the host's control frames. The adapter's
+      # end of a response is left out, as it does nothing after retirement.
+      # None of the frames reaches the socket. A write is refused with what ended the
       # connection, such as the socket's error.
       def late_write(stream)
         started = []
@@ -333,7 +334,6 @@ module EngineProbe
         head = [[":status", "200"]]
         trailer = [%w[x-late 1]]
         [-> { stream.send(:write_head, head, false) }, -> { stream.send(:write, "late") },
-         -> { stream.send(:write_end, trailer) }, -> { stream.send(:write_end, []) },
          -> { stream.engine.write_headers(head) }, -> { stream.engine.write("late") },
          -> { stream.engine.write_trailers(trailer) }, -> { stream.engine.close_write },
          -> { @connection.send_ping("too late") }, -> { @connection.goaway("late").wait or raise IOError, "dropped" }]
@@ -435,9 +435,10 @@ module EngineProbe
       def stop_output = @stream.stop_output
       def output_body = OUTPUTS[@stream]
 
-      # The adapter's error for the outcome the stream closed with, or nil.
+      # What an unsent response body would close with once the stream closed, or
+      # nil.
       def on_closed(&block)
-        hook { define_method(:closed) { |outcome| super(outcome).tap { block.call(@close_error) } } }
+        hook { define_method(:closed) { |outcome| super(outcome).tap { block.call(unsent_cause) } } }
       end
 
       def on_dispatched(&block) = hook { define_method(:dispatched!) { super().tap { block.call } } }

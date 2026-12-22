@@ -465,6 +465,7 @@ module ConnectRPC
         end
 
         def open_stream_count = streams.size
+        def open_streams? = !streams.empty?
 
         # Work that a dead peer would leave stuck: open streams, frame writers
         # and guard waiters, or stream output still finishing a frame.
@@ -2429,7 +2430,7 @@ module ConnectRPC
         end
 
         def empty?
-          (!@connection || @connection.open_stream_count.zero?) && @tasks.all?(&:finished?)
+          !@connection&.open_streams? && @tasks.all?(&:finished?)
         end
 
         def finished? = @aborted
@@ -2456,7 +2457,7 @@ module ConnectRPC
         # which the reader decides before anything else runs.
         def outlives_peer?(error)
           return false if @raw_failed
-          return false unless @drain_running && !@finishing && !@aborted && @connection.open_stream_count.zero?
+          return false unless @drain_running && !@finishing && !@aborted && !@connection.open_streams?
           return false if @upkeep&.violated?
 
           case error
