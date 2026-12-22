@@ -33,11 +33,12 @@ Windows job wait for other jobs, because they need the cross-built gems:
 | OpenTelemetry integration/package | 3.4.12, 4.0.9 | `mise run otel:verify` |
 | Prometheus metrics | 3.4.12, 4.0.9 | `mise run prometheus:verify` |
 | Yabeda metrics | 3.4.12, 4.0.9 | `mise run yabeda:verify` |
-| Health service | 3.4.12, 4.0.9 | `mise run health:verify` |
+| Health service | 3.4.12, 4.0.9 | `mise run health:verify`, then `health:interop` on the owned HTTP/2 engine |
 | Sentry tracing | 3.4.12, 4.0.9 | `mise run sentry:verify` |
 | HTTP/2 engine | 3.4.12, 4.0.9 | `mise run http2:verify`, `mise run http2:interop`, `mise run http2:h2spec` |
-| Async on the owned HTTP/2 engine (non-gating) | 3.4.12, 4.0.9 | `mise run async:test:owned`, `mise run async:h2spec:owned` |
-| Browser gRPC-Web | 3.4.12, 4.0.9 | `mise run browser:verify`, then `async:conformance:web`, `falcon:conformance:web` and `rack:conformance:web` |
+| Async on the owned HTTP/2 engine | 3.4.12, 4.0.9 | `mise run async:test:owned`, `mise run async:h2spec:owned`, `async:conformance server`, `async:conformance:grpc server`, `async:conformance:web`, `async:interop`, `async:interop:streaming`, `async:interop:grpc`, `async:interop:keepalive` |
+| Falcon on the owned HTTP/2 engine | 3.4.12, 4.0.9 | `mise run falcon:test:owned`, `mise run falcon:h2spec:owned`, `falcon:conformance`, `falcon:conformance:grpc`, `falcon:conformance:web`, `falcon:interop`, `falcon:interop:streaming`, `falcon:interop:grpc` |
+| Browser gRPC-Web | 3.4.12, 4.0.9 | `mise run browser:verify`, then `browser:test` on the owned HTTP/2 engine, `async:conformance:web`, `falcon:conformance:web` and `rack:conformance:web` |
 | Runnable examples | 4.0.9 | `mise run example:verify` |
 | Hyper specs, interop and package | 3.4.12, 4.0.9 | `mise run hyper:verify` |
 | Hyper MSRV | 3.4.12 | `mise run hyper:msrv` (Rust 1.85.0) |
@@ -139,8 +140,9 @@ as a `.github/` path.
 The HTTP/2 engine's release PR needs no such set. It changes the engine's own
 manifest, which has a path rule, and its changelog and version file, which are
 package files. Together they run Static, Specs, RBS, HTTP/2 engine and the jobs
-that name the engine, now `async_owned`. The Async bundle has the engine as a
-path gem that only `CONNECTRPC_ASYNC_H2_ENGINE=owned` loads, so
+that name the engine: `async_owned`, `falcon_owned`, `health` and
+`browser_grpc_web`. The Async, Falcon, OpenTelemetry and health bundles have the
+engine as a path gem that only `CONNECTRPC_ASYNC_H2_ENGINE=owned` loads, so
 `CIScope::OPT_IN_PATHS` keeps an engine change from selecting every Async
 dependent.
 
@@ -237,14 +239,15 @@ repository activity.
 
 [The h2spec workflow](../.github/workflows/h2spec.yml) runs only on manual
 dispatch with read-only contents access. Each Ubuntu job runs `mise run h2spec`
-for both hosts over h2c and TLS. The Ruby 3.4.12 and 4.0.9 jobs use independent
-backend bundles, a 15-minute timeout and `fail-fast: false`. This workflow is
+for both hosts over h2c and TLS. There is one job for each HTTP/2 engine on Ruby
+3.4.12 and 4.0.9, with independent backend bundles, a 15-minute timeout and
+`fail-fast: false`. This workflow is
 outside the pull request and push gates.
 
 Even on failure, each job checks for unexpected workspace changes and uploads
-`vendor/h2spec/<Ruby>/` as `h2spec-ruby-<Ruby>` for 14 days. A green job means
+`vendor/h2spec/<Ruby>/` as `h2spec-ruby-<Ruby>-<engine>` for 14 days. A green job means
 the exact pass and failure sets matched. On drift, compare the observed JSON
-and raw logs across both artifacts before considering a
+and raw logs across the artifacts before considering a
 [baseline update](development.md#http2-conformance-baseline).
 
 ## Lifecycle campaign
@@ -653,13 +656,15 @@ The gem is unreleased, so it has no `floors` leaf. It is a
 [release unit](releasing.md#release-units) of its own whose releases are off, and
 `rbs:package` checks its installed signatures without core.
 
-The `async_owned` job runs the Async server prototype's specs
-(`async:test:owned`) and h2spec (`async:h2spec:owned`) on the owned engine, once
-per pinned Ruby, with the Async bundle. Both steps continue on error: a
-summary step writes their outcomes to the job summary and a warning for each
-one that failed, and the job passes. Setup, cancellation and the clean
-workspace check still fail it. The lane becomes required after phase 2b of
-[the engine plan](plans/http2-engine.md#phases-2a-and-2b-server-parity).
+The `async_owned` and `falcon_owned` jobs run each host's server role on the
+owned engine, once per pinned Ruby, with that host's bundle: the specs that the
+engine serves, h2spec, conformance and Go interoperability. They are required
+like every other job. `CONNECTRPC_ASYNC_H2_ENGINE=owned` is set for the whole
+job. They are jobs of their own, not a matrix dimension of the Async and Falcon
+jobs, so that an engine change does not run those on the default engine as well.
+The `health` and `browser_grpc_web` jobs run their HTTP/2 hosts on the owned
+engine in one more step each. [The engine plan](plans/http2-engine.md#d8-migration)
+has the reasons.
 
 ## Optional Sentry lane
 

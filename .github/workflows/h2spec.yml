@@ -16,15 +16,17 @@ env:
 
 jobs:
   h2spec:
-    name: h2spec / Ruby ${{ matrix.ruby }}
+    name: h2spec on the ${{ matrix.engine }} engine / Ruby ${{ matrix.ruby }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     strategy:
       fail-fast: false
       matrix:
         ruby: ["3.4.12", "4.0.9"]
+        engine: [upstream, owned]
     env:
       CI_EXPECTED_RUBY_VERSION: ${{ matrix.ruby }}
+      CONNECTRPC_ASYNC_H2_ENGINE: ${{ matrix.engine }}
       BUNDLE_COOLDOWN: "3"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -51,7 +53,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: h2spec-ruby-${{ matrix.ruby }}
+          name: h2spec-ruby-${{ matrix.ruby }}-${{ matrix.engine }}
           path: vendor/h2spec/${{ matrix.ruby }}/
           if-no-files-found: error
           retention-days: 14
