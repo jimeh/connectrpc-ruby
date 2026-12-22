@@ -1633,10 +1633,13 @@ assigned; `write_headers` then raises `UnavailableError` and the result is
 
 `admit`, `reject`, stream callbacks and observer methods must not yield, sleep
 or do IO. They may call any non-yielding method. They run after the state
-change is complete and outside the write guard, except `Observer#frame_received`
-and `#reset_received` (before the frame is applied) and `#stream_writing` (under
-the guard). Each one is isolated: if one raises, the others still run, then the
-connection fails once with `INTERNAL_ERROR`.
+change is complete and never between a frame's commit and the end of its write,
+except `Observer#frame_received` and `#reset_received` (before the frame is
+applied) and `#stream_writing` (before the write). A task that writes a frame
+runs its callbacks once the write succeeded or failed, before it hands the write
+guard to the next writer, so what one throws reaches that task. Each one is
+isolated: if one raises, the others still run, then the connection fails once
+with `INTERNAL_ERROR`.
 
 - `admit.(stream)` only decides. It runs at HEADERS time for a valid head
   within every limit. False refuses; the refusal is committed before any other
@@ -2023,7 +2026,7 @@ behind the seam.
   - The error that closed a stream is kept apart from its outcome. After an
     early response the outcome stays `:complete`, but `read` still raises.
   - Application callbacks run from one queue per connection after the model's
-    step, never under the guard. When one raises, the others still run.
+    step, never while a frame is written. When one raises, the others still run.
   - `accept` retires the connection once the client sent GOAWAY and no stream is
     left, with a GOAWAY of its own. Until then, streams that the client still
     opens are served, as in x/net.
@@ -2296,14 +2299,27 @@ behind the seam.
   engine's `Limits` did not have: keepalive's `control_timeout`, and 100 ms for a
   control frame's own write ([D4](#d4-flow-control-and-write-scheduling)).
 - **The end of a connection in a drain (2a).** A drain is clean only if the peer
-  left and lost nothing, with today's verdict as the reference. A stream is open
-  until its last frame is written. An end that the engine's reader found reaches
+  left and lost nothing, with today's verdict as the reference. The adapter
+  notes the first event that ends the connection, with whether it cut off any
+  work, and no later event changes that. A GOAWAY with an error code during a
+  drain is such an event, and there any work that is left counts, such as a
+  handler or its cleanup. A stream is open until its last frame is written, and a
+  peer that sent GOAWAY has left once no stream is open, also if the drain starts
+  only after that. An end that the engine's reader found reaches
   `Resource#abort` from the adapter's reader task, which `abort` takes for the
   peer leaving. A failure of ours, such as a write bound or a failed write,
   reaches it from a task of its own. After a peer's GOAWAY that ends a drain, the
   adapter stops only the engine's reader, so a control frame that is being
   written finishes, or fails at its own bound; today's has only the drain's
   grace left then. Differences from today's:
+  - A GOAWAY with an error code ends today's connection at once. The owned engine
+    still serves the streams that are open. If it came before the drain, today's
+    drain has nothing left to do and reports true, where the owned one still
+    waits for those streams, and reports false if the connection's end cuts one
+    off.
+  - After a failed write, the engine ignores a GOAWAY that it still reads. If that
+    has an error code and only a handler's cleanup is left, the drain reports
+    true where today's reports false. Accepted, as the peer lost nothing.
   - After a failed write, the engine reads what the peer sent before it left only
     to learn which streams that opened. A stream that the peer opened and then
     reset there, or opened after one PING too many, still counts as lost, so the
@@ -2377,8 +2393,8 @@ behind the seam.
   | 2b | A forbidden request trailer is dropped, not reset | 1 | 1 | `server_request_fields_spec.rb` |
   | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | 2 | `backend_headers_spec.rb` |
 
-  2a leaves 38 of the 862 failing, the same ones on both Rubies. It also adds 12
-  shared examples, which pass on both engines, so the set is now 874. It fixed the 33
+  2a leaves 38 of the 862 failing, the same ones on both Rubies. It also adds 19
+  shared examples, which pass on both engines, so the set is now 881. It fixed the 33
   examples of its own rows and 17 of 2b's: 11 of the body timeouts, five of the
   retirement and one admission example. The body timeout examples depend neither
   on the shorter control bounds nor on the control writer waking before the
@@ -2398,7 +2414,7 @@ behind the seam.
     is 2b's to decide.
   - `host_fallback_spec.rb:173`: the adapter reports a peer's NO_ERROR reset
     of an unsent body as code 0; today's engine reports STREAM_CLOSED (5).
-  - `support/server_keepalive_examples.rb:1833`: at HEADERS refusal the
+  - `support/server_keepalive_examples.rb:1989`: at HEADERS refusal the
     owned engine returns 40,000 bytes of connection credit where today's
     returns 32,768, which fits the approved `connection-credit` change if Jim
     extends it.

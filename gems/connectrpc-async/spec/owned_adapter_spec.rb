@@ -14,7 +14,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
     resource.define_singleton_method(:changed) { progress.signal }
     resource.define_singleton_method(:abort) { |error = nil, **| aborted.resolve(error) unless aborted.resolved? }
     %i[track maintain].each { |name| resource.define_singleton_method(name) { |task, **| task } }
-    %i[finished? finishing? outlives_peer? peer_departed?].each do |name|
+    %i[finished? finishing? outlives_peer? peer_departed? draining].each do |name|
       resource.define_singleton_method(name) { |*| false }
     end
     %i[retirement_error upkeep frame_read stream_opened ping_acknowledged].each do |name|
@@ -170,6 +170,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
       resource.define_singleton_method(:peer_departed!) { departed = true }
       resource.define_singleton_method(:peer_departed?) { departed }
       resource.define_singleton_method(:finishing?) { departed }
+      resource.define_singleton_method(:draining) { true }
       client, connection = owned_pair(task, socket, raw, resource: resource, clock: clock)
       serving = task.async { connection.each { nil } }
       gate = FrameGate.new(socket, frame_type: Protocol::HTTP2::ResetStreamFrame::TYPE)

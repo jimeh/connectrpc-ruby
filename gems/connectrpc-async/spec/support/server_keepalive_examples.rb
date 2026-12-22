@@ -1555,6 +1555,162 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       end
     end
 
+    # Resets the client's TCP connection, and waits for that without consuming
+    # the error, so that the server's next read raises it.
+    def reset_unread(task, fixture)
+      fixture.client.raw.setsockopt(Socket::Option.linger(true, 0))
+      AsyncHelpers::INTERNAL.raw_close(fixture.client.raw)
+      wait_until(task, "server socket reset") do
+        fixture.resource.raw.getpeername.nil?
+      rescue Errno::ENOTCONN
+        true
+      end
+    end
+
+    # What the peer does next cannot undo that. The reader sees both at once.
+    { "resets the connection" => ->(task, fixture) { reset_unread(task, fixture) },
+      "sends another without one" => ->(_, fixture) { send_goaway(fixture.client) } }.each do |follows, act|
+      it "fails a drain with post-delivery work left when the peer's GOAWAY has an error code and it then #{follows}" do
+        reactor do |task|
+          with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+            fixture.client.wire.ack_pings = false
+            release = hold_post_delivery(fixture)
+            closing = task.async { fixture.host.close(grace: 5) }
+            await_due(task, fixture.clock, 5)
+            resume = park_reader(fixture)
+            send_goaway(fixture.client, Protocol::HTTP2::Error::INTERNAL_ERROR)
+            instance_exec(task, fixture, &act)
+            resume.resolve(true)
+            wait_until(task, "the connection's end") { fixture.resource.finished? }
+            release.enqueue(true)
+            expect(closing.wait).to be(false)
+            expect(fixture.resource.peer_departed?).to be(false)
+          ensure
+            resume&.resolve(true)
+            release&.enqueue(true)
+          end
+        end
+      end
+    end
+
+    # The owned engine still lets the handler finish and answer.
+    it "fails a drain when a handler that runs at the peer's GOAWAY with an error code finishes" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+          client = fixture.client
+          client.wire.ack_pings = false
+          id = client.connection.next_stream_id
+          raw_headers(client, id, request_headers(echo_path))
+          raw_data(client, id, encoded("hold-open"), end_stream: true)
+          wait_until(task, "held call invoked") { fixture.log[:invoked].include?("hold-open") }
+          closing = task.async { fixture.host.close(grace: 5) }
+          await_due(task, fixture.clock, 5)
+          send_goaway(client, Protocol::HTTP2::Error::INTERNAL_ERROR)
+          wait_until(task, "the peer's GOAWAY") { fixture.resource.connection.goaway_received? }
+          fixture.log[:holds]["hold-open"].enqueue(true)
+          expect(closing.wait).to be(false)
+          expect(fixture.resource.peer_departed?).to be(false)
+        end
+      end
+    end
+
+    it "finishes an empty drain when the peer's GOAWAY has an error code" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+          client = fixture.client
+          client.wire.ack_pings = false
+          closing = task.async { fixture.host.close(grace: 5) }
+          await_due(task, fixture.clock, 5)
+          send_goaway(client, Protocol::HTTP2::Error::INTERNAL_ERROR)
+          expect(closing.wait).to be(true)
+          expect(fixture.resource.peer_departed?).to be(false)
+        end
+      end
+    end
+
+    # An engine can end the connection at the GOAWAY, or first give the frames
+    # it owes a bounded time.
+    it "finishes a drain that starts after an idle peer's GOAWAY, while a PING's ACK is being written" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+          resource = fixture.resource
+          gate = hold_frames(resource, Protocol::HTTP2::PingFrame::TYPE)
+          send_ping(fixture.client, "held0001")
+          gate.started.dequeue
+          send_goaway(fixture.client)
+          wait_until(task, "the end, or its bound") do
+            resource.finished? || fixture.clock.sleepers.any? { |sleeper| sleeper.due == 1 }
+          end
+          closing = task.async { fixture.host.close(grace: 5) }
+          wait_until(task, "the drain") { resource.draining }
+          gate.release.enqueue(true)
+          expect(closing.wait).to be(true)
+        ensure
+          gate&.release&.enqueue(true)
+        end
+      end
+    end
+
+    # Nothing is owed to the peer once the last frame of its only stream is
+    # written, whatever still runs here.
+    it "ends the connection after the peer's GOAWAY once a stream's reset is written, though its handler runs" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+          client = fixture.client
+          gate = hold_frames(fixture.resource, Protocol::HTTP2::ResetStreamFrame::TYPE)
+          id = client.connection.next_stream_id
+          raw_headers(client, id, request_headers(echo_path))
+          raw_data(client, id, encoded("hold-open"), end_stream: true)
+          wait_until(task, "held call invoked") { fixture.log[:invoked].include?("hold-open") }
+          send_goaway(client)
+          wait_until(task, "the peer's GOAWAY") { fixture.resource.connection.goaway_received? }
+          # Content after its END_STREAM.
+          raw_data(client, id, "late")
+          gate.started.dequeue
+          expect(fixture.resource).not_to be_finished
+          gate.release.enqueue(true)
+          wait_until(task, "the connection's end") { fixture.resource.finished? }
+          expect(client.wire.resets.keys).to eq([id])
+        ensure
+          gate&.release&.enqueue(true)
+        end
+      end
+    end
+
+    it "ends the connection after the peer's GOAWAY once a response is written, though its body still closes" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+          client = fixture.client
+          closing = Async::Promise.new
+          closed = Async::Promise.new
+          keepalive_session(fixture.host).define_singleton_method(:dispatch) do |*arguments|
+            super(*arguments).tap do |response|
+              response.body.define_singleton_method(:close) do |error = nil|
+                closing.resolve(true)
+                closed.wait
+                super(error)
+              end
+            end
+          end
+          gate = hold_frames(fixture.resource, Protocol::HTTP2::DataFrame::TYPE, flags: Protocol::HTTP2::END_STREAM)
+          id = client.connection.next_stream_id
+          raw_headers(client, id, request_headers(echo_path))
+          raw_data(client, id, encoded("last"), end_stream: true)
+          gate.started.dequeue
+          send_goaway(client)
+          wait_until(task, "the peer's GOAWAY") { fixture.resource.connection.goaway_received? }
+          expect([fixture.resource.finished?, closing.resolved?]).to eq([false, false])
+          gate.release.enqueue(true)
+          closing.wait
+          wait_until(task, "the connection's end") { fixture.resource.finished? }
+          expect(client.wire.data_bytes[id]).to eq(encoded("last").bytesize)
+        ensure
+          closed&.resolve(true)
+          gate&.release&.enqueue(true)
+        end
+      end
+    end
+
     # A writer that stopped for a peer that left resolves later control
     # frames at once, so nothing waits on a frame it never writes, such as a
     # HEADERS refusal's reset. A too_many_pings decision then still ends the
