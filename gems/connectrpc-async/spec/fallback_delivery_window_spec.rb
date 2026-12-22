@@ -494,7 +494,7 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
     def with_raw_client(task, fallback)
       host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
       client = keepalive_client(task, host.port)
-      yield client
+      yield client, host
     ensure
       close_keepalive_client(client)
       host&.close(grace: 0)
@@ -541,39 +541,58 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
       end
     end
 
-    # A drain waits for that reset, and fails if the client leaves before it.
-    { "NO_ERROR" => nil, "INTERNAL_ERROR" => IOError.new("input failed") }.each do |code, failure|
-      it "counts a stream as open until the #{code} reset that follows its END_STREAM is written" do
+    # The response is whole then, but its stream is open until the client ends
+    # the request, or the server resets it. A client that leaves a drain before
+    # that lost a stream.
+    { "its request is open" => false, "its reset is unwritten" => false, "its reset is written" => true }
+      .each do |state, drained|
+      it "ends a drain with #{drained} when the client leaves after END_STREAM while #{state}" do
         reactor do |task|
-          reset = Protocol::HTTP2::Error.const_get(code)
+          closes = []
+          closing = Async::Queue.new
+          release = Async::Promise.new
           held = Async::Promise.new
           proceed = Async::Promise.new
-          connection = nil
-          fallback = lambda do |request|
-            connection = request.stream.connection
-            engine_probe(connection).around_frame do |frame, write|
-              if frame.is_a?(Protocol::HTTP2::ResetStreamFrame)
-                held.resolve(frame.unpack)
-                proceed.wait
-              end
-              write.call
-            end
-            body = Protocol::HTTP::Body::Buffered.wrap(["page"])
-            body.define_singleton_method(:close) do |error = nil|
-              request.body.close(failure)
-              super(error)
-            end
-            Protocol::HTTP::Response[200, {}, body]
+          request = nil
+          fallback = lambda do |incoming|
+            request = incoming
+            Protocol::HTTP::Response[200, {}, held_body(closes, closing, release)]
           end
-          with_raw_client(task, fallback) do |client|
+          with_raw_client(task, fallback) do |client, host|
             id = raw_request(client)
-            expect(held.wait).to eq(reset)
-            expect([connection.open_streams?, connection.open_stream_count]).to eq([true, 1])
+            closing.dequeue
+            connection = request.stream.connection
+            case state
+            when "its reset is unwritten"
+              engine_probe(connection).around_frame do |frame, write|
+                if frame.is_a?(Protocol::HTTP2::ResetStreamFrame)
+                  held.resolve(true)
+                  proceed.wait
+                end
+                write.call
+              end
+              task.async do
+                request.body.close
+              rescue IOError
+                nil # Today's engine writes the reset here, to a retired connection.
+              end
+              held.wait
+            when "its reset is written"
+              request.body.close
+              wait_until(task, "the reset") { client.wire.resets == { id => KeepaliveClient::NO_ERROR } }
+            end
+            expect([connection.open_streams?, connection.open_stream_count]).to eq(drained ? [false, 0] : [true, 1])
+            resource = connection.resource
+            draining = task.async { host.close(grace: 5) }
+            wait_until(task, "the drain") { resource.draining }
+            AsyncHelpers::INTERNAL.raw_close(client.raw)
+            wait_until(task, "the client's departure") { resource.peer_departed? || resource.finished? }
             proceed.resolve(true)
-            wait_until(task, "the reset") { client.wire.resets == { id => reset } }
-            wait_until(task, "the stream's end") { !connection.open_streams? }
+            release.resolve(true)
+            expect(draining.wait).to be(drained)
           ensure
             proceed.resolve(true)
+            release.resolve(true)
           end
         end
       end

@@ -633,7 +633,10 @@ module ConnectRPC
                 settled!
                 cancel_processing
               end
-              engine.on_end { reject_trailers } if @grpc
+              engine.on_end do
+                @request_ended = true
+                reject_trailers if @grpc
+              end
               engine.on_close { |outcome| closed(outcome) }
             end
 
@@ -641,14 +644,14 @@ module ConnectRPC
             def grpc? = @grpc
             def closed? = @closed
 
-            # Until its last frame is written, unless the peer reset it. That is
-            # our reset, if one followed END_STREAM.
+            # Until its last frame is written, unless the peer reset it. After an
+            # END_STREAM with the request still open, that is our reset.
             def open?
               return true unless @closed
               return false if @settled
 
               outcome = @engine.outcome
-              !outcome.reset_written? && (@resetting || !outcome.end_written?)
+              !outcome.reset_written? && !(@request_ended && outcome.end_written?)
             end
 
             # Waits until the last frame of a closed stream is written or dropped.
@@ -677,11 +680,11 @@ module ConnectRPC
             def bound_input(clock, seconds) = @input&.bound_progress(clock, seconds)
             def bound_output(_clock, seconds) = @output_timeout = seconds
             def reclaim_input(_amount) = nil
-            def input_stalled = reset(CODES::CANCEL)
+            def input_stalled = @engine.reset(CODES::CANCEL)
 
             def finish_input(_input, error)
               @input_closed = error.nil?
-              return reset(CODES::INTERNAL_ERROR) if error
+              return @engine.reset(CODES::INTERNAL_ERROR) if error
 
               @engine.close_read
               reset_if_finished
@@ -759,7 +762,7 @@ module ConnectRPC
                      else
                        CODES::INTERNAL_ERROR
                      end
-              reset(code)
+              @engine.reset(code)
             rescue HTTP2::Error
               nil
             end
@@ -867,20 +870,10 @@ module ConnectRPC
               raise unless @closed && %i[peer_reset local_reset].include?(@engine.outcome.result)
             end
 
-            # For a reset that can follow END_STREAM. Marked before, as the reset
-            # runs callbacks that ask whether the stream is open. Does nothing on
-            # a closed stream.
-            def reset(code)
-              return if @resetting
-
-              @resetting = true
-              @resetting = @engine.reset(code)
-            end
-
             # Once END_STREAM is written and the application has closed the
             # request, the client need not send the rest of it.
             def reset_if_finished
-              reset(CODES::NO_ERROR) if @input_closed && @engine.outcome.end_written?
+              @engine.reset(CODES::NO_ERROR) if @input_closed && @engine.outcome.end_written?
             end
 
             def close_on_worker(&)

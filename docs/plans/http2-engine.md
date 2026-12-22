@@ -2457,9 +2457,9 @@ behind the seam.
     with an error code. The drain can report false where today's reports true.
     Accepted, as the safe side.
   - A stream that we reset stays open until the reset is written or the peer resets
-    it too. If the peer sends content after its END_STREAM and then leaves before
-    our reset is written, the drain reports false where today's reports true.
-    Accepted, as the safe side.
+    it too. If the peer sends content after its END_STREAM, or a request body times
+    out after our END_STREAM, and the peer then leaves before our reset is written,
+    the drain reports false where today's reports true. Accepted, as the safe side.
   - A peer that breaks the protocol and leaves before our GOAWAY is written fails
     the drain. Today's reports true. Accepted, as the safe side.
   - One PING too many ends the open streams at once, so a response that a handler
@@ -2526,8 +2526,8 @@ behind the seam.
   - Once END_STREAM is written and the application has closed the request body, a
     request that is still open is reset with NO_ERROR at once, as today. The
     response body's close may still run then, and may itself wait for the client.
-    The stream counts as open until a reset that follows END_STREAM is written, so
-    a drain that the client leaves before that reports false, as today.
+    After END_STREAM a stream stays open until its request has ended or a reset is
+    written, so a drain that the client leaves before that reports false, as today.
   - An output that resets its own stream, as after a timeout, is not cancelled for
     it. The body's close can take its time, and holds the admission slot.
   - `response_body_timeout` follows today's rules through the engine's
@@ -2555,9 +2555,10 @@ behind the seam.
       open and the body's close still runs, the call counts as completed. Today it
       counts as aborted, though the body's close got no error either way.
     - If writing the NO_ERROR reset that follows END_STREAM fails, the response
-      body's close still gets no error and the call counts as completed, as the
-      whole response was written. Today both get the socket's error, and so does an
-      application that closes the request then, as that waits for the write.
+      body's close and the call get no error, as the whole response was written.
+      The call still counts as aborted if retirement starts before it ends. Today
+      both get the socket's error, and so does an application that closes the
+      request then, as that waits for the write.
     - A fallback's response whose content does not match its own `content-length`
       header is reset with INTERNAL_ERROR, and its body's close gets an error.
       Content past the length is not sent, and content that ends short sends its
@@ -2638,10 +2639,10 @@ behind the seam.
   fallback's: a body cut off by a lost connection now closes with that error. 24
   were left, the same ones on both Rubies.
 
-  Part 2 fixed the 12 of the body timeout and fallback rows, and adds 13 shared
-  examples, which pass on both engines. Of the set's 906 examples 12 still fail, the
+  Part 2 fixed the 12 of the body timeout and fallback rows, and adds 14 shared
+  examples, which pass on both engines. Of the set's 907 examples 12 still fail, the
   same ones on both Rubies: the rows above with examples left. The prototype set
-  passes 310 of 310 on 3.4.12 and 4.0.9.
+  passes 311 of 311 on 3.4.12 and 4.0.9.
 
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC
