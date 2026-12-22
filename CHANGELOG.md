@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.5.8](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.7...v0.5.8) (2026-12-22)
+
+
+### Bug Fixes
+
+* **falcon:** support protocol-http1 0.42 and later ([#390](https://github.com/jimeh/connectrpc-ruby/issues/390)) ([4b90903](https://github.com/jimeh/connectrpc-ruby/commit/4b90903b4dcb36074975b93a5bb9d3f56ff90dc1))
+
 ## [0.5.7](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.6...v0.5.7) (2026-12-19)
 
 
