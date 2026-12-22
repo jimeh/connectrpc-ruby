@@ -24,7 +24,9 @@ module ConnectRPC
         def encode(fields)
           compressor = ::Protocol::HPACK::Compressor.new(String.new(encoding: Encoding::BINARY), @context)
           update_table(compressor) if @final
-          compressor.encode(fields.map { |field| field.map { |text| text.frozen? ? text : text.dup.freeze } })
+          compressor.encode(fields.map do |name, value|
+            [name.frozen? ? name : name.dup.freeze, value.frozen? ? value : value.dup.freeze]
+          end)
         end
 
         private

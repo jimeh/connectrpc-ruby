@@ -50,8 +50,8 @@ module ConnectRPC
         attr_accessor :credit_queued
 
         def closed? = !@closing.nil?
-        def receiving? = !closed? && !remote_ended?
-        def sending? = !closed? && @outgoing.streaming?
+        def receiving? = @closing.nil? && !@incoming.done?
+        def sending? = @closing.nil? && @outgoing.streaming?
         def accepted? = @accepted
         def discarding? = @discarding
         def released? = @released

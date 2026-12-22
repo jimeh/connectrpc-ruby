@@ -50,6 +50,15 @@ module ConnectRPC
         @changes.wake
       end
 
+      # The same for a change that concerns only the content of a stream. Whoever
+      # waits for the connection needs to look only if it ended that or a stream.
+      def content_step(&)
+        streams = @model.stream_count
+        @callbacks.step(&)
+      ensure
+        @changes.wake if ended? || @model.stream_count != streams
+      end
+
       def ended? = @model.ended?
 
       # The caller tasks that write, or wait to.

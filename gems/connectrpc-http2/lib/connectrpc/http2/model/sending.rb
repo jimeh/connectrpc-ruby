@@ -6,9 +6,9 @@ module ConnectRPC
       # Connection's sending half. Each method checks the whole call before it
       # changes anything, so a call that raises had no effect.
       module Sending
-        # Other streams and control frames get a turn after this much DATA. No
-        # peer's SETTINGS_MAX_FRAME_SIZE can be lower.
-        DATA_SIZE = 16_384
+        # Other streams and control frames get a turn after this much DATA, or
+        # after a frame of the peer's SETTINGS_MAX_FRAME_SIZE if that is less.
+        DATA_SIZE = 262_144
 
         # The HEADERS frame of a request, or of an interim or final response.
         def commit_headers(stream, fields, end_stream: false)
@@ -19,26 +19,19 @@ module ConnectRPC
           end
         end
 
-        # One DATA frame with as much of `bytes` as the windows and the frame
-        # size allow, or nil when the windows allow none. END_STREAM is set
-        # only on a frame with all of `bytes`.
-        def commit_data(stream, bytes, end_stream: false)
-          size = bytes.bytesize
-          check_sending(stream, size, end_stream)
-          if size.positive?
-            credit = [stream.send_window, @send_window, DATA_SIZE].min
-            return unless credit.positive?
+        # One DATA frame with as much of `bytes` from `offset` on as the windows
+        # and the frame size allow, or nil when the windows allow none.
+        # END_STREAM is set only on a frame that has the last of `bytes`.
+        def commit_data(stream, bytes, offset = 0, end_stream: false)
+          rest = bytes.bytesize - offset
+          check_sending(stream, rest, end_stream)
+          raise ArgumentError, "Empty DATA must end the stream" unless rest.positive? || end_stream
 
-            if credit < size
-              bytes = bytes.byteslice(0, size = credit)
-              end_stream = false
-            end
-            @send_window -= size
-            stream.send_data(size)
-          elsif !end_stream
-            raise ArgumentError, "Empty DATA must end the stream"
-          end
-
+          size = data_size(stream, rest) or return
+          end_stream &&= size == rest
+          bytes = bytes.byteslice(offset, size)
+          @send_window -= size
+          stream.send_data(size)
           frame = ::Protocol::HTTP2::DataFrame.new(stream.id, end_stream ? ::Protocol::HTTP2::END_STREAM : 0,
                                                    ::Protocol::HTTP2::DataFrame::TYPE, size, bytes)
           committed(stream, frame)
@@ -75,6 +68,15 @@ module ConnectRPC
         end
 
         private
+
+        # How much of `rest` bytes can go in one frame, or nil if none can yet.
+        # Read when the frame is committed, so the peer's last SETTINGS count.
+        def data_size(stream, rest)
+          return 0 if rest.zero?
+
+          size = [rest, stream.send_window, @send_window, @peer_settings.max_frame_size, DATA_SIZE].min
+          size if size.positive?
+        end
 
         def commit_request(stream, fields, ended)
           raise UnavailableError, "The connection can no longer take the stream" if stream.id.nil? && !can_open?

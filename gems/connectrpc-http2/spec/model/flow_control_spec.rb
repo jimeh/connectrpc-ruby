@@ -16,15 +16,26 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "flow control" do
       [peer, stream]
     end
 
-    it "takes the least of the windows, 16,384 bytes and what there is, and ends only with all of it" do
+    it "takes the least of the windows, the frame size and what there is, and ends only with all of it" do
       peer, stream = sending(stream_window: 40_000)
-      peer.settings(5 => 100_000)
-      bytes = "x" * 30_000
+      bytes = ("a" * 16_384) + ("b" * 13_616)
       first = peer.model.commit_data(stream, bytes, end_stream: true)
-      expect([first.length, first.end_stream?]).to eq([16_384, false])
-      last = peer.model.commit_data(stream, bytes.byteslice(16_384..), end_stream: true)
-      expect([last.length, last.end_stream?, stream.state]).to eq([13_616, true, :half_closed_local])
-      expect(stream.send_window).to eq(10_000)
+      expect(peer.describe(first)).to eq([:data, 1, "a" * 16_384, false])
+      last = peer.model.commit_data(stream, bytes, 16_384, end_stream: true)
+      expect(peer.describe(last)).to eq([:data, 1, "b" * 13_616, true])
+      expect([stream.state, stream.send_window]).to eq([:half_closed_local, 10_000])
+    end
+
+    it "follows the peer's last frame size, up to 256 KiB" do
+      peer, stream = sending(stream_window: 0x7fff_ffff)
+      peer.window_update(0, 0x7fff_ffff - 65_535)
+      bytes = "x" * 1_000_000
+      commit = -> { peer.model.commit_data(stream, bytes, end_stream: true).length }
+      sizes = [16_385, 262_143, 262_144, 262_145, 16_777_215, 16_384].map do |size|
+        peer.settings(5 => size)
+        commit.call
+      end
+      expect(sizes).to eq([16_385, 262_143, 262_144, 262_144, 262_144, 16_384])
     end
 
     it "returns nil without credit on the stream, until the peer returns some" do

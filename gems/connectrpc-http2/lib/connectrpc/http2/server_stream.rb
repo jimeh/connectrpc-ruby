@@ -16,6 +16,7 @@ module ConnectRPC
       # `state` is the stream in the protocol model.
       def initialize(engine, state)
         @engine = engine
+        @model = engine.model
         @state = state
         @buffer = InputBuffer.new
         @arrivals = nil
@@ -41,7 +42,7 @@ module ConnectRPC
         raise StateError, "The stream's content is no longer read" if @unwanted
 
         if (bytes = @buffer.shift)
-          @engine.step { model.consume(@state, bytes.bytesize) }
+          @engine.content_step { @model.consume(@state, bytes.bytesize) }
           return bytes
         end
         raise_error unless @state.remote_ended?
@@ -61,7 +62,7 @@ module ConnectRPC
 
       # Any number of interim heads (status 1xx, but not 101), then a final one.
       def write_headers(fields, end_stream: false)
-        transmit { model.commit_headers(@state, fields, end_stream: end_stream) }
+        transmit { @model.commit_headers(@state, fields, end_stream: end_stream) }
         nil
       end
 
@@ -70,25 +71,23 @@ module ConnectRPC
       # Limits#frame_write_timeout.
       def write(bytes, end_stream: false, timeout: nil)
         Timing.check(timeout, :timeout)
-        check { model.check_sending(@state, bytes.bytesize, end_stream) }
+        check { @model.check_sending(@state, bytes.bytesize, end_stream) }
+        # The caller may change its string while this waits for credit.
+        bytes = bytes.dup.freeze unless bytes.frozen?
         offset = 0
-        while offset < bytes.bytesize
-          chunk = bytes.byteslice(offset, Model::Sending::DATA_SIZE)
-          last = end_stream && offset + chunk.bytesize == bytes.bytesize
-          offset += write_data(chunk, last, timeout)
-        end
+        offset += write_data(bytes, offset, end_stream, timeout) while offset < bytes.bytesize
         close_write if end_stream && bytes.empty?
       end
 
       # Ends the response. A CONNECT tunnel has no trailers.
       def write_trailers(fields)
-        transmit { model.commit_trailers(@state, fields) }
+        transmit { @model.commit_trailers(@state, fields) }
         nil
       end
 
       # Ends the response without trailers.
       def close_write
-        transmit { model.commit_data(@state, "", end_stream: true) }
+        transmit { @model.commit_data(@state, "", end_stream: true) }
         nil
       end
 
@@ -98,14 +97,14 @@ module ConnectRPC
         @unwanted = true
         @buffer.clear
         @arrivals&.wake
-        @engine.step { model.discard(@state) }
+        @engine.step { @model.discard(@state) }
         nil
       end
 
       # Ends the stream now, in both directions. Returns whether this call did.
       # A stream that `accept` returned cannot be REFUSED_STREAM, because the
       # peer takes that to mean that nothing was processed.
-      def reset(code = ErrorCode::CANCEL) = @engine.step { model.reset(@state, code) }
+      def reset(code = ErrorCode::CANCEL) = @engine.step { @model.reset(@state, code) }
 
       # The caller is done. An unfinished stream is reset: with NO_ERROR after a
       # complete response, as RFC 9113 section 8.1 says, or else with CANCEL.
@@ -114,8 +113,8 @@ module ConnectRPC
 
         @closed = true
         @engine.step do
-          model.reset(@state, @state.record.result == :complete ? ErrorCode::NO_ERROR : ErrorCode::CANCEL)
-          model.release(@state)
+          @model.reset(@state, @state.record.result == :complete ? ErrorCode::NO_ERROR : ErrorCode::CANCEL)
+          @model.release(@state)
           close_read
           @callbacks.clear
         end
@@ -163,11 +162,10 @@ module ConnectRPC
       end
 
       # Whether a call on this stream raised `error`.
-      def raised?(error) = [@state.error, model.error, @lost, short].any? { |own| error.equal?(own) }
+      def raised?(error) = [@state.error, @model.error, @lost, short].any? { |own| error.equal?(own) }
 
       private
 
-      def model = @engine.model
       def short = @state.incoming.error
       def readable? = @unwanted || !@buffer.empty? || @state.remote_ended? || @state.closed?
 
@@ -181,14 +179,14 @@ module ConnectRPC
         end
       end
 
-      # Writes one frame of `chunk` and returns its size. A sibling can take the
-      # connection's credit before it is this writer's turn. It then waits
-      # again, with the same deadline.
-      def write_data(chunk, last, timeout) # rubocop:disable Metrics/AbcSize -- one loop
-        ready = -> { model.send_credit?(@state) || !@state.sending? }
+      # Writes one frame of `bytes` from `offset` on and returns its size. A
+      # sibling can take the connection's credit before it is this writer's turn.
+      # It then waits again, with the same deadline.
+      def write_data(bytes, offset, ended, timeout) # rubocop:disable Metrics/AbcSize -- one loop
+        ready = -> { @model.send_credit?(@state) || !@state.sending? }
         deadline = nil
         loop do
-          frame = transmit { model.commit_data(@state, chunk, end_stream: last) } if ready.call
+          frame = transmit { @model.commit_data(@state, bytes, offset, end_stream: ended) } if ready.call
           return frame.length if frame
 
           deadline ||= @engine.sends.deadline(timeout)
@@ -197,12 +195,15 @@ module ConnectRPC
         end
       end
 
-      def transmit(&)
-        @engine.transmit(self) { check(&) }
+      def transmit
+        @engine.transmit(self) do
+          raise_error if @state.error
+          yield
+        end
       rescue *Transport::ERRORS
         # The write failed. If it was the stream's last frame, only the
         # connection has the error.
-        raise_error(@state.error || model.error || (@lost ||= ConnectionError.new("The connection was lost")))
+        raise_error(@state.error || @model.error || (@lost ||= ConnectionError.new("The connection was lost")))
       end
 
       def check

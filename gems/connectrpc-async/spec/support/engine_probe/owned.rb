@@ -316,14 +316,16 @@ module EngineProbe
           end
         end
         hook_engine do
-          define_method(:step) do |&change|
-            next super(&change) unless read && Async::Task.current.equal?(reader.call)
+          %i[step content_step].each do |name|
+            define_method(name) do |&change|
+              next super(&change) unless read && Async::Task.current.equal?(reader.call)
 
-            read = false
-            scope = change.binding
-            raise "the reader's step names no frame" unless scope.local_variable_defined?(:frame)
+              read = false
+              scope = change.binding
+              raise "the reader's step names no frame" unless scope.local_variable_defined?(:frame)
 
-            block.call(scope.local_variable_get(:frame), -> { super(&change) })
+              block.call(scope.local_variable_get(:frame), -> { super(&change) })
+            end
           end
         end
       end
@@ -480,9 +482,9 @@ module EngineProbe
       # with. A write that loses the credit to a sibling waits unseen.
       def on_credit_wait(&block)
         hook_engine do
-          define_method(:write_data) do |chunk, last, timeout|
-            block.call unless model.send_credit?(@state) || !@state.sending?
-            super(chunk, last, timeout)
+          define_method(:write_data) do |*arguments|
+            block.call unless @model.send_credit?(@state) || !@state.sending?
+            super(*arguments)
           end
         end
       end

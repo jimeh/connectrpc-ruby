@@ -18,7 +18,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   COMPRESSION = 9
   CALM = 11
   MAX_WINDOW = (2**31) - 1
-  FRAME = 16_384
+  # The most DATA in one frame, whatever more the peer allows. Policy, see D4.
+  DATA = 262_144
 
   Stream = Struct.new(:id, :verb, :state, :sent, :received, :result, :code, :early, :peer_headers, :remote_ended,
                       :send_window, :receive_window, :expected, :got, :bodiless, :handed, :by,
@@ -50,6 +51,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     @highest = @processed = 0
     @next_id = 1
     @connection_receive = @connection_send = @peer_window = 65_535
+    # Section 6.5.2.
+    @peer_frame = 16_384
     @events = []
     @answered = []
   end
@@ -101,6 +104,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
       live.each { |stream| stream.send_window += change }
     end
     @peer_streams = values[:max_streams] if values.key?(:max_streams)
+    @peer_frame = values[:frame] if values.key?(:frame)
     @queue << [:settings_ack]
   end
 
@@ -277,7 +281,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return :raised unless stream.live? && %i[content tunnel].include?(stream.sent)
     return :raised if size.positive? && stream.silent
 
-    count = size.zero? ? 0 : [size, stream.send_window, @connection_send, FRAME].min
+    count = size.zero? ? 0 : [size, stream.send_window, @connection_send, @peer_frame, DATA].min
     return :blocked if size.positive? && !count.positive?
 
     if size.positive?
