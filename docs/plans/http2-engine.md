@@ -967,8 +967,8 @@ Later, on a quieter machine, 128 KiB gave +8.5% CPU and -2.8% calls/s, next to +
 and -1.1% for 256 KiB. So 256 KiB is at the 5%
 [margin](#gono-go-gate-for-flipping-the-default), and inside it in the later runs. It
 is the smallest cap tried that gets there, and a larger one gains no throughput. The
-cap is a constant, not a `Limits` field. The one gain from a larger cap was a few
-milliseconds of latency, below.
+cap is a constant, not a `Limits` field. The one gain from a larger cap was lower
+latency, by up to 16 ms with a slow peer, below.
 
 A larger cap lowers latency. In milliseconds, the median (90th percentile) of a small
 call and of a PING while four 1 MiB responses are always running on the same
@@ -996,8 +996,8 @@ What the cap costs is memory and time while a peer does not read:
   and a control frame behind it fails no earlier than that write. Without a
   `frame_write_timeout`, `control_timeout` counts for the control frame, as in today's
   engine, so a peer has to take the DATA frame before it in that time. Off Linux, where
-  the peer's progress does not renew the bound, a peer has to take 256 KiB instead
-  of 16 KiB in that time, about 4 KB/s with the default of 60 seconds. Today's
+  the peer's progress does not renew `frame_write_timeout`, a peer has to take 256 KiB
+  instead of 16 KiB within it, about 4 KB/s with the default of 60 seconds. Today's
   engine asks for the peer's whole frame size there.
 
 **Throughput with this cap**, three processes of each engine:
