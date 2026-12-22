@@ -8,10 +8,12 @@ RSpec.describe "An ended HTTP/2 server connection" do
   include ServedClient
 
   # A response body that waits in its second read until it is cancelled. With
-  # `ends`, the cancelled read returns the end of the body instead.
-  def held_body(reading, ends: false)
+  # `ends`, the cancelled read returns the end of the body instead. `closed`
+  # resolves with the error that closes it.
+  def held_body(reading, ends: false, closed: nil)
     reads = 0
     Protocol::HTTP::Body::Readable.new.tap do |body|
+      body.define_singleton_method(:close) { |error = nil| closed.resolve(error) } if closed
       body.define_singleton_method(:read) do
         next "early" if (reads += 1) == 1
 
@@ -48,10 +50,12 @@ RSpec.describe "An ended HTTP/2 server connection" do
         task.with_timeout(2) { reading.dequeue } if body
         wait_until(task, "the response") { peer.wire.data_bytes[stream.id] == 5 }
         expect([unfinished(lifetime).empty?, socket.closed?, peer.eof?]).to eq([false, false, false])
+        wait_until(task, "the response's end") { stream.closed? } unless body
         yield session.instance_variable_get(:@resources).first, peer
         wait_until(task, "EOF") { peer.eof? }
         wait_until(task, "the socket's close") { socket.closed? }
         wait_until(task, "no task") { unfinished(lifetime).empty? }
+        [stream.id, peer.wire.goaways]
       end
     end
   end
@@ -61,7 +65,12 @@ RSpec.describe "An ended HTTP/2 server connection" do
   end
 
   it "leaves nothing after an abort whose cancelled response body returns its end" do
-    expect_nothing_left(body: ->(reading) { held_body(reading, ends: true) }) { |resource, _| resource.abort }
+    closed = Async::Promise.new
+    reason = IOError.new("retired")
+    expect_nothing_left(body: ->(reading) { held_body(reading, ends: true, closed: closed) }) do |resource, _|
+      resource.abort(reason)
+    end
+    expect(closed.value).to be(reason)
   end
 
   it "leaves nothing after a frame error of the peer that cuts off a response" do
@@ -70,7 +79,8 @@ RSpec.describe "An ended HTTP/2 server connection" do
 
   [0, 2].each do |code|
     it "closes at once, and leaves nothing, on a GOAWAY with code #{code} while no stream is open" do
-      expect_nothing_left { |_, peer| goaway(peer, code) }
+      id, goaways = expect_nothing_left { |_, peer| goaway(peer, code) }
+      expect(goaways).to eq(EngineProbe.selected::ANSWERS_GOAWAY ? [[id, 0, ""]] : [])
     end
   end
 end

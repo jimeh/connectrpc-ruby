@@ -35,6 +35,9 @@ module EngineProbe
     }.freeze
     # The control writer sends it, and the adapter's reader task waits for that.
     READER_WRITES_GOAWAY = false
+    # Whether the server sends its own GOAWAY before it closes a connection that
+    # the peer's GOAWAY ended with no stream open.
+    ANSWERS_GOAWAY = true
     # The approved changes of engine_inventory.yml that this engine makes.
     CHANGES = %w[content-length peer-reset-discard connection-credit credit-coalescing].freeze
     # The request whose HEADERS `server_stream` writes for its peer.

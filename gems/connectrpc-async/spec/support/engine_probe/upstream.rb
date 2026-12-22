@@ -71,6 +71,9 @@ module EngineProbe
     # Whether the reader itself writes the GOAWAY for an error it found, so that
     # it can retire the connection before `start_reading` returns.
     READER_WRITES_GOAWAY = true
+    # Whether the server sends its own GOAWAY before it closes a connection that
+    # the peer's GOAWAY ended with no stream open.
+    ANSWERS_GOAWAY = false
 
     # Today's engine has no CHANGES: every expectation is its own.
     CHANGES = [].freeze

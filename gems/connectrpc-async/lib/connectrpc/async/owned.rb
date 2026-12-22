@@ -795,9 +795,9 @@ module ConnectRPC
             end
 
             # Once retirement started, no response starts a frame, as today. A
-            # stream that closed has an error of its own.
+            # stream that closed before that has an error of its own.
             def check_writable
-              raise UnusableConnection, "HTTP/2 connection closed" if @connection.retired? && !@closed
+              raise UnusableConnection, "HTTP/2 connection closed" if @retired || (!@closed && @connection.retired?)
             end
 
             def write_head(fields, ended)
@@ -900,7 +900,11 @@ module ConnectRPC
             # stream that closes before `accept` returned it has no worker.
             def closed(outcome)
               @closed = true
-              @close_error = outcome.error && Owned.error(outcome.error)
+              # The engine's reader can find the socket ended before the host
+              # closes the engine. Retirement, which ended it, is still why.
+              @retired = outcome.result == :connection_lost && @connection.retired?
+              @close_error = @connection.resource&.retirement_error if @retired
+              @close_error ||= outcome.error && Owned.error(outcome.error)
               # A lost one is still there when the connection reports its end.
               @connection.forget(self) unless @accepted || outcome.result == :connection_lost
               return if outcome.result == :complete

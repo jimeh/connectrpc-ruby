@@ -2464,8 +2464,9 @@ behind the seam.
     a body that ends there closes with the retirement's error and is no failure.
     After `close!` the engine refuses every write, trailer and control frame.
     What waited for the engine's write guard or for credit before the abort,
-    and a control frame queued before it, can still start in between, and fails
-    on the dead socket. No byte of it reaches the peer. The engine needs no
+    a control frame that was already queued, and the reset that ends such a
+    response's stream can still start in between, and fail on the dead socket. No
+    byte of them reaches the peer. The engine needs no
     writer entry for the specs: the owned probe's late writer tries each way that
     the adapter and the engine have to start a frame, and fails the example if
     one gets through.
@@ -2479,7 +2480,8 @@ behind the seam.
     reads EOF and no reset. An application never sees such a request, and no
     request that it saw gets REFUSED_STREAM (`refused_request_spec.rb`, on both
     engines). For such an abort, today's engine counts one rejected request on
-    the observer, and the owned one none, as its stream has already closed.
+    the observer. The owned one counts it only if the dispatch goes on before
+    the engine's stream has closed.
   - After a peer's GOAWAY on a connection with no open streams, both engines
     close within about 2 ms, for code 0 or 2, whether or not a request came
     before. Neither waits for the peer's EOF, as this plan had assumed of
