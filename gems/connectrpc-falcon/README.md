@@ -837,14 +837,15 @@ Following pipelined requests are never parsed or dispatched. Admission/socket
 ownership lasts until retirement and original processing join. Earlier owner
 shutdown can shorten either phase; failed delivery receives no success grace.
 
-Since 0.3.1, a Connect unary request whose response is ready before its body
-has been read gets the same read before the head, with the same limits and
-bounds, once processing finishes. As on `net/http`, the connection stays open
-for the next request when the read reaches EOF and no earlier read of the body
-failed. Otherwise the response carries `Connection: close`, and the connection
-closes after the same 500 ms wait. An unanswered `Expect: 100-continue` request skips the read and closes. Admission
-ends with delivery; the socket is held through the wait. A close or `drain_tls`
-waits for a stalled unary read until its grace, as it does for streaming input.
+Since 0.3.1, a Connect unary request whose response is ready before its body has
+been read gets the same read before the head, with the same limits and bounds,
+once processing finishes. As on `net/http`, the connection stays open for the
+next request when the read reaches EOF and no earlier read of the body failed.
+Otherwise the response carries `Connection: close`, and the connection closes
+after the same 500 ms wait. An unanswered `Expect: 100-continue` request skips
+the read and closes. Admission ends with delivery; the socket is held through
+the wait. A close or `drain_tls` waits for a stalled unary read until its grace,
+as it does for streaming input.
 Native gRPC unary over HTTP/1, unhandled paths and Rack fallback keep
 async-http's handling of unread input. Before 0.3.1 async-http
 answered first and then read a unary remainder with no byte cap, bounded only

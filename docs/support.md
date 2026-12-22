@@ -524,18 +524,18 @@ same read, with the same limits and bounds; the valid `grpc-timeout` bounds the
 whole Web read. Without a deadline, only each read wait and the 256 KiB limit
 bound the read, so drain grace and owner shutdown are the last bounds. An
 unanswered `Expect: 100-continue` request is answered without it. Unlike
-streaming input, and as on `net/http`, the connection stays open for
-the next request when the read reaches EOF and no earlier read of the body
-failed. Otherwise the response carries `Connection: close`, still reaches the client after a stalled, expired or
-malformed remainder, and the connection closes after it as in step 3. Admission
-ends with delivery, as before; the socket is held through the close delay. The
-connection task reads a unary remainder once processing finishes. The original
-Web processor reads its own, before it releases the staged terminal and
-rejection head. Before 0.3.1, async-http read a unary remainder after the reply
-with no byte cap, bounded only by the connection's idle timeout. It never read
-a partly read chunked remainder, so the next request on that connection waited
-until the idle timeout closed it. Web cleanup had one 100 ms allowance and reset
-the connection when it expired.
+streaming input, and as on `net/http`, the connection stays open for the next
+request when the read reaches EOF and no earlier read of the body failed.
+Otherwise the response carries `Connection: close`, still reaches the client
+after a stalled, expired or malformed remainder, and the connection closes after
+it as in step 3. Admission ends with delivery, as before; the socket is held
+through the close delay. The connection task reads a unary remainder once
+processing finishes. The original Web processor reads its own, before it
+releases the staged terminal and rejection head. Before 0.3.1, async-http read a
+unary remainder after the reply with no byte cap, bounded only by the
+connection's idle timeout. It never read a partly read chunked remainder, so the
+next request on that connection waited until the idle timeout closed it. Web
+cleanup had one 100 ms allowance and reset the connection when it expired.
 
 Cooperative timers can overshoot and cannot preempt arbitrary native or
 application work.
