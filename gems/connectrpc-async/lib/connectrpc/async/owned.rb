@@ -897,9 +897,9 @@ module ConnectRPC
             end
 
             # What a caller gets for an engine error: once retirement ended the
-            # stream, the retirement's.
+            # stream, the retirement's. Content that ended short did so before.
             def engine_error(error)
-              return Owned.error(error) unless @retired
+              return Owned.error(error) if !@retired || error.is_a?(HTTP2::ContentLengthError)
 
               @connection.resource.retirement_error || UnusableConnection.new("HTTP/2 connection closed")
             end

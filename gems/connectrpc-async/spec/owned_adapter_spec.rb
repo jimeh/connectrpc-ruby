@@ -99,11 +99,12 @@ RSpec.describe "Owned HTTP/2 adapter" do
   end
 
   # Serves one response with `body`, and yields what retires the connection's
-  # resource with `reason`, and the request; with `lost: true`, the engine's reader
-  # has found the socket's end when it returns. The request has a body with
-  # `fields`, and the client gives a stream `credit` bytes. Returns what closed the body, and the frames
+  # resource with `reason`, and the request; with `lost: true`, the engine's
+  # reader has found the socket's end when it returns. The request has a body
+  # with `fields`, which ends after `content` if that is given, and the client
+  # gives a stream `credit` bytes. Returns what closed the body, and the frames
   # written since retirement started.
-  def retire_during(task, body, reason, fields: nil, credit: 65_535)
+  def retire_during(task, body, reason, fields: nil, content: nil, credit: 65_535)
     bound, socket, raw = socket_pair
     resource = stand_in_resource
     settings = { Protocol::HTTP2::Settings::INITIAL_WINDOW_SIZE => credit }
@@ -127,7 +128,12 @@ RSpec.describe "Owned HTTP/2 adapter" do
         Protocol::HTTP::Response[200, {}, body]
       end
     end
-    send_request(client, "/late", fields)
+    id = send_request(client, "/late", fields)
+    if content
+      frame = Protocol::HTTP2::DataFrame.new(id, Protocol::HTTP2::END_STREAM)
+      frame.pack(content)
+      client.write_frame(frame)
+    end
     error = task.with_timeout(2) { closed.wait }
     # Everything queued until now is written, or was never queued.
     connection.goaway_notice("flush").wait
@@ -202,6 +208,19 @@ RSpec.describe "Owned HTTP/2 adapter" do
         errors = [read_error(request.body), read_error(request.body)]
       end
       expect(errors).to eq([reason, reason])
+    end
+  end
+
+  it "still says that a request body was short of its content-length once retirement started" do
+    reactor do |task|
+      error = nil
+      retire_during(task, Protocol::HTTP::Body::Buffered.wrap("late"), IOError.new("retired"),
+                    fields: [%w[content-length 10]], content: "four") do |start, request|
+        expect(request.body.read).to eq("four")
+        start.call(lost: true)
+        error = read_error(request.body)
+      end
+      expect([error.class, error.message]).to eq([EOFError, "Expected 10 bytes, 6 bytes short!"])
     end
   end
 
