@@ -7,7 +7,8 @@ module ConnectRPC
       # one frame or header block, so streams and control frames take turns.
       module Writing
         # Writes the frame that the block commits, or nothing if it returns nil.
-        # `stream` is the one a caller writes on.
+        # `stream` is the one a caller writes on, and `bound` its Timing::Bound, which
+        # may end the wait for the guard, but nothing after it.
         #
         # A cancel before the guard is free abandons the frame, and one after
         # that waits until it is written. A second cancel, or an exception raised
@@ -15,10 +16,12 @@ module ConnectRPC
         #
         # Releasing the guard runs the next writer at once, so this one settles
         # before that.
-        def transmit(stream = nil) # rubocop:disable Metrics/MethodLength -- nested guards
+        def transmit(stream = nil, bound = nil) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength -- nested guards
           task = ::Async::Task.current
           @writers[task] = true if stream
+          bound&.queued = true
           @guard.acquire do
+            bound&.queued = false
             task.defer_cancel do
               @callbacks.writer = ::Fiber.current
               frame = yield
@@ -31,7 +34,8 @@ module ConnectRPC
             end
           end
         ensure
-          # A cancel can end the wait for the guard.
+          # A cancel or the bound can end the wait for the guard.
+          bound&.queued = false
           @writers.delete(task)
         end
 

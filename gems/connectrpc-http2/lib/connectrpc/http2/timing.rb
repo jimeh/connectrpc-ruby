@@ -33,12 +33,13 @@ module ConnectRPC
         def deadline(seconds) = seconds && (@clock.now + seconds)
 
         # Returns the first true value of the block, or nil once `deadline`
-        # passed without one.
-        def wait(deadline = nil, &ready) # rubocop:disable Metrics -- one loop with its timer
+        # passed without one. Whoever else makes the block true can signal
+        # `condition`, if the caller gives one, instead of calling `wake`.
+        def wait(deadline = nil, condition: nil, &ready) # rubocop:disable Metrics -- one loop with its timer
           value = ready.call and return value
           return if expired?(deadline)
 
-          condition = ::Async::Condition.new
+          condition ||= ::Async::Condition.new
           @waiting[condition] = ready
           timer = new_timer(deadline, condition) if deadline
           timer&.run
@@ -70,6 +71,59 @@ module ConnectRPC
             end
             condition.signal
           end
+        end
+      end
+
+      # Bounds how long the current fiber waits for credit for one frame: a single
+      # sleep, whatever wakes the fiber meanwhile. What the block says the fiber is
+      # ready for wins over an expired bound.
+      #
+      # Unlike a deadline of Waits, this can raise into the fiber, but only while
+      # that waits for its turn to write, which no condition can end. It has no
+      # frame then, so none is cut. `queued` is true only in that wait, and as a
+      # reactor runs one fiber at a time, it cannot end between the look at
+      # `queued` and the raise.
+      class Bound
+        # What the fiber waits on for credit, as others do not wait for this.
+        attr_reader :condition
+        attr_writer :queued
+
+        def initialize(clock, seconds, &ready)
+          @clock = clock
+          @seconds = seconds
+          @ready = ready
+          @fiber = ::Fiber.current
+          @condition = ::Async::Condition.new
+          @queued = @expired = false
+        end
+
+        # Yields, and can be cancelled there, so `stop` has to follow in any case.
+        def start
+          @timer = ::Async::Task.new(::Async::Task.current, transient: true, finished: false) do
+            @clock.sleep(@seconds)
+            expire
+          end
+          @timer.run
+        end
+
+        def expired? = @expired
+        def error = TimeoutError.new("The peer did not take more content in time")
+
+        def stop
+          @timer.cancel if @timer && !@timer.finished?
+        end
+
+        private
+
+        def expire
+          @expired = true
+          @condition.signal
+          return if !@queued || @ready.call
+
+          # This task is still in the raise when the fiber calls `stop`, which
+          # must not cancel it there.
+          @timer = nil
+          ::Fiber.scheduler.raise(@fiber, error)
         end
       end
     end
