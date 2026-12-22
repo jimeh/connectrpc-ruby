@@ -62,7 +62,10 @@ module ConnectRPC
 
     # Framed request input. Whichever task reads it reports each read to the
     # connection's resource: framing completion starts disconnect detection,
-    # and a failed read can signal processing (HTTP1Resource#read_failed).
+    # and a failed read can signal processing (HTTP1Resource#read_failed). A
+    # failed read also ends persistence, as on net/http. The parser keeps no
+    # error, so a later read, such as the unread remainder's, would parse from
+    # wherever this one stopped and could take later bytes for the body's end.
     module HTTP1RequestBody
       def initialize(connection, ...)
         super
@@ -76,6 +79,7 @@ module ConnectRPC
         ambient = $ERROR_INFO
         chunk = super
       rescue StandardError => e
+        @resource.connection.persistent = false if @resource
         @resource&.read_failed(e, ambient)
         raise
       else
@@ -413,11 +417,13 @@ module ConnectRPC
 
       # Only Rack fallback apps send interim responses, from their own task,
       # so a failure signals the fallback's token before the app sees it.
+      # Before 0.43, protocol-http1 fails on nil headers after it wrote the
+      # status line.
       def write_interim_response(version, status, headers = nil, reason = nil)
         raise Unsupported, "Protocol switching is unsupported" if Integer(status, exception: false) == 101
 
         begin
-          super
+          super(version, status, headers || {}, reason)
         rescue StandardError => e
           @resource.write_failed(e)
           raise

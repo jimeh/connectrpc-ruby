@@ -18,6 +18,28 @@ RSpec.describe "Connect H1 unary unread input" do
       "Content-Type: application/proto\r\n#{field}\r\n#{extra}\r\n"
   end
 
+  # After a framing failure nothing says where the next request starts. Bytes
+  # that parse as a last chunk must not make the connection reusable.
+  { "application/proto" => "a Connect", "application/grpc-web+proto" => "a gRPC-Web" }.each do |media, protocol|
+    { "chunk size" => "zz\r\n", "trailer" => "0\r\ncontent-length: 9\r\n\r\n" }.each do |part, malformed|
+      it "closes after #{protocol} unary request with a malformed #{part}" do
+        reactor do |task|
+          seen = []
+          rack = ->(env) { [200, {}, [seen.push(env["PATH_INFO"]).last]] }
+          core = server(protocol: %i[connect grpc_web])
+          with_host(core, false, rack_app: rack) do |_host, peer|
+            head = unary_head(:chunked).sub("application/proto", media)
+            peer.write("#{head}#{malformed}0\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            answer = task.with_timeout(5) { peer.socket.read }
+            expect(answer.scan(%r{^HTTP/1\.1 \d+}).size).to eq(1)
+            expect(answer).to include("\r\nconnection: close\r\n")
+            expect(seen).to be_empty
+          end
+        end
+      end
+    end
+  end
+
   # Records each response head write and every read of the unread
   # remainder, in order, and yields each unary read owner once created.
   def observe_wire

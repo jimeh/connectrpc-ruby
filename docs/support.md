@@ -460,7 +460,7 @@ Since 0.5.7, Falcon limits each H1 request head to 1 MiB by default over TCP
 and TLS, before RPC or Rack dispatch. `http1_max_request_head_bytes:` sets the
 inclusive limit on the request line and headers, including whitespace and all
 CRLFs through the blank line. The upstream per-line guard still applies:
-protocol-http1 0.42 and later answer an overlong line with HTTP 400, earlier
+protocol-http1 0.42 and later answer a line it rejects with HTTP 400, earlier
 versions close without a response. The smaller default head and field count
 limits that protocol-http1 0.42 added do not apply. On aggregate overflow
 Falcon writes an empty HTTP 431 and closes without processing later requests. A
