@@ -1723,6 +1723,7 @@
     "ConnectRPC::HTTP2::Engine::Writing#announce": {"kind":"method","visibility":"private","parameters":"frame, stream","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Writing#initialize_writing": {"kind":"method","visibility":"private","parameters":"limits","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Writing#launch_control": {"kind":"method","visibility":"private","parameters":"parent","classification":"internal"},
+    "ConnectRPC::HTTP2::Engine::Writing#publish": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Writing#put": {"kind":"method","visibility":"private","parameters":"frame, stream","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Writing#settle": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Writing#time_out": {"kind":"method","visibility":"private","parameters":"message","classification":"internal"},
