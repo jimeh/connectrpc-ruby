@@ -25,15 +25,32 @@ RSpec.describe "Connect H1 unary unread input" do
       it "closes after #{protocol} unary request with a malformed #{part}" do
         reactor do |task|
           seen = []
+          registry = Async::Utilization::Registry.new
           rack = ->(env) { [200, {}, [seen.push(env["PATH_INFO"]).last]] }
           core = server(protocol: %i[connect grpc_web])
-          with_host(core, false, rack_app: rack) do |_host, peer|
+          with_host(core, false, rack_app: rack, utilization_registry: registry) do |_host, peer|
             head = unary_head(:chunked).sub("application/proto", media)
             peer.write("#{head}#{malformed}0\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n")
             answer = task.with_timeout(5) { peer.socket.read }
             expect(answer.scan(%r{^HTTP/1\.1 \d+}).size).to eq(1)
             expect(answer).to include("\r\nconnection: close\r\n")
             expect(seen).to be_empty
+            # The peer's EOF is the write half-close, 500 ms before the close.
+            replied = AsyncHelpers::INTERNAL.now
+            wait_until(task, "the socket closed") { registry.metric(:connections_active).value.zero? }
+            expect(AsyncHelpers::INTERNAL.now - replied).to be >= 0.3
+          end
+        end
+      end
+
+      it "answers #{protocol} unary request with a malformed #{part} at once" do
+        reactor do |task|
+          with_host(server(protocol: %i[connect grpc_web]), false) do |_host, peer|
+            # The peer waits for its answer without sending more, so only a
+            # server that stops reading replies before its read timeout.
+            peer.write("#{unary_head(:chunked).sub('application/proto', media)}#{malformed}")
+            answer = task.with_timeout(5) { peer.socket.read }
+            expect(answer).to include("\r\nconnection: close\r\n")
           end
         end
       end

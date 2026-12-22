@@ -63,13 +63,15 @@ module ConnectRPC
     # Framed request input. Whichever task reads it reports each read to the
     # connection's resource: framing completion starts disconnect detection,
     # and a failed read can signal processing (HTTP1Resource#read_failed). A
-    # failed read also ends persistence, as on net/http. The parser keeps no
-    # error, so a later read, such as the unread remainder's, would parse from
-    # wherever this one stopped and could take later bytes for the body's end.
+    # failed read also ends persistence, as on net/http. Nothing says where the
+    # body goes on after malformed framing and the parser keeps no error, so
+    # every later read, such as the unread remainder's, raises the same error
+    # here instead of parsing from wherever the failed one stopped.
     module HTTP1RequestBody
       def initialize(connection, ...)
         super
         @resource = connection.resource
+        @framing_error = nil
       end
 
       def read
@@ -77,8 +79,11 @@ module ConnectRPC
         # handled as its cause. One already being handled when this read
         # began says nothing about this read's transport.
         ambient = $ERROR_INFO
+        raise @framing_error if @framing_error
+
         chunk = super
       rescue StandardError => e
+        @framing_error = e if e.is_a?(::Protocol::HTTP::Error)
         @resource.connection.persistent = false if @resource
         @resource&.read_failed(e, ambient)
         raise
