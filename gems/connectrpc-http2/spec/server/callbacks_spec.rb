@@ -246,40 +246,73 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
     end
   end
 
-  describe "after a write that failed" do
-    # What each `on_close` finds: how many hold the write guard, whether the
-    # connection is open, and whether `waiter` knows that the frame is lost.
+  describe "after a write" do
+    def engine(pair) = pair.connection.instance_variable_get(:@engine)
+
+    # Holds every frame until the promise resolves. Then it fails with `error`,
+    # if there is one.
+    def hold_writes(pair, error = nil)
+      held = Async::Promise.new
+      engine(pair).instance_variable_get(:@transport).define_singleton_method(:write) do |frame|
+        held.wait
+        raise error if error
+
+        super(frame)
+      end
+      held
+    end
+
+    # What `on_close` finds: the task that runs it, whether the connection is
+    # open, and whether `waiter` knows what became of the frame.
     def watch_close(pair, stream, waiter)
-      guard = pair.connection.instance_variable_get(:@engine).instance_variable_get(:@guard)
       seen = []
-      stream.on_close { seen << [guard.count, pair.connection.open?, waiter.finished?] }
+      stream.on_close { seen << [Async::Task.current, pair.connection.open?, waiter.finished?] }
       seen
     end
 
-    # `throw` leaves from the observer, before the frame's bytes are written.
-    { "raises" => ->(*) { raise Errno::EPIPE }, "throws" => ->(*) { throw :halt, :thrown } }.each do |way, leave|
-      it "runs them without the write guard, before a waiter learns of it, if the write #{way}" do
-        reactor do |task|
-          events = RuntimeHelpers::Events.new
-          pair = connect(observer: events)
-          pair.peer.headers(1, end_stream: true)
-          stream = pair.connection.accept
-          waiter = task.async { stream.wait.end_written? }
-          seen = watch_close(pair, stream, waiter)
-          if way == "throws"
-            events.handlers[:stream_writing] = leave
-          else
-            transport = pair.connection.instance_variable_get(:@engine).instance_variable_get(:@transport)
-            transport.define_singleton_method(:write, &leave)
-          end
-          left = catch(:halt) do
-            stream.write_headers(PeerFrames::OK, end_stream: true)
-          rescue http2::ConnectionError => e
-            e.cause
-          end
-          expect(left).to eq(:thrown).or be_a(Errno::EPIPE)
-          expect([seen, waiter.wait]).to eq([[[0, false, false]], false])
+    # A write of each stream's whole response, in a task that catches :halt.
+    def respond_to(task, streams)
+      streams.map do |stream|
+        task.async(finished: false) do
+          catch(:halt) { stream.write_headers(PeerFrames::OK, end_stream: true) }
+        rescue ConnectRPC::HTTP2::ConnectionError
+          :lost
         end
+      end
+    end
+
+    { "succeeded" => [nil, true, nil], "failed" => [Errno::EPIPE, false, :lost] }.each do |how, (error, written, other)|
+      it "runs them in the writing task once it #{how}, before the next writer and a waiter go on" do
+        reactor do |task|
+          pair = connect
+          [1, 3].each { |id| pair.peer.headers(id, end_stream: true) }
+          streams = Array.new(2) { pair.connection.accept }
+          waiter = task.async { streams.first.wait.end_written? }
+          seen = watch_close(pair, streams.first, waiter)
+          streams.first.on_close { throw :halt, :thrown }
+          held = hold_writes(pair, error)
+          writers = respond_to(task, streams)
+          expect([pair.connection.writers, seen]).to eq([writers, []])
+          held.resolve(true)
+          expect(writers.map(&:wait)).to eq([:thrown, other])
+          expect([seen, waiter.wait]).to eq([[[writers.first, written, false]], written])
+        end
+      end
+    end
+
+    it "cancels the writer once the frame is written, whatever they throw, and the next one goes on" do
+      reactor do |task|
+        pair = connect
+        [1, 3].each { |id| pair.peer.headers(id, end_stream: true) }
+        streams = Array.new(2) { pair.connection.accept }
+        streams.first.on_close { throw :halt, :thrown }
+        held = hold_writes(pair)
+        writers = respond_to(task, streams)
+        writers.first.cancel
+        held.resolve(true)
+        expect(writers.map(&:wait)).to eq([nil, nil])
+        expect(writers.map(&:status)).to eq(%i[cancelled completed])
+        expect(streams.map { |stream| stream.wait.end_written? }).to eq([true, true])
       end
     end
 
@@ -287,22 +320,18 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
       reactor do |task|
         pair = connect
         stream = open_stream(pair)
-        transport = pair.connection.instance_variable_get(:@engine).instance_variable_get(:@transport)
-        failing = Async::Promise.new
-        transport.define_singleton_method(:write) do |_|
-          failing.wait
-          raise Errno::EPIPE
-        end
+        held = hold_writes(pair, Errno::EPIPE)
+        control = engine(pair).instance_variable_get(:@control)
         pair.connection.ping("12345678")
         waiter = task.async { pair.connection.flush }
         seen = watch_close(pair, stream, waiter)
         stream.on_close { raise "from a callback" }
         expect(seen).to eq([])
         expect do
-          failing.resolve(true)
+          held.resolve(true)
           waiter.wait
         end.to output(/a callback raised after the connection ended: from a callback/).to_stderr
-        expect([seen, waiter.wait]).to eq([[[0, false, false]], false])
+        expect([seen, waiter.wait]).to eq([[[control, false, false]], false])
       end
     end
 
@@ -324,7 +353,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
         seen = watch_close(pair, stream, waiter)
         2.times { writer.cancel }
         writer.wait
-        expect([seen, waiter.wait]).to eq([[[0, false, false]], :connection_lost])
+        expect([seen, waiter.wait]).to eq([[[writer, false, false]], :connection_lost])
         expect(others.map(&:wait)).to eq(%i[lost lost])
       end
     end

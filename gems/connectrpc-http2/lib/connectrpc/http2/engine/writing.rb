@@ -12,6 +12,9 @@ module ConnectRPC
         # A cancel before the guard is free abandons the frame, and one after
         # that waits until it is written. A second cancel, or an exception raised
         # into the fiber, can cut the frame, which ends the connection.
+        #
+        # Releasing the guard runs the next writer at once, so this one settles
+        # before that.
         def transmit(stream = nil) # rubocop:disable Metrics/MethodLength -- nested guards
           task = ::Async::Task.current
           @writers[task] = true if stream
@@ -23,11 +26,13 @@ module ConnectRPC
               frame
             ensure
               @callbacks.writer = nil
+              @writers.delete(task)
+              settle
             end
           end
         ensure
+          # A cancel can end the wait for the guard.
           @writers.delete(task)
-          settle
         end
 
         private
@@ -40,9 +45,9 @@ module ConnectRPC
                                                     pending: -> { @model.queued - @model.settled })
         end
 
-        # Runs the callbacks, now that the guard is free, before whoever waits for
-        # a frame whose write failed learns that it is lost. So they know the
-        # connection's end by then. What a callback raises can leave from here.
+        # Runs the callbacks before whoever waits for a frame whose write failed
+        # learns that it is lost. So they know the connection's end by then. What
+        # a callback raises can leave from here.
         def settle
           @callbacks.run
         ensure
