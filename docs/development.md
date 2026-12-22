@@ -748,6 +748,76 @@ workaround it names rather than treating it as a break. In GitHub Actions the
 report and summary are also appended to the job summary. CI runs the lane on
 Ruby 3.4.12 only; it has no Ruby 4.0.9 leg.
 
+### Newest-releases canary
+
+The three-day cooldown protects development and CI from a compromised release
+that is found and removed soon after publication. Users have no such cooldown by
+default, so they can get a breaking upstream release up to three days before our
+other bundles do. This non-gating daily lane runs the Async and Falcon upstream
+contract specs and suites on the async-family releases a user gets today:
+
+```sh
+mise run canary:newest:async
+mise run canary:newest:falcon
+mise run canary:newest         # both
+```
+
+Only the gems in `FAMILY` in
+[`scripts/newest_releases.rb`](../scripts/newest_releases.rb) skip the cooldown:
+async, async-http, falcon, the protocol and io gems and their companions, which
+the same maintainer owns on rubygems.org. Nothing else skips it. An index entry
+without a publication time bypasses Bundler's cooldown here, as it does in every
+other bundle.
+
+`CONNECTRPC_DEPENDENCY_CANARY=newest` selects the lane. It works like the
+pins-lifted canary, with its own ignored `Gemfile.newest`, `Gemfile.newest.lock`
+and `vendor/<pkg>/newest/`, but it keeps the patch pins of published packages,
+because users have them. It lifts only those of connectrpc-http2, an unreleased
+development gem that no user's bundle contains. The tasks also select the
+`upstream` HTTP/2 engine, whatever the shell exports.
+
+Bundler applies one cooldown to a whole source and cannot exempt single gems, so
+the `resolve` phase builds the lock in steps:
+
+1. `bundle lock` under the cooldown gives the baseline.
+2. `bundle lock --update <family> --conservative --cooldown 0` moves the family
+   gems to their newest releases.
+3. If step 2 also moved or added a gem outside the family, another
+   `bundle lock --update` puts that gem back under the cooldown.
+
+Bundler does not report an error when it has to leave a family gem behind. The
+phase therefore also locks a bundle of the package alone without any cooldown,
+which it never installs, and requires the same family versions in both locks. It
+then reports the versions and installs the checked lock frozen.
+
+The driver then runs the contract and suite phases of the pins-lifted canary. A
+red run means one of these:
+
+- **A failed contract or suite phase**: a release that users already get breaks
+  the code on `main`, unless the same spec also fails in the normal bundle. The
+  report names the family releases that the normal bundle does not have yet. The
+  lane does not test the last published gems, so check whether they break too.
+- **A `resolve` failure that names family versions**: the bundle could not take
+  the versions a user gets, and no spec ran. If a family release needs a gem that
+  is still inside the cooldown, wait for it. If the same maintainer owns that gem,
+  check its owners on rubygems.org and add it to `FAMILY`. Otherwise a development
+  dependency holds the family gem back; the lock steps in the log show which
+  versions moved.
+- **Any other `resolve` failure**: Bundler could not resolve, download or build a
+  gem, or did not finish within ten minutes. The summary gives the reason. After
+  a registry outage, the next successful run closes the alert.
+
+After a run has installed the bundle, rerun one spec in the lane through the
+launcher, with a path relative to the gem:
+
+```sh
+CONNECTRPC_DEPENDENCY_CANARY=newest CONNECTRPC_ASYNC_H2_ENGINE=upstream \
+  mise exec -- ruby gems/connectrpc-async/scripts/run.rb test spec/upstream_contract_spec.rb
+```
+
+Its [scheduled workflow](ci.md#newest-releases-canary) has its own alert issue,
+so a failure here is not hidden by an open pins-lifted canary alert.
+
 ### Cooldowns and updates
 
 Bundler's source cooldown is three days (`BUNDLE_COOLDOWN=3` and Gemfile

@@ -1378,6 +1378,28 @@ run = "ruby gems/connectrpc-hyper/scripts/canary.rb"
 description = "Run every non-gating canary lane (Ruby 3.4.12)"
 depends = ["canary:async", "canary:falcon", "canary:hyper"]
 
+# Newest-releases canary lane: non-gating, run daily by
+# .github/workflows/canary-newest.yml. CONNECTRPC_DEPENDENCY_CANARY=newest keeps
+# the published pins and resolves the async-family gems without the cooldown, as a
+# user's `bundle install` does, with an ignored Gemfile.newest wrapper and lock and
+# its state under vendor/<pkg>/newest; see scripts/newest_releases.rb. The engine is
+# set so an exported `owned` cannot select one that users do not have.
+[tasks."canary:newest:async"]
+description = "Non-gating newest-releases canary: Async upstream contract and suite on the async-family releases users get today"
+depends = ["async:tools"]
+env = { CONNECTRPC_DEPENDENCY_CANARY = "newest", CONNECTRPC_ASYNC_H2_ENGINE = "upstream" }
+run = "mise exec -- ruby gems/connectrpc-async/scripts/run.rb canary"
+
+[tasks."canary:newest:falcon"]
+description = "Non-gating newest-releases canary: Falcon upstream contract and suite on the async-family releases users get today"
+depends = ["falcon:tools"]
+env = { CONNECTRPC_DEPENDENCY_CANARY = "newest", CONNECTRPC_ASYNC_H2_ENGINE = "upstream" }
+run = "mise exec -- ruby gems/connectrpc-falcon/scripts/run.rb canary"
+
+[tasks."canary:newest"]
+description = "Run both newest-releases canary lanes (Ruby 3.4.12)"
+depends = ["canary:newest:async", "canary:newest:falcon"]
+
 # Long-running lifecycle campaign: non-gating, run nightly by .github/workflows/soak.yml.
 # scripts/soak.rb supervises each package's soak/ scenarios with a run deadline and
 # cleanup budget; reports go to vendor/<pkg>/soak/<ruby>/. See docs/development.md.

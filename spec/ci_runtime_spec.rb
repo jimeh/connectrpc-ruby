@@ -528,6 +528,49 @@ RSpec.describe "Pins-lifted canary workflow" do
   end
 end
 
+RSpec.describe "Newest-releases canary workflow" do
+  let(:canary) { YAML.load_file(File.expand_path("../.github/workflows/canary.yml", __dir__)) }
+  let(:workflow) { YAML.load_file(File.expand_path("../.github/workflows/canary-newest.yml", __dir__)) }
+  let(:job) { workflow.fetch("jobs").fetch("newest") }
+
+  it "runs daily at its own time or on dispatch, with the pins-lifted canary's permissions and environment" do
+    triggers = workflow.fetch("on", workflow[true])
+    expect(triggers.keys).to contain_exactly("schedule", "workflow_dispatch")
+    expect(triggers.fetch("schedule")).to eq([{ "cron" => "47 5 * * *" }])
+    expect(triggers.fetch("schedule")).not_to eq(canary.fetch("on", canary[true]).fetch("schedule"))
+    %w[permissions concurrency env].each { |key| expect(workflow.fetch(key)).to eq(canary.fetch(key)) }
+    expect(workflow.fetch("permissions")).to eq("contents" => "read")
+  end
+
+  it "runs only the two gem leaves with the pins-lifted canary's pinned steps" do
+    reference = canary.fetch("jobs").fetch("canary")
+    expect(workflow.fetch("jobs").keys).to eq(["newest"])
+    expect(job.fetch("strategy")).to eq("fail-fast" => false, "matrix" => { "leaf" => %w[async falcon] })
+    %w[runs-on timeout-minutes env].each { |key| expect(job.fetch(key)).to eq(reference.fetch(key)) }
+    run, others = job.fetch("steps").partition { |step| step["run"]&.include?("canary:") }
+    shared = reference.fetch("steps").reject { |step| step.key?("if") && step["if"] != "always()" }
+    expect(others).to eq(shared.reject { |step| step["run"]&.include?("canary:") })
+    expect(run.map { |step| step.slice("run", "env") })
+      .to eq([{ "run" => 'mise run "canary:newest:$CANARY_LEAF"', "env" => { "CANARY_LEAF" => "${{ matrix.leaf }}" } }])
+  end
+
+  it "maps each leaf to a newest-mode task on the released HTTP/2 engine, apart from the pins-lifted aggregate" do
+    output, error, status = Open3.capture3("mise", "tasks", "--json")
+    expect(status.success?).to be(true), error
+    tasks = JSON.parse(output).to_h { |task| [task.fetch("name"), task] }
+    job.dig("strategy", "matrix", "leaf").each do |leaf|
+      task = tasks.fetch("canary:newest:#{leaf}")
+      expect(task.fetch("description")).to start_with("Non-gating newest-releases canary")
+      expect(task.fetch("depends")).to eq(["#{leaf}:tools"])
+      expect(task.fetch("env"))
+        .to include("CONNECTRPC_DEPENDENCY_CANARY=newest", "CONNECTRPC_ASYNC_H2_ENGINE=upstream")
+      expect(task.fetch("run")).to eq(["mise exec -- ruby gems/connectrpc-#{leaf}/scripts/run.rb canary"])
+    end
+    expect(tasks.fetch("canary:newest").fetch("depends")).to contain_exactly("canary:newest:async",
+                                                                             "canary:newest:falcon")
+  end
+end
+
 RSpec.describe "Hyper CI mapping" do
   let(:root) { File.expand_path("..", __dir__) }
   let(:jobs) { YAML.load_file(File.join(root, ".github/workflows/ci.yml")).fetch("jobs") }

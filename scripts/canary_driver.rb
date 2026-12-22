@@ -4,27 +4,31 @@ require "io/wait"
 require "rbconfig"
 require_relative "dependency_canary"
 
-# Drives one package's pins-lifted canary lane from its launcher, outside
-# Bundler: the scripts/dependency_canary.rb report, then the upstream contract
-# spec, then the rest of the suite. Each runs as a `bundle exec` child in its own
-# process group under a wall-clock deadline enforced here, outside Async, so a
-# hang is still classified and the next phase still runs.
-module CanaryDriver
+# Drives one package's canary lane from its launcher, outside Bundler: the
+# scripts/dependency_canary.rb report, then the upstream contract spec, then the
+# rest of the suite. Each runs as a `bundle exec` child in its own process group
+# under a wall-clock deadline enforced here, outside Async, so a hang is still
+# classified and the next phase still runs. The newest-releases lane starts with
+# scripts/newest_releases.rb instead of the report; without the bundle that
+# resolves and installs, the specs are skipped.
+module CanaryDriver # rubocop:disable Metrics/ModuleLength
   CONTRACT_SPEC = "spec/upstream_contract_spec.rb"
   PHASES = {
     "contract" => ["rspec", CONTRACT_SPEC],
     "suite" => ["rspec", "--exclude-pattern", "**/#{File.basename(CONTRACT_SPEC)}"]
   }.freeze
   # Seconds; generous next to normal runs, so only a hang reaches them.
-  DEADLINES = { "report" => 180, "contract" => 300, "suite" => 1_800 }.freeze
+  DEADLINES = { "report" => 180, "resolve" => 600, "contract" => 300, "suite" => 1_800 }.freeze
   ANSI = /\e\[[0-9;]*m/
   RESULTS = {
     passed: "passed", timeout: "timeout (hang)", contract_guard: "contract guard failure",
-    boot_failure: "boot failure", example_failures: "example failures", failed: "failed"
+    boot_failure: "boot failure", example_failures: "example failures", failed: "failed",
+    skipped: "skipped"
   }.freeze
   WORKED_AROUND = "a failed \"worked around\" example can mean upstream fixed that behavior; delete its workaround"
   TIMED_OUT = "did not finish within its deadline; a hang"
   HELD_OPEN = "a leftover process kept the output open after the command exited; its process group was killed"
+  NO_BUNDLE = "no bundle, because the resolve phase did not pass"
   # RSpec's report of an error raised in a hook outside any example. Each block
   # ends at its unindented backtrace; example failure backtraces are indented.
   HOOK_ERROR = /^An error occurred in (an? `[^`]+` hook)\.\n(.*?)(?=^# |^An error occurred |^Failures:|\z)/m
@@ -176,14 +180,14 @@ module CanaryDriver
     phase
   end
 
-  # The report is not rspec: it passes, times out, or fails with its last line.
-  def report_phase(outcome)
-    return Phase.new("report", :timeout, [TIMED_OUT]) if outcome.timed_out
+  # The report and the resolve phase are not rspec: each passes, times out, or fails with its last line.
+  def report_phase(outcome, name = "report")
+    return Phase.new(name, :timeout, [TIMED_OUT]) if outcome.timed_out
 
     phase = if outcome.exit_status&.zero?
-              Phase.new("report", :passed, [])
+              Phase.new(name, :passed, [])
             else
-              Phase.new("report", :failed, outcome.output.lines.map(&:strip).reject(&:empty?).last(1))
+              Phase.new(name, :failed, outcome.output.lines.map(&:strip).reject(&:empty?).last(1))
             end
     leftover(phase, outcome)
   end
@@ -192,13 +196,13 @@ module CanaryDriver
     rows = phases.map do |phase|
       "| #{phase.name} | #{RESULTS.fetch(phase.result)} | #{phase.details.join('<br>').gsub('|', '\|')} |"
     end
-    ["### Pins-lifted canary result: #{package}", "", "| Phase | Result | Details |", "| --- | --- | --- |",
+    ["### #{DependencyCanary.mode.label} result: #{package}", "", "| Phase | Result | Details |", "| --- | --- | --- |",
      *rows, ""].join("\n")
   end
 
   # Prints and appends the summary; true only when every phase passed.
   def summary(package, phases)
-    puts "", "Pins-lifted canary result for #{package}:"
+    puts "", "#{DependencyCanary.mode.label} result for #{package}:"
     phases.each do |phase|
       puts("  #{phase.name}: #{RESULTS.fetch(phase.result)}", phase.details.map { |detail| "    #{detail}" })
     end
@@ -207,7 +211,7 @@ module CanaryDriver
   end
 
   def phase(name, bundle, *command)
-    puts "", "== Pins-lifted canary #{name} phase (#{DEADLINES.fetch(name)}s deadline)"
+    puts "", "== #{DependencyCanary.mode.label} #{name} phase (#{DEADLINES.fetch(name)}s deadline)"
     $stdout.flush
     Bounded.run([*bundle, *command], seconds: DEADLINES.fetch(name))
   end
@@ -218,9 +222,24 @@ module CanaryDriver
 
     DependencyCanary.reject_floors!
     bundle = [RbConfig.ruby, "-S", "bundle", "_#{ENV.fetch('BUNDLE_VERSION')}_", "exec"]
-    phases = [report_phase(phase("report", bundle, "ruby", File.join(__dir__, "dependency_canary.rb")))]
-    PHASES.each { |name, command| phases << classify(name, phase(name, bundle, *command)) }
+    phases = DependencyCanary.newest? ? newest_phases(bundle) : pins_lifted_phases(bundle)
     summary(package, phases)
+  end
+
+  def pins_lifted_phases(bundle)
+    [report_phase(phase("report", bundle, "ruby", File.join(__dir__, "dependency_canary.rb"))), *spec_phases(bundle)]
+  end
+
+  # The specs run frozen, so they cannot re-resolve the bundle that was checked.
+  def newest_phases(bundle)
+    resolve = report_phase(phase("resolve", [RbConfig.ruby], File.join(__dir__, "newest_releases.rb")), "resolve")
+    return [resolve, *spec_phases([{ "BUNDLE_FROZEN" => "true" }, *bundle])] if resolve.result == :passed
+
+    [resolve, *PHASES.keys.map { |name| Phase.new(name, :skipped, [NO_BUNDLE]) }]
+  end
+
+  def spec_phases(bundle)
+    PHASES.map { |name, command| classify(name, phase(name, bundle, *command)) }
   end
 end
 
