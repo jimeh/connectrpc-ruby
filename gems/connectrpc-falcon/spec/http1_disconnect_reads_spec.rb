@@ -179,6 +179,9 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
               expect(error.cause).to be_a(Errno::EPIPE)
             end
           end
+          # A later read raises the same error, with the same unrelated cause.
+          expect { body.read }.to raise_error(Protocol::HTTP1::BadRequest)
+          expect(resource.connection.persistent).to be(false)
           expect(token).not_to be_cancelled
           expect(resource.instance_variable_get(:@peer_gone)).to be_nil
         end

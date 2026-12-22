@@ -35,10 +35,7 @@ RSpec.describe "Connect H1 unary unread input" do
             expect(answer.scan(%r{^HTTP/1\.1 \d+}).size).to eq(1)
             expect(answer).to include("\r\nconnection: close\r\n")
             expect(seen).to be_empty
-            # The peer's EOF is the write half-close, 500 ms before the close.
-            replied = AsyncHelpers::INTERNAL.now
-            wait_until(task, "the socket closed") { registry.metric(:connections_active).value.zero? }
-            expect(AsyncHelpers::INTERNAL.now - replied).to be >= 0.3
+            expect_close_wait(task, registry)
           end
         end
       end
@@ -55,6 +52,42 @@ RSpec.describe "Connect H1 unary unread input" do
         end
       end
     end
+
+    it "closes after #{protocol} unary request whose body completes after a read of it timed out" do
+      reactor do |task|
+        failed = Async::Queue.new
+        resource_type = ConnectRPC::Falcon.const_get(:HTTP1Resource)
+        allow(resource_type).to receive(:new).and_wrap_original do |constructor, *args, **options|
+          constructor.call(*args, **options).tap do |resource|
+            allow(resource).to receive(:read_failed).and_wrap_original do |original, *values|
+              original.call(*values).tap { failed.enqueue(values.first) }
+            end
+          end
+        end
+        seen = []
+        registry = Async::Utilization::Registry.new
+        rack = ->(env) { [200, {}, [seen.push(env["PATH_INFO"]).last]] }
+        with_host(server(protocol: %i[connect grpc_web]), false, rack_app: rack, socket_timeout: 0.5,
+                                                                 utilization_registry: registry) do |_host, peer|
+          peer.write("#{unary_head(:chunked).sub('application/proto', media)}3\r\nab")
+          expect(task.with_timeout(5) { failed.dequeue }).to be_a(IO::TimeoutError)
+          peer.write("c\r\n0\r\n\r\nGET /next HTTP/1.1\r\nHost: localhost\r\n\r\n")
+          answer = task.with_timeout(5) { peer.socket.read }
+          expect(answer.scan(%r{^HTTP/1\.1 \d+}).size).to eq(1)
+          expect(answer).to include("\r\nconnection: close\r\n")
+          expect(seen).to be_empty
+          expect(failed).to be_empty
+          expect_close_wait(task, registry)
+        end
+      end
+    end
+  end
+
+  # The peer's EOF is the write half-close, 500 ms before the close.
+  def expect_close_wait(task, registry)
+    replied = AsyncHelpers::INTERNAL.now
+    wait_until(task, "the socket closed") { registry.metric(:connections_active).value.zero? }
+    expect(AsyncHelpers::INTERNAL.now - replied).to be >= 0.3
   end
 
   # Records each response head write and every read of the unread

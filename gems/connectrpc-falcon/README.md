@@ -840,9 +840,9 @@ shutdown can shorten either phase; failed delivery receives no success grace.
 Since 0.3.1, a Connect unary request whose response is ready before its body
 has been read gets the same read before the head, with the same limits and
 bounds, once processing finishes. As on `net/http`, the connection stays open
-for the next request when the read reaches EOF. Otherwise the response carries
-`Connection: close`, and the connection closes after the same 500 ms wait. An
-unanswered `Expect: 100-continue` request skips the read and closes. Admission
+for the next request when the read reaches EOF and no earlier read of the body
+failed. Otherwise the response carries `Connection: close`, and the connection
+closes after the same 500 ms wait. An unanswered `Expect: 100-continue` request skips the read and closes. Admission
 ends with delivery; the socket is held through the wait. A close or `drain_tls`
 waits for a stalled unary read until its grace, as it does for streaming input.
 Native gRPC unary over HTTP/1, unhandled paths and Rack fallback keep
@@ -924,11 +924,12 @@ Core's own HTTP/1 read before the rejection has no timeout either. The read is
 part of original processing, so processing completion, lifecycle observation
 and processing-duration metrics for a rejected Web call include it.
 
-When the read reaches EOF, the connection stays open for the next request.
-When the remainder is above the limit, stalls, expires or is malformed, the
-rejection is still delivered with `Connection: close`, and the connection then
-closes after the 500 ms wait without reading. An unanswered
-`Expect: 100-continue` request skips the read. Admission ends with delivery.
+When the read reaches EOF, the connection stays open for the next request,
+unless an earlier read of the body failed. Then, or when the remainder is above
+the limit, stalls, expires or is malformed, the rejection is still delivered
+with `Connection: close`, and the connection then closes after the 500 ms wait
+without reading. An unanswered `Expect: 100-continue` request skips the read.
+Admission ends with delivery.
 Cancellation, host drain and owner abort retain control: they retire only the
 affected connection, closing raw TCP before body/TLS cleanup, without delivering
 the response. The original RPC processing outcome remains separate from aborted

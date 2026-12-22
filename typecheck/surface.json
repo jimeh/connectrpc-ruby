@@ -1390,6 +1390,7 @@
     "ConnectRPC::Falcon::HTTP1RejectedInput#read_remainder": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1RequestBody#initialize": {"kind":"method","visibility":"public","parameters":"connection, ...","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1RequestBody#read": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Falcon::HTTP1RequestBody#read_failed?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#abort": {"kind":"method","visibility":"public","parameters":"interruptible: false","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#active": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Falcon::HTTP1Resource#active=": {"kind":"attribute","visibility":"public","classification":"internal"},

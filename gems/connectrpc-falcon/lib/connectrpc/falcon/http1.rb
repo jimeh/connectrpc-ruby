@@ -71,7 +71,7 @@ module ConnectRPC
       def initialize(connection, ...)
         super
         @resource = connection.resource
-        @framing_error = nil
+        @read_error = nil
       end
 
       def read
@@ -79,18 +79,23 @@ module ConnectRPC
         # handled as its cause. One already being handled when this read
         # began says nothing about this read's transport.
         ambient = $ERROR_INFO
-        raise @framing_error if @framing_error
+        raise @read_error if @read_error.is_a?(::Protocol::HTTP::Error)
 
         chunk = super
       rescue StandardError => e
-        @framing_error = e if e.is_a?(::Protocol::HTTP::Error)
-        @resource.connection.persistent = false if @resource
-        @resource&.read_failed(e, ambient)
+        # The read that first raised a framing error has reported it.
+        unless e.equal?(@read_error)
+          @read_error = e
+          @resource.connection.persistent = false if @resource
+          @resource&.read_failed(e, ambient)
+        end
         raise
       else
         @resource&.body_read(self)
         chunk
       end
+
+      def read_failed? = !!@read_error
     end
     private_constant :HTTP1RequestBody
 
@@ -701,9 +706,10 @@ module ConnectRPC
       end
 
       # Like net/http, a reusable connection stays open only when the read
-      # reached EOF; otherwise its head says it closes after the reply.
+      # reached EOF and no earlier read failed; otherwise its head says it
+      # closes after the reply.
       def settle_reuse
-        if framed_complete?
+        if framed_complete? && !@framed.read_failed?
           @retiring = false
         else
           @connection.persistent = false
