@@ -173,16 +173,19 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
     end
 
     it "runs no method of the caller's string, which could wait between reading credit and spending it" do
-      string = Class.new(String) do
+      own = Module.new do
         %i[byteslice bytesize empty?].each { |name| define_method(name) { |*| raise "ran #{name}" } }
       end
+      string = Class.new(String) { prepend own }
       reactor do
         pair = connect
         stream = open_stream(pair)
         stream.write(string.new("changeable"))
-        stream.write(string.new("frozen").freeze, end_stream: true)
+        stream.write(string.new("frozen").freeze)
+        stream.write((+"extended").extend(own).freeze, end_stream: true)
         expect(pair.peer.take_one).to eq([:data, 1, "changeable", false])
-        expect(pair.peer.take_one).to eq([:data, 1, "frozen", true])
+        expect(pair.peer.take_one).to eq([:data, 1, "frozen", false])
+        expect(pair.peer.take_one).to eq([:data, 1, "extended", true])
       end
     end
 

@@ -72,6 +72,7 @@ module ConnectRPC
         # How much of `rest` bytes can go in one frame, or nil if none can yet.
         # Read when the frame is committed, so the peer's last SETTINGS count.
         def data_size(stream, rest)
+          raise ArgumentError, "The offset is past the end" if rest.negative?
           return 0 if rest.zero?
 
           size = [rest, stream.send_window, @send_window, @peer_settings.max_frame_size, DATA_SIZE].min

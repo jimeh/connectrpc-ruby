@@ -939,21 +939,22 @@ queues the connection credit that is due and then its PING, whose round trip
 counts from its write. Growth queues a WINDOW_UPDATE for the connection, if its
 window is smaller, before the SETTINGS that raise the streams' windows.
 
-**DATA frames are capped at 256 KiB**, or the peer's SETTINGS_MAX_FRAME_SIZE as
-last applied when the frame is committed. x/net's server writes up to the peer's
-size and its client up to 512 KiB of that, and net/http clients advertise 1 MiB.
-grpc-go never writes more than 16 KiB and advertises that, so a grpc-go peer sees
-no change. Today's engine writes up to the peer's size, without a cap. The first cap
-here was 16 KiB, which cost a quarter of the throughput of 1 MiB responses to an
-x/net client: each frame is a turn of the guard, a write and up to two
-WINDOW_UPDATEs to read.
+**DATA frames are capped at 256 KiB**, or the peer's SETTINGS_MAX_FRAME_SIZE as last
+applied when the frame is committed. x/net's server writes up to the peer's size and
+its client up to 512 KiB of that, and net/http clients advertise 1 MiB. grpc-go never
+writes more than 16 KiB and advertises that, so a grpc-go peer sees no change. Today's
+engine writes up to the peer's size, without a cap. The first cap here was 16 KiB,
+which cost about a fifth of the throughput of 1 MiB calls to an x/net client: each
+frame is a turn of the guard, a write and up to two WINDOW_UPDATEs to read.
 
 The measurements below compare `owned` with today's engine on 2026-12-22, with Ruby
 3.4.12 and an x/net client that has 8 calls on one h2c connection unless noted. The
 host processes of both engines, two or three of each, took turns in short bursts on
-one CPU of a shared machine. CPU per call is the 25th percentile and calls/s the
-75th, which other work on the machine disturbs least. These are not gate runs, which
-use medians, both Rubies and other groups.
+one CPU of a shared machine. CPU per call is the 25th percentile and calls/s the 75th,
+which other work on the machine disturbs least. These are not gate runs, which use
+medians, both Rubies, and 1 and 64 concurrent calls for 1 KiB messages. The 64 KiB
+groups, which the gate also compares, were not measured. Two runs of the same code
+differ by a few points, so differences of that size between caps say little.
 
 For a 1 MiB Connect echo:
 
@@ -963,10 +964,11 @@ For a 1 MiB Connect echo:
 | Calls/s | -21% | -4% | +1% | -4% |
 
 Later, on a quieter machine, 128 KiB gave +8.5% CPU and -2.8% calls/s, next to +4.4%
-and -1.1% for 256 KiB. So 256 KiB is the smallest cap tried that comes inside the 5%
-[margin](#gono-go-gate-for-flipping-the-default), and a larger one gains little. The
-cap is a constant, not a `Limits` field, as no measurement showed a use for another
-value.
+and -1.1% for 256 KiB. So 256 KiB is at the 5%
+[margin](#gono-go-gate-for-flipping-the-default), and inside it in the later runs. It
+is the smallest cap tried that gets there, and a larger one gains no throughput. The
+cap is a constant, not a `Limits` field. The one gain from a larger cap was a few
+milliseconds of latency, below.
 
 A larger cap lowers latency. In milliseconds, the median (90th percentile) of a small
 call and of a PING while four 1 MiB responses are always running on the same
@@ -991,7 +993,9 @@ What the cap costs is memory and time while a peer does not read:
 - A cancel that comes after a frame is committed waits for up to 256 KiB to reach
   the socket.
 - The write bounds need no change. A frame is one write under `frame_write_timeout`,
-  and a control frame behind it fails no earlier than that write. Off Linux, where
+  and a control frame behind it fails no earlier than that write. Without a
+  `frame_write_timeout`, `control_timeout` counts for the control frame, as in today's
+  engine, so a peer has to take the DATA frame before it in that time. Off Linux, where
   the peer's progress does not renew the bound, a peer has to take 256 KiB instead
   of 16 KiB in that time, about 4 KB/s with the default of 60 seconds. Today's
   engine asks for the peer's whole frame size there.
@@ -1008,11 +1012,11 @@ What the cap costs is memory and time while a peer does not read:
 | Connect 1 MiB, TLS | -5.7% | +1.0% | +3.8% |
 | gRPC 1 MiB | +4.3% | +2.4% | -3.2% |
 
-**Small messages are outside the margin.** #385 reported less of a gap, and none for
-Connect, from fewer passes of another tool on a busier machine. The engine as of #385
-measures the same here, so the gap did not grow. It is about 40 us for a Connect call
-and 85 us for a gRPC call, which has one more frame to write and more fields. With
-one gRPC call at a time it was about 3%.
+**Small messages are outside the margin with 8 concurrent calls.** #385 reported less
+of a gap, and none for Connect, from fewer passes of another tool on a busier machine.
+The engine as of #385 measures the same here, so the gap did not grow. It is about 40
+us for a Connect call and 85 us for a gRPC call, which has one more frame to write and
+more fields. With one gRPC call at a time it was about 3%.
 
 No single cause explains it. Both engines make about the same number of method calls
 for a gRPC call (6,475 against 6,426), allocate about the same, and switch tasks as

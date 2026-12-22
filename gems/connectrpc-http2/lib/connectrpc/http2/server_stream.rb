@@ -70,9 +70,9 @@ module ConnectRPC
       # Limits#frame_write_timeout.
       def write(bytes, end_stream: false, timeout: nil)
         Timing.check(timeout, :timeout)
-        # The caller may change its string while this waits for credit, and the
-        # methods of a subclass could wait while a frame is committed.
-        bytes = String.new(bytes).freeze unless bytes.frozen? && bytes.instance_of?(String)
+        # The caller may change its string while this waits for credit, and
+        # methods of its own on it could wait while a frame is committed.
+        bytes = String.new(bytes).freeze
         check { model.check_sending(@state, bytes.bytesize, end_stream) }
         offset = 0
         offset += write_data(bytes, offset, end_stream, timeout) while offset < bytes.bytesize
