@@ -14,7 +14,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
     resource.define_singleton_method(:changed) { progress.signal }
     resource.define_singleton_method(:abort) { |error = nil, **| aborted.resolve(error) unless aborted.resolved? }
     %i[track maintain].each { |name| resource.define_singleton_method(name) { |task, **| task } }
-    %i[finished? finishing? outlives_peer? peer_departed? draining].each do |name|
+    %i[finished? raw_failed? finishing? outlives_peer? peer_departed? draining].each do |name|
       resource.define_singleton_method(name) { |*| false }
     end
     %i[retirement_error upkeep frame_read stream_opened ping_acknowledged].each do |name|
@@ -95,6 +95,47 @@ RSpec.describe "Owned HTTP/2 adapter" do
       client&.close
       AsyncHelpers::INTERNAL.raw_close(raw) if raw
       bound&.close
+    end
+  end
+
+  # The host fails the socket and marks its resource before it closes the
+  # engine. A response that goes on in between writes no more of itself, and its
+  # body closes with the reason. The reset that ends its stream goes nowhere.
+  [["another chunk", "late"], ["its end", nil]].each do |what, chunk|
+    it "writes nothing for a response body that returns #{what} once retirement started" do
+      reactor do |task|
+        bound, socket, raw = socket_pair
+        retired = false
+        reason = IOError.new("retired")
+        resource = stand_in_resource
+        resource.define_singleton_method(:finished?) { retired }
+        resource.define_singleton_method(:retirement_error) { reason if retired }
+        client, connection = owned_pair(task, socket, raw, resource: resource)
+        frames = []
+        EngineProbe::Owned::ConnectionProbe.new(connection).after_flush { |frame| frames << frame if retired }
+        closed = Async::Promise.new
+        body = Protocol::HTTP::Body::Readable.new
+        reads = ["early", chunk]
+        body.define_singleton_method(:read) do
+          retired = reads.size == 1
+          reads.shift
+        end
+        body.define_singleton_method(:close) { |error = nil| closed.resolve(error) }
+        serving = task.async { connection.each { Protocol::HTTP::Response[200, {}, body] } }
+        send_request(client, "/late")
+        error = task.with_timeout(2) { closed.wait }
+        expect(chunk ? error.class : error).to eq(chunk ? AsyncHelpers::INTERNAL::UnusableConnection : reason)
+        # Everything queued until now is written, or was never queued.
+        connection.goaway_notice("flush").wait
+        expect(frames.map(&:class)).to include(Protocol::HTTP2::GoawayFrame)
+        expect(frames.grep(Protocol::HTTP2::DataFrame)).to eq([])
+      ensure
+        serving&.stop
+        connection&.close
+        client&.close
+        AsyncHelpers::INTERNAL.raw_close(raw) if raw
+        bound&.close
+      end
     end
   end
 

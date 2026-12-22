@@ -47,6 +47,19 @@ RSpec.describe EngineProbe do
     end
   end
 
+  # What makes the refusal of a late write evidence: before retirement, the
+  # same writes start.
+  it "yields from a late write on a connection that has not retired" do
+    reactor do |task|
+      stream = engine_server_stream(StringIO.new("".b))
+      entered = []
+      task.with_timeout(2) { engine_probe(stream.connection).late_write(stream) { entered << true } }
+      expect(entered).to eq([true])
+    ensure
+      stream&.connection&.close
+    end
+  end
+
   # The engine answers a PING from its own control writer, and reads the
   # peer's frames, through the socket that the probe swapped in.
   it "puts a swapped socket under a host connection's control frames and reads" do

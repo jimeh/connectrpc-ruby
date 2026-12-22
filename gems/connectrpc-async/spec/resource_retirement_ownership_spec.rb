@@ -12,6 +12,7 @@ RSpec.describe "Shared resource retirement ownership" do
           resource, gate, session = state.values_at(:resource, :gate, :session)
           identities = Async::Queue.new
           state[:on_cleanup] = -> { identities.enqueue(state.fetch(:host).peer_certificate) }
+          stream = engine_probe(resource.connection).streams.first
           aborter = task.async(finished: false) { resource.abort }
           expect(gate.entered.dequeue).to equal(state.fetch(:handler))
           identity = identities.dequeue
@@ -33,11 +34,8 @@ RSpec.describe "Shared resource retirement ownership" do
           end
           expect(excess.read_nonblock(1, exception: false)).to eq(:wait_readable)
           expect(session.instance_variable_get(:@resources)).to eq([resource])
-          expect do
-            engine_probe(resource.connection).hold_writes do
-              raise "late writer entered"
-            end
-          end.to raise_error(IOError)
+          expect { engine_probe(resource.connection).late_write(stream) { raise "late writer entered" } }
+            .to raise_error(IOError)
           expect(engine_probe(resource.connection).writer_tasks).to be_empty
           gate.release
           join_retirement_tasks(task, aborter, waiter, state.fetch(:handler))
@@ -214,6 +212,7 @@ RSpec.describe "Shared resource retirement ownership" do
     reactor do |task|
       with_retirement_connection(task) do |state|
         resource = state.fetch(:resource)
+        stream = engine_probe(resource.connection).streams.first
         writer_gate = RetirementHelpers::CleanupGate.new
         writer = task.async(finished: false) do
           engine_probe(resource.connection).hold_writes do
@@ -227,7 +226,8 @@ RSpec.describe "Shared resource retirement ownership" do
         writer_gate.entered.dequeue
         state.fetch(:gate).entered.dequeue
         expect(engine_probe(resource.connection).writer_tasks).not_to include(writer)
-        expect { engine_probe(resource.connection).hold_writes { raise "late writer entered" } }.to raise_error(IOError)
+        expect { engine_probe(resource.connection).late_write(stream) { raise "late writer entered" } }
+          .to raise_error(IOError)
         external = task.async(finished: false) { resource.abort }
         state.fetch(:gate).release
         task.yield

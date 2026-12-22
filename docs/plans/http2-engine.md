@@ -2360,11 +2360,9 @@ behind the seam.
   pending to add up to 131,072 with less than 16,384 pending). Each example
   branches on `engine_change?` and states the owned engine's expectation.
 - **Client-visible differences** beyond those kinds, each a phase 2 decision:
-  - The session's `REFUSAL` (a retiring connection or session, or full
-    admission at dispatch) resets with CANCEL, which clients do not retry.
-    Recommendation: let the engine refuse an accepted stream that has written
-    nothing, or move these refusals into `admit`. Phase 2b work that must be
-    done before phase 4 (the work list).
+  - Not one after all: the session's `REFUSAL` resets with CANCEL, which clients
+    do not retry, but no client gets that reset. Phase 2b measured it
+    ([below](#phases-2a-and-2b-server-parity)).
   - A gRPC request over the header list limit whose `content-type` comes after
     the limit gets 431 instead of RST_STREAM(ENHANCE_YOUR_CALM): the engine's
     `Rejection` drops the fields past the limit, so the adapter cannot tell it
@@ -2381,12 +2379,12 @@ behind the seam.
   - Malformed or duplicate `content-length` resets the stream with
     PROTOCOL_ERROR before dispatch (the `content-length` kind; two examples of
     `backend_headers_spec.rb` are not yet branched).
-  - A peer's GOAWAY on a connection with no open streams makes the engine's
-    `accept` return nil, so `each` returns and the resource aborts the
-    connection at once; today's engine waits for the peer's EOF. Read from the
-    code, not reproduced (phase 2b, the work list).
+  - After a peer's GOAWAY on a connection with no open streams, both engines
+    close at once. The owned one sends its own GOAWAY first
+    ([below](#phases-2a-and-2b-server-parity)).
 - **Not done (phase 2b):** the Rack fallback's delivery order, HEAD and its body
-  close, gRPC-Web, and raw-first retirement beyond abort. Receive window growth,
+  close, and gRPC-Web. Raw-first retirement beyond abort came in part 1 of
+  [phase 2b](#phases-2a-and-2b-server-parity). Receive window growth,
   two-phase drains, `ServerKeepalive` enforcement, `control_timeout`, the 100 ms
   control write and the receive window spec probes came in
   [phase 2a](#phases-2a-and-2b-server-parity).
@@ -2441,8 +2439,8 @@ behind the seam.
     reset there, or opened after one PING too many, still counts as lost, so the
     drain reports false where today's reports true. Accepted, as the safe side.
   - The reply to a rejected request (431 or 501) holds no stream, so a drain does
-    not wait for one that is still unwritten when the peer leaves. For 2b to
-    decide, as it needs an engine API.
+    not wait for one that is still unwritten when the peer leaves, and does not
+    fail. Accepted (Jim, 2026-12-22), so the engine gets no API for it.
   - A reply to a rejected request forgives PINGs when it is queued. Today's does
     when it is written.
   - A peer that makes us owe too many control frames fails an empty drain. Today's
@@ -2459,9 +2457,44 @@ behind the seam.
     the drain. Today's reports true. Accepted, as the safe side.
   - One PING too many ends the open streams at once, so a response that a handler
     finishes after it is lost. In a drain, today's engine still sends that.
-- **2b:** the full retirement seam, `request_body_timeout`,
-  `response_body_timeout`, HEAD, gRPC trailers and gRPC-Web, the Rack fallback
-  delivery order, Falcon.
+- **2b, part 1 (built): connection retirement and refused requests.**
+  - A retired connection is one whose resource aborted. The host shuts its socket
+    down first and closes the engine after that (`close!`). A response that goes
+    on in between fails with `UnusableConnection` at its next head or chunk, and
+    a body that ends there closes with the retirement's error and is no failure.
+    After `close!` the engine refuses every write, trailer and control frame.
+    What waited for the engine's write guard or for credit before the abort,
+    and a control frame queued before it, can still start in between, and fails
+    on the dead socket. No byte of it reaches the peer. The engine needs no
+    writer entry for the specs: the owned probe's late writer tries each way that
+    the adapter and the engine have to start a frame, and fails the example if
+    one gets through.
+  - When a connection is lost, retirement alone stops the output tasks, each
+    once, and it stops a transient one as a root. The adapter's work task stops
+    an output only for a reset.
+  - The session's `REFUSAL` never reaches the wire, on either engine. Full
+    admission is refused at HEADERS, with REFUSED_STREAM. What is left for the
+    dispatch to refuse is a request of a connection or session that is already
+    aborting, whose socket is shut down before another task runs, so the client
+    reads EOF and no reset. An application never sees such a request, and no
+    request that it saw gets REFUSED_STREAM (`refused_request_spec.rb`, on both
+    engines). For such an abort, today's engine counts one rejected request on
+    the observer, and the owned one none, as its stream has already closed.
+  - After a peer's GOAWAY on a connection with no open streams, both engines
+    close within about 2 ms, for code 0 or 2, whether or not a request came
+    before. Neither waits for the peer's EOF, as this plan had assumed of
+    today's. The owned engine writes GOAWAY(last id, NO_ERROR) first. Kept: RFC
+    9113 section 6.8 asks an endpoint to send GOAWAY before it closes, and x/net
+    does.
+  - The credit that a refused request returns is 40,000 bytes in one frame, or
+    32,768 if the credit is written between two reads. The shared example takes
+    both on the owned engine, under `connection-credit`, which Jim extended to it
+    on 2026-12-22.
+  - A retired connection leaves no task and no socket
+    (`ended_connection_spec.rb`), after an abort during a response, a frame error
+    and a peer's GOAWAY.
+- **2b, still to do:** `request_body_timeout`, `response_body_timeout`, HEAD,
+  gRPC trailers and gRPC-Web, the Rack fallback delivery order, Falcon.
 - **Evidence:** the full Async and Falcon suites, including the #350 timer
   cases (`server_data_credit_spec.rb:139, 159`) and its retirement example,
   conformance and Go interop on both engines in CI after 2b; the owned lanes
@@ -2505,17 +2538,17 @@ behind the seam.
   fail on Ruby 3.4.12 and 4.0.9, the same examples on both. Each was read at
   its failure:
 
-  | Phase | Cause | Examples | Left after 2a | Files with examples left |
+  | Phase | Cause | Examples | Left | Files with examples left |
   | --- | --- | --- | --- | --- |
   | 2a, done | Receive window growth, and the probes above | 9 | 0 | |
   | 2a, done | Two-phase drains | 13 | 0 | |
   | 2a, done | The too_many_pings GOAWAY of a read goes out in the same control write as the ACKs | 1 | 0 | |
   | 2a, done | Keepalive's `control_timeout` and the 100 ms control write | 10 | 0 | |
   | 2b | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 14 | 3 | `server_data_credit_spec.rb` (2), `server_keepalive_spec.rb` |
-  | 2b | Rack fallback delivery and close errors, HEAD | 10 | 10 | `fallback_delivery_window_spec.rb` (7), `fallback_close_retirement_spec.rb` (2), `host_fallback_spec.rb` |
-  | 2b | Retirement beyond abort | 13 | 8 | `retirement_reader_spec.rb` (2), `retirement_output_finish_spec.rb` (2), `resource_retirement_consumers_spec.rb` (2), `retirement_window_update_spec.rb`, `retirement_early_output_spec.rb` |
-  | 2b | A writer that enters after retirement is not refused: the engine has no writer entry for callers, which today's `synchronize` is | 4 | 4 | `resource_retirement_ownership_spec.rb` |
-  | 2b | Admission at HEADERS | 2 | 1 | `server_keepalive_spec.rb` |
+  | 2b | Rack fallback delivery and close errors, HEAD | 10 | 9 | `fallback_delivery_window_spec.rb` (6), `fallback_close_retirement_spec.rb` (2), `host_fallback_spec.rb` |
+  | 2b, done | Retirement beyond abort | 13 | 0 | |
+  | 2b, done | A writer that enters after retirement | 4 | 0 | |
+  | 2b, done | Admission at HEADERS | 2 | 0 | |
   | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | 4 | `header_list_size_spec.rb` |
   | 2b | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | 5 | `soak_harness_spec.rb` |
   | 2b | A forbidden request trailer is dropped, not reset | 1 | 1 | `server_request_fields_spec.rb` |
@@ -2529,23 +2562,28 @@ behind the seam.
   watchdog, as two perturbations show. Which part of 2a fixed them was not
   isolated, so 2b still has to check the deadlines and sibling rules themselves.
 
+  Part 1 of 2b fixed the 13 that were left of its three rows, and one of the
+  fallback's: a body cut off by a lost connection now closes with that error. 24
+  are left, the same ones on both Rubies.
+
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC
   field limits (12 examples), reader fairness (5), teardown outcomes and
-  stream cleanup pass on owned. Three causes need a decision rather than
-  code, and are findings, not bugs:
+  stream cleanup pass on owned. Three causes needed a decision rather than
+  code (all Jim, 2026-12-22):
 
   - `fallback_delivery_window_spec.rb:371` (4 examples): a reset read while
     a stream's END_STREAM DATA or trailers flush leaves the engine's
     outcome `:complete`, decided when END_STREAM was committed, so the
-    body's close gets nil instead of the reset. Which one the Rack body sees
-    is 2b's to decide.
+    body's close gets nil instead of the reset. The Rack body's close gets the
+    reset, as today; a later part of 2b builds it.
   - `host_fallback_spec.rb:173`: the adapter reports a peer's NO_ERROR reset
-    of an unsent body as code 0; today's engine reports STREAM_CLOSED (5).
+    of an unsent body as code 0, the code that the peer sent; today's engine
+    reports STREAM_CLOSED (5). An approved change of the owned engine; a later
+    part of 2b adapts the example.
   - `support/server_keepalive_examples.rb:1989`: at HEADERS refusal the
     owned engine returns 40,000 bytes of connection credit where today's
-    returns 32,768, which fits the approved `connection-credit` change if Jim
-    extends it.
+    returns 32,768. The approved `connection-credit` change covers it.
 
   `header_list_size_spec.rb:433` and `:480` wait for a worker that writes
   the 431 under the frame guard; the owned engine writes it through its own
@@ -2564,25 +2602,17 @@ behind the seam.
   and it is `engine: upstream`, as the inventory says, so it is not in the
   owned set.
 
-  `resource_retirement_ownership_spec.rb` no longer hangs, so the set
-  includes it. The hang was the probe's: its `hold_writes` held the guard
-  without registering the task as a writer, as today's `synchronize` does,
-  so a holder's own `Resource#abort` waited for itself. Each of three orders
-  of the file now ends with the four failures in the table. The example that
+  `resource_retirement_ownership_spec.rb` no longer hangs, so the set includes
+  it. The hang was the probe's: its `hold_writes` held the guard without
+  registering the task as a writer, as today's `synchronize` does, so a
+  holder's own `Resource#abort` waited for itself. Each of three orders of the
+  file then ended with the four failures of the table's row. The example that
   hung stops at that refusal; with one added to the probe for a trial, it
   passed to its end, and without the registration it hung again. The four
-  show a missing seam, not how owned's writers behave: its late writer is a
-  `transmit` that commits no frame, where a stream's write checks the
-  stream's state first, and the probe lets the guard's holder enter again
-  itself, because the engine's guard is not reentrant.
-
-  Also for 2b: a peer's GOAWAY on a connection with no open streams ends
-  `accept`, so the resource aborts at once instead of waiting for the peer's
-  EOF as today's engine does (read from the code, not reproduced).
-
-  One phase 2b item must be done before [phase 4](#phase-4-gono-go-and-the-server-flip)
-  flips the default: the session's `REFUSAL` resets with CANCEL on the owned
-  engine, not REFUSED_STREAM, so clients do not retry a refused request.
+  showed a missing seam, not how owned's writers behave: their late writer was
+  a `transmit` that commits no frame, where a stream's write checks the
+  stream's state first. Since 2b's part 1 it is the probe's `late_write`, which
+  starts real frames.
 
   The owned Connect conformance flake, `request-exceeds-server-limit` (server
   stream), came from the engine's former reset for a request body short of

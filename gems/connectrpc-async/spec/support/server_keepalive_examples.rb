@@ -2040,8 +2040,11 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           expect(connection.open_stream_count).to eq(0)
           # Connection credit for the ignored DATA returns in quarters of the
           # 65,535-byte window: once per 16,384-byte frame, while the last
-          # 7,232 bytes stay below a quarter.
-          expect(other.wire.credit[0]).to eq(32_768)
+          # 7,232 bytes stay below a quarter. An engine that takes the credit
+          # due when it writes the frame also returns those, if it read them
+          # by then.
+          returned = engine_change?("connection-credit") ? [32_768, 40_000] : [32_768]
+          expect(returned).to include(other.wire.credit[0])
 
           release_gate(gate)
           wait_until(task, "refusal observed") { fixture.log[:completions].size == 1 }

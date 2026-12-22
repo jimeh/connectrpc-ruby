@@ -74,9 +74,10 @@ module ConnectRPC
         }.freeze
 
         # Returned by the session's dispatch instead of a response: the
-        # stream is reset with REFUSED_STREAM, which a client may retry. The
-        # owned engine refuses no stream it has accepted, so it resets it with
-        # CANCEL instead, which a client does not retry.
+        # stream is reset with REFUSED_STREAM, or with CANCEL on the owned
+        # engine, which refuses no stream it has accepted. The connection is
+        # aborting by then and its socket shut down, so the client reads EOF and
+        # neither reset.
         REFUSAL = Object.new.freeze
 
         # Marks the stream of a server request as an engine's.

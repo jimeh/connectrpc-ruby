@@ -40,7 +40,10 @@ changes:
   connection-credit: >-
     The owned engine sends a connection window above the RFC's 65,535 in a
     WINDOW_UPDATE at once, the byte that reaches 65,536 included, as grpc-go
-    does. Today that credit waits until a quarter of the window is used.
+    does. Today that credit waits until a quarter of the window is used. A
+    connection's WINDOW_UPDATE also takes all the credit due when it is written,
+    so a refused request's whole body can return at once, where today less than
+    a quarter stays unsent.
   credit-coalescing: >-
     The owned engine takes the stream credit due when it writes the
     WINDOW_UPDATE, not when it queues it, so a frame can carry more than a
@@ -165,6 +168,7 @@ files:
       - { match: "keeps a Transport's BDP PINGs within the default Host's PING enforcement", role: both, peer: own }
       - { match: "grows a Transport stream window from", role: client, prototype: false }
       - { match: "keeps a Transport's reader applying frames", role: client, prototype: false }
+  ended_connection_spec.rb: { role: server, peer: async-http, engine: any, prototype: true }
   engine_inventory_spec.rb: { role: none, peer: none, engine: none }
   engine_probe_spec.rb:
     role: none
@@ -450,8 +454,14 @@ files:
       - { match: "advertises the client's stream window and", role: client, peer: raw, prototype: false }
       - { match: "accepts a full larger stream window", role: server, peer: raw }
       - { match: "grows the host's connection window and", role: server, peer: raw }
+  refused_request_spec.rb: { role: server, peer: async-http, engine: any, prototype: true }
   refused_retry_spec.rb: { role: client, peer: raw, engine: any }
-  resource_retirement_consumers_spec.rb: { role: both, peer: own, engine: any }
+  resource_retirement_consumers_spec.rb:
+    role: both
+    peer: own
+    engine: any
+    except:
+      - { match: "response output and its cleanup child before disposal", prototype: true }
   resource_retirement_ownership_spec.rb:
     role: both
     peer: own
@@ -461,6 +471,8 @@ files:
       - { match: "closes the session and returns the", role: none, peer: none, engine: none }
       - { match: "finishes TLS shutdown when the session", role: none, peer: none, engine: none }
       - { match: "invalidates all accepted raw peers before listener cleanup yields", role: none, peer: none, engine: none }
+      - { match: "resource, accepted handle and identity through cleanup", prototype: true }
+      - { match: "keeps a removed writer owned during reentry and refuses a new writer", prototype: true }
   resource_retirement_spec.rb: { role: both, peer: own, engine: any }
   response_request_events_spec.rb:
     role: both
@@ -480,8 +492,13 @@ files:
     except:
       - { match: "allows abort coordinator close reentry from listener cleanup", role: none, peer: none, engine: none }
       - { match: "allows close coordinator close reentry from listener cleanup", role: none, peer: none, engine: none }
-  retirement_early_output_spec.rb: { role: both, peer: own, engine: any }
-  retirement_output_finish_spec.rb: { role: both, peer: own, engine: any }
+  retirement_early_output_spec.rb: { role: both, peer: own, engine: any, prototype: true }
+  retirement_output_finish_spec.rb:
+    role: both
+    peer: own
+    engine: any
+    except:
+      - { match: "keeps a server response body's own failure", prototype: true }
   retirement_preemption_spec.rb: { role: none, peer: none, engine: none }
   retirement_reader_spec.rb:
     role: server
@@ -491,12 +508,13 @@ files:
       - { match: "Async reader ownership retires H2-client", role: client }
       - { match: "Async reader ownership publishes H2-client", role: client }
       - { match: "Pinned reader lifecycle semantics", role: client, peer: raw, engine: upstream }
+      - { match: "Async reader ownership", prototype: true }
   retirement_window_update_spec.rb:
     role: client
     peer: raw
     engine: any
     except:
-      - { match: "reclaims a buffered request message for", role: both, peer: own }
+      - { match: "reclaims a buffered request message for", role: both, peer: own, prototype: true }
   rotation_spec.rb:
     role: server
     peer: async-http
@@ -521,9 +539,8 @@ files:
       - { match: "is the only keepalive a host or session accepts", role: none, peer: none, engine: none, prototype: false }
       - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none, prototype: false }
       - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none, prototype: false }
-      # Phase 2b's: 40,000 bytes of credit where today's engine returns 32,768,
-      # and today's rule for siblings that share the connection's credit.
-      - { match: "refuses a stream at HEADERS, before reading its DATA", prototype: false }
+      - { match: "refuses a stream at HEADERS, before reading its DATA", change: connection-credit }
+      # Phase 2b's: today's rule for siblings that share the connection's credit.
       - { match: "keeps a wait's bound when a sibling spends", prototype: false }
   server_request_fields_spec.rb: { role: server, peer: raw, engine: any }
   server_stream_end_spec.rb: { role: server, peer: raw, engine: any, prototype: true }

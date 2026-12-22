@@ -33,6 +33,8 @@ module EngineProbe
       queued_control_frames: :control_frames,
       write_progress: ["ConnectRPC::HTTP2::Transport", :LINUX]
     }.freeze
+    # The control writer sends it, and the adapter's reader task waits for that.
+    READER_WRITES_GOAWAY = false
     # The approved changes of engine_inventory.yml that this engine makes.
     CHANGES = %w[content-length peer-reset-discard connection-credit credit-coalescing].freeze
     # The request whose HEADERS `server_stream` writes for its peer.
@@ -170,7 +172,8 @@ module EngineProbe
       # `synchronize` does; with no frame committed it is never written to.
       # The writer holding the guard enters again at once, since the engine's
       # guard is not reentrant. Unlike upstream's, nothing refuses a writer
-      # after retirement: the engine has no such entry for callers.
+      # after retirement: the engine has no such entry for callers. What a real
+      # writer meets there is `late_write`'s to say.
       def hold_writes
         return yield if engine.instance_variable_get(:@callbacks).writer.equal?(Fiber.current)
 
@@ -179,6 +182,28 @@ module EngineProbe
           nil
         end
       end
+
+      # Every way to a frame: what a response writes, by the adapter and by the
+      # engine's stream under it, and the host's control frames. None of the
+      # frames reaches the socket. A write is refused with what ended the
+      # connection, such as the socket's error.
+      def late_write(stream)
+        started = []
+        Owned.intercept(transport) { define_method(:write) { |frame| started << frame } }
+        refusals = late_writes(stream).map do |write|
+          write.call
+          nil
+        rescue IOError, SystemCallError, ::Protocol::HTTP2::Error, ::ConnectRPC::HTTP2::Error => e
+          e
+        end
+        return yield if started.any?
+        raise "a late write was neither refused nor started" unless refusals.all?
+
+        raise IOError, "refused: #{refusals.map(&:class).uniq.join(', ')}"
+      end
+
+      # The engine ends by itself once its reader finds the socket ended.
+      def stopped? = engine.instance_variable_get(:@stopping)
 
       # The control frames that wait for the control writer. The one it waits to
       # write, which the engine takes only under the guard, is not one of them.
@@ -300,6 +325,16 @@ module EngineProbe
 
       def hook(&) = Owned.intercept(@connection, &)
       def hook_engine(&) = Owned.intercept(engine, &)
+
+      def late_writes(stream)
+        head = [[":status", "200"]]
+        trailer = [%w[x-late 1]]
+        [-> { stream.send(:write_head, head, false) }, -> { stream.send(:write, "late") },
+         -> { stream.send(:write_end, trailer) }, -> { stream.send(:write_end, []) },
+         -> { stream.engine.write_headers(head) }, -> { stream.engine.write("late") },
+         -> { stream.engine.write_trailers(trailer) }, -> { stream.engine.close_write },
+         -> { @connection.send_ping("too late") }, -> { @connection.goaway("late").wait or raise IOError, "dropped" }]
+      end
 
       # Yields each frame the reader read and a proc that applies it. The
       # engine reports each frame to its observer, then applies it in the

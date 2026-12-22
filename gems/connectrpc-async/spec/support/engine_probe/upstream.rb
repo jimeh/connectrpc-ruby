@@ -68,6 +68,10 @@ module EngineProbe
       def intercept(object, &) = object.extend(Module.new(&))
     end
 
+    # Whether the reader itself writes the GOAWAY for an error it found, so that
+    # it can retire the connection before `start_reading` returns.
+    READER_WRITES_GOAWAY = true
+
     # Today's engine has no CHANGES: every expectation is its own.
     CHANGES = [].freeze
 
@@ -124,6 +128,14 @@ module EngineProbe
       # for one above a drain's cutoff. `wait` on the result is true once it is
       # written, and false if it was dropped.
       def queue_refusal(stream_id) = control_writer.refuse(stream_id)
+
+      # Tries to write, as the response on `stream` or the host would. Yields if
+      # a frame could start, and raises IOError if the connection refuses it, as
+      # it does once it retires. The connection may be no use after it.
+      def late_write(_stream, &) = hold_writes(&)
+      # Whether retirement closed the connection's protocol state. A socket that
+      # ended is not enough.
+      def stopped? = @connection.closed?
 
       # Reads from and writes to `io` from now on.
       def socket=(io)
