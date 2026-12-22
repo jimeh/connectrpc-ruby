@@ -37,6 +37,9 @@ module ConnectRPC
 
         def publish(settings) = @published << settings
 
+        # The settings written last.
+        def current = @published.last || @acknowledged
+
         # The oldest unacknowledged settings, or nil when there are none.
         def acknowledge
           settings = @published.shift
@@ -53,7 +56,7 @@ module ConnectRPC
         end
 
         # Applies once published: the peer can retry a refused stream.
-        def stream_limit = (@published.last || @acknowledged).max_concurrent_streams
+        def stream_limit = current.max_concurrent_streams
 
         private
 

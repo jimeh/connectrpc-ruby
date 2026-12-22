@@ -141,7 +141,8 @@ module ConnectRPC
 
       # Takes no more streams, and tells the peer which was the last. Returns its
       # id, which the first call decides. The connection goes on, whatever the
-      # code.
+      # code. Once it ended without such a call, the id still counts streams that
+      # the peer opened before it left, until the reader is done.
       def goaway(code = ErrorCode::NO_ERROR, debug: "")
         @engine.step { @engine.model.goaway(code, debug) }
       end

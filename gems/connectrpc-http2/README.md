@@ -111,10 +111,11 @@ stream, and its `ContentLengthError`, because a peer could otherwise fill the lo
   return the head of a response, or nil for a plain reset.
 - `ServerStream#on_end`, `#on_reset` and `#on_close` run a block when the request
   ends, when the client resets the stream, and when the stream closes.
-- `observer:` takes a subclass of `Observer`, which is told about frames, PINGs,
-  GOAWAY, streams and the connection's end.
+- `observer:` takes a subclass of `Observer`, which is told about frames, resets,
+  PINGs, GOAWAY, streams, waits for flow-control credit and the connection's end.
 
-They run on whichever task caused the event, and must not yield, sleep or do IO.
+They run on a task of the connection or on one that calls it, often the one that
+caused the event. They must not yield, sleep or do IO.
 They may call every method that does not, such as `reset` or `goaway`. If one
 raises, the others still run, and then the connection fails with
 `INTERNAL_ERROR`.
@@ -140,8 +141,35 @@ header list and 64 KiB stream windows by default. `Limits` are local:
 - `frame_write_timeout`, 60 seconds: how long a frame may take to reach the
   socket. On Linux, a TCP peer that still takes bytes gets the same time again. nil
   turns it off.
+- `control_write_timeout`: the same for one control frame, such as a PING answer or
+  a GOAWAY.
+- `control_timeout`: how long a control frame may take from when it was queued,
+  including its wait behind other frames. While it waits for a frame that has a
+  bound of its own, that bound counts instead, and if that frame ends late, the
+  control frames behind it start again. nil turns it off.
+- `receive_window_limit`, nil: how far the receive windows may grow; see below.
+
+Both control timeouts are `frame_write_timeout` unless given. `Limits.new` decides
+that, so `limits.with(frame_write_timeout: 5)` keeps the control timeouts that
+`limits` has.
 
 There is no limit on how long a connection may be idle.
+
+### Growing receive windows
+
+With `receive_window_limit` above `initial_window_size`, the engine measures the
+connection as Go's gRPC servers do. While content arrives it sends a PING now and
+then, and counts what comes in until the answer. If that fills two thirds of the
+estimate and the bandwidth is the highest so far, the estimate doubles what came
+in, up to the limit. The connection window then grows to the estimate if it was
+smaller, and a new `SETTINGS_INITIAL_WINDOW_SIZE` raises the window of every
+stream, those that are open included. This is the only setting that changes while a
+connection runs. Windows never shrink. A stream that nobody reads can buffer as much
+as its window, so the limit bounds that as well.
+
+The observer's `ping_acknowledged` also gets the answers to these PINGs. Without a
+limit, or with one that is not above `initial_window_size`, the engine sends no
+PING and no further SETTINGS of its own accord.
 
 The stream limit counts open streams. A client that resets one may open another
 at once, while the block for the first still runs. `run` therefore starts no more

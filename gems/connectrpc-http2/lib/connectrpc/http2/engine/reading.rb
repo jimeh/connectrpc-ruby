@@ -5,7 +5,7 @@ module ConnectRPC
     class Engine
       # The reader. It applies whole frames, and never writes or waits for a
       # writer: the replies it owes go to the control queue.
-      module Reading
+      module Reading # rubocop:disable Metrics/ModuleLength -- the whole of one task
         # The reader lets other tasks run after this many reads, or once this
         # many seconds passed since it last did. Input that is already there
         # would otherwise keep every other connection waiting.
@@ -61,11 +61,24 @@ module ConnectRPC
             receive_frame
             end_turn unless ended?
           end
+          read_on
           drop_input
         ensure
           # Also when this task was cancelled, as nothing is read from now on.
           @input_ended = true
           ended? ? @changes.wake : lose(IOError.new("The connection's reader stopped"))
+        end
+
+        # A write can find that the peer left before this task does. What the peer
+        # sent before that is still there, and says which streams it opened.
+        def read_on
+          start_turn
+          while @model.state == :closed && (frame = @transport.read_frame(@model.receive_frame_size))
+            @model.receive(frame)
+            end_turn
+          end
+        rescue ::Protocol::HTTP2::Error, *Transport::ERRORS
+          nil
         end
 
         # Closing a socket with unread input resets it, and the peer could lose
@@ -83,13 +96,22 @@ module ConnectRPC
 
         def receive_frame
           frame = read { @transport.read_frame(@model.receive_frame_size) } or return
-          @callbacks.isolate { @observer.frame_received(frame.type, frame.stream_id, frame.length) } if @observer
+          report(frame) if @observer
           step do
             @model.receive(frame)
+            sample(frame)
             count_streams
           end
         rescue StandardError, ScriptError => e
           step { @model.abort(ErrorCode::INTERNAL_ERROR, message: "Could not apply a frame", cause: e) }
+        end
+
+        # The first callback can end the connection, and with it the observer.
+        def report(frame)
+          @callbacks.isolate { @observer.frame_received(frame.type, frame.stream_id, frame.length) }
+          return unless frame.is_a?(::Protocol::HTTP2::ResetStreamFrame)
+
+          @callbacks.isolate { @observer&.reset_received(frame.stream_id, frame.unpack) }
         end
 
         # Returns what the block read, or nil after ending the connection.

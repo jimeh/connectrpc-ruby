@@ -24,15 +24,18 @@ module ConnectRPC
           @sends.wake
         end
 
+        # Wakes the control writer first: once it wrote the frame, the watchdog has
+        # nothing to wait for.
         def queued
-          @watchdog&.queued
           @owed.signal
+          @watchdog.queued
         end
 
         def ping(payload) = observe(:ping_received, payload.dup.freeze)
 
         def ping_acknowledged(payload)
           @expected_ping = nil if payload == @expected_ping
+          grow(payload)
           observe(:ping_acknowledged, payload.dup.freeze)
         end
 
@@ -56,6 +59,12 @@ module ConnectRPC
         # Queues an event for the observer, which gets none after `ended`.
         def observe(event, *)
           @callbacks.push(->(*values) { @observer&.public_send(event, *values) }, *) if @observer
+        end
+
+        # A caller's write has no credit. Not under the write guard, so the observer
+        # is called at once.
+        def credit_waiting(stream)
+          step { observe(:credit_waiting, stream) } if @observer
         end
 
         # `ping_answered?` is false until an answer with this payload comes.

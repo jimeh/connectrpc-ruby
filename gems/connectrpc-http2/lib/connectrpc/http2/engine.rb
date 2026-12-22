@@ -4,6 +4,7 @@ require_relative "engine/events"
 require_relative "engine/reading"
 require_relative "engine/writing"
 require_relative "engine/closing"
+require_relative "engine/growing"
 
 module ConnectRPC
   module HTTP2
@@ -19,6 +20,7 @@ module ConnectRPC
       include Reading
       include Writing
       include Closing
+      include Growing
 
       attr_reader :model, :callbacks, :changes, :sends, :clock, :reader, :peer_goaway
 
@@ -36,7 +38,8 @@ module ConnectRPC
         @transport = Transport.new(io)
         @stream_count = 0
         @peer_goaway = @expected_ping = nil
-        initialize_writing(limits.frame_write_timeout)
+        initialize_writing(limits)
+        initialize_growing(settings, limits, clock)
         initialize_closing
       end
 
@@ -75,7 +78,7 @@ module ConnectRPC
 
         @started = true
         launch_control(parent) unless over?
-        launch(parent) { watch_writes } unless over? || @watchdog.nil?
+        @watchdog.watches.each { |watch| launch(parent) { watch_writes(watch) } unless over? }
         launch_reader(parent) unless over?
       end
 

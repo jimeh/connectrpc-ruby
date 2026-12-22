@@ -234,8 +234,42 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "lifecycle" do
       stream = peer.headers(1)
       peer.model.reset(stream, codes::CANCEL)
       peer.model.write_failed(peer.model.publish, failure)
+      peer.model.settle_failed
       expect([peer.model.state, stream.outcome.reset_written?]).to eq([:closed, false])
       expect(peer.model.settled).to eq(peer.model.queued)
+    end
+
+    it "loses the connection at once, and settles the frame, or its stream's last one, only when told" do
+      peer = server
+      peer.ping("12345678")
+      peer.model.write_failed(peer.model.publish, failure)
+      unsettled = -> { peer.model.queued - peer.model.settled }
+      expect([peer.model.state, unsettled.call]).to eq([:closed, 1])
+      2.times { peer.model.settle_failed }
+      expect(unsettled.call).to eq(0)
+
+      peer = server
+      stream = peer.headers(1, end_stream: true)
+      peer.model.write_failed(peer.model.commit_headers(stream, ok, end_stream: true), failure)
+      expect([peer.model.state, stream.closed?, stream.settled?]).to eq([:closed, true, false])
+      peer.model.settle_failed
+      expect(stream).to be_settled
+    end
+
+    # The writer can see that the peer left before the reader has read what the
+    # peer sent. A cutoff that was sent stands.
+    it "leaves the last stream id to follow what the peer still opened, without a cutoff" do
+      { nil => 5, 1 => 1 }.each do |cutoff, last|
+        peer = server
+        peer.headers(1)
+        peer.model.goaway if cutoff
+        peer.ping("12345678")
+        peer.model.write_failed(peer.model.publish, failure)
+        expect(peer.model.goaway).to eq(1)
+        [5, 3].each { |id| peer.headers(id) }
+        expect(peer.model.goaway).to eq(last)
+        expect([peer.model.stream_count, peer.events(:admit).size]).to eq([0, 1])
+      end
     end
   end
 

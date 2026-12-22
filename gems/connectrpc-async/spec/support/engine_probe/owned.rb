@@ -21,8 +21,8 @@ module EngineProbe
   # names it before an owned connection exists.
   module Owned
     NAME = "owned"
-    # The engine measures no bandwidth, so no PING is its own.
-    BANDWIDTH_PING = nil
+    # What the engine measures bandwidth with, written out for the reason above.
+    BANDWIDTH_PING = [2, 4, 16, 16, 9, 14, 7, 7].pack("C*").freeze
     # The engine's fixed bounds; see Upstream::BOUNDS. Owners are named, not
     # referenced, for the reason above. The engine has no constant for the
     # control frames it may owe: Limits#control_frames sets them, so
@@ -149,10 +149,16 @@ module EngineProbe
       # reserved credit does; credit below the quarter that queues it does not.
       def send_window = model.instance_variable_get(:@send_window)
       def receive_window = model.instance_variable_get(:@receive_window) + queued_connection_credit
-      def receive_window_target = model.instance_variable_get(:@limits).connection_window
-      def stream_receive_window = model.settings.initial_window_size
+      def receive_window_target = model.instance_variable_get(:@connection_window)
+      # The engine has one value for both: what it last wrote in SETTINGS.
+      def announced_stream_window = model.settings.initial_window_size
+      def stream_receive_window = announced_stream_window
       def peer_stream_window = model.peer_settings.initial_window_size
-      def grows_windows? = false
+
+      def grows_windows? = !bandwidth.nil?
+      def bandwidth_estimate = bandwidth.estimate
+      def receive_window_limit = bandwidth.instance_variable_get(:@limit)
+      def freeze_bandwidth_clock = bandwidth.instance_variable_set(:@clock, Struct.new(:now).new(0.0))
 
       def withhold_connection_credit = Owned.intercept(model) { define_method(:return_connection_credit) { nil } }
 
@@ -174,8 +180,14 @@ module EngineProbe
         end
       end
 
-      # The control frames that wait for the control writer.
-      def queued_control_frames = model.instance_variable_get(:@control).instance_variable_get(:@entries).size
+      # The control frames that wait for the control writer. The one it waits to
+      # write, which the engine takes only under the guard, is not one of them.
+      def queued_control_frames
+        entries = model.instance_variable_get(:@control).instance_variable_get(:@entries)
+        writer = engine.instance_variable_get(:@control).fiber
+        waiting = engine.instance_variable_get(:@guard).waiting.to_a.map { |node| node.instance_variable_get(:@fiber) }
+        entries.size - waiting.count(writer)
+      end
 
       # Queued in the engine's control queue as a RST_STREAM it owes, written
       # in turn with the others. Resolves false if the connection ends first.
@@ -259,7 +271,7 @@ module EngineProbe
         Owned.intercept(h2.instance_variable_get(:@dispatch)) do
           define_method(:admit) do |state|
             super(state).tap do
-              block.call(live[state.handle] || Refused.new(state.handle)) if state.handle
+              block.call(live[state.handle.id] || Refused.new(state.handle)) if state.handle
             end
           end
         end
@@ -320,8 +332,12 @@ module EngineProbe
         hook { define_method(name) { |*args, **options| block.call(-> { super(*args, **options) }) } }
       end
 
+      def bandwidth = engine.instance_variable_get(:@bandwidth)
+
+      # In frames of a fixed amount, and in the one that takes all there is.
       def queued_connection_credit
-        model.instance_variable_get(:@receive_credit_queued) ? model.instance_variable_get(:@receive_credit) : 0
+        due = model.instance_variable_get(:@receive_credit_queued) ? model.instance_variable_get(:@receive_credit) : 0
+        due + model.instance_variable_get(:@granted_credit)
       end
     end
 

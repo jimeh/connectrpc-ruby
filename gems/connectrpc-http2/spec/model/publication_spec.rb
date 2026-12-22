@@ -265,7 +265,10 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "publication" do
     %i[server client].each do |role|
       it "leaves open whether a #{role}'s reset in flight was written" do
         [[true, ->(peer, frame) { peer.model.complete(frame) }],
-         [false, ->(peer, frame) { peer.model.write_failed(frame, IOError.new("gone")) }]].each do |written, report|
+         [false, lambda do |peer, frame|
+           peer.model.write_failed(frame, IOError.new("gone"))
+           peer.model.settle_failed
+         end]].each do |written, report|
           peer = public_send(role, limits: ConnectRPC::HTTP2::Limits.new(control_frames: 1))
           stream = role == :server ? peer.headers(1) : peer.request
           peer.model.reset(stream, codes::CANCEL)

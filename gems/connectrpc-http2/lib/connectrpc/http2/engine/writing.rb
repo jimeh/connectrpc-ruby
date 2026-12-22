@@ -12,6 +12,9 @@ module ConnectRPC
         # A cancel before the guard is free abandons the frame, and one after
         # that waits until it is written. A second cancel, or an exception raised
         # into the fiber, can cut the frame, which ends the connection.
+        #
+        # Releasing the guard runs the next writer at once, so this one settles
+        # before that.
         def transmit(stream = nil) # rubocop:disable Metrics/MethodLength -- nested guards
           task = ::Async::Task.current
           @writers[task] = true if stream
@@ -23,38 +26,40 @@ module ConnectRPC
               frame
             ensure
               @callbacks.writer = nil
+              @writers.delete(task)
+              settle
             end
           end
         ensure
+          # A cancel can end the wait for the guard.
           @writers.delete(task)
-          run_callbacks
         end
 
         private
 
-        def initialize_writing(timeout)
+        def initialize_writing(limits)
           @guard = ::Async::Semaphore.new(1)
           @writers = {}.compare_by_identity
           @owed = ::Async::Condition.new
-          return unless timeout
-
-          @watchdog = WriteWatchdog.new(@transport, clock: @clock, timeout: timeout,
+          @watchdog = WriteWatchdog.new(@transport, clock: @clock, limits: limits,
                                                     pending: -> { @model.queued - @model.settled })
         end
 
-        # What a callback raises can leave from here as well.
-        def run_callbacks
+        # Runs the callbacks before whoever waits for a frame whose write failed
+        # learns that it is lost. So they know the connection's end by then. What
+        # a callback raises can leave from here.
+        def settle
           @callbacks.run
         ensure
+          @model.settle_failed
           @changes.wake
         end
 
         # The model already counts the frame as sent, so it is written or the
         # connection ends.
-        def write_frame(frame, stream) # rubocop:disable Metrics/MethodLength -- every way out of one write
+        def write_frame(frame, stream)
           announce(frame, stream) if stream
-          @watchdog&.started
-          @transport.write(frame)
+          put(frame, stream)
           @model.complete(frame)
           done = true
         rescue Exception => e # rubocop:disable Lint/RescueException -- a cancel can cut the frame too
@@ -63,8 +68,13 @@ module ConnectRPC
         ensure
           # There is no exception after a `throw` from the observer.
           @model.write_failed(frame, error || IOError.new("The write was abandoned")) unless done
-          # Before the guard is released, which runs the next writer at once.
-          @watchdog&.finished
+        end
+
+        def put(frame, stream)
+          @watchdog.started(control: stream.nil?)
+          @transport.write(frame)
+        ensure
+          @watchdog.finished
         end
 
         def announce(frame, stream)
@@ -95,19 +105,25 @@ module ConnectRPC
         end
 
         def write_owed
-          transmit { @model.publish } while @model.queued?
+          while @model.queued?
+            overdue = @watchdog.overdue and return time_out(overdue)
+
+            transmit { @model.publish }
+          end
         end
 
-        def watch_writes
-          @watchdog.wait
-          begin
-            lose(TimeoutError.new("A frame was not written within the frame write timeout"))
-          ensure
-            @transport.shutdown
-          end
+        def watch_writes(watch)
+          time_out(watch.wait)
         ensure
           # Also when this task was cancelled, as nothing bounds a write from now on.
           lose(IOError.new("The connection's write watchdog stopped")) unless ended?
+        end
+
+        # Shuts the socket down, as a write can be blocked on it.
+        def time_out(message)
+          lose(TimeoutError.new(message))
+        ensure
+          @transport.shutdown
         end
       end
     end

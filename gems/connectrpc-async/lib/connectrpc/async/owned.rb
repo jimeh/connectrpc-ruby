@@ -5,17 +5,17 @@ module ConnectRPC
     module Internal
       module H2
         # The server role on the connectrpc-http2 engine, loaded only when
-        # CONNECTRPC_ASYNC_H2_ENGINE=owned (docs/plans/http2-engine.md, phase 1b
-        # part 2). It implements the seam above in terms of ServerConnection and
-        # ServerStream. Not yet here, so phase 2 owns them: receive window
-        # growth (the windows stay at their configured sizes), two-phase drains
-        # beyond a one-phase GOAWAY, control_timeout and the 100 ms control write,
-        # HEAD, gRPC-Web, the Rack fallback's delivery order and raw-first
-        # retirement beyond abort.
+        # CONNECTRPC_ASYNC_H2_ENGINE=owned (docs/plans/http2-engine.md). It
+        # implements the seam above in terms of ServerConnection and ServerStream.
+        # Not yet here: HEAD, gRPC-Web, the Rack fallback's delivery order, body
+        # timeouts with today's deadlines and raw-first retirement beyond abort.
         #
-        # Engine callbacks never yield, so whatever may wait (refuse_admission,
-        # violate, stopping an output task, ending the resource) runs in the
-        # connection's work task, which start_control starts.
+        # Engine callbacks never yield, so whatever may wait runs in a task:
+        # refuse_admission, violate and stopping an output task in the work task,
+        # which start_control starts, and what the connection's end means for the
+        # resource in the reader task. A failure of ours aborts the resource from
+        # a task of its own, because for a drain only the reader finds a peer that
+        # left.
         module Owned
           HTTP2 = ::ConnectRPC::HTTP2
           CODES = HTTP2::ErrorCode
@@ -80,12 +80,15 @@ module ConnectRPC
             def ping_acknowledged(payload) = @connection.resource&.ping_acknowledged(payload)
             def stream_opened(_stream) = @connection.resource&.stream_opened
             def capacity_changed(_stream_count) = @connection.resource&.changed
-            def ended(error) = @connection.later(:ended, error)
+            def reset_received(stream_id, code) = @connection.reset_received(stream_id, code)
+            def credit_waiting(stream) = @connection.credit_waiting(stream)
+            def goaway_received(_last_id, code, _debug) = @connection.goaway_received(code)
+            def ended(error) = @connection.ended(error)
 
             # The engine has queued the ACK already, so a violation follows it.
             def ping_received(_payload)
               upkeep = @connection.resource&.upkeep
-              @connection.later(:violate) if upkeep&.answers_pings? && upkeep.ping_violation?
+              @connection.ping_violation if upkeep&.answers_pings? && upkeep.ping_violation?
             end
 
             def stream_writing(_stream, type, _length)
@@ -103,18 +106,20 @@ module ConnectRPC
               @resource = resource
               @admission = admission
               @io = io
-              @live = {}.compare_by_identity
+              @live = {}
               @work = ::Async::Queue.new
+              @end = ::Async::Promise.new
               @observer = Internal.engine_observer
               settings = HTTP2::Settings::DEFAULT.with(max_concurrent_streams: stream_limit,
                                                        initial_window_size: windows.fetch(:stream),
                                                        max_header_list_size: max_header_list_size)
               limits = HTTP2::Limits.new(connection_window: windows.fetch(:connection),
-                                         frame_write_timeout: write_timeout)
+                                         receive_window_limit: windows[:limit], frame_write_timeout: write_timeout,
+                                         control_timeout: control_timeout,
+                                         control_write_timeout: CONTROL_WRITE_SECONDS)
               @h2 = HTTP2::ServerConnection.new(io, settings: settings, limits: limits, clock: clock,
                                                     admit: method(:admit), reject: method(:reject),
                                                     observer: Events.new(self))
-              _ = control_timeout
             end
 
             def engine = :owned
@@ -131,7 +136,12 @@ module ConnectRPC
               task.run
             end
 
-            def start_reading = @h2.start(parent: ::Async::Task.current)
+            def start_reading
+              parent = ::Async::Task.current
+              @h2.start(parent: parent)
+              @reader_task = ::Async::Task.new(parent, transient: true, finished: false) { read }
+              @reader_task.run
+            end
 
             def each(task: ::Async::Task.current, &)
               while (request = accept_request)
@@ -155,17 +165,27 @@ module ConnectRPC
 
             # Any code other than NO_ERROR fails the connection.
             def goaway(debug, code: CODES::NO_ERROR)
-              @cutoff = true
               code == CODES::NO_ERROR ? @h2.goaway(debug: debug) : @h2.abort(code, debug: debug)
               Owned.flushed(@h2)
             end
 
             def send_ping(payload)
               @h2.ping(payload)
-              raise IOError, "HTTP/2 connection closed before its PING was written" unless @h2.flush
+              return if @h2.flush
+
+              raise Owned.error(@h2.error) || EOFError.new("HTTP/2 connection closed before its PING was written")
             end
 
-            def open_stream_count = @h2.stream_count
+            # For the resource, which may be draining, a stream is open until its
+            # last frame is written, where the engine closes it when that frame is
+            # queued. What the connection's end cut off counts as one that is open
+            # until the resource knows about that end.
+            def open_stream_count
+              return 1 if @lost && !@decided
+
+              @h2.open? ? @live.each_value.count(&:open?) : 0
+            end
+
             def busy? = @h2.stream_count.positive? || !@h2.writers.empty? || !output_tasks.empty?
 
             def cancel_processing
@@ -177,7 +197,9 @@ module ConnectRPC
             end
 
             def writer_tasks = [*@h2.writers, *@h2.tasks]
-            def reader_task = @h2.reader
+            # Lasts until the resource knows what the end of the connection means.
+            def reader_task = @reader_task || @h2.reader
+
             def goaway_received? = !@h2.goaway_received.nil?
 
             def final_goaway
@@ -186,7 +208,11 @@ module ConnectRPC
             end
 
             # Raw-first retirement already shut the socket down.
-            def close!(*) = @h2.stop(@resource&.retirement_error)
+            def close!(*)
+              @decided = true
+              @h2.stop(@resource&.retirement_error)
+            end
+
             def finish_close(error = nil) = @h2.close(error)
 
             def read_budget
@@ -199,13 +225,68 @@ module ConnectRPC
             def close(error = nil) = @h2.close(error)
             def closed? = !@h2.open?
 
-            # Work that may wait, for the work task: :ended, :violate, :refuse
-            # and :stop. Never yields.
+            # Work that may wait, for the work task: :violate, :refuse and :stop.
+            # Never yields.
             def later(*item) = @work.push(item)
+
+            # Queues the GOAWAY at once, so the control writer writes it in the same
+            # turn as the ACKs before it. It ends the open streams on purpose, so
+            # none of them is lost.
+            def ping_violation
+              note_end(:violation, false, IOError.new("HTTP/2 connection ended after too_many_pings"))
+              @h2.abort(CODES::ENHANCE_YOUR_CALM, debug: "too_many_pings")
+              later(:violate)
+            end
+
+            # An error code ends the connection at once on today's engine, so a
+            # drain fails if any work is left then. This one still serves the open
+            # streams.
+            def goaway_received(code)
+              return unless @resource
+
+              if code.positive? && @resource.draining
+                note_end(:peer_error, !@resource.empty?,
+                         ::Protocol::HTTP2::GoawayError.new("The peer sent GOAWAY", code))
+              end
+              @resource.changed
+            end
+
+            # Reported once, after every stream closed. A peer that sent GOAWAY
+            # before that had left as soon as no stream was open, whatever ended the
+            # connection then. The engine's reader can go on before the reader task
+            # runs, so what it knows is noted here.
+            def ended(error)
+              lost = @live.each_value.any?(&:open?)
+              unless goaway_received? && !lost
+                reason = Owned.error(error) || EOFError.new("The peer closed the connection")
+              end
+              note_end(@h2.reader&.current? ? :reader : :local, lost, reason)
+              @last_stream = @h2.goaway
+              @end.resolve(true)
+            end
+
+            # The engine tells the observer of every reset, but a stream only of one
+            # that came before our own. A stream that closed is gone for
+            # Internal.engine_observer.
+            def reset_received(stream_id, code)
+              stream = @live[stream_id]
+              if stream&.closed?
+                stream.settled!
+                @resource&.changed
+                stream = nil
+              end
+              @observer&.reset_received(self, stream, code, false)
+            end
+
+            def credit_waiting(engine_stream)
+              return unless @observer && (stream = @live[engine_stream.id])
+
+              @observer.credit_wait(stream)
+            end
 
             # Releases a stream that closed before `accept` returned it, which
             # no worker will finish.
-            def forget(stream) = @live.delete(stream.engine)
+            def forget(stream) = @live.delete(stream.id)
 
             private
 
@@ -226,7 +307,7 @@ module ConnectRPC
                 later(:refuse, stream)
                 return false
               end
-              @live[engine_stream] = stream
+              @live[stream.id] = stream
               true
             end
 
@@ -236,6 +317,13 @@ module ConnectRPC
             # Malformed requests are reset with PROTOCOL_ERROR. Extended CONNECT
             # gets 501.
             def reject(rejection)
+              reply = rejection_reply(rejection)
+              # The observer is not told when the engine writes it.
+              @resource&.upkeep&.stream_written if reply
+              reply
+            end
+
+            def rejection_reply(rejection)
               case rejection.reason
               when :header_list_size
                 fields = rejection.headers
@@ -250,9 +338,9 @@ module ConnectRPC
 
             def accept_request
               engine_stream = @h2.accept or return
-              stream = @live.fetch(engine_stream) do
+              stream = @live.fetch(engine_stream.id) do
                 Stream.new(self, engine_stream).tap do |made|
-                  @live[engine_stream] = made
+                  @live[made.id] = made
                 end
               end
               stream.accepted
@@ -271,6 +359,7 @@ module ConnectRPC
                     written = stream.refuse
                   else
                     stream.exchange.http_status = response&.status if stream.exchange
+                    settle_progress
                     unless stream.closed?
                       delivered = response
                       response = nil
@@ -287,6 +376,14 @@ module ConnectRPC
               ensure
                 finish_request(stream, request, response, written, error, refused)
               end
+            end
+
+            # Lets whoever an earlier change woke, such as the idle tracker, run
+            # and wait again before a connection's only stream ends. Otherwise it
+            # would see that end a turn later, and idle time counts from when it
+            # does.
+            def settle_progress
+              ::Async::Task.current.yield if @h2.stream_count == 1
             end
 
             # A refusal is delivered once its reset is written, a response once
@@ -307,24 +404,40 @@ module ConnectRPC
                   stream.exchange&.finish(written && cleaned && sent && !@resource.finished?, error)
                 ensure
                   stream.dispatched!
-                  @live.delete(stream.engine)
+                  @live.delete(stream.id)
                   @admission&.send(:complete_admission, stream)
                   @resource.changed
                 end
               end
             end
 
-            # Each returns once no stream can come any more. A connection that
-            # ended, or a peer that sent GOAWAY, gets its last frames, and the
-            # resource ends it; a drain ends the connection itself.
+            # No stream can come any more. A drain ends the connection itself, and so
+            # does the reader task once it ended. A peer that sent GOAWAY only waits
+            # for its last frames, so the reader stops once they are written, and
+            # that is the end. Without a drain it gets the control frames as well.
             def finish_serving
-              begin
-                @h2.flush(timeout: LINGER)
-              rescue HTTP2::TimeoutError
-                nil
+              flushed = false
+              until @resource.finished? || @resource.finishing?
+                if @end.resolved? || !goaway_received?
+                  @resource.progress.wait
+                elsif (stream = @live.each_value.find(&:open?))
+                  stream.closed? ? stream.settle : @resource.progress.wait
+                elsif flushed || @resource.draining
+                  @h2.reader.cancel
+                  @end.wait
+                else
+                  say_goodbye
+                  flushed = true
+                end
               end
-              @resource.progress.wait until @ended || (!@cutoff && @h2.open?) || @resource.finished? ||
-                                            @resource.finishing?
+            end
+
+            # Returns whether the frames queued so far were written, or nil if they
+            # still wait.
+            def say_goodbye(timeout = LINGER)
+              @h2.flush(timeout: timeout)
+            rescue HTTP2::TimeoutError
+              nil
             end
 
             # An item that raises ends this task, as it would anyway, and a new
@@ -333,7 +446,6 @@ module ConnectRPC
               while (item = @work.dequeue)
                 kind, value = item
                 case kind
-                when :ended then ended(value)
                 when :violate then @resource.upkeep&.violate
                 when :refuse then value.refused
                 when :stop then value.stop_output
@@ -344,24 +456,76 @@ module ConnectRPC
               raise
             end
 
-            def ended(error)
-              reason = error && Owned.error(error)
-              reason ||= EOFError.new("The peer closed the connection") unless goaway_received?
-              if @defer_close
-                @resource.changed
-              elsif @resource.outlives_peer?(reason)
-                @resource.peer_departed!
-              else
-                begin
-                  @h2.flush(timeout: LINGER)
-                rescue HTTP2::TimeoutError
-                  nil
-                end
-                @resource.abort(reason)
-              end
+            # A drain cancels this task to read the socket itself, so the
+            # engine's reader has left it when this one ends.
+            def read
+              @end.wait
+              finish_reading
             ensure
-              @ended = true
+              @decided = true
               @resource.changed
+              Internal.cancel(@h2.reader)
+              Internal.join(@h2.reader)
+            end
+
+            # What ended the connection, for the resource. The first event that says
+            # so counts, and nothing after it changes that.
+            #
+            # - `by`: :peer_error, a GOAWAY with an error code in a drain;
+            #   :violation, one PING too many; :reader, which found that the peer
+            #   left or broke the protocol; or :local, any other failure.
+            # - `lost`: whether that cut off work that the resource waits for.
+            def note_end(by, lost, reason)
+              return if @ended_by
+
+              @ended_by = by
+              @lost = lost
+              @reason = reason
+            end
+
+            # Decides what the end of the connection means for the resource: the
+            # peer left a drain, the peer ended the connection, or it failed. While
+            # a drain's final GOAWAY is out, only a failure matters.
+            def finish_reading
+              return @resource.peer_departed! if departed?
+
+              failed = failed?
+              return if @defer_close && !failed
+
+              failed ? fail_resource : @resource.abort(@reason)
+            end
+
+            # A write can fail before the reader sees that the peer left. What the
+            # peer sent before that may open a stream, which is then lost.
+            def departed?
+              return false unless %i[reader local].include?(@ended_by) && @resource.outlives_peer?(@reason)
+
+              Internal.join(@h2.reader)
+              @lost = true if @h2.goaway > @last_stream
+              @resource.outlives_peer?(@reason)
+            end
+
+            # Whether the connection failed, or its last GOAWAY did not go out.
+            def failed?
+              case @ended_by
+              when :violation
+                # Its GOAWAY has bounds of its own, which end this wait. The peer can
+                # leave before it is written.
+                Internal.join(@h2.reader)
+                say_goodbye(0) == false
+              when :reader
+                error = @h2.error
+                !@defer_close && !!error&.code && !error.remote? && !say_goodbye
+              else @ended_by == :local
+              end
+            end
+
+            # For the resource, an abort from the reader task says that the peer
+            # left. It notes who aborted before it waits for anything.
+            def fail_resource
+              task = ::Async::Task.new(@control_parent, finished: false) { @resource.abort(@reason) }
+              @resource.maintain(task, supervisor: true)
+              task.run
             end
           end
 
@@ -434,7 +598,10 @@ module ConnectRPC
               length = engine.headers.assoc("content-length")&.last
               @declared_length = Integer(length, 10) if length
               @grpc = GRPCFields.content_type(engine.headers.assoc("content-type")&.last) == :grpc
-              engine.on_reset { cancel_processing }
+              engine.on_reset do
+                settled!
+                cancel_processing
+              end
               engine.on_end { reject_trailers } if @grpc
               engine.on_close { |outcome| closed(outcome) }
             end
@@ -442,6 +609,26 @@ module ConnectRPC
             def id = @engine.id
             def grpc? = @grpc
             def closed? = @closed
+
+            # Until its last frame is written, unless the peer reset it.
+            def open?
+              return true unless @closed
+              return false if @settled
+
+              outcome = @engine.outcome
+              !outcome.end_written? && !outcome.reset_written?
+            end
+
+            # Waits until the last frame of a closed stream is written or dropped.
+            def settle
+              @engine.wait
+              settled!
+            end
+
+            # The peer waits for no more frames of this stream.
+            def settled! = @settled = true
+
+            def end_stream_sent? = @engine.outcome.end_written?
             def processing_cancellation = @cancellation&.token
             def detach_cancellation = @cancellation = nil
 
@@ -692,7 +879,8 @@ module ConnectRPC
             def closed(outcome)
               @closed = true
               @close_error = outcome.error && Owned.error(outcome.error)
-              @connection.forget(self) unless @accepted
+              # A lost one is still there when the connection reports its end.
+              @connection.forget(self) unless @accepted || outcome.result == :connection_lost
               return if outcome.result == :complete
 
               cancel_processing

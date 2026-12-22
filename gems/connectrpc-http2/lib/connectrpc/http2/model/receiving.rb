@@ -7,9 +7,10 @@ module ConnectRPC
       # stream's message or end it. Each frame is applied in one step; replies
       # go to the control queue. An event for a released stream is not reported.
       module Receiving
-        # Applies one whole frame from Framer#read_frame.
+        # Applies one whole frame from Framer#read_frame. Once the connection
+        # ended, only the id of a stream that the peer opened counts.
         def receive(frame)
-          return if ended?
+          return note_stream(frame) if ended?
 
           note_headers(frame.stream_id) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           return receive_preface(frame) unless @peer_preface
@@ -45,6 +46,12 @@ module ConnectRPC
         end
 
         private
+
+        def note_stream(frame)
+          return if client? || !frame.is_a?(::Protocol::HTTP2::HeadersFrame) || frame.stream_id.even?
+
+          @highest_id = [@highest_id, frame.stream_id].max
+        end
 
         # HEADERS from the server are evidence against a retry, also on a closed
         # stream or in a frame that ends the connection.

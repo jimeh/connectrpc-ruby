@@ -17,7 +17,8 @@
 #              (tests code that is deleted with the upstream engine), owned
 #              (tests the owned engine's adapter; runs only when owned is
 #              selected), or none
-#   prototype: true for the server prototype's set (phase 1b)
+#   prototype: true for what the owned engine's server role does so far (phases
+#              1b and 2a), which async:test:owned runs
 #   change:    an approved behaviour change the owned engine makes to it
 #
 # Role, engine and prototype select examples as the RSpec tags h2_role, h2_engine and
@@ -159,10 +160,11 @@ files:
     role: server
     peer: raw
     engine: any
+    prototype: true
     except:
       - { match: "keeps a Transport's BDP PINGs within the default Host's PING enforcement", role: both, peer: own }
-      - { match: "grows a Transport stream window from", role: client }
-      - { match: "keeps a Transport's reader applying frames", role: client }
+      - { match: "grows a Transport stream window from", role: client, prototype: false }
+      - { match: "keeps a Transport's reader applying frames", role: client, prototype: false }
   engine_inventory_spec.rb: { role: none, peer: none, engine: none }
   engine_probe_spec.rb:
     role: none
@@ -441,14 +443,13 @@ files:
     role: both
     peer: own
     engine: any
+    prototype: true
     except:
-      - { match: "validates both windows on every client and server constructor", role: none, peer: none, engine: none }
-      - { match: "retains at most the default 4", role: client, peer: raw }
-      - { match: "advertises the client's stream window and", role: client, peer: raw }
-      - { match: "accepts a full larger stream window", role: server, peer: raw, prototype: true }
-      - { match: "grows the host's connection window and", role: server, peer: raw, prototype: true }
-      - { match: "serves concurrent bodies at 65535-byte stream and 65535-byte connection windows, static", prototype: true }
-      - { match: "serves concurrent bodies at 131072-byte stream and 65535-byte connection windows, static", prototype: true }
+      - { match: "validates both windows on every client and server constructor", role: none, peer: none, engine: none, prototype: false }
+      - { match: "retains at most the default 4", role: client, peer: raw, prototype: false }
+      - { match: "advertises the client's stream window and", role: client, peer: raw, prototype: false }
+      - { match: "accepts a full larger stream window", role: server, peer: raw }
+      - { match: "grows the host's connection window and", role: server, peer: raw }
   refused_retry_spec.rb: { role: client, peer: raw, engine: any }
   resource_retirement_consumers_spec.rb: { role: both, peer: own, engine: any }
   resource_retirement_ownership_spec.rb:
@@ -513,12 +514,17 @@ files:
     role: server
     peer: raw
     engine: any
+    prototype: true
     except:
-      - { match: "HTTP/2 frame write watchdog", role: none, peer: none, engine: upstream }
-      - { match: "ConnectRPC::Async::ServerKeepalive rejects", role: none, peer: none, engine: none }
-      - { match: "is the only keepalive a host or session accepts", role: none, peer: none, engine: none }
-      - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none }
-      - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none }
+      - { match: "HTTP/2 frame write watchdog", role: none, peer: none, engine: upstream, prototype: false }
+      - { match: "ConnectRPC::Async::ServerKeepalive rejects", role: none, peer: none, engine: none, prototype: false }
+      - { match: "is the only keepalive a host or session accepts", role: none, peer: none, engine: none, prototype: false }
+      - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none, prototype: false }
+      - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none, prototype: false }
+      # Phase 2b's: 40,000 bytes of credit where today's engine returns 32,768,
+      # and today's rule for siblings that share the connection's credit.
+      - { match: "refuses a stream at HEADERS, before reading its DATA", prototype: false }
+      - { match: "keeps a wait's bound when a sibling spends", prototype: false }
   server_request_fields_spec.rb: { role: server, peer: raw, engine: any }
   server_stream_end_spec.rb: { role: server, peer: raw, engine: any, prototype: true }
   soak_harness_spec.rb:
@@ -680,4 +686,4 @@ files:
       - { match: "fails require by name, before ListUnlink", engine: none }
       - { match: "worked around async List#remove! leaves a", engine: none }
       - { match: "protocol-http1 write_body(nil) after a request head", engine: none }
-  wire_drain_spec.rb: { role: both, peer: own, engine: any }
+  wire_drain_spec.rb: { role: both, peer: own, engine: any, prototype: true }

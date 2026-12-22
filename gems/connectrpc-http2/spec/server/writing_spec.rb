@@ -60,6 +60,50 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
       end
     end
 
+    it "ends the connection for a control frame's own write sooner" do
+      clock = ManualClock.new
+      reactor do
+        limits = { control_frames: 200_000, control_write_timeout: 1, control_timeout: 20 }
+        pair = connect(clock: clock, buffer: 4_096, limits: limits)
+        stream = open_stream(pair)
+        # Answers that nobody reads, until one no longer fits.
+        pair.peer.together { 30_000.times { pair.peer.ping("12345678") } }
+        await_blocked_write(pair)
+        eventually("both deadlines") { clock.pending == [1, 20] }
+        # The peer took bytes until the socket was full, so the first of these renews it.
+        2.times { clock.advance(1) && pair.connection.reader.yield }
+        eventually("the loss") { stream.outcome.result == :connection_lost }
+        expect(pair.connection.error.cause).to be_a(http2::TimeoutError)
+        pair.connection.close
+        expect(pair.connection.tasks).to eq([])
+      end
+    end
+
+    it "ends the connection for a control frame that waits longer than its bound for a caller without one" do
+      clock = ManualClock.new
+      reactor do
+        pair, _, writer = blocked(clock: clock, limits: { frame_write_timeout: nil, control_timeout: 3 })
+        expect(clock.pending).to eq([])
+        pair.peer.ping("12345678")
+        eventually("the frame's deadline") { clock.pending == [3] }
+        clock.advance(3)
+        expect { writer.wait }.to raise_error(http2::ConnectionError, &:cause)
+        expect(pair.connection.error.cause.message).to match(/control timeout/)
+      end
+    end
+
+    it "leaves no timer behind for a control frame that is written at once" do
+      clock = ManualClock.new
+      reactor do
+        pair = connect(clock: clock, limits: { control_timeout: 3, control_write_timeout: 1 })
+        3.times do
+          pair.peer.ping("12345678")
+          expect(pair.peer.take_one).to eq([:ping_ack, "12345678"])
+          expect(clock.pending).to eq([])
+        end
+      end
+    end
+
     it "is waited for without a frame write timeout" do
       reactor do
         pair, = blocked(limits: { frame_write_timeout: nil })

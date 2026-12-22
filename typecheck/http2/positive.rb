@@ -3,8 +3,15 @@
 settings = ConnectRPC::HTTP2::Settings::DEFAULT.with(max_concurrent_streams: 10)
 streams = settings.max_concurrent_streams
 puts streams + 1 if streams
-limits = ConnectRPC::HTTP2::Limits.new(connection_window: 1_048_576)
+limits = ConnectRPC::HTTP2::Limits.new(connection_window: 1_048_576, control_timeout: 20, control_write_timeout: nil,
+                                       receive_window_limit: 4_194_304)
 puts limits.connection_window + limits.control_frames
+window = limits.receive_window_limit
+puts window + 1 if window
+puts "bounded" if limits.control_timeout && !limits.control_write_timeout
+
+observer = ConnectRPC::HTTP2::Observer.new
+observer.reset_received(1, ConnectRPC::HTTP2::ErrorCode::CANCEL)
 
 # @type var describe: ^(ConnectRPC::HTTP2::Outcome) -> String
 describe = lambda { |outcome|
@@ -22,11 +29,12 @@ outcomes = []
 puts(outcomes.map { |outcome| describe.call(outcome) })
 
 connection = ConnectRPC::HTTP2::ServerConnection.new(
-  nil, limits: limits.with(frame_write_timeout: 1.5), observer: ConnectRPC::HTTP2::Observer.new,
+  nil, limits: limits.with(frame_write_timeout: 1.5), observer: observer,
        admit: ->(stream) { !stream.headers_only? },
        reject: ->(rejection) { [[":status", "431"]] if rejection.reason == :header_list_size }
 )
 failed = connection.run do |stream|
+  observer.credit_waiting(stream)
   stream.on_close { |outcome| puts describe.call(outcome) }
   stream.on_reset { |code| puts code + 1 }
   method = stream.headers.assoc(":method")
