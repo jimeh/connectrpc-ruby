@@ -8,7 +8,7 @@ require "protocol/http/body/writable"
 RSpec.describe "Input reclaim inside the retirement window" do
   def origin_for(bound) = "http://127.0.0.1:#{bound.sockets.first.local_address.ip_port}"
 
-  # Records [connection closed, resource finished, raw failed] when the
+  # Records [connection stopped, resource finished, raw failed] when the
   # stream first reclaims input credit, proving which window the read hit.
   def reclaim_states(stream)
     states = []
@@ -16,7 +16,8 @@ RSpec.describe "Input reclaim inside the retirement window" do
       next if states.any?
 
       connection = stream.connection
-      states << [connection.closed?, connection.resource.finished?, connection.resource.send(:raw_failed?)]
+      resource = connection.resource
+      states << [engine_probe(connection).stopped?, resource.finished?, resource.send(:raw_failed?)]
     end
     yield states
     states

@@ -44,13 +44,14 @@ RSpec.describe "Output finishing inside the retirement window" do
     host&.close(grace: 0)
   end
 
-  # Records [connection closed, resource finished, raw failed] when the
+  # Records [connection stopped, resource finished, raw failed] when the
   # stream's output first finishes, proving which retirement window it hit.
   def finish_states(stream)
     states = []
     stream_probe(stream).around_finish do |finish|
       connection = stream.connection
-      retirement = [connection.closed?, connection.resource.finished?, connection.resource.send(:raw_failed?)]
+      resource = connection.resource
+      retirement = [engine_probe(connection).stopped?, resource.finished?, resource.send(:raw_failed?)]
       states << retirement if states.empty?
       finish.call
     end

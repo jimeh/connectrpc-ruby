@@ -90,7 +90,8 @@ module RetirementReader
                     parent: @reader.parent, expected_parent: @expected_parent,
                     transient: @reader.transient?, fiber: @fiber,
                     stack: @fiber.backtrace, error: event.binding.local_variable_get(:error),
-                    startup_returned: !!@returned }
+                    startup_returned: !!@returned,
+                    writes_goaway: EngineProbe.engine_of(@resource.connection)::READER_WRITES_GOAWAY }
     end
   end
 
@@ -166,7 +167,10 @@ module RetirementReader
     observer.report
     message = "actual transient reader must be published before eager retirement reentry"
     expect(boundary.fetch(:published)).to equal(observer.reader), message
-    expect(boundary.fetch(:startup_returned)).to be(false)
+    # An error's GOAWAY is written before the reader retires the connection.
+    # A reader that leaves that to the control writer lets startup go on.
+    waits = failure == :frame && !boundary.fetch(:writes_goaway)
+    expect(boundary.fetch(:startup_returned)).to be(waits)
     expect(boundary.fetch(:transient)).to be(true)
     expect(boundary.fetch(:error)).to be_a(failure == :eof ? EOFError : Protocol::HTTP2::ProtocolError)
     observer.entry_gate.release
