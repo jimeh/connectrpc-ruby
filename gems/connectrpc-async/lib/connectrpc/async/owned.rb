@@ -265,12 +265,17 @@ module ConnectRPC
               @end.resolve(true)
             end
 
-            # For Internal.engine_observer. A stream that closed is gone for it.
+            # The engine tells the observer of every reset, but a stream only of one
+            # that came before our own. A stream that closed is gone for
+            # Internal.engine_observer.
             def reset_received(stream_id, code)
-              return unless @observer
-
-              stream = @live.each_value.find { |live| live.id == stream_id && !live.closed? }
-              @observer.reset_received(self, stream, code, false)
+              stream = @live.each_value.find { |live| live.id == stream_id }
+              if stream&.closed?
+                stream.settled!
+                @resource&.changed
+                stream = nil
+              end
+              @observer&.reset_received(self, stream, code, false)
             end
 
             def credit_waiting(engine_stream)
@@ -594,7 +599,7 @@ module ConnectRPC
               @declared_length = Integer(length, 10) if length
               @grpc = GRPCFields.content_type(engine.headers.assoc("content-type")&.last) == :grpc
               engine.on_reset do
-                @settled = true
+                settled!
                 cancel_processing
               end
               engine.on_end { reject_trailers } if @grpc
@@ -617,8 +622,11 @@ module ConnectRPC
             # Waits until the last frame of a closed stream is written or dropped.
             def settle
               @engine.wait
-              @settled = true
+              settled!
             end
+
+            # The peer waits for no more frames of this stream.
+            def settled! = @settled = true
 
             def end_stream_sent? = @engine.outcome.end_written?
             def processing_cancellation = @cancellation&.token

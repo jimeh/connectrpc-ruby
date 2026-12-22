@@ -1632,14 +1632,15 @@ assigned; `write_headers` then raises `UnavailableError` and the result is
 #### API: callbacks
 
 `admit`, `reject`, stream callbacks and observer methods must not yield, sleep
-or do IO. They may call any non-yielding method. They run after the state
-change is complete and never between a frame's commit and the end of its write,
-except `Observer#frame_received` and `#reset_received` (before the frame is
-applied) and `#stream_writing` (before the write). A task that writes a frame
-runs its callbacks once the write succeeded or failed, before it hands the write
-guard to the next writer, so what one throws reaches that task. Each one is
-isolated: if one raises, the others still run, then the connection fails once
-with `INTERNAL_ERROR`.
+or do IO. They may call any non-yielding method. They run after the state change
+is complete and never between a frame's commit and the end of its write, except
+`Observer#frame_received` and `#reset_received` (before the frame is applied)
+and `#stream_writing` (before the write). A task that writes a frame runs the
+callbacks that wait once the write succeeded or failed, before it hands the
+write guard to the next writer. While its write is blocked, another task that
+changes the connection, such as the reader, runs them instead, so what one
+throws reaches whichever task ran it. Each one is isolated: if one raises, the
+others still run, then the connection fails once with `INTERNAL_ERROR`.
 
 - `admit.(stream)` only decides. It runs at HEADERS time for a valid head
   within every limit. False refuses; the refusal is committed before any other
@@ -2128,7 +2129,7 @@ behind the seam.
 - **What it must know:**
   - Phase 0c's list [for phase 1b](#phase-0c-the-seam-and-the-upstream-adapter)
     still applies, except that `reader` now exists.
-  - Callbacks run in whatever fiber caused the event, often the reader. They must
+  - Callbacks can run in any fiber that calls the engine, often the reader. They must
     not yield, so work that can wait belongs in a task of the adapter's.
   - `on_close` can run before the stream's last frame is written. Delivery facts
     come from `wait`.
@@ -2331,6 +2332,18 @@ behind the seam.
     when it is written.
   - A peer that makes us owe too many control frames fails an empty drain. Today's
     drain reports true, as its reader aborts then. Read from the code.
+  - Input that follows the peer's GOAWAY in the same read still counts, though
+    nothing was open at the GOAWAY: new HEADERS, one PING too many, or a GOAWAY
+    with an error code. The drain can report false where today's reports true.
+    Accepted, as the safe side.
+  - A stream that we reset stays open until the reset is written or the peer resets
+    it too. If the peer sends content after its END_STREAM and then leaves before
+    our reset is written, the drain reports false where today's reports true.
+    Accepted, as the safe side.
+  - A peer that breaks the protocol and leaves before our GOAWAY is written fails
+    the drain. Today's reports true. Accepted, as the safe side.
+  - One PING too many ends the open streams at once, so a response that a handler
+    finishes after it is lost. In a drain, today's engine still sends that.
 - **2b:** the full retirement seam, `request_body_timeout`,
   `response_body_timeout`, HEAD, gRPC trailers and gRPC-Web, the Rack fallback
   delivery order, Falcon.
@@ -2393,8 +2406,8 @@ behind the seam.
   | 2b | A forbidden request trailer is dropped, not reset | 1 | 1 | `server_request_fields_spec.rb` |
   | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | 2 | `backend_headers_spec.rb` |
 
-  2a leaves 38 of the 862 failing, the same ones on both Rubies. It also adds 19
-  shared examples, which pass on both engines, so the set is now 881. It fixed the 33
+  2a leaves 38 of the 862 failing, the same ones on both Rubies. It also adds 20
+  shared examples, which pass on both engines, so the set is now 882. It fixed the 33
   examples of its own rows and 17 of 2b's: 11 of the body timeouts, five of the
   retirement and one admission example. The body timeout examples depend neither
   on the shorter control bounds nor on the control writer waking before the

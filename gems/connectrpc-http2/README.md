@@ -114,7 +114,8 @@ stream, and its `ContentLengthError`, because a peer could otherwise fill the lo
 - `observer:` takes a subclass of `Observer`, which is told about frames, resets,
   PINGs, GOAWAY, streams, waits for flow-control credit and the connection's end.
 
-They run on whichever task caused the event, and must not yield, sleep or do IO.
+They run on a task of the connection or on one that calls it, often the one that
+caused the event. They must not yield, sleep or do IO.
 They may call every method that does not, such as `reset` or `goaway`. If one
 raises, the others still run, and then the connection fails with
 `INTERNAL_ERROR`.

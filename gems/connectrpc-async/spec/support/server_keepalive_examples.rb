@@ -1677,6 +1677,37 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       end
     end
 
+    # Both sides reset the stream, and the peer's arrives before ours is written.
+    # So the peer waits for nothing more, though the handler still runs.
+    it "finishes a drain when the peer leaves after its reset crossed the server's own" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
+          client = fixture.client
+          client.wire.ack_pings = false
+          id = client.connection.next_stream_id
+          raw_headers(client, id, request_headers(echo_path))
+          raw_data(client, id, encoded("hold-open"), end_stream: true)
+          wait_until(task, "held call invoked") { fixture.log[:invoked].include?("hold-open") }
+          closing = task.async { fixture.host.close(grace: 5) }
+          await_due(task, fixture.clock, 5)
+          resume = park_reader(fixture)
+          # Content after its END_STREAM, which the server resets.
+          raw_data(client, id, "late")
+          raw_reset(client, id)
+          send_goaway(client)
+          client.raw.close_write
+          resume.resolve(true)
+          wait_until(task, "the connection's end") do
+            fixture.resource.finishing? || fixture.resource.finished?
+          end
+          fixture.log[:holds]["hold-open"].enqueue(true)
+          expect(closing.wait).to be(true)
+        ensure
+          resume&.resolve(true)
+        end
+      end
+    end
+
     it "ends the connection after the peer's GOAWAY once a response is written, though its body still closes" do
       reactor do |task|
         with_keepalive_host(task, keepalive: server_keepalive(time: nil)) do |fixture|
