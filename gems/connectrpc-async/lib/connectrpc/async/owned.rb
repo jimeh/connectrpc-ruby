@@ -596,10 +596,12 @@ module ConnectRPC
               chunk
             end
 
-            # Ends the body with the stream's `error`; returns it.
+            # Ends the body with the stream's `error`, unless another reader
+            # already did with its own. Returns the one that counts.
             def failed(error)
               @stream = nil
-              @error = error
+              @error ||= error
+              @error
             end
 
             def close(error = nil)
@@ -678,7 +680,10 @@ module ConnectRPC
 
             def finish_input(_input, error)
               @input_closed = error.nil?
-              error ? @engine.reset(CODES::INTERNAL_ERROR) : @engine.close_read
+              return @engine.reset(CODES::INTERNAL_ERROR) if error
+
+              @engine.close_read
+              reset_if_finished
             rescue HTTP2::Error
               nil
             end
@@ -725,14 +730,16 @@ module ConnectRPC
               fields = [[":status", response.status.to_s]]
               length = body&.length
               fields << ["content-length", length.to_s] if length
-              trailer = response.headers.trailer! if body && !head
-              fields.concat(Owned.fields(response.headers.header))
-              unless trailer
+              header = response.headers.header
+              if body.nil? || head
+                check_writable
                 close_on_worker { response.close }
-                return start_response(fields, true)
+                # Read only now, as the close can add fields.
+                return start_response(fields + Owned.fields(header), true)
               end
 
-              start_response(fields, false)
+              trailer = response.headers.trailer!
+              start_response(fields + Owned.fields(header), false)
               return close_on_worker { body.close(unsent_error) } if @closed
 
               run_output(body, trailer)
@@ -744,11 +751,8 @@ module ConnectRPC
 
             def refuse = @engine.reset(CODES::CANCEL)
 
-            # Ends the stream with a reset. If the application also closed the request
-            # of a complete response, `finish` does that, without an error.
+            # Ends the stream with a reset, unless it is closed.
             def fail(error)
-              return if @input_closed && @engine.outcome.result == :complete
-
               code = if @grpc && error.is_a?(ConnectRPC::Error) && error.code == "resource_exhausted"
                        CODES::ENHANCE_YOUR_CALM
                      else
@@ -851,6 +855,7 @@ module ConnectRPC
               check_writable
               check_grpc(fields)
               @engine.write_headers(fields, end_stream: ended)
+              reset_if_finished if ended
             rescue HTTP2::Error => e
               raise engine_error(e)
             end
@@ -859,6 +864,12 @@ module ConnectRPC
               write_head(fields, ended)
             rescue StandardError
               raise unless @closed && %i[peer_reset local_reset].include?(@engine.outcome.result)
+            end
+
+            # Once END_STREAM is written and the application has closed the
+            # request, the client need not send the rest of it.
+            def reset_if_finished
+              @engine.reset(CODES::NO_ERROR) if @input_closed && @engine.outcome.end_written?
             end
 
             def close_on_worker(&)
@@ -884,6 +895,10 @@ module ConnectRPC
               end
             rescue Exception => e # rubocop:disable Lint/RescueException -- a body cut short never ends the response
               begin
+                # A reset that came before, the output's own included, has ended the
+                # output already, so its stop, which may still be queued, must not
+                # cut the close short.
+                @stopped ||= @closed
                 close_body(body, e)
               ensure
                 fail(e)
@@ -902,17 +917,15 @@ module ConnectRPC
               raise
             ensure
               begin
+                # The output has ended, so a later reset does not stop the close.
+                @stopped = true
                 close_body(body, (unsent_error(failure) unless end_stream_sent?))
               rescue Exception # rubocop:disable Lint/RescueException -- the END_STREAM write's escape propagates instead
                 raise unless failure
               end
             end
 
-            # A reset that came before, the output's own included, has ended the
-            # output already, so its stop, which may still be queued, must not cut
-            # the close short.
             def close_body(body, error)
-              @stopped ||= @closed
               @closing.resolve(true)
               body.close(error)
             end
@@ -939,6 +952,7 @@ module ConnectRPC
                 check_grpc(trailer)
                 @engine.write_trailers(trailer)
               end
+              reset_if_finished
             rescue HTTP2::Error => e
               started = @engine.outcome.result == :complete
               return if started ? @connection.ended_by_retirement? : @closed || @connection.retiring?

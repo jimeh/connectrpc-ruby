@@ -255,6 +255,38 @@ RSpec.describe "Host native fallback" do
       end
     end
 
+    # The CANCEL that follows the first expiry wakes the second reader.
+    it "gives every reader of a request body that stalled for 60 s the same timeout" do
+      reactor do |task|
+        bodies = Async::Queue.new
+        done = Async::Promise.new
+        fallback = lambda do |request|
+          bodies.enqueue(request.body)
+          done.wait
+          nil
+        end
+        with_fallback_host(task, fallback) do |client, clock, _|
+          raw_headers(client, client.connection.next_stream_id, request_headers("/page"))
+          body = bodies.dequeue
+          read = lambda do
+            body.read
+          rescue StandardError => e
+            e
+          end
+          readers = [60, 90].map do |due|
+            clock.advance(30) if due == 90
+            task.async { read.call }.tap { await_due(task, clock, due) }
+          end
+          clock.advance(30)
+          first, *others = [*readers.map(&:wait), read.call]
+          expect(first.class.name).to eq("ConnectRPC::Async::Internal::RequestBodyTimeout")
+          expect(others).to all(be(first))
+        ensure
+          done.resolve(true)
+        end
+      end
+    end
+
     # A HEAD response closes its body while it holds the frame guard. That
     # is application cleanup, not a frame write, so it is never aborted.
     it "lets a HEAD response's body close outlast the frame write bound" do

@@ -198,6 +198,7 @@ files:
     except:
       - { match: "closes a fallback body that timed", peer: raw }
       - { match: "lets the close of a body that", peer: raw }
+      - { match: "resets around the close", peer: raw }
   get_spec.rb: { role: both, peer: own, engine: any }
   grpc_blocked_io_spec.rb: { role: both, peer: own, engine: any }
   grpc_bounds_spec.rb: { role: both, peer: own, engine: any }

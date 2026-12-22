@@ -829,6 +829,7 @@
     "ConnectRPC::Async::Internal::H2::Owned::Stream#refused": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#reject_trailers": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#request": {"kind":"method","visibility":"public","parameters":"io","classification":"internal"},
+    "ConnectRPC::Async::Internal::H2::Owned::Stream#reset_if_finished": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#respond": {"kind":"method","visibility":"public","parameters":"response, head","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#run_output": {"kind":"method","visibility":"private","parameters":"body, trailer","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#settle": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},

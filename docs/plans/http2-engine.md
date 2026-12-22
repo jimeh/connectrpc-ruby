@@ -2515,8 +2515,17 @@ behind the seam.
     then, because a last frame that fails adds its error after `on_close` ran.
   - The dispatch worker owns a body until its close or its output task starts, so
     a body closes once on every path. A HEAD response's body closes on the worker,
-    after the head is built and before HEADERS. A close on the worker counts among
-    `writer_tasks`, so retirement interrupts one that defers its cancel.
+    before HEADERS, so a field that the close adds is still sent. That close, and
+    that of a body whose stream was reset while its HEADERS flushed, count among
+    `writer_tasks`, so retirement interrupts one that defers its cancel. A response
+    that never reached its stream, because the stream was reset before the
+    application returned it or because building its head failed, is closed in
+    `finish_request`. Neither engine registers that close, so retirement waits for
+    one there that defers its cancel. #341 is about another case, a close that
+    starts after retirement's cancel.
+  - Once END_STREAM is written and the application has closed the request body, a
+    request that is still open is reset with NO_ERROR at once, as today. The
+    response body's close may still run then, and may itself wait for the client.
   - An output that resets its own stream, as after a timeout, is not cancelled for
     it. The body's close can take its time, and holds the admission slot.
   - `response_body_timeout` follows today's rules through the engine's
@@ -2543,6 +2552,13 @@ behind the seam.
     - If a reset comes after END_STREAM was written, while the request is still
       open and the body's close still runs, the call counts as completed. Today it
       counts as aborted, though the body's close got no error either way.
+    - A fallback's response whose content does not match its own `content-length`
+      header is reset with INTERNAL_ERROR, and its body's close gets an error.
+      Content past the length is not sent, and content that ends short sends its
+      DATA and then the reset. Today sends the content as it is, with END_STREAM.
+      Such a response is malformed (RFC 9113 section 8.1.1). Go's HTTP/2 server
+      refuses content past the length in `Write`, and does not check a short end.
+      Kept until Jim decides.
 - **2b, still to do:** gRPC-Web, Falcon, and the rows of the work list below that
   still have examples left.
 - **Evidence:** the full Async and Falcon suites, including the #350 timer
@@ -2616,10 +2632,10 @@ behind the seam.
   fallback's: a body cut off by a lost connection now closes with that error. 24
   were left, the same ones on both Rubies.
 
-  Part 2 fixed the 12 of the body timeout and fallback rows, and adds two shared
-  examples, which pass on both engines. Of the set's 895 examples 12 still fail, the
+  Part 2 fixed the 12 of the body timeout and fallback rows, and adds 11 shared
+  examples, which pass on both engines. Of the set's 904 examples 12 still fail, the
   same ones on both Rubies: the rows above with examples left. The prototype set
-  passes 296 of 296 on 3.4.12 and 4.0.9.
+  passes 308 of 308 on 3.4.12 and 4.0.9.
 
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC
@@ -2627,7 +2643,7 @@ behind the seam.
   stream cleanup pass on owned. Three causes needed a decision rather than
   code (all Jim, 2026-12-22):
 
-  - `fallback_delivery_window_spec.rb:371` (4 examples): a reset read while
+  - `fallback_delivery_window_spec.rb` (4 examples): a reset read while
     a stream's END_STREAM DATA or trailers flush leaves the engine's
     outcome `:complete`, decided when END_STREAM was committed, so the
     body's close got nil instead of the reset. The Rack body's close gets the
