@@ -172,6 +172,20 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
       end
     end
 
+    it "runs no method of the caller's string, which could wait between reading credit and spending it" do
+      string = Class.new(String) do
+        %i[byteslice bytesize empty?].each { |name| define_method(name) { |*| raise "ran #{name}" } }
+      end
+      reactor do
+        pair = connect
+        stream = open_stream(pair)
+        stream.write(string.new("changeable"))
+        stream.write(string.new("frozen").freeze, end_stream: true)
+        expect(pair.peer.take_one).to eq([:data, 1, "changeable", false])
+        expect(pair.peer.take_one).to eq([:data, 1, "frozen", true])
+      end
+    end
+
     it "lists the tasks that write or wait for it, and gives them turns in order" do
       reactor do |task|
         pair, _, writer = blocked

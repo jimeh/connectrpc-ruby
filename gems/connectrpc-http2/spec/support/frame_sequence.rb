@@ -419,7 +419,7 @@ module FrameSequence
 
       case @random.rand(10)
       when 0..3 then [:respond, id, one(103, 200, 200, 204, 304, 404), chance?(0.2)]
-      when 4..6 then fix_empty([:send_data, id, one(0, 1, 10, 20_000, 60_000, 300_000), chance?(0.4)])
+      when 4..6 then fix_empty([:send_data, id, one(0, 1, 10, 20_000, 60_000), chance?(0.4)])
       when 7 then [:send_trailers, id, chance?(0.3)]
       else [:reset, id, one(0, 8, 2, 7)]
       end.then { |operation| @role == :client && operation.first == :respond ? open : operation }

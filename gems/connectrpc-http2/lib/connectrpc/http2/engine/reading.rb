@@ -97,17 +97,14 @@ module ConnectRPC
         def receive_frame
           frame = read { @transport.read_frame(@model.receive_frame_size) } or return
           report(frame) if @observer
-          change = proc do
+          step do
             @model.receive(frame)
             sample(frame)
             count_streams
           end
-          content?(frame) ? content_step(&change) : step(&change)
         rescue StandardError, ScriptError => e
           step { @model.abort(ErrorCode::INTERNAL_ERROR, message: "Could not apply a frame", cause: e) }
         end
-
-        def content?(frame) = frame.is_a?(::Protocol::HTTP2::DataFrame) && !frame.end_stream?
 
         # The first callback can end the connection, and with it the observer.
         def report(frame)

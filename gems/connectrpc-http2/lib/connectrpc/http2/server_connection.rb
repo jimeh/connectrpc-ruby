@@ -247,9 +247,7 @@ module ConnectRPC
 
       # Whether no other can come. The end of the connection empties @dispatch.
       def last_stream?
-        # Asked after nearly every step, so without a detour.
-        model = @engine.model
-        model.ended? || model.cutoff || (@engine.peer_goaway && model.stream_count.zero?)
+        @engine.ended? || @engine.model.cutoff || (goaway_received && stream_count.zero?)
       end
 
       def flushed(deadline)

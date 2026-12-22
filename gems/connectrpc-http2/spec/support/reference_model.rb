@@ -19,6 +19,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   CALM = 11
   MAX_WINDOW = (2**31) - 1
   # The most DATA in one frame, whatever more the peer allows. Policy, see D4.
+  # The sequences do not reach it, so flow_control_spec.rb covers it.
   DATA = 262_144
 
   Stream = Struct.new(:id, :verb, :state, :sent, :received, :result, :code, :early, :peer_headers, :remote_ended,

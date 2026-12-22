@@ -125,8 +125,6 @@ module ConnectRPC
 
         # A write with a bound of its own ended.
         def write_finished
-          return if @queued.empty?
-
           own = oldest or return
           now = @clock.now
           @restarted = now + @timeout if now > own

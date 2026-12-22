@@ -20,6 +20,7 @@ module ConnectRPC
       STATUS = /\A[1-9][0-9]{2}\z/
       LENGTH = /\A[0-9]+\z/
       CONTROL = /[\x00-\x08\x0a-\x1f\x7f]/
+      PADDED = /\A[ \t]|[ \t]\z/
       REQUEST = %w[:method :scheme :path :authority :protocol].freeze
       RESPONSE = %w[:status].freeze
       FORBIDDEN = %w[connection transfer-encoding keep-alive proxy-connection upgrade].freeze
@@ -103,11 +104,8 @@ module ConnectRPC
 
       # Received fields are always Strings. A caller's might not be.
       def self.sendable?(name, value)
-        name.is_a?(String) && value.is_a?(String) && !blank?(value.getbyte(0)) && !blank?(value.getbyte(-1))
+        name.is_a?(String) && value.is_a?(String) && !PADDED.match?(value.b)
       end
-
-      # SP or HTAB. An empty value has no first byte.
-      def self.blank?(byte) = [0x09, 0x20].include?(byte)
 
       # Sections 8.3.1 and 8.5, and RFC 8441 section 4 for :protocol.
       def self.target?(method, pseudo)
@@ -128,7 +126,7 @@ module ConnectRPC
 
         path.start_with?("/") || (path == "*" && method == "OPTIONS")
       end
-      private_class_method :scan, :sendable?, :blank?, :target?, :path?
+      private_class_method :scan, :sendable?, :target?, :path?
     end
   end
 end

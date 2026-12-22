@@ -316,16 +316,14 @@ module EngineProbe
           end
         end
         hook_engine do
-          %i[step content_step].each do |name|
-            define_method(name) do |&change|
-              next super(&change) unless read && Async::Task.current.equal?(reader.call)
+          define_method(:step) do |&change|
+            next super(&change) unless read && Async::Task.current.equal?(reader.call)
 
-              read = false
-              scope = change.binding
-              raise "the reader's step names no frame" unless scope.local_variable_defined?(:frame)
+            read = false
+            scope = change.binding
+            raise "the reader's step names no frame" unless scope.local_variable_defined?(:frame)
 
-              block.call(scope.local_variable_get(:frame), -> { super(&change) })
-            end
+            block.call(scope.local_variable_get(:frame), -> { super(&change) })
           end
         end
       end
@@ -483,7 +481,7 @@ module EngineProbe
       def on_credit_wait(&block)
         hook_engine do
           define_method(:write_data) do |*arguments|
-            block.call unless @model.send_credit?(@state) || !@state.sending?
+            block.call unless model.send_credit?(@state) || !@state.sending?
             super(*arguments)
           end
         end

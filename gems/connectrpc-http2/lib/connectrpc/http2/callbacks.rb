@@ -44,8 +44,6 @@ module ConnectRPC
       # Runs what is queued, unless another caller does so. Then raises what a
       # callback that this fiber ran raised, unless a caller further up does.
       def run
-        return if idle?
-
         fiber = ::Fiber.current
         return if @steps.positive? || fiber.equal?(@writer) || fiber.equal?(@runner)
 
@@ -69,9 +67,6 @@ module ConnectRPC
       end
 
       private
-
-      # Most steps cause nothing.
-      def idle? = @queue.empty? && @failures.empty? && @last.nil? && @fatals.empty?
 
       def drain
         @runner = ::Fiber.current

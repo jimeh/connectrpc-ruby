@@ -940,30 +940,35 @@ counts from its write. Growth queues a WINDOW_UPDATE for the connection, if its
 window is smaller, before the SETTINGS that raise the streams' windows.
 
 **DATA frames are capped at 256 KiB**, or the peer's SETTINGS_MAX_FRAME_SIZE as
-last applied when the frame is committed. x/net's server writes up to the peer's size
-and its client up to 512 KiB of that, and net/http clients advertise 1 MiB. grpc-go
-never writes more than 16 KiB and advertises that, so a grpc-go peer sees no
-change. Today's engine writes up to the peer's size, without a cap. The first cap here was
-16 KiB, which cost a quarter of the throughput of 1 MiB responses to an x/net
-client: each frame is a turn of the guard, a write and up to two WINDOW_UPDATEs
-to read. Server CPU per call against today's engine for a 1 MiB Connect echo,
-Ruby 3.4.12, 8 calls on one h2c connection, 2026-12-22:
+last applied when the frame is committed. x/net's server writes up to the peer's
+size and its client up to 512 KiB of that, and net/http clients advertise 1 MiB.
+grpc-go never writes more than 16 KiB and advertises that, so a grpc-go peer sees
+no change. Today's engine writes up to the peer's size, without a cap. The first cap
+here was 16 KiB, which cost a quarter of the throughput of 1 MiB responses to an
+x/net client: each frame is a turn of the guard, a write and up to two
+WINDOW_UPDATEs to read.
+
+The measurements below compare `owned` with today's engine on 2026-12-22, with Ruby
+3.4.12 and an x/net client that has 8 calls on one h2c connection unless noted. The
+host processes of both engines, two or three of each, took turns in short bursts on
+one CPU of a shared machine. CPU per call is the 25th percentile and calls/s the
+75th, which other work on the machine disturbs least. These are not gate runs, which
+use medians, both Rubies and other groups.
+
+For a 1 MiB Connect echo:
 
 | Cap | 16 KiB | 64 KiB | 256 KiB | 1 MiB |
 | --- | --- | --- | --- | --- |
 | CPU per call | +37% | +14% | +5.5% | +5.3% |
 | Calls/s | -21% | -4% | +1% | -4% |
 
-With a small request and a 1 MiB response, a pass of three processes for each cap gave
-+6% CPU at 128 KiB and +2% at 256 KiB. An earlier one, of two processes, gave +31%
-at 64 KiB and +13% at both 256 KiB and 1 MiB. 256 KiB is the smallest cap that
-meets the [margin](#gono-go-gate-for-flipping-the-default) for the 1 MiB echo,
-which the results below measured again on a quieter machine. A larger one gains
-little, holds the guard for up to four times as long, and needs
-four times the buffer: up to twice the frame for each connection whose write is
-blocked.
+Later, on a quieter machine, 128 KiB gave +8.5% CPU and -2.8% calls/s, next to +4.4%
+and -1.1% for 256 KiB. So 256 KiB is the smallest cap tried that comes inside the 5%
+[margin](#gono-go-gate-for-flipping-the-default), and a larger one gains little. The
+cap is a constant, not a `Limits` field, as no measurement showed a use for another
+value.
 
-A larger cap does not cost latency, but lowers it. In milliseconds, the median (90th percentile) of a small
+A larger cap lowers latency. In milliseconds, the median (90th percentile) of a small
 call and of a PING while four 1 MiB responses are always running on the same
 connection:
 
@@ -974,61 +979,76 @@ connection:
 | Small call, peer reads 20 MB/s | 298 (331) | 593 (602) | 375 (409) | 316 (334) | 302 (316) |
 | PING, peer reads 20 MB/s | 270 (300) | 566 (578) | 367 (385) | 299 (311) | 283 (303) |
 
-With a slow peer the wait is for what the kernel has already buffered, and 256 KiB
-is within 11% of today's engine. With a fast one it is for the host's CPU, and the
-medians stay above today's: another pass of only these two gave 13 ms against 10
-for a small call and 7 against 6 for a PING, with 90th percentiles of 24 against 24
-and 14 against 17.
+With a slow peer the wait is for what the kernel has already buffered. With a fast one
+it is for the host's CPU, and the medians stay above today's.
 
-The write bounds need no change. A frame is one write under `frame_write_timeout`,
-and a control frame behind it fails no earlier than that write. Off Linux, where
-the peer's progress does not renew the bound, a peer has to take 256 KiB instead
-of 16 KiB in that time, about 4 KB/s with the default of 60 seconds. Today's engine
-asks for the peer's whole frame size there. The cap is a constant, not a `Limits`
-field, as no measurement showed a use for another value.
+What the cap costs is memory and time while a peer does not read:
 
-**Throughput against today's engine**, `owned` with this cap, Ruby 3.4.12, 8 calls on
-one connection from an x/net client, 2026-12-22. Three host processes of each engine
-took turns in short bursts on one CPU. The figures compare the 25th percentile of CPU
-per call, its median, and the 75th percentile of calls/s:
+- A connection whose write is blocked holds the frame's slice and the output buffer,
+  whose capacity Ruby doubles as it grows: about 770 KiB, and about 1.3 MiB with
+  TLS, where OpenSSL's Ruby code has a copy. It is one frame for each connection.
+  Today's engine holds the peer's whole frame size in the same way.
+- A cancel that comes after a frame is committed waits for up to 256 KiB to reach
+  the socket.
+- The write bounds need no change. A frame is one write under `frame_write_timeout`,
+  and a control frame behind it fails no earlier than that write. Off Linux, where
+  the peer's progress does not renew the bound, a peer has to take 256 KiB instead
+  of 16 KiB in that time, about 4 KB/s with the default of 60 seconds. Today's
+  engine asks for the peer's whole frame size there.
 
-| Group | CPU per call | Median | Calls/s | Before (#385), CPU and calls/s |
-| --- | --- | --- | --- | --- |
-| Connect 1 KiB | +5.4% | +4.7% | -2.9% | -1%, +2% |
-| Connect 1 KiB, TLS | +3.7% | +1.5% | -3.3% | -3%, +3% |
-| gRPC 1 KiB | +10.8% | +9.1% | -9.8% | +8%, -8% |
-| gRPC 1 KiB, TLS | +7.9% | +8.4% | -7.8% | +6%, -5% |
-| Connect 1 MiB | +0.1% | +3.3% | +3.1% | +31%, -24% |
-| gRPC 1 MiB | -7.6% | -6.4% | +7.2% | +2%, -2% |
+**Throughput with this cap**, three processes of each engine:
 
-The two sets of numbers come from different tools, so compare rows within one. In
-this one, the engine as of #385 measured +13.5% CPU and -11.2% calls/s for gRPC
-1 KiB. These are not gate runs.
+| Group | CPU per call | Median CPU per call | Calls/s |
+| --- | --- | --- | --- |
+| Connect 1 KiB | +7.5% | +8.1% | -7.4% |
+| Connect 1 KiB, TLS | +7.0% | +7.1% | -6.4% |
+| gRPC 1 KiB | +10.9% | +12.3% | -9.8% |
+| gRPC 1 KiB, TLS | +11.4% | +9.9% | -9.8% |
+| Connect 1 MiB | +3.0% | +4.8% | -2.5% |
+| Connect 1 MiB, TLS | -5.7% | +1.0% | +3.8% |
+| gRPC 1 MiB | +4.3% | +2.4% | -3.2% |
 
-**gRPC with small messages is still outside the margin**, and Connect 1 KiB is at
-its edge. No single cause is left. Both engines make the same number of method calls
+**Small messages are outside the margin.** #385 reported less of a gap, and none for
+Connect, from fewer passes of another tool on a busier machine. The engine as of #385
+measures the same here, so the gap did not grow. It is about 40 us for a Connect call
+and 85 us for a gRPC call, which has one more frame to write and more fields. With
+one gRPC call at a time it was about 3%.
+
+No single cause explains it. Both engines make about the same number of method calls
 for a gRPC call (6,475 against 6,426), allocate about the same, and switch tasks as
-often. What differs, as a share of today's CPU per call, from interleaved profiles:
+often. Interleaved profiles of gRPC 1 KiB give these estimates, in points of today's
+CPU per call:
 
-- About 5 points: the engine's own Ruby code takes 25% where the code that it
-  replaces takes 20%, spread over many methods, none above 0.8%.
-- 1.5 to 2 points: more bandwidth probes, 0.37 per call against 0.21, probably because
-  each PING returns sooner. A probe's WINDOW_UPDATE and PING are two writes.
-- About 1 point: the adapter counts all live streams each time the resource
-  changes, where today's asks for a size.
-- The rest is marking in the garbage collector and noise.
+- About 5: the engine's own Ruby code takes 25% where the code that it replaces takes
+  20%, spread over many methods with none above 0.8%.
+- 1.5 to 2: more bandwidth probes, 0.37 per call against 0.21, probably because each
+  PING returns sooner. A probe's WINDOW_UPDATE and PING are two writes.
+- About 1: the adapter counts all live streams each time the resource changes, where
+  today's asks for a size. This grows with the streams that are open at once. At 80
+  concurrent calls it was still about 1.
+- The rest is not attributed.
 
-With one call at a time the gap is about 3%. What could close it, none of it done:
+Tried and left out: waking the connection's waiters only when a step could concern
+them, returning early where no callback or deadline is pending, and checking and
+encoding fields with less work. Together they gave 0 to 3 points, depending on the
+group, and brought none inside the margin. The first also made it harder to see that
+no waiter misses its wake-up.
 
-- Write the control frames that are queued together in one turn of the guard:
-  1.5 to 2 points. It gives up the rule that one turn is one frame, which the
-  watchdog and the handling of a failed write rely on.
-- Let the adapter stop counting at the first open stream: about 1 point, no risk.
+What is left to try, by what it could give:
+
 - Write a response's last DATA with its trailers, as grpc-go's buffered writer can:
-  one write and one turn of about four per call, so probably the largest. It changes
-  when a peer sees the content, and today's engine does not do it.
+  one write and one turn of the guard less of about four per call, so probably the
+  most, but only for gRPC. It changes when a peer sees the content, and today's
+  engine does not do it.
+- Write the control frames that are queued together in one turn of the guard: 1.5 to
+  2 points. It gives up the rule that one turn is one frame, which the watchdog and
+  the handling of a failed write rely on.
 - Probe less often once the windows no longer grow: 1 to 2 points, but it departs
   from grpc-go's rule.
+- Let the adapter stop counting at the first open stream: about 1 point.
+
+These would probably not close the gap for Connect, so the margin itself may need a
+decision before [phase 4](#phase-4-gono-go-and-the-server-flip).
 
 ### D5. The hardening policy set
 
