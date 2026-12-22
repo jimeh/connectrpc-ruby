@@ -541,6 +541,44 @@ RSpec.describe "HTTP/2 fallback body close and END_STREAM" do
       end
     end
 
+    # A drain waits for that reset, and fails if the client leaves before it.
+    { "NO_ERROR" => nil, "INTERNAL_ERROR" => IOError.new("input failed") }.each do |code, failure|
+      it "counts a stream as open until the #{code} reset that follows its END_STREAM is written" do
+        reactor do |task|
+          reset = Protocol::HTTP2::Error.const_get(code)
+          held = Async::Promise.new
+          proceed = Async::Promise.new
+          connection = nil
+          fallback = lambda do |request|
+            connection = request.stream.connection
+            engine_probe(connection).around_frame do |frame, write|
+              if frame.is_a?(Protocol::HTTP2::ResetStreamFrame)
+                held.resolve(frame.unpack)
+                proceed.wait
+              end
+              write.call
+            end
+            body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+            body.define_singleton_method(:close) do |error = nil|
+              request.body.close(failure)
+              super(error)
+            end
+            Protocol::HTTP::Response[200, {}, body]
+          end
+          with_raw_client(task, fallback) do |client|
+            id = raw_request(client)
+            expect(held.wait).to eq(reset)
+            expect([connection.open_streams?, connection.open_stream_count]).to eq([true, 1])
+            proceed.resolve(true)
+            wait_until(task, "the reset") { client.wire.resets == { id => reset } }
+            wait_until(task, "the stream's end") { !connection.open_streams? }
+          ensure
+            proceed.resolve(true)
+          end
+        end
+      end
+    end
+
     failures.each do |name, (error_class, _, fail_on)|
       it "resets the stream of a body whose #{name} failed only once its close returned" do
         reactor do |task|
