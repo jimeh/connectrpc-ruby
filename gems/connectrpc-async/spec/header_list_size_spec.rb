@@ -597,6 +597,25 @@ RSpec.describe "HTTP/2 server header list size" do
     end
   end
 
+  # protocol-http finds the repeated singleton invalid.
+  it "answers 400 without host admission or its hooks while every max_requests slot is held" do
+    reactor do |task|
+      with_host(task, max_requests: 1) do |host, client|
+        calls = observe_hooks(host)
+        raw_headers(client, client.connection.next_stream_id, pseudo("/hold", "GET"), end_stream: true)
+        wait_until(task, "the held fallback call") { streams["/hold"] }
+        other = keepalive_client(task, host.port)
+        malformed = [%w[content-type text/plain], %w[content-type text/html]]
+        expect(attempt { get(other, "/malformed", malformed).first }).to eq(400)
+        expect(calls).to eq(["/hold"])
+        expect(seen.map(&:first)).to eq(["/hold"])
+      ensure
+        release.resolve(true)
+        close_keepalive_client(other)
+      end
+    end
+  end
+
   it "reports a 431 to neither the lifecycle factory nor the rejection hook" do
     reactor do |task|
       with_host(task, max_header_list_size: 8_192) do |host, client|
@@ -651,25 +670,70 @@ RSpec.describe "HTTP/2 server header list size" do
     end
   end
 
-  # A raised header list limit admits gRPC trailers that core's 64 KiB gRPC
-  # field limit still rejects. async-http itself sends that reset, after
-  # which protocol-http2 would mark the closed stream half-closed again.
-  it "resets gRPC trailers over core's field limit once, writing no response, under a higher limit" do
-    reactor do |task|
-      with_host(task, max_header_list_size: 131_072) do |_host, client|
-        wire = client.wire
-        stream_id = client.connection.next_stream_id
-        raw_headers(client, stream_id, [*pseudo("/upload"), %w[content-type application/grpc], %w[te trailers]])
-        raw_data(client, stream_id, "body")
-        wait_until(task, "the fallback call") { streams["/upload"] }
-        trailers = pads(70, "x-trailer")
-        expect(header_list_size(trailers)).to be_between(65_537, 131_072)
-        raw_headers(client, stream_id, trailers, end_stream: true)
-        stream = streams["/upload"]
-        wait_until(task, "the dispatch to finish") { stream.dispatch_finished? }
-        ping_through(task, client, "grpctail")
-        expect([wire.reset_counts, wire.resets[stream_id], wire.headers[stream_id], wire.data[stream_id]])
-          .to eq([{ stream_id => 1 }, KeepaliveClient::ENHANCE_YOUR_CALM, 0, 0])
+  # A raised header list limit admits field blocks that core's 64 KiB gRPC field
+  # limit still rejects, for native gRPC and gRPC-Web alike.
+  %w[application/grpc application/grpc-web+proto].each do |content_type|
+    describe "a #{content_type} request over core's field limit under a higher limit" do
+      let(:fallback) do
+        super_fallback = super()
+        lambda do |request|
+          next super_fallback.call(request) unless request.path == "/large"
+
+          Protocol::HTTP::Response[200, { "x-large" => "p" * 65_536 }, ["ok"]]
+        end
+      end
+
+      def grpc_request(path, content_type)
+        [*pseudo(path), ["content-type", content_type], %w[te trailers]]
+      end
+
+      it "is reset for its headers without a dispatch, keeping the connection" do
+        reactor do |task|
+          with_host(task, max_header_list_size: 131_072) do |_host, client|
+            stream_id = client.connection.next_stream_id
+            raw_headers(client, stream_id, [*grpc_request("/upload", content_type), *pads(70)], end_stream: true)
+            wait_for_stream(task, client, stream_id)
+            expect([client.wire.resets[stream_id], client.wire.headers[stream_id]])
+              .to eq([KeepaliveClient::ENHANCE_YOUR_CALM, 0])
+            expect(attempt { get(client, "/after", []) }).to eq([200, "ok"])
+            expect(seen.map(&:first)).to eq(["/after"])
+          end
+        end
+      end
+
+      # async-http itself sends that reset, after which protocol-http2 would mark
+      # the closed stream half-closed again.
+      it "is reset for its trailers once, writing no response" do
+        reactor do |task|
+          with_host(task, max_header_list_size: 131_072) do |_host, client|
+            wire = client.wire
+            stream_id = client.connection.next_stream_id
+            raw_headers(client, stream_id, grpc_request("/upload", content_type))
+            raw_data(client, stream_id, "body")
+            wait_until(task, "the fallback call") { streams["/upload"] }
+            trailers = pads(70, "x-trailer")
+            expect(header_list_size(trailers)).to be_between(65_537, 131_072)
+            raw_headers(client, stream_id, trailers, end_stream: true)
+            stream = streams["/upload"]
+            wait_until(task, "the dispatch to finish") { stream.dispatch_finished? }
+            ping_through(task, client, "grpctail")
+            expect([wire.reset_counts, wire.resets[stream_id], wire.headers[stream_id], wire.data[stream_id]])
+              .to eq([{ stream_id => 1 }, KeepaliveClient::ENHANCE_YOUR_CALM, 0, 0])
+          end
+        end
+      end
+
+      # Before the response starts, only native gRPC gets the code that says why.
+      it "is reset for the headers of its response" do
+        code = content_type == "application/grpc" ? KeepaliveClient::ENHANCE_YOUR_CALM : Protocol::HTTP2::Error::INTERNAL_ERROR
+        reactor do |task|
+          with_host(task, max_header_list_size: 131_072) do |_host, client|
+            stream_id = client.connection.next_stream_id
+            raw_headers(client, stream_id, grpc_request("/large", content_type), end_stream: true)
+            wait_for_stream(task, client, stream_id)
+            expect([client.wire.resets[stream_id], client.wire.headers[stream_id]]).to eq([code, 0])
+          end
+        end
       end
     end
   end

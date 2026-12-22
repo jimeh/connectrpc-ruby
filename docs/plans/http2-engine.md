@@ -2590,13 +2590,16 @@ behind the seam.
 - **2b, part 3 (built): rejected and malformed requests, gRPC-Web, Falcon and CI.**
   - Falcon needed no change in its own code: its HTTP/2 connections run on the
     `ServerSession` it shares with Async, and so on the owned adapter. Its HTTP/1
-    resource stays as it is. gRPC-Web needed none either.
+    resource stays as it is. gRPC-Web needed its share of gRPC's field limits: a
+    raised `max_header_list_size` leaves its headers and trailers, in both
+    directions, bound by `GRPCProtocol::FIELD_LIMIT`, as today.
   - A request whose header fields protocol-http finds invalid, such as two
     `content-type` fields, gets 400 without reaching the session, its admission or
     its hooks, as today. The adapter answers it from its dispatch worker.
   - A request trailer that protocol-http does not take as a trailer resets the
     stream with PROTOCOL_ERROR as it arrives, as today, and none of the trailers
-    reach the application.
+    reach the application, nor does content that it had not read yet. Two
+    exceptions are below.
   - A gRPC request over the header list limit is reset with ENHANCE_YOUR_CALM, as
     today, also if its `content-type` comes after the limit. For that the engine's
     public API gains `Rejection#content_type` (Jim, 2026-12-22): the first
@@ -2613,6 +2616,14 @@ behind the seam.
       (`abandoned-request`, approved by Jim, 2026-12-22; four Falcon examples).
     - The 400 has no content. Today's has a `text/plain` body with the name of
       protocol-http's error class.
+    - Header fields that protocol-http fails to parse with another error get that
+      400 too. Two `authorization` fields, one of them not valid UTF-8, raise
+      `Encoding::CompatibilityError`, which ends the whole connection today.
+    - A forbidden trailer after content that is short of its `content-length` is not
+      reset, like an oversized gRPC one ([above](#part-2-the-owned-adapter)): the
+      body raises the short content's `EOFError`, and the application can still
+      respond. One that arrives when the response has already ended is not reset
+      either, since its stream is then complete.
     - A 431 that waits to be written takes no place in the stream limit, and is
       dropped if the client resets its stream. What bounds them is the engine's limit
       on control frames that wait (`Limits#control_frames`, 1,024), which ends the
@@ -2697,8 +2708,8 @@ behind the seam.
 
   Part 3 fixed 10 of those 12, and the two that hold a 431's worker are now
   today's engine's own, so none is left. The lanes now run every server example
-  on owned, 930 for Async and 342 for Falcon: 1,247 shared by both engines, of
-  which 21 state an approved change, and 25 of the owned engine's own.
+  on owned, 944 for Async and 342 for Falcon: 1,254 shared by both engines, of
+  which 17 state an approved change, and 32 of the owned engine's own.
 
   Phase 3 inherits two bounds to judge. Unwritten 431s are bounded only by
   `Limits#control_frames`, and a Rack streaming body has no limit on what it

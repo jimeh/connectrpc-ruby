@@ -382,6 +382,39 @@ RSpec.describe "Owned HTTP/2 adapter" do
     end
   end
 
+  # The codes of today's engine, where the failed output task would also fail a
+  # shared example.
+  { "application/grpc" => { "a body that exhausts a resource" => 11, "trailers over gRPC's field limit" => 11 },
+    "application/grpc-web" => { "a body that exhausts a resource" => 11, "trailers over gRPC's field limit" => 2 },
+    "text/plain" => { "a body that exhausts a resource" => 2 } }.each do |content_type, responses|
+    responses.each do |what, code|
+      it "resets an #{content_type} response with #{what} with code #{code}" do
+        reactor do |task|
+          bound, socket, raw = socket_pair
+          client, connection = owned_pair(task, socket, raw)
+          reset = Async::Promise.new
+          client.define_singleton_method(:receive_reset_stream) { |frame| reset.resolve(frame.unpack) }
+          headers = Protocol::HTTP::Headers.new
+          body = Protocol::HTTP::Body::Readable.new
+          body.define_singleton_method(:read) do
+            raise ConnectRPC::Error.new(:resource_exhausted, "full") if what.include?("body")
+
+            headers.add("x-large", "p" * 65_536) && nil
+          end
+          serving = task.async { connection.each { Protocol::HTTP::Response[200, headers, body] } }
+          send_request(client, "/page", [["content-type", content_type]])
+          expect(task.with_timeout(2) { reset.wait }).to eq(code)
+        ensure
+          serving&.stop
+          connection&.close
+          client&.close
+          AsyncHelpers::INTERNAL.raw_close(raw) if raw
+          bound&.close
+        end
+      end
+    end
+  end
+
   # What waits on the engine then is woken with the engine's own error, the
   # reader's EOF.
   it "closes a response body whose write waits for credit with the retirement's error" do
@@ -639,41 +672,76 @@ RSpec.describe "Owned HTTP/2 adapter" do
     end
   end
 
-  # A gRPC request that ends short of its content-length with trailers over
-  # gRPC's field limit: the short body's EOFError wins. The engine raises it
-  # before it returns the fields, so they never reach the application and are
-  # not reset with ENHANCE_YOUR_CALM (docs/plans/http2-engine.md).
-  it "fails a short gRPC request body with EOFError and never exposes its oversized trailers" do
+  # A request that ends short of its content-length with trailers that would
+  # reset it: the short body's EOFError wins. The engine raises it before it
+  # returns the fields, so they never reach the application and are not reset
+  # (docs/plans/http2-engine.md).
+  { "gRPC" => ["oversized", [%w[content-type application/grpc], %w[te trailers]],
+               Array.new(70) { |index| ["x-trailer-#{index}", "p" * 1_000] }],
+    "fallback" => ["forbidden", [], [%w[content-type text/plain]]] }.each do |kind, (what, head, fields)|
+    it "fails a short #{kind} request body with EOFError and never exposes its #{what} trailers" do
+      reactor do |task|
+        bound, socket, raw = socket_pair
+        client, connection = owned_pair(task, socket, raw, max_header_list_size: 131_072)
+        outcome = Async::Promise.new
+        serving = task.async do
+          connection.each do |request|
+            chunks = []
+            error = begin
+              while (chunk = request.body.read)
+                chunks << chunk
+              end
+            rescue StandardError => e
+              e
+            end
+            exposed = request.headers.to_a.map(&:last) & fields.map(&:last)
+            outcome.resolve([chunks, error, request.headers.trailer?, exposed])
+            nil
+          end
+        end
+        id = send_request(client, "/upload", [*head, %w[content-length 10]])
+        data = Protocol::HTTP2::DataFrame.new(id)
+        data.pack("body")
+        client.write_frame(data)
+        trailers = Protocol::HTTP2::HeadersFrame.new(id, Protocol::HTTP2::END_STREAM)
+        trailers.pack(client.encode_headers(fields), maximum_size: client.maximum_frame_size)
+        client.write_frame(trailers)
+        chunks, error, trailer, exposed = task.with_timeout(2) { outcome.wait }
+        expect([chunks, error.class, error.message]).to eq([["body"], EOFError, "Expected 10 bytes, 6 bytes short!"])
+        expect([trailer, exposed]).to eq([false, []])
+      ensure
+        serving&.stop
+        connection&.close
+        client&.close
+        AsyncHelpers::INTERNAL.raw_close(raw) if raw
+        bound&.close
+      end
+    end
+  end
+
+  # protocol-http joins the two and raises Encoding::CompatibilityError, which
+  # ends the connection on today's engine.
+  it "answers 400 for header fields that protocol-http cannot parse, and keeps the connection" do
     reactor do |task|
       bound, socket, raw = socket_pair
-      client, connection = owned_pair(task, socket, raw, max_header_list_size: 131_072)
-      outcome = Async::Promise.new
+      client, connection = owned_pair(task, socket, raw)
+      served = []
       serving = task.async do
         connection.each do |request|
-          chunks = []
-          error = begin
-            while (chunk = request.body.read)
-              chunks << chunk
-            end
-          rescue StandardError => e
-            e
-          end
-          outcome.resolve([chunks, error, request.headers.trailer?, request.headers.include?("x-trailer-0")])
-          nil
+          served << request.path
+          Protocol::HTTP::Response[200, {}, nil]
         end
       end
-      id = send_request(client, "/upload", [%w[content-type application/grpc], %w[te trailers],
-                                            %w[content-length 10]])
-      data = Protocol::HTTP2::DataFrame.new(id)
-      data.pack("body")
-      client.write_frame(data)
-      trailers = Protocol::HTTP2::HeadersFrame.new(id, Protocol::HTTP2::END_STREAM)
-      fields = Array.new(70) { |index| ["x-trailer-#{index}", "p" * 1_000] }
-      trailers.pack(client.encode_headers(fields), maximum_size: client.maximum_frame_size)
-      client.write_frame(trailers)
-      chunks, error, trailer, exposed = task.with_timeout(2) { outcome.wait }
-      expect([chunks, error.class, error.message]).to eq([["body"], EOFError, "Expected 10 bytes, 6 bytes short!"])
-      expect([trailer, exposed]).to eq([false, false])
+      unparsable = [["authorization", "\u00e9"], ["authorization", "\xff"]]
+      statuses = { "/unparsable" => unparsable, "/after" => [] }.map do |path, fields|
+        response = client.call(Protocol::HTTP::Request["GET", path, Protocol::HTTP::Headers.new(fields), nil,
+                                                       scheme: "http", authority: "127.0.0.1"])
+        response.status
+      ensure
+        response&.close
+      end
+      expect(statuses).to eq([400, 200])
+      expect(served).to eq(["/after"])
     ensure
       serving&.stop
       connection&.close

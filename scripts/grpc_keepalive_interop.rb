@@ -111,6 +111,13 @@ module KeepaliveInterop
                           length: length, at: Process.clock_gettime(Process::CLOCK_MONOTONIC)))
     end
 
+    # A socket whose peer left has none to tell.
+    def ports(io)
+      [io.local_address.ip_port, io.remote_address.ip_port]
+    rescue StandardError
+      [nil, nil]
+    end
+
     # The socket, which identifies the connection, and its ports. The owned
     # engine reads and writes through a framer each, the second one on an
     # output of its own.
@@ -118,7 +125,7 @@ module KeepaliveInterop
       stream = framer.instance_variable_get(:@stream)
       io = stream.respond_to?(:io) ? stream.io : stream.instance_variable_get(:@io)
       io = io.to_io
-      [io.object_id, io.local_address.ip_port, io.remote_address.ip_port]
+      [io.object_id, *ports(io)]
     rescue StandardError
       [framer.object_id, nil, nil]
     end

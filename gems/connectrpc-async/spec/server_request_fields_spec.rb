@@ -8,6 +8,7 @@ RSpec.describe "HTTP/2 server request fields" do
   let(:calls) { [] }
   let(:reading) { Async::Promise.new }
   let(:finished) { Async::Promise.new }
+  let(:release) { Async::Promise.new }
   let(:protocol_error) { Protocol::HTTP2::Error::PROTOCOL_ERROR }
 
   def read_upload(request)
@@ -21,8 +22,17 @@ RSpec.describe "HTTP/2 server request fields" do
     finished.resolve([result, token.cancelled?, request.headers.trailer.to_a, request.stream.closed?])
   end
 
+  # Reads only once `release` is resolved.
+  def read_held(request)
+    release.wait
+    finished.resolve(request.body.read)
+  rescue StandardError => e
+    finished.resolve(e)
+  end
+
   def fallback(request)
     calls << [request.path, request.headers.header.to_a]
+    read_held(request) if request.path == "/held"
     read_upload(request) if request.path == "/upload"
     Protocol::HTTP::Response[200, {}, ["ok"]]
   end
@@ -180,6 +190,22 @@ RSpec.describe "HTTP/2 server request fields" do
         expect(calls.map(&:first)).to eq(%w[/upload /healthy])
         expect(peer.wire.reset_counts).to eq(id => 1)
       end
+    end
+  end
+
+  it "gives a reader that comes after a forbidden trailer's reset none of the content" do
+    with_peer do |task, peer|
+      id = start_request(peer, request_headers("/held"), end_stream: false)
+      raw_data(peer, id, "buffered")
+      wait_until(task, "the fallback call") { calls.any? }
+      raw_headers(peer, id, [%w[content-type text/plain]], end_stream: true)
+      expect_reset(task, peer, id)
+      release.resolve(true)
+      error = finished.wait
+      expect(error).to be_a(Protocol::HTTP2::StreamError)
+      expect(error.code).to eq(protocol_error)
+    ensure
+      release.resolve(true)
     end
   end
 

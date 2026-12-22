@@ -418,7 +418,7 @@ module EngineProbe
         @stream.engine.close
       end
 
-      def grpc! = @stream.instance_variable_set(:@grpc, true)
+      def grpc! = @stream.instance_variable_set(:@grpc, :grpc)
       # Only request trailers over the limit leave one. Oversized request
       # headers never make a stream, and a response's own raise to its writer.
       def grpc_error = @stream.instance_variable_get(:@trailer_error)
