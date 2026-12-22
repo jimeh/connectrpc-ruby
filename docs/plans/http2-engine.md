@@ -1633,14 +1633,14 @@ assigned; `write_headers` then raises `UnavailableError` and the result is
 
 `admit`, `reject`, stream callbacks and observer methods must not yield, sleep
 or do IO. They may call any non-yielding method. They run after the state change
-is complete and never between a frame's commit and the end of its write, except
-`Observer#frame_received` and `#reset_received` (before the frame is applied)
-and `#stream_writing` (before the write). A task that writes a frame runs the
-callbacks that wait once the write succeeded or failed, before it hands the
-write guard to the next writer. While its write is blocked, another task that
-changes the connection, such as the reader, runs them instead, so what one
-throws reaches whichever task ran it. Each one is isolated: if one raises, the
-others still run, then the connection fails once with `INTERNAL_ERROR`.
+is complete, except `Observer#frame_received` and `#reset_received` (before the
+frame is applied) and `#stream_writing` (before the write). A task that writes a
+frame runs none of the others between the frame's commit and the end of its
+write. It runs those that wait once the write succeeded or failed, before it
+hands the write guard to the next writer. While its write is blocked, another
+task that changes the connection, such as the reader, runs them instead, so what
+one throws reaches whichever task ran it. Each one is isolated: if one raises,
+the others still run, then the connection fails once with `INTERNAL_ERROR`.
 
 - `admit.(stream)` only decides. It runs at HEADERS time for a valid head
   within every limit. False refuses; the refusal is committed before any other

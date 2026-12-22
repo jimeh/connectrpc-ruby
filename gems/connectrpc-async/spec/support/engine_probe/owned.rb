@@ -271,7 +271,7 @@ module EngineProbe
         Owned.intercept(h2.instance_variable_get(:@dispatch)) do
           define_method(:admit) do |state|
             super(state).tap do
-              block.call(live[state.handle] || Refused.new(state.handle)) if state.handle
+              block.call(live[state.handle.id] || Refused.new(state.handle)) if state.handle
             end
           end
         end

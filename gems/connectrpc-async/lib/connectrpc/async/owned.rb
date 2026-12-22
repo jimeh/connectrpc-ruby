@@ -106,7 +106,7 @@ module ConnectRPC
               @resource = resource
               @admission = admission
               @io = io
-              @live = {}.compare_by_identity
+              @live = {}
               @work = ::Async::Queue.new
               @end = ::Async::Promise.new
               @observer = Internal.engine_observer
@@ -269,7 +269,7 @@ module ConnectRPC
             # that came before our own. A stream that closed is gone for
             # Internal.engine_observer.
             def reset_received(stream_id, code)
-              stream = @live.each_value.find { |live| live.id == stream_id }
+              stream = @live[stream_id]
               if stream&.closed?
                 stream.settled!
                 @resource&.changed
@@ -279,14 +279,14 @@ module ConnectRPC
             end
 
             def credit_waiting(engine_stream)
-              return unless @observer && (stream = @live[engine_stream])
+              return unless @observer && (stream = @live[engine_stream.id])
 
               @observer.credit_wait(stream)
             end
 
             # Releases a stream that closed before `accept` returned it, which
             # no worker will finish.
-            def forget(stream) = @live.delete(stream.engine)
+            def forget(stream) = @live.delete(stream.id)
 
             private
 
@@ -307,7 +307,7 @@ module ConnectRPC
                 later(:refuse, stream)
                 return false
               end
-              @live[engine_stream] = stream
+              @live[stream.id] = stream
               true
             end
 
@@ -338,9 +338,9 @@ module ConnectRPC
 
             def accept_request
               engine_stream = @h2.accept or return
-              stream = @live.fetch(engine_stream) do
+              stream = @live.fetch(engine_stream.id) do
                 Stream.new(self, engine_stream).tap do |made|
-                  @live[engine_stream] = made
+                  @live[made.id] = made
                 end
               end
               stream.accepted
@@ -404,7 +404,7 @@ module ConnectRPC
                   stream.exchange&.finish(written && cleaned && sent && !@resource.finished?, error)
                 ensure
                   stream.dispatched!
-                  @live.delete(stream.engine)
+                  @live.delete(stream.id)
                   @admission&.send(:complete_admission, stream)
                   @resource.changed
                 end
