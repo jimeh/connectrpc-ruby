@@ -64,6 +64,8 @@ RSpec.describe "Falcon rejected-input absolute time ownership" do
       connection, body, resource, raw, reads = fixture(clock)
       lines = ["10000", "0", ""]
       connection.define_singleton_method(:read_line) { lines.shift }
+      # Reads the trailer section since protocol-http1 0.42.
+      connection.define_singleton_method(:read_trailer_fields) { [] }
       connection.define_singleton_method(:read) { |_| "\r\n" }
       connection.define_singleton_method(:receive_end_stream!) { nil }
       owner = owner_type.new(body, raw: raw, connection: connection, resource: resource, headers: {})

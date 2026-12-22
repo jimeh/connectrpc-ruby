@@ -77,6 +77,21 @@ RSpec.describe "Falcon HTTP/1.1 Upgrade offers" do
     end
   end
 
+  # RFC 9112 section 6.1. protocol-http1 checks it since 0.42, given the version.
+  it "rejects a transfer coding in an HTTP/1.0 request that carries an offer",
+     if: Protocol::HTTP1.const_defined?(:DEFAULT_HEAD_SIZE_LIMIT) do
+    reactor do
+      seen = []
+      rack = ->(env) { [200, {}, [seen << env["PATH_INFO"]]] }
+      falcon(rack_app: rack) do |_host, origin|
+        request = "POST /upload HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n" \
+                  "#{websocket_offer}\r\n5\r\nhello\r\n0\r\n\r\n"
+        expect(offered(origin, request).values_at(0, 2)).to eq([400, true])
+        expect(seen).to be_empty
+      end
+    end
+  end
+
   it "exposes a WebSocket offer to Rack and rejects every way of accepting it" do
     reactor do
       offers = []
