@@ -353,9 +353,8 @@ module ConnectRPC
             def rejection_reply(rejection)
               case rejection.reason
               when :header_list_size
-                fields = rejection.headers
-                pseudo = fields.select { |name, _| name.start_with?(":") }
-                return if GRPCFields.content_type(fields.assoc("content-type")&.last) ||
+                pseudo = rejection.headers.select { |name, _| name.start_with?(":") }
+                return if GRPCFields.content_type(rejection.content_type) ||
                           RequestFields.validate(pseudo) != :valid
 
                 [[":status", "431"]]

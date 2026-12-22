@@ -226,7 +226,8 @@ module ConnectRPC
         def reject(id, ended, reason, fields)
           closing = Closing.new(:reset)
           @closed_streams.add(id, closing, memory_limit)
-          reply = @sink.reject(Rejection.new(reason: reason, headers: fields.freeze))
+          reply = @sink.reject(Rejection.new(reason: reason, headers: fields.freeze,
+                                             content_type: fields.content_type&.freeze))
           over_limit = reason == :header_list_size
           unless reply
             code = over_limit ? ErrorCode::ENHANCE_YOUR_CALM : ErrorCode::PROTOCOL_ERROR

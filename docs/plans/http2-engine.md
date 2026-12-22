@@ -2381,9 +2381,9 @@ behind the seam.
     do not retry, but no client gets that reset. Phase 2b measured it
     ([below](#phases-2a-and-2b-server-parity)).
   - A gRPC request over the header list limit whose `content-type` comes after
-    the limit gets 431 instead of RST_STREAM(ENHANCE_YOUR_CALM): the engine's
-    `Rejection` drops the fields past the limit, so the adapter cannot tell it
-    is gRPC. Fixing it changes the engine's API.
+    the limit got 431 instead of RST_STREAM(ENHANCE_YOUR_CALM), because the
+    engine's `Rejection` drops the fields past the limit. Phase 2b fixed it with
+    `Rejection#content_type`.
   - A request with two `content-type` fields got 415 instead of 400. Phase 2b
     fixed it.
   - A gRPC request whose content ends short of its `content-length` and whose
@@ -2597,6 +2597,10 @@ behind the seam.
   - A request trailer that protocol-http does not take as a trailer resets the
     stream with PROTOCOL_ERROR as it arrives, as today, and none of the trailers
     reach the application.
+  - A gRPC request over the header list limit is reset with ENHANCE_YOUR_CALM, as
+    today, also if its `content-type` comes after the limit. For that the engine's
+    public API gains `Rejection#content_type` (Jim, 2026-12-22): the first
+    `content-type` of the whole field block, which the decoder already kept.
   - The owned engine writes a 431 as a control frame, without a worker. The two
     examples that hold such a worker stay with today's engine, and two of the owned
     engine's own state what holds there.
@@ -2606,7 +2610,7 @@ behind the seam.
     - When an application cancels its own request task, as Falcon's Rack fallback
       can, the stream is reset with INTERNAL_ERROR, which is what net/http does for
       `ErrAbortHandler`. Today it stays unanswered until its connection retires
-      (`abandoned-request`, four Falcon examples).
+      (`abandoned-request`, approved by Jim, 2026-12-22; four Falcon examples).
     - The 400 has no content. Today's has a `text/plain` body with the name of
       protocol-http's error class.
     - A 431 that waits to be written takes no place in the stream limit, and is
@@ -2669,7 +2673,7 @@ behind the seam.
   | 2b, done | Retirement beyond abort | 13 | 0 | |
   | 2b, done | A writer that enters after retirement | 4 | 0 | |
   | 2b, done | Admission at HEADERS | 2 | 0 | |
-  | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | 4 | `header_list_size_spec.rb` |
+  | 2b, done | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | 0 | |
   | 2b, done | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | 0 | |
   | 2b, done | A forbidden request trailer is dropped, not reset | 1 | 0 | |
   | 2b, done | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | 0 | |
@@ -2691,9 +2695,8 @@ behind the seam.
   same ones on both Rubies. The prototype set passes 312 of 312 on 3.4.12 and
   4.0.9.
 
-  Part 3 fixed 8 of those 12, and the two that hold a 431's worker are now
-  today's engine's own. The two left need the engine's `Rejection` to say what
-  the `content-type` past the limit was. The lanes now run every server example
+  Part 3 fixed 10 of those 12, and the two that hold a 431's worker are now
+  today's engine's own, so none is left. The lanes now run every server example
   on owned, 930 for Async and 342 for Falcon: 1,247 shared by both engines, of
   which 21 state an approved change, and 25 of the owned engine's own.
 

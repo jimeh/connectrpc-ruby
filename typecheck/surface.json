@@ -2090,7 +2090,7 @@
     "ConnectRPC::HTTP2::Outcome": {"kind":"Data","visibility":"public","members":["result","code","error","early?","headers_received?","end_written?","reset_written?"],"options":[],"classification":"supported"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/rejection.rb": {
-    "ConnectRPC::HTTP2::Rejection": {"kind":"Data","visibility":"public","members":["reason","headers"],"options":[],"classification":"supported"}
+    "ConnectRPC::HTTP2::Rejection": {"kind":"Data","visibility":"public","members":["reason","headers","content_type"],"options":[],"classification":"supported"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/server_connection.rb": {
     "ConnectRPC::HTTP2::ServerConnection#abort": {"kind":"method","visibility":"public","parameters":"code, debug: \"\"","classification":"supported"},

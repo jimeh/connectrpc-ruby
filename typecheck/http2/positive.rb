@@ -31,7 +31,11 @@ puts(outcomes.map { |outcome| describe.call(outcome) })
 connection = ConnectRPC::HTTP2::ServerConnection.new(
   nil, limits: limits.with(frame_write_timeout: 1.5), observer: observer,
        admit: ->(stream) { !stream.headers_only? },
-       reject: ->(rejection) { [[":status", "431"]] if rejection.reason == :header_list_size }
+       reject: lambda { |rejection|
+         next if rejection.reason != :header_list_size || rejection.content_type&.start_with?("text/")
+
+         [[":status", "431"]]
+       }
 )
 failed = connection.run do |stream|
   observer.credit_waiting(stream)
