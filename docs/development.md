@@ -773,8 +773,9 @@ other bundle.
 pins-lifted canary, with its own ignored `Gemfile.newest`, `Gemfile.newest.lock`
 and `vendor/<pkg>/newest/`, but it keeps the patch pins of published packages,
 because users have them. It lifts only those of connectrpc-http2, an unreleased
-development gem that no user's bundle contains. The tasks also select the
-`upstream` HTTP/2 engine, whatever the shell exports.
+development gem that no user's bundle contains. The launcher rejects `setup` in
+this lane, because a plain install would resolve it under the cooldown. The tasks
+also select the `upstream` HTTP/2 engine, whatever the shell exports.
 
 Bundler applies one cooldown to a whole source and cannot exempt single gems, so
 the `resolve` phase builds the lock in steps:
@@ -788,10 +789,15 @@ the `resolve` phase builds the lock in steps:
 Bundler does not report an error when it has to leave a family gem behind. The
 phase therefore also locks a bundle of the package alone without any cooldown,
 which it never installs, and requires the same family versions in both locks. It
-then reports the versions and installs the checked lock frozen.
+then reports the versions and installs the checked lock frozen. The report gives
+the publication time of each family release that the baseline lacks. It also names
+gems outside the family that are on another version than in a user's bundle, most
+often because the cooldown holds them back. Those do not fail the run.
 
-The driver then runs the contract and suite phases of the pins-lifted canary. A
-red run means one of these:
+The driver then runs the contract and suite phases of the pins-lifted canary,
+but stops each after 25 failures. A broken release can make most HTTP/1.1
+examples wait for a timeout, and the summary could not name them if the suite
+reached its deadline first. A red run means one of these:
 
 - **A failed contract or suite phase**: a release that users already get breaks
   the code on `main`, unless the same spec also fails in the normal bundle. The
@@ -804,8 +810,9 @@ red run means one of these:
   dependency holds the family gem back; the lock steps in the log show which
   versions moved.
 - **Any other `resolve` failure**: Bundler could not resolve, download or build a
-  gem, or did not finish within ten minutes. The summary gives the reason. After
-  a registry outage, the next successful run closes the alert.
+  gem, or did not finish within ten minutes. The summary gives the reason, or the
+  last output line after a timeout. After a registry outage, the next successful
+  run closes the alert.
 
 After a run has installed the bundle, rerun one spec in the lane through the
 launcher, with a path relative to the gem:

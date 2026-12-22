@@ -17,6 +17,10 @@ module CanaryDriver # rubocop:disable Metrics/ModuleLength
     "contract" => ["rspec", CONTRACT_SPEC],
     "suite" => ["rspec", "--exclude-pattern", "**/#{File.basename(CONTRACT_SPEC)}"]
   }.freeze
+  # A break such as #364 fails most HTTP/1.1 examples, each after its own timeout.
+  # The newest-releases lane stops there, so rspec still prints the failures
+  # before the suite's deadline.
+  FAIL_FAST = "--fail-fast=25"
   # Seconds; generous next to normal runs, so only a hang reaches them.
   DEADLINES = { "report" => 180, "resolve" => 600, "contract" => 300, "suite" => 1_800 }.freeze
   ANSI = /\e\[[0-9;]*m/
@@ -181,15 +185,24 @@ module CanaryDriver # rubocop:disable Metrics/ModuleLength
   end
 
   # The report and the resolve phase are not rspec: each passes, times out, or fails with its last line.
+  # The resolve phase runs several commands, so its timeout also names the last output.
   def report_phase(outcome, name = "report")
-    return Phase.new(name, :timeout, [TIMED_OUT]) if outcome.timed_out
+    if outcome.timed_out
+      stalled = name == "resolve" ? last_line(outcome).map { |line| "last output: #{line}" } : []
+      return Phase.new(name, :timeout, [TIMED_OUT, *stalled])
+    end
 
     phase = if outcome.exit_status&.zero?
               Phase.new(name, :passed, [])
             else
-              Phase.new(name, :failed, outcome.output.lines.map(&:strip).reject(&:empty?).last(1))
+              Phase.new(name, :failed, last_line(outcome))
             end
     leftover(phase, outcome)
+  end
+
+  # The last line with any text, or nothing.
+  def last_line(outcome)
+    outcome.output.scrub.lines.map(&:strip).reject(&:empty?).last(1)
   end
 
   def summary_markdown(package, phases)
@@ -233,13 +246,13 @@ module CanaryDriver # rubocop:disable Metrics/ModuleLength
   # The specs run frozen, so they cannot re-resolve the bundle that was checked.
   def newest_phases(bundle)
     resolve = report_phase(phase("resolve", [RbConfig.ruby], File.join(__dir__, "newest_releases.rb")), "resolve")
-    return [resolve, *spec_phases([{ "BUNDLE_FROZEN" => "true" }, *bundle])] if resolve.result == :passed
+    return [resolve, *spec_phases([{ "BUNDLE_FROZEN" => "true" }, *bundle], FAIL_FAST)] if resolve.result == :passed
 
     [resolve, *PHASES.keys.map { |name| Phase.new(name, :skipped, [NO_BUNDLE]) }]
   end
 
-  def spec_phases(bundle)
-    PHASES.map { |name, command| classify(name, phase(name, bundle, *command)) }
+  def spec_phases(bundle, *options)
+    PHASES.map { |name, command| classify(name, phase(name, bundle, *command, *options)) }
   end
 end
 

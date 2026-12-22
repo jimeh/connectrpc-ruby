@@ -25,9 +25,13 @@ RSpec.describe NewestReleases do
       @root = root
       example.run
     ensure
-      @server&.shutdown
-      @thread&.join
+      stop
     end
+  end
+
+  def stop
+    @server&.shutdown
+    @thread&.join
   end
 
   def serve(index)
@@ -119,11 +123,12 @@ RSpec.describe NewestReleases do
     expect(failure).to be_nil
     expect(locked).to eq("connectrpc-fixture" => "0.1.0", "json" => "3.3.1", "protocol-http1" => "0.43.0")
     expect(installed).to contain_exactly("json-3.3.1", "protocol-http1-0.43.0")
-    line = "protocol-http1 0.43.0 (a bundle under the 3-day cooldown resolves 0.42.0)"
-    expect(printed).to match(/^  #{Regexp.escape(line)}$.*^\$ bundle install$/m)
-    expect(summary).to include("### Newest-releases canary report: connectrpc-fixture", "- #{line}",
-                               "All async-family gems: protocol-http1 0.43.0")
-    expect(summary).not_to include("json")
+    line = /^- protocol-http1 0\.43\.0, published \S+Z, inside the cooldown \(.+ 3-day cooldown resolves 0\.42\.0\)$/
+    expect(printed).to match(/#{line}.*^\$ bundle install$/m)
+    expect(summary).to match(line)
+    expect(summary).to include("### Newest-releases canary report: connectrpc-fixture",
+                               "All async-family gems: protocol-http1 0.43.0\n",
+                               "differ from a user's bundle: json 3.3.1 instead of 3.3.2\n")
   end
 
   it "reports no difference without a fresh family release, and starts without earlier locks or index" do
@@ -140,6 +145,25 @@ RSpec.describe NewestReleases do
     expect(locked).to include("json" => "3.3.1", "protocol-http1" => "0.42.0")
     expect(printed).to include("No async-family gem differs from a bundle under the 3-day cooldown.")
     expect([stale, kept].map { |path| File.exist?(path) }).to eq([false, true])
+  end
+
+  it "tells an older family gem that a fresh release brings in from a fresh one" do
+    _, failure = run("protocol-http1" => { "0.42.0" => [:old], "0.43.0" => [:fresh, { "protocol-url" => ">= 0" }] },
+                     "protocol-url" => { "0.19.0" => [:old] }, "json" => { "3.3.1" => [:old] })
+    expect(failure).to be_nil
+    expect(summary).to match(/^- protocol-http1 0\.43\.0, published \S+, inside the cooldown/)
+    expect(summary).to match(/^- protocol-url 0\.19\.0, published \S+, outside the cooldown \(.* resolves none\)$/)
+    expect(summary).not_to include("differ from a user's bundle")
+  end
+
+  it "does not resolve a release that an earlier run installed and the registry has since removed" do
+    _, failure = run("protocol-http1" => { "0.42.0" => [:old], "0.43.0" => [:fresh] }, "json" => json)
+    expect(failure).to be_nil
+    expect(locked).to include("protocol-http1" => "0.43.0")
+    stop
+    _, failure = run("protocol-http1" => { "0.42.0" => [:old] }, "json" => json)
+    expect(failure).to be_nil
+    expect(locked).to include("protocol-http1" => "0.42.0")
   end
 
   it "holds a gem that a fresh family release adds to its newest version outside the cooldown" do

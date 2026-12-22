@@ -2,6 +2,7 @@
 
 require "fileutils"
 require "rbconfig"
+require "time"
 require_relative "dependency_canary"
 
 # Resolves, checks and installs one package's newest-releases canary bundle
@@ -17,7 +18,7 @@ require_relative "dependency_canary"
 # Bundler reports no error when it has to leave a family gem behind, so the
 # result is compared with a second lock: what the package alone resolves without
 # a cooldown, as in a user's bundle. That one is never installed.
-class NewestReleases
+class NewestReleases # rubocop:disable Metrics/ClassLength
   SOURCE = "https://rubygems.org"
   # The gems that skip the cooldown. Every one is owned on rubygems.org by
   # ioquatix alone, so a fresh release comes from the maintainer whose releases
@@ -27,6 +28,7 @@ class NewestReleases
     fiber-local fiber-storage io-event localhost protocol-hpack protocol-rack protocol-url samovar string-format
   ]).freeze
   COOLED = "a bundle under the 3-day cooldown"
+  COOLDOWN = 3 * 86_400
   HINT = "Either a gem outside the family is inside the cooldown (wait, or add it to FAMILY in " \
          "scripts/newest_releases.rb if the same maintainers own it), or a development dependency holds the family " \
          "gem back."
@@ -46,7 +48,7 @@ class NewestReleases
     clean
     user = user_versions
     baseline, moved, resolved = resolve
-    report(resolved, baseline)
+    report(resolved, baseline, user)
     check!(resolved, user, moved)
     File.rename(@resolving, @lock)
     bundle!({ "BUNDLE_FROZEN" => "true" }, "install")
@@ -58,8 +60,10 @@ class NewestReleases
   # it cannot reach the registry. The installed gems stay.
   def clean
     FileUtils.rm_f([@lock, @resolving])
-    FileUtils.rm_rf([File.join(@directory, "user"), File.join(@user_home, "cache/compact_index")])
+    FileUtils.rm_rf([File.join(@directory, "user"), index])
   end
+
+  def index = File.join(@user_home, "cache/compact_index")
 
   # The versions a bundle of the package alone gets without a cooldown.
   def user_versions
@@ -69,8 +73,7 @@ class NewestReleases
       "gem #{spec.name.dump}, path: #{File.dirname(DependencyFloors.gemspec_path(spec.name)).dump}"
     end
     File.write(gemfile, ["source #{SOURCE.dump}", *gems, ""].join("\n"))
-    bundle!({ "BUNDLE_GEMFILE" => gemfile }, "lock", "--cooldown", "0")
-    versions("#{gemfile}.lock")
+    lock("--cooldown", "0", gemfile: gemfile, lockfile: "#{gemfile}.lock")
   end
 
   # The versions the cooldown allows, what the family update did to each gem
@@ -92,9 +95,12 @@ class NewestReleases
     versions.filter_map { |name, version| [name, version, others.fetch(name, "none")] if others[name] != version }
   end
 
-  def lock(*options)
-    bundle!({ "BUNDLE_LOCKFILE" => @resolving }, "lock", *options)
-    versions(@resolving)
+  # Bundler also considers installed gems, which would keep a yanked release that
+  # an earlier run installed, so locks resolve against an empty bundle path.
+  def lock(*options, gemfile: ENV.fetch("BUNDLE_GEMFILE"), lockfile: @resolving)
+    bundle!({ "BUNDLE_GEMFILE" => gemfile, "BUNDLE_LOCKFILE" => lockfile,
+              "BUNDLE_PATH" => File.join(@directory, "empty") }, "lock", *options)
+    versions(lockfile)
   end
 
   # Gem names to versions, without platforms, from a lock's `specs:` entries.
@@ -102,20 +108,41 @@ class NewestReleases
     File.read(lockfile).scan(/^    (\S+) \(([^)-]+)/).to_h
   end
 
-  def report(resolved, baseline)
+  def report(resolved, baseline, user)
     family = resolved.slice(*FAMILY).sort
     changed = differences(family, baseline).map do |name, version, cooled|
-      "#{name} #{version} (#{COOLED} resolves #{cooled})"
+      "#{name} #{version}, #{published(name, version)} (#{COOLED} resolves #{cooled})"
     end
     heading = changed.empty? ? "No async-family gem differs from #{COOLED}." : "Different from #{COOLED}:"
-    all = "All async-family gems: #{family.map { |entry| entry.join(' ') }.join(', ')}"
-    puts "", heading, changed.map { |line| "  #{line}" }, all, ""
-    append_report([heading, "", *changed.map { |line| "- #{line}" }, "", all])
+    lines = [heading, "", *changed.map { |line| "- #{line}" }, "",
+             "All async-family gems: #{family.map { |entry| entry.join(' ') }.join(', ')}", "", *held(resolved, user)]
+    puts "", lines
+    append_report(lines)
+  end
+
+  # When a version came out, from the index entry that Bundler's cooldown reads.
+  def published(name, version)
+    entries = Dir[File.join(index, "*/info", name)].flat_map { |path| File.readlines(path) }
+    time = entries.find { |entry| entry.start_with?("#{version} ") }.to_s[/created_at:([^,\s]+)/, 1]
+    return "published at an unknown time" unless time
+
+    age = Time.now - Time.iso8601(time)
+    "published #{time}, #{age < COOLDOWN ? 'inside' : 'outside'} the cooldown"
+  end
+
+  # Gems outside the family that the cooldown, or a development dependency, keeps
+  # on another version than a user's bundle gets.
+  def held(resolved, user)
+    others = differences(user.except(*FAMILY), resolved)
+    return [] if others.empty?
+
+    gems = others.map { |name, wanted, actual| "#{name} #{actual} instead of #{wanted}" }.join(", ")
+    ["Gems outside the family that differ from a user's bundle: #{gems}", ""]
   end
 
   def append_report(lines)
     heading = "### #{DependencyCanary.mode.label} report: #{@package}"
-    DependencyCanary.append_summary([heading, "", *lines, ""].join("\n"))
+    DependencyCanary.append_summary([heading, "", *lines].join("\n"))
   end
 
   def check!(resolved, user, moved)
@@ -147,6 +174,7 @@ class NewestReleases
 
   # A failed install names its gem after the build log and backtrace.
   def cause(errors)
+    errors = errors.scrub
     errors[/^An error occurred while installing .+/] || errors.split.join(" ")[0, 1_000]
   end
 end
@@ -155,7 +183,7 @@ if $PROGRAM_NAME == __FILE__
   $stdout.sync = true
   begin
     NewestReleases.new(File.basename(Dir.pwd)).run!
-  rescue RuntimeError => e
+  rescue RuntimeError, SystemCallError => e
     # The driver reports the last output line, so end with the reason, not a backtrace.
     abort e.message
   end

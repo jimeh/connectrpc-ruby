@@ -104,9 +104,11 @@ module DependencyCanary
     return unless enabled?
 
     reject_floors!
-    return if COMMANDS.include?(command)
+    # A plain install would resolve the newest-releases lane under the cooldown.
+    commands = newest? ? COMMANDS - ["setup"] : COMMANDS
+    return if commands.include?(command)
 
-    raise "#{command} is not part of the #{mode.label.downcase} lane (#{COMMANDS.join('|')})"
+    raise "#{command} is not part of the #{mode.label.downcase} lane (#{commands.join('|')})"
   end
 
   # Called from a generated wrapper inside Bundler's Gemfile DSL.

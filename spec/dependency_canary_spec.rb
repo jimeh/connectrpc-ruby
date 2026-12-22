@@ -114,7 +114,7 @@ RSpec.describe DependencyCanary do
   describe "newest-releases mode" do
     def newest(&) = with_environment(described_class::ENVIRONMENT => "newest", DependencyFloors::ENVIRONMENT => nil, &)
 
-    it "uses its own wrapper and bundle state, and the same launcher commands and floors rejection" do
+    it "uses its own wrapper and bundle state, and the launcher commands and floors rejection" do
       Dir.mktmpdir("connectrpc-newest-") do |directory|
         newest do
           wrapper = described_class.gemfile(File.join(directory, "Gemfile"))
@@ -124,9 +124,12 @@ RSpec.describe DependencyCanary do
             "BUNDLE_PATH" => "/repo/vendor/async/newest/bundle",
             "BUNDLE_USER_HOME" => "/repo/vendor/async/newest/bundler"
           )
-          %w[setup exec test canary].each { |command| expect { described_class.allow!(command) }.not_to raise_error }
-          expect { described_class.allow!("build") }
-            .to raise_error(/build is not part of the newest-releases canary lane/)
+          %w[exec test canary].each { |command| expect { described_class.allow!(command) }.not_to raise_error }
+          # A plain install would put the cooldown's versions into this lane's lock.
+          %w[setup build].each do |command|
+            expect { described_class.allow!(command) }
+              .to raise_error(/#{command} is not part of the newest-releases canary lane \(exec\|test\|canary\)/)
+          end
         end
       end
       with_environment(described_class::ENVIRONMENT => "newest", DependencyFloors::ENVIRONMENT => "1") do
@@ -474,12 +477,20 @@ RSpec.describe CanaryDriver do
                                  "| suite | skipped | no bundle, because the resolve phase did not pass |")
     end
 
-    it "runs both spec phases on the frozen bundle once it resolved" do
+    it "names the last output when the resolve phase hangs" do
+      hang = described_class::Bounded::Outcome.new("$ bundle install\nInstalling io-event 1.22.3\n\n", nil, true, false)
+      expect(described_class.report_phase(hang, "resolve").to_a)
+        .to eq(["resolve", :timeout, [described_class::TIMED_OUT, "last output: Installing io-event 1.22.3"]])
+    end
+
+    it "runs both spec phases on the frozen bundle once it resolved, and stops each after 25 failures" do
       passed = ["2 examples, 0 failures", 0]
       result, commands, = drive([["", 0], passed, passed])
       expect(result).to be(true)
       expect(commands.drop(1).map(&:first)).to eq([{ "BUNDLE_FROZEN" => "true" }] * 2)
-      expect(commands.drop(1).map(&:last)).to eq(["spec/upstream_contract_spec.rb", "**/upstream_contract_spec.rb"])
+      expect(commands.drop(1).map { |command| command.last(2) })
+        .to eq([["spec/upstream_contract_spec.rb", "--fail-fast=25"],
+                ["**/upstream_contract_spec.rb", "--fail-fast=25"]])
     end
   end
 
