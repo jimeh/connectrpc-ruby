@@ -1566,10 +1566,6 @@ RSpec.describe "Benchmark harness" do
                 "not the requested owned"
       expect(sides.unready({ core: %w[client server] })).to include(refusal)
       expect(sides.unready({ core: %w[client] }).grep(/engine/)).to eq([])
-      expect(sides.unready({ falcon: %w[server] })).to include(
-        "the falcon package does not run the owned engine, which serves the Async host only; " \
-        "leave out the Falcon entries or request upstream"
-      )
     end
 
     it "records the measured role with the engine of a run" do

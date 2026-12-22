@@ -20,16 +20,15 @@ RSpec.describe H2Engine do
     expect(H2Engine.banner).to eq("HTTP/2 engine: server=upstream client=upstream")
   end
 
-  it "refuses owned for a client role or a host other than Async, and runs it for the Async server" do
+  it "refuses owned for a client alone or a host without HTTP/2, and runs it for each HTTP/2 server" do
     select_engine("owned")
-    expect(H2Engine.problem("interop", roles: %w[client server], host: "async"))
-      .to eq("interop runs the HTTP/2 client role, which CONNECTRPC_ASYNC_H2_ENGINE=owned leaves on the " \
+    expect(H2Engine.problem("client bench", roles: %w[client], host: "async"))
+      .to eq("client bench runs only the HTTP/2 client role, which CONNECTRPC_ASYNC_H2_ENGINE=owned leaves on the " \
              "upstream engine")
-    expect(H2Engine.problem("health", roles: %w[server], host: %w[async falcon]))
-      .to eq("health runs the falcon host, which CONNECTRPC_ASYNC_H2_ENGINE=owned does not serve; " \
-             "it serves the Async host only")
-    expect(H2Engine.problem("http1", roles: %w[server], host: "http1")).to include("http1 host")
-    expect(H2Engine.problem("h2spec", roles: %w[server], host: "async")).to be_nil
+    expect(H2Engine.problem("health", roles: %w[server], host: %w[async http1]))
+      .to eq("health runs the http1 host, which has no HTTP/2 engine that CONNECTRPC_ASYNC_H2_ENGINE=owned selects")
+    expect(H2Engine.problem("h2spec", roles: %w[server], host: %w[async falcon])).to be_nil
+    expect(H2Engine.problem("interop", roles: %w[client server], host: "async")).to be_nil
     expect(H2Engine.banner).to eq("HTTP/2 engine: server=owned client=upstream")
   end
 

@@ -5,6 +5,9 @@ source "https://rubygems.org", cooldown: 3
 gemspec
 gem "connectrpc", path: "../.."
 gem "connectrpc-async", path: "../connectrpc-async"
+# The owned HTTP/2 engine, which CONNECTRPC_ASYNC_H2_ENGINE=owned selects in
+# connectrpc-async. No gemspec names it: an installed host runs without it.
+gem "connectrpc-http2", path: "../connectrpc-http2", require: false
 # Fallback cancellation specs run ConnectRPC::Rack and Rails controller actions end to end.
 gem "connectrpc-on-rails", path: "../connectrpc-on-rails", require: false
 gem "connectrpc-rack", path: "../connectrpc-rack", require: false

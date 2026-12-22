@@ -9,10 +9,9 @@ class EngineInventory
   VALUES = {
     "role" => %w[server client both none],
     "peer" => %w[own async-http raw none],
-    "engine" => %w[any upstream owned none],
-    "prototype" => [true, false]
+    "engine" => %w[any upstream owned none]
   }.freeze
-  DEFAULTS = { "role" => nil, "peer" => nil, "engine" => nil, "prototype" => false, "change" => nil }.freeze
+  DEFAULTS = { "role" => nil, "peer" => nil, "engine" => nil, "change" => nil }.freeze
   FIELDS = DEFAULTS.keys.freeze
 
   # Every loaded example, including those a run filters out.
@@ -38,8 +37,13 @@ class EngineInventory
 
   # The RSpec metadata that selects an example by its classification.
   def self.tags(fields)
-    { h2_engine: fields.fetch("engine").to_sym, h2_role: fields.fetch("role").to_sym,
-      h2_prototype: fields.fetch("prototype"), h2_change: fields.fetch("change") }
+    { h2_engine: fields.fetch("engine").to_sym, h2_role: fields.fetch("role").to_sym, h2_owned: owned?(fields),
+      h2_change: fields.fetch("change") }
+  end
+
+  # Whether the owned engine, which has the server role only, serves an example.
+  def self.owned?(fields)
+    %w[any owned].include?(fields.fetch("engine")) && %w[server both].include?(fields.fetch("role"))
   end
 
   # The classification of an RSpec example, given its metadata.

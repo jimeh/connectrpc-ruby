@@ -6,6 +6,8 @@ gemspec
 gem "connectrpc", path: "../.."
 gem "connectrpc-async", path: "../connectrpc-async"
 gem "connectrpc-falcon", path: "../connectrpc-falcon"
+# For CONNECTRPC_ASYNC_H2_ENGINE=owned, which the browser fixture runs too. No gemspec names it.
+gem "connectrpc-http2", path: "../connectrpc-http2", require: false
 gem "connectrpc-on-rails", path: "../connectrpc-on-rails"
 gem "connectrpc-rack", path: "../connectrpc-rack"
 gem "connectrpc-testing", path: "../connectrpc-testing"

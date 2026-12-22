@@ -26,14 +26,8 @@ module Bench
           @out.sync = true
           settings = @settings.merge(ruby: RUBY_VERSION).merge(Report::SETTINGS)
           record("environment", Environment.run(machine: "local", settings: settings))
-          unsupported = Report.unsupported(@settings.fetch(:engine, Engine::DEFAULT))
-          %i[async falcon].each do |pkg|
-            lane = "controls-#{pkg}"
-            unsupported.key?(lane) ? refuse(lane, unsupported[lane]) : supervise(lane) { controls(pkg) }
-          end
-          Report::LANES.each_key do |lane|
-            unsupported.key?(lane) ? refuse(lane, unsupported[lane]) : supervise(lane) { workload(Report::LANES[lane]) }
-          end
+          %i[async falcon].each { |pkg| supervise("controls-#{pkg}") { controls(pkg) } }
+          Report::LANES.each { |lane, drivers| supervise(lane) { workload(drivers) } }
           record("passed")
         end
       ensure
@@ -44,13 +38,6 @@ module Bench
 
       def record(type, fields = {})
         @out.puts(JSON.generate(Sanitize.deep(fields.merge("type" => type, "lane" => @lane, "at" => Bench.now))))
-      end
-
-      # A lane the requested engine cannot run: recorded, never run.
-      def refuse(lane, reason)
-        @lane = lane
-        warn "Refusing #{lane}: #{reason}"
-        record("unsupported", "message" => reason, "engine" => @settings.fetch(:engine, Engine::DEFAULT))
       end
 
       def supervise(lane)

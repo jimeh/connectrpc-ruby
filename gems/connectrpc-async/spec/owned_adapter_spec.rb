@@ -236,16 +236,18 @@ RSpec.describe "Owned HTTP/2 adapter" do
       closed = Async::Promise.new
       body = Protocol::HTTP::Body::Buffered.wrap(["page"])
       body.define_singleton_method(:close) { |error = nil| closed.resolve([error]) }
-      input = nil
+      input = stream = nil
       serving = task.async do
         connection.each do |request|
           input = request.body
+          stream = request.stream
           Protocol::HTTP::Response[200, {}, body]
         end
       end
       id = send_request(client, "/page", [])
       blocked.wait
       input.close(IOError.new("input failed"))
+      expect(stream.closed?).to be(true)
       expect(connection.open_streams?).to be(true)
       reset = Protocol::HTTP2::ResetStreamFrame.new(id)
       reset.pack(Protocol::HTTP2::Error::CANCEL)
@@ -257,6 +259,50 @@ RSpec.describe "Owned HTTP/2 adapter" do
       expect(error.code).to eq(Protocol::HTTP2::Error::CANCEL)
     ensure
       release&.resolve(true)
+      serving&.stop
+      connection&.close
+      client&.close
+      AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      bound&.close
+    end
+  end
+
+  # The response was complete by then, so the reset, which only crossed ours, does
+  # not make it an undelivered one.
+  it "reports a response delivered when the client's reset follows its END_STREAM and our own reset" do
+    reactor do |task|
+      bound, socket, raw = socket_pair
+      client, connection = owned_pair(task, socket, raw)
+      ours = Async::Promise.new
+      client.define_singleton_method(:receive_reset_stream) { |frame| ours.resolve(frame.unpack) }
+      theirs = Async::Promise.new
+      EngineProbe::Owned::ConnectionProbe.new(connection).on_reset_received { theirs.resolve(true) }
+      closing = Async::Promise.new
+      body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+      body.define_singleton_method(:close) do |error = nil|
+        closing.resolve([error])
+        theirs.wait
+      end
+      delivered = Async::Promise.new
+      exchange = Object.new
+      exchange.define_singleton_method(:http_status=) { |_status| nil }
+      exchange.define_singleton_method(:finish) { |sent, error| delivered.resolve([sent, error]) }
+      serving = task.async do
+        connection.each do |request|
+          request.stream.exchange = exchange
+          request.body.close
+          Protocol::HTTP::Response[200, {}, body]
+        end
+      end
+      id = send_request(client, "/page", [])
+      expect(task.with_timeout(2) { ours.wait }).to eq(Protocol::HTTP2::Error::NO_ERROR)
+      expect(task.with_timeout(2) { closing.wait }).to eq([nil])
+      reset = Protocol::HTTP2::ResetStreamFrame.new(id)
+      reset.pack(Protocol::HTTP2::Error::CANCEL)
+      client.write_frame(reset)
+      expect(task.with_timeout(2) { delivered.wait }).to eq([true, nil])
+    ensure
+      theirs&.resolve(true)
       serving&.stop
       connection&.close
       client&.close

@@ -17,13 +17,12 @@
 #              (tests code that is deleted with the upstream engine), owned
 #              (tests the owned engine's adapter; runs only when owned is
 #              selected), or none
-#   prototype: true for what the owned engine's server role does so far (phases
-#              1b and 2a), which async:test:owned runs
 #   change:    an approved behaviour change the owned engine makes to it
 #
-# Role, engine and prototype select examples as the RSpec tags h2_role, h2_engine and
-# h2_prototype; docs/development.md lists the selections. Change is the tag
-# h2_change, with which an example states the owned engine's expectation. An example with
+# Role and engine select examples as the RSpec tags h2_role and h2_engine, and
+# h2_owned is set for those that the owned engine serves, which async:test:owned
+# runs; docs/development.md lists the selections. Change is the tag h2_change,
+# with which an example states the owned engine's expectation. An example with
 # engine any and role server or both also fails unless the selected engine
 # served every server connection it made, and there was at least one.
 changes:
@@ -53,6 +52,11 @@ changes:
     WINDOW_UPDATE, not when it queues it, so a frame can carry more than a
     quarter of the window, and up to a quarter can stay unsent until the next
     one, as x/net does. Today the credit returns in exact quarters.
+  abandoned-request: >-
+    When an application cancels its own request task, the owned engine resets
+    the stream with INTERNAL_ERROR, as net/http does for ErrAbortHandler. Today
+    that stream stays unanswered until its connection retires. Falcon's
+    rack_completion_spec.rb has the examples.
 files:
   application_spec.rb: { role: none, peer: none, engine: none }
   backend_headers_spec.rb:
@@ -135,7 +139,7 @@ files:
     peer: raw
     engine: any
     except:
-      - { match: "keeps a Host's reader applying DATA", role: server, prototype: true }
+      - { match: "keeps a Host's reader applying DATA", role: server }
   connection_drain_spec.rb: { role: client, peer: raw, engine: any }
   connection_growth_spec.rb: { role: client, peer: raw, engine: any }
   connection_policy_spec.rb:
@@ -167,12 +171,11 @@ files:
     role: server
     peer: raw
     engine: any
-    prototype: true
     except:
       - { match: "keeps a Transport's BDP PINGs within the default Host's PING enforcement", role: both, peer: own }
-      - { match: "grows a Transport stream window from", role: client, prototype: false }
-      - { match: "keeps a Transport's reader applying frames", role: client, prototype: false }
-  ended_connection_spec.rb: { role: server, peer: async-http, engine: any, prototype: true }
+      - { match: "grows a Transport stream window from", role: client }
+      - { match: "keeps a Transport's reader applying frames", role: client }
+  ended_connection_spec.rb: { role: server, peer: async-http, engine: any }
   engine_inventory_spec.rb: { role: none, peer: none, engine: none }
   engine_probe_spec.rb:
     role: none
@@ -182,19 +185,17 @@ files:
       - { match: "counts a connection made late", role: server }
       - { match: "records a host's connection before", role: server }
       - { match: "puts a swapped socket under", role: server, peer: raw, engine: any }
-      - { match: "yields from a late write", role: server, peer: raw, engine: any, prototype: true }
+      - { match: "yields from a late write", role: server, peer: raw, engine: any }
   fallback_close_retirement_spec.rb:
     role: server
     peer: async-http
     engine: any
-    prototype: true
     except:
       - { match: "interrupts a deferring close that starts once retirement ends a wait", peer: raw }
   fallback_delivery_window_spec.rb:
     role: server
     peer: async-http
     engine: any
-    prototype: true
     except:
       - { match: "closes a fallback body that timed", peer: raw }
       - { match: "lets the close of a body that", peer: raw }
@@ -208,9 +209,9 @@ files:
     peer: async-http
     engine: any
     except:
-      - { match: "gRPC outbound field overflow resets", role: both, peer: own, prototype: true }
-      - { match: "gRPC request field retention caps", role: server, prototype: true }
-      - { match: "gRPC unary request cardinality rejects a", role: server, prototype: true }
+      - { match: "gRPC outbound field overflow resets", role: both, peer: own }
+      - { match: "gRPC request field retention caps", role: server }
+      - { match: "gRPC unary request cardinality rejects a", role: server }
   grpc_outgoing_fields_spec.rb:
     role: server
     peer: raw
@@ -248,8 +249,10 @@ files:
       - { match: "passes a list exactly at the limit", peer: async-http }
       - { match: "reports a 431 to neither the", peer: async-http }
       - { match: "rejects max_header_list_size", role: none, peer: none, engine: none }
-      - { match: "resets a running request whose trailers exceed the limit once", prototype: true }
-      - { match: "resets gRPC trailers over core's field limit once", prototype: true }
+      - { match: "counts a reset 431 stream toward the stream limit until its worker finishes", engine: upstream }
+      - { match: "counts a held 431 stream once while it is still open", engine: upstream }
+      - { match: "keeps no stream for a 431 that waits to be written", engine: owned }
+      - { match: "ends a connection whose 431s wait past the engine's control frame limit", engine: owned }
   header_list_spec.rb: { role: none, peer: none, engine: none }
   host_accept_spec.rb:
     role: none
@@ -278,9 +281,8 @@ files:
     role: server
     peer: async-http
     engine: any
-    prototype: true
     except:
-      - { match: "Host native fallback rejects a non-callable", role: none, peer: none, engine: none, prototype: false }
+      - { match: "Host native fallback rejects a non-callable", role: none, peer: none, engine: none }
       - { match: "when the client resets with code 0 first", change: peer-reset-code }
       - { match: "routes RPC to core and every", role: both, peer: own }
       - { match: "Host native fallback fails only a", role: both, peer: own }
@@ -300,7 +302,7 @@ files:
     except:
       - { match: "rejects an overlapping start during a", role: both, peer: own, engine: any }
       - { match: "rejects recursive start from the initial TLS provider", role: both, peer: own, engine: any }
-  hosted_ingress_spec.rb: { role: server, peer: raw, engine: any, prototype: true }
+  hosted_ingress_spec.rb: { role: server, peer: raw, engine: any }
   http1_abandonment_spec.rb: { role: none, peer: none, engine: none }
   http1_cancellation_spec.rb: { role: none, peer: none, engine: none }
   http1_cleanup_spec.rb: { role: none, peer: none, engine: none }
@@ -318,7 +320,6 @@ files:
     role: server
     peer: raw
     engine: any
-    prototype: true
     except:
       - { match: "preserves request Content-Length 2 for \"a\"", change: content-length }
       - { match: "preserves request Content-Length 0 for \"a\"", change: content-length }
@@ -329,11 +330,11 @@ files:
       - { match: "returns request stream and connection credit once a quarter", change: connection-credit }
       - { match: "rejects request connection over-credit", change: connection-credit }
       - { match: "accounts padding-only request credit", change: credit-coalescing }
-      - { match: "preserves response Content-Length 2 for \"a\"", role: client, prototype: false, change: content-length }
-      - { match: "preserves response Content-Length 0 for \"a\"", role: client, prototype: false, change: content-length }
-      - { match: "preserves response Content-Length \"+3\" for \"abc\"", role: client, prototype: false, change: content-length }
-      - { match: "preserves response Content-Length 3 for \"\"", role: client, prototype: false, change: content-length }
-      - { match: "/\\bresponse\\b/", role: client, prototype: false }
+      - { match: "preserves response Content-Length 2 for \"a\"", role: client, change: content-length }
+      - { match: "preserves response Content-Length 0 for \"a\"", role: client, change: content-length }
+      - { match: "preserves response Content-Length \"+3\" for \"abc\"", role: client, change: content-length }
+      - { match: "preserves response Content-Length 3 for \"\"", role: client, change: content-length }
+      - { match: "/\\bresponse\\b/", role: client }
   interceptors_spec.rb:
     role: both
     peer: own
@@ -370,7 +371,7 @@ files:
       - { match: "keeps Context uncancelled after a client", peer: raw }
       - { match: "cancels every connection's Context before a", peer: raw }
       - { match: "publishes peer CANCEL before teardown resumes", peer: raw }
-  owned_adapter_spec.rb: { role: server, peer: raw, engine: owned, prototype: true }
+  owned_adapter_spec.rb: { role: server, peer: raw, engine: owned }
   owner_exit_spec.rb:
     role: none
     peer: none
@@ -451,21 +452,18 @@ files:
     role: both
     peer: own
     engine: any
-    prototype: true
     except:
-      - { match: "validates both windows on every client and server constructor", role: none, peer: none, engine: none, prototype: false }
-      - { match: "retains at most the default 4", role: client, peer: raw, prototype: false }
-      - { match: "advertises the client's stream window and", role: client, peer: raw, prototype: false }
+      - { match: "validates both windows on every client and server constructor", role: none, peer: none, engine: none }
+      - { match: "retains at most the default 4", role: client, peer: raw }
+      - { match: "advertises the client's stream window and", role: client, peer: raw }
       - { match: "accepts a full larger stream window", role: server, peer: raw }
       - { match: "grows the host's connection window and", role: server, peer: raw }
-  refused_request_spec.rb: { role: server, peer: async-http, engine: any, prototype: true }
+  refused_request_spec.rb: { role: server, peer: async-http, engine: any }
   refused_retry_spec.rb: { role: client, peer: raw, engine: any }
   resource_retirement_consumers_spec.rb:
     role: both
     peer: own
     engine: any
-    except:
-      - { match: "response output and its cleanup child before disposal", prototype: true }
   resource_retirement_ownership_spec.rb:
     role: both
     peer: own
@@ -475,8 +473,6 @@ files:
       - { match: "closes the session and returns the", role: none, peer: none, engine: none }
       - { match: "finishes TLS shutdown when the session", role: none, peer: none, engine: none }
       - { match: "invalidates all accepted raw peers before listener cleanup yields", role: none, peer: none, engine: none }
-      - { match: "resource, accepted handle and identity through cleanup", prototype: true }
-      - { match: "keeps a removed writer owned during reentry and refuses a new writer", prototype: true }
   resource_retirement_spec.rb: { role: both, peer: own, engine: any }
   response_request_events_spec.rb:
     role: both
@@ -496,13 +492,11 @@ files:
     except:
       - { match: "allows abort coordinator close reentry from listener cleanup", role: none, peer: none, engine: none }
       - { match: "allows close coordinator close reentry from listener cleanup", role: none, peer: none, engine: none }
-  retirement_early_output_spec.rb: { role: both, peer: own, engine: any, prototype: true }
+  retirement_early_output_spec.rb: { role: both, peer: own, engine: any }
   retirement_output_finish_spec.rb:
     role: both
     peer: own
     engine: any
-    except:
-      - { match: "keeps a server response body's own failure", prototype: true }
   retirement_preemption_spec.rb: { role: none, peer: none, engine: none }
   retirement_reader_spec.rb:
     role: server
@@ -512,13 +506,12 @@ files:
       - { match: "Async reader ownership retires H2-client", role: client }
       - { match: "Async reader ownership publishes H2-client", role: client }
       - { match: "Pinned reader lifecycle semantics", role: client, peer: raw, engine: upstream }
-      - { match: "Async reader ownership", prototype: true }
   retirement_window_update_spec.rb:
     role: client
     peer: raw
     engine: any
     except:
-      - { match: "reclaims a buffered request message for", role: both, peer: own, prototype: true }
+      - { match: "reclaims a buffered request message for", role: both, peer: own }
   rotation_spec.rb:
     role: server
     peer: async-http
@@ -529,21 +522,19 @@ files:
     role: server
     peer: raw
     engine: any
-    prototype: true
   server_keepalive_spec.rb:
     role: server
     peer: raw
     engine: any
-    prototype: true
     except:
-      - { match: "HTTP/2 frame write watchdog", role: none, peer: none, engine: upstream, prototype: false }
-      - { match: "ConnectRPC::Async::ServerKeepalive rejects", role: none, peer: none, engine: none, prototype: false }
-      - { match: "is the only keepalive a host or session accepts", role: none, peer: none, engine: none, prototype: false }
-      - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none, prototype: false }
-      - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none, prototype: false }
+      - { match: "HTTP/2 frame write watchdog", role: none, peer: none, engine: upstream }
+      - { match: "ConnectRPC::Async::ServerKeepalive rejects", role: none, peer: none, engine: none }
+      - { match: "is the only keepalive a host or session accepts", role: none, peer: none, engine: none }
+      - { match: "defaults to grpc-go's tolerant server policy without an age limit", role: none, peer: none, engine: none }
+      - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none }
       - { match: "refuses a stream at HEADERS, before reading its DATA", change: connection-credit }
   server_request_fields_spec.rb: { role: server, peer: raw, engine: any }
-  server_stream_end_spec.rb: { role: server, peer: raw, engine: any, prototype: true }
+  server_stream_end_spec.rb: { role: server, peer: raw, engine: any }
   soak_harness_spec.rb:
     role: both
     peer: own
@@ -595,7 +586,7 @@ files:
     engine: any
     except:
       - { match: "Direct streaming SPI cancellation composition arbitrates", role: none, peer: none, engine: none }
-  streaming_spec.rb: { role: both, peer: own, engine: any, prototype: true }
+  streaming_spec.rb: { role: both, peer: own, engine: any }
   task_retention_spec.rb:
     role: both
     peer: own
@@ -676,9 +667,8 @@ files:
     role: both
     peer: own
     engine: any
-    prototype: true
     except:
-      - { match: "HTTP/2 unary product integration reads exact", role: none, peer: none, engine: none, prototype: false }
+      - { match: "HTTP/2 unary product integration reads exact", role: none, peer: none, engine: none }
   upstream_contract_spec.rb:
     role: none
     peer: none
@@ -703,4 +693,4 @@ files:
       - { match: "fails require by name, before ListUnlink", engine: none }
       - { match: "worked around async List#remove! leaves a", engine: none }
       - { match: "protocol-http1 write_body(nil) after a request head", engine: none }
-  wire_drain_spec.rb: { role: both, peer: own, engine: any, prototype: true }
+  wire_drain_spec.rb: { role: both, peer: own, engine: any }

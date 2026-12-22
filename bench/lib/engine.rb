@@ -16,17 +16,8 @@ module Bench
       "upstream" => { "client" => "upstream", "server" => "upstream" }.freeze,
       "owned" => { "client" => "upstream", "server" => "owned" }.freeze
     }.freeze
-    # Packages whose bundle has no engine gem for a requested name.
-    UNSERVED = { "owned" => { falcon: "which serves the Async host only" }.freeze }.freeze
 
     module_function
-
-    # Why `package` cannot run the engine `name`, or nil.
-    def refusal(name, package)
-      reason = UNSERVED.fetch(name, {})[package]
-      reason && "the #{package} package does not run the #{name} engine, #{reason}; " \
-                "leave out the Falcon entries or request #{DEFAULT}"
-    end
 
     # The engine `role` runs when `name` is requested.
     def for_role(name, role) = SELECTIONS.fetch(name).fetch(role)

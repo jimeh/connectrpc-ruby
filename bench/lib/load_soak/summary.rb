@@ -15,9 +15,6 @@ module Bench
         "fallback_reset" => "fallback_requests", "after_eof" => "fallback_reset", "eof" => "bodies",
         "other_close_error" => "closed", "expired" => "drains"
       }.freeze
-      # Server counters that only today's engine's observer counts (peer resets
-      # and credit waits). An owned server reports none of them.
-      OWNED_UNOBSERVED = /\A(?:fallback_reset|after_eof|credit\..+)\z/
       DRIVER = { "reacquired" => "acquisitions", "repeat_heads" => "heads" }.freeze
       MEMORY = %w[rss_kb heap_bytes heap_live_slots live_slot_bytes old_objects gc major_gc uordblks hblkhd
                   fordblks].freeze
@@ -50,14 +47,12 @@ module Bench
                 "The server counts work on each actual listener. A call can cross the switch. " \
                 "Rates use starts in the window, including calls that finished later."
         @out << "Each fraction gives events per opportunity. A zero denominator means no opportunities. " \
-                "Credit waits can repeat per output. Unavailable memory fields are marked n/a, and events a " \
-                "side's engine does not report are marked unavailable. RSS alone cannot establish retention."
+                "Credit waits can repeat per output. Unavailable memory fields are marked n/a. " \
+                "RSS alone cannot establish retention."
         @events.group_by { |e| e["lane"] }.each do |lane, events|
           next unless lane
 
-          if (refused = events.find { |event| event["type"] == "unsupported" })
-            @out << "#{lane} was not run on the #{refused['engine']} engine: #{refused['message']}."
-          elsif lane.start_with?("controls")
+          if lane.start_with?("controls")
             counts = events.first["counts"]
             @out << "Separate #{lane} observations were `#{counts.to_json}`." if counts
           else
@@ -85,17 +80,7 @@ module Bench
         end
       end
 
-      # The HTTP/2 engine each side reported, keyed by lane and role.
-      def engines
-        @events.select { |event| event["type"] == "prepared" }.to_h do |event|
-          [event.values_at("lane", "role"), event.dig("environment", "h2_engine", event["role"])]
-        end
-      end
-
       private
-
-      # Whether a side of `role` on `engine` cannot produce the counter `key`.
-      def unobserved?(engine, role, key) = engine == "owned" && role == "server" && OWNED_UNOBSERVED.match?(key)
 
       # The supervisor flushes the raw event before validating the side.
       # Keep earlier samples usable if the last one broke the protocol.
@@ -132,8 +117,7 @@ module Bench
         return "failed or incomplete" if @partial || !failures.empty?
 
         Replay.new(@events).check
-        refused = @events.select { |event| event["type"] == "unsupported" }.map { |event| event["lane"] }
-        refused.empty? ? "passed" : "passed, except #{refused.join(', ')}, which were not run"
+        "passed"
       rescue RuntimeError, SideFailure, IndexError, TypeError, ArgumentError, NoMethodError
         "incomplete"
       end
@@ -233,10 +217,7 @@ module Bench
         @out << fields.sort.map { |k, v| "`#{k}` #{v}" }.join(", ") unless fields.empty?
         return if edges.empty?
 
-        engine = engines[[lane, role]]
         rows = edges.map do |key, base|
-          next "| `#{key}` | unavailable on the #{engine} engine | `#{base}` |" if unobserved?(engine, role, key)
-
           amount = counts.fetch(key, 0)
           total = counts.fetch(base, 0)
           rate = format(" (%.2f%%)", 100.0 * amount / total) if key.include?("error.") && total.positive?

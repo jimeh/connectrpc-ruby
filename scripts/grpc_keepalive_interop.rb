@@ -98,26 +98,29 @@ module KeepaliveInterop
     def milliseconds(seconds) = seconds ? "#{(seconds * 1000).round(1)} ms" : "none"
 
     def record(framer, direction, frame)
-      local, remote = (@endpoints ||= ObjectSpace::WeakMap.new)[framer] ||= endpoints(framer)
+      socket, local, remote = (@endpoints ||= ObjectSpace::WeakMap.new)[framer] ||= endpoints(framer)
       type = TYPES.fetch(frame.type, "other")
       payload = frame.unpack.unpack1("H*") if type == "ping"
       goaway = frame.unpack if type == "goaway"
       settings = frame.unpack if type == "settings" && !frame.acknowledgement?
       increment = frame.unpack if type == "window_update"
       length = frame.length if type == "data"
-      sink.call(Frame.new(connection: "#{Process.pid}:#{framer.object_id}", local_port: local, remote_port: remote,
+      sink.call(Frame.new(connection: "#{Process.pid}:#{socket}", local_port: local, remote_port: remote,
                           direction: direction, type: type, stream: frame.stream_id, flags: frame.flags,
                           payload: payload, goaway: goaway, settings: settings, increment: increment,
                           length: length, at: Process.clock_gettime(Process::CLOCK_MONOTONIC)))
     end
 
+    # The socket, which identifies the connection, and its ports. The owned
+    # engine reads and writes through a framer each, the second one on an
+    # output of its own.
     def endpoints(framer)
-      io = framer.instance_variable_get(:@stream)
-      io = io.io if io.respond_to?(:io)
+      stream = framer.instance_variable_get(:@stream)
+      io = stream.respond_to?(:io) ? stream.io : stream.instance_variable_get(:@io)
       io = io.to_io
-      [io.local_address.ip_port, io.remote_address.ip_port]
+      [io.object_id, io.local_address.ip_port, io.remote_address.ip_port]
     rescue StandardError
-      [nil, nil]
+      [framer.object_id, nil, nil]
     end
   end
 

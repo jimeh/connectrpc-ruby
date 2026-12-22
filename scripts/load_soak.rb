@@ -20,8 +20,6 @@ abort "choose a positive roll interval shorter than the duration" unless
 abort "seed must fit a uint32" unless settings[:seed].between?(0, (2**32) - 1)
 
 packages = { async: Bench::Engine::ROLES, falcon: %w[server] }
-# A refused Falcon lane needs no Falcon bundle.
-packages.delete(:falcon) if Bench::LoadSoak::Report.unsupported(settings[:engine]).key?("falcon")
 problems = Bench::Sides.new(ruby: RUBY_VERSION, engine: settings[:engine]).unready(packages)
 abort "Cannot start:\n  #{problems.join("\n  ")}" unless problems.empty?
 

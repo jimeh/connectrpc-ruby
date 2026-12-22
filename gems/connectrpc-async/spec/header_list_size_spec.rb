@@ -427,9 +427,10 @@ RSpec.describe "HTTP/2 server header list size" do
     end
   end
 
-  # The HEAD response's body close holds the frame guard, so the 431 worker
-  # waits for it after the client resets the 431 stream. That worker still
-  # counts toward the stream limit, as host admission would count it.
+  # Today's engine writes a 431 from a worker, which this and the next example
+  # hold. The HEAD response's body close holds the frame guard, so the 431
+  # worker waits for it after the client resets the 431 stream. That worker
+  # still counts toward the stream limit, as host admission would count it.
   it "counts a reset 431 stream toward the stream limit until its worker finishes" do
     reactor do |task|
       with_host(task, max_header_list_size: 8_192, max_concurrent_streams: 2) do |_host, client|
@@ -506,6 +507,70 @@ RSpec.describe "HTTP/2 server header list size" do
       end
     ensure
       close_release.resolve(true) unless close_release.resolved?
+    end
+  end
+
+  # Runs the block while a writer of `connection` holds the frame guard.
+  def holding_writes(task, connection)
+    held = Async::Promise.new
+    release = Async::Promise.new
+    holder = task.async do
+      engine_probe(connection).hold_writes do
+        held.resolve(true)
+        release.wait
+      end
+    end
+    held.wait
+    yield
+  ensure
+    release.resolve(true)
+    holder&.wait
+  end
+
+  # The owned engine writes a 431 as a control frame, without a worker. So a
+  # 431 that waits takes no place in the stream limit, and is dropped once the
+  # client reset its stream.
+  it "keeps no stream for a 431 that waits to be written, and drops it once the client resets it" do
+    reactor do |task|
+      connection = nil
+      on_server_connection { |made| connection = made }
+      with_host(task, max_header_list_size: 8_192, max_concurrent_streams: 1) do |_host, client|
+        wire = client.wire
+        ping_through(task, client, "settled1")
+        dropped, answered, served = Array.new(3) { client.connection.next_stream_id }
+        holding_writes(task, connection) do
+          [dropped, answered].each do |id|
+            raw_headers(client, id, [*pseudo("/oversized"), *pads(10)], end_stream: true)
+          end
+          raw_reset(client, dropped)
+          raw_headers(client, served, pseudo("/served"), end_stream: true)
+          wait_until(task, "the request after the rejected ones") { streams["/served"] }
+          expect(wire.headers).to be_empty
+        end
+        wait_for_stream(task, client, served)
+        wait_for_stream(task, client, answered)
+        expect(wire.resets).to eq({})
+        expect(wire.headers).to eq(answered => 1, served => 1)
+      end
+    end
+  end
+
+  it "ends a connection whose 431s wait past the engine's control frame limit" do
+    stub_engine_bound(:queued_control_frames, 8)
+    reactor do |task|
+      connection = nil
+      on_server_connection { |made| connection = made }
+      with_host(task, max_header_list_size: 8_192) do |_host, client|
+        ping_through(task, client, "settled1")
+        holding_writes(task, connection) do
+          12.times do
+            raw_headers(client, client.connection.next_stream_id, [*pseudo("/oversized"), *pads(10)], end_stream: true)
+          end
+          wait_until(task, "the connection to end") { connection.closed? }
+        end
+        wait_until(task, "client EOF") { client.eof? }
+        expect(client.wire.headers).to be_empty
+      end
     end
   end
 
