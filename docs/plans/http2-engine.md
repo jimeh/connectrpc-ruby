@@ -2458,8 +2458,10 @@ behind the seam.
     Accepted, as the safe side.
   - A stream that we reset stays open until the reset is written or the peer resets
     it too. If the peer sends content after its END_STREAM, or a request body times
-    out after our END_STREAM, and the peer then leaves before our reset is written,
-    the drain reports false where today's reports true. Accepted, as the safe side.
+    out after our END_STREAM, or the peer ends its request once our reset is queued,
+    and the peer then leaves before our reset is written, the drain reports false
+    where today's reports true. Accepted, as the safe side. A stream that is reset
+    before a worker accepted its request does not count, as today.
   - A peer that breaks the protocol and leaves before our GOAWAY is written fails
     the drain. Today's reports true. Accepted, as the safe side.
   - One PING too many ends the open streams at once, so a response that a handler
@@ -2528,6 +2530,7 @@ behind the seam.
     response body's close may still run then, and may itself wait for the client.
     After END_STREAM a stream stays open until its request has ended or a reset is
     written, so a drain that the client leaves before that reports false, as today.
+    An end of the request that comes once our reset is queued does not count.
   - An output that resets its own stream, as after a timeout, is not cancelled for
     it. The body's close can take its time, and holds the admission slot.
   - `response_body_timeout` follows today's rules through the engine's
@@ -2554,6 +2557,9 @@ behind the seam.
     - If a reset comes after END_STREAM was written, while the request is still
       open and the body's close still runs, the call counts as completed. Today it
       counts as aborted, though the body's close got no error either way.
+    - If the client resets a stream that we reset too, while END_STREAM is still
+      being written, the body's close gets the client's reset. Today it gets
+      STREAM_CLOSED or, after a request body timeout, no error.
     - If writing the NO_ERROR reset that follows END_STREAM fails, the response
       body's close and the call get no error, as the whole response was written.
       The call still counts as aborted if retirement starts before it ends. Today
@@ -2642,7 +2648,7 @@ behind the seam.
   Part 2 fixed the 12 of the body timeout and fallback rows, and adds 14 shared
   examples, which pass on both engines. Of the set's 907 examples 12 still fail, the
   same ones on both Rubies: the rows above with examples left. The prototype set
-  passes 311 of 311 on 3.4.12 and 4.0.9.
+  passes 312 of 312 on 3.4.12 and 4.0.9.
 
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC

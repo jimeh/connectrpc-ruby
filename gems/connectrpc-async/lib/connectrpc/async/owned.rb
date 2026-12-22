@@ -299,7 +299,7 @@ module ConnectRPC
             def reset_received(stream_id, code)
               stream = @live[stream_id]
               if stream&.closed?
-                stream.settled!
+                stream.late_reset(code)
                 @resource&.changed
                 stream = nil
               end
@@ -662,6 +662,14 @@ module ConnectRPC
 
             # The peer waits for no more frames of this stream.
             def settled! = @settled = true
+
+            # The peer's reset of a closed stream, which `on_reset` leaves out after
+            # our own. It still cut off an END_STREAM that is being written.
+            def late_reset(code)
+              outcome = @engine.outcome
+              @reset ||= Owned.error(peer_reset(code)) if outcome.result == :complete && !outcome.end_written?
+              settled!
+            end
 
             # Whether END_STREAM was written before any peer reset.
             def end_stream_sent? = !@reset && @engine.outcome.end_written?

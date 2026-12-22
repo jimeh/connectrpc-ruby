@@ -218,6 +218,53 @@ RSpec.describe "Owned HTTP/2 adapter" do
     end
   end
 
+  # Our own reset closes the stream first, so the engine reports the client's to
+  # the connection only.
+  it "closes a response body with the client's reset that follows our own while END_STREAM is still being written" do
+    reactor do |task|
+      bound, socket, raw = socket_pair
+      client, connection = owned_pair(task, socket, raw)
+      blocked = Async::Promise.new
+      release = Async::Promise.new
+      EngineProbe::Owned::ConnectionProbe.new(connection).around_frame do |frame, write|
+        if frame.is_a?(Protocol::HTTP2::DataFrame) && frame.end_stream?
+          blocked.resolve(true)
+          release.wait
+        end
+        write.call
+      end
+      closed = Async::Promise.new
+      body = Protocol::HTTP::Body::Buffered.wrap(["page"])
+      body.define_singleton_method(:close) { |error = nil| closed.resolve([error]) }
+      input = nil
+      serving = task.async do
+        connection.each do |request|
+          input = request.body
+          Protocol::HTTP::Response[200, {}, body]
+        end
+      end
+      id = send_request(client, "/page", [])
+      blocked.wait
+      input.close(IOError.new("input failed"))
+      expect(connection.open_streams?).to be(true)
+      reset = Protocol::HTTP2::ResetStreamFrame.new(id)
+      reset.pack(Protocol::HTTP2::Error::CANCEL)
+      client.write_frame(reset)
+      wait_until(task, "the client's reset") { !connection.open_streams? }
+      release.resolve(true)
+      error, = task.with_timeout(2) { closed.wait }
+      expect(error).to be_a(Protocol::HTTP2::StreamError)
+      expect(error.code).to eq(Protocol::HTTP2::Error::CANCEL)
+    ensure
+      release&.resolve(true)
+      serving&.stop
+      connection&.close
+      client&.close
+      AsyncHelpers::INTERNAL.raw_close(raw) if raw
+      bound&.close
+    end
+  end
+
   # The body's read returns in the turn that reads the reset, so its output finds
   # the stream closed, and closes the body, before the stop that the reset queued.
   it "lets a response body's close finish that a peer reset's stop comes too late for" do
