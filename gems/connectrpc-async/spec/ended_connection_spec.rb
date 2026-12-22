@@ -51,7 +51,7 @@ RSpec.describe "An ended HTTP/2 server connection" do
         wait_until(task, "the response") { peer.wire.data_bytes[stream.id] == 5 }
         expect([unfinished(lifetime).empty?, socket.closed?, peer.eof?]).to eq([false, false, false])
         wait_until(task, "the response's end") { stream.closed? } unless body
-        yield session.instance_variable_get(:@resources).first, peer
+        yield session.instance_variable_get(:@resources).first, peer, session
         wait_until(task, "EOF") { peer.eof? }
         wait_until(task, "the socket's close") { socket.closed? }
         wait_until(task, "no task") { unfinished(lifetime).empty? }
@@ -71,6 +71,21 @@ RSpec.describe "An ended HTTP/2 server connection" do
       resource.abort(reason)
     end
     expect(closed.value).to be(reason)
+  end
+
+  # The session fails every socket before it aborts the first connection, so a
+  # stream can close before its connection has the error to retire with.
+  it "leaves nothing after a session's abort, and closes a response body with its connection's error" do
+    closed = Async::Promise.new
+    expect_nothing_left(body: ->(reading) { held_body(reading, ends: true, closed: closed) }) do |resource, _, session|
+      resource.define_singleton_method(:abort) do |*args, **options|
+        # Lets the engine's reader find the end first.
+        3.times { Async::Task.current.yield }
+        super(*args, **options)
+      end
+      session.abort
+    end
+    expect(closed.value).to be_an(IOError).and have_attributes(message: "HTTP/2 connection closed")
   end
 
   it "leaves nothing after a frame error of the peer that cuts off a response" do

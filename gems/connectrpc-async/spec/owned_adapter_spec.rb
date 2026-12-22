@@ -99,31 +99,35 @@ RSpec.describe "Owned HTTP/2 adapter" do
   end
 
   # Serves one response with `body`, and yields what retires the connection's
-  # resource with `reason`; with `lost: true`, the engine's reader has found the
-  # socket's end when it returns. Returns what closed the body, and the frames
+  # resource with `reason`, and the request; with `lost: true`, the engine's reader
+  # has found the socket's end when it returns. The request has a body with
+  # `fields`, and the client gives a stream `credit` bytes. Returns what closed the body, and the frames
   # written since retirement started.
-  def retire_during(task, body, reason)
+  def retire_during(task, body, reason, fields: nil, credit: 65_535)
     bound, socket, raw = socket_pair
     resource = stand_in_resource
-    client, connection = owned_pair(task, socket, raw, resource: resource)
+    settings = { Protocol::HTTP2::Settings::INITIAL_WINDOW_SIZE => credit }
+    client, connection = owned_pair(task, socket, raw, resource: resource, client_settings: settings)
     frames = []
     EngineProbe::Owned::ConnectionProbe.new(connection).after_flush { |frame| frames << frame if resource.finished? }
     closed = Async::Promise.new
     body.define_singleton_method(:close) { |error = nil| closed.resolve(error) }
     serving = task.async do
       connection.each do |request|
-        yield(lambda do |lost: false|
+        start = lambda do |lost: false|
           resource.define_singleton_method(:finished?) { true }
           resource.define_singleton_method(:retirement_error) { reason }
           next unless lost
 
           socket.shutdown(Socket::SHUT_RDWR)
           wait_until(task, "the engine's reader to find the end") { request.stream.closed? }
-        end)
+          nil
+        end
+        yield start, request
         Protocol::HTTP::Response[200, {}, body]
       end
     end
-    send_request(client, "/late")
+    send_request(client, "/late", fields)
     error = task.with_timeout(2) { closed.wait }
     # Everything queued until now is written, or was never queued.
     connection.goaway_notice("flush").wait
@@ -148,7 +152,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
             retire.call(lost: lost) if reads.size == 1
             reads.shift
           end
-          error, frames = retire_during(task, body, reason) { |start| retire = start }
+          error, frames = retire_during(task, body, reason) { |start, _| retire = start }
           expect(chunk ? error.class : error).to eq(chunk ? AsyncHelpers::INTERNAL::UnusableConnection : reason)
           expect(frames.grep(Protocol::HTTP2::DataFrame)).to eq([])
         end
@@ -156,10 +160,55 @@ RSpec.describe "Owned HTTP/2 adapter" do
     end
   end
 
+  it "closes a response body as today when the retirement has no error" do
+    reactor do |task|
+      retire = nil
+      body = Protocol::HTTP::Body::Readable.new
+      body.define_singleton_method(:read) { retire.call(lost: true) }
+      error, = retire_during(task, body, nil) { |start, _| retire = start }
+      expect(error).to be_a(Protocol::HTTP2::StreamClosed)
+    end
+  end
+
+  # What waits on the engine then is woken with the engine's own error, the
+  # reader's EOF.
+  it "closes a response body whose write waits for credit with the retirement's error" do
+    reactor do |task|
+      reason = IOError.new("retired")
+      waiting = false
+      body = Protocol::HTTP::Body::Readable.new
+      # Its write parks before another task runs.
+      body.define_singleton_method(:read) { (waiting = true) && "chunk" }
+      error, = retire_during(task, body, reason, credit: 0) do |start, _|
+        task.async do
+          wait_until(task, "the write") { waiting }
+          start.call(lost: true)
+        end
+      end
+      expect(error).to be(reason)
+    end
+  end
+
+  it "ends a read that waits for the request body with the retirement's error" do
+    reactor do |task|
+      reason = IOError.new("retired")
+      errors = nil
+      retire_during(task, Protocol::HTTP::Body::Buffered.wrap("late"), reason, fields: []) do |start, request|
+        # Runs once the read waits.
+        task.async do |retiring|
+          retiring.yield
+          start.call(lost: true)
+        end
+        errors = [read_error(request.body), read_error(request.body)]
+      end
+      expect(errors).to eq([reason, reason])
+    end
+  end
+
   it "writes no head for a response that a handler returns once retirement started" do
     reactor do |task|
       body = Protocol::HTTP::Body::Buffered.wrap("late")
-      error, frames = retire_during(task, body, IOError.new("retired"), &:call)
+      error, frames = retire_during(task, body, IOError.new("retired")) { |start, _| start.call }
       expect(error).to be_a(AsyncHelpers::INTERNAL::UnusableConnection)
       expect(frames.grep(Protocol::HTTP2::HeadersFrame) + frames.grep(Protocol::HTTP2::DataFrame)).to eq([])
     end

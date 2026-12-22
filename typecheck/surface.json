@@ -798,6 +798,7 @@
     "ConnectRPC::Async::Internal::H2::Owned::Stream#dispatched!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#end_stream_sent?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#engine": {"kind":"attribute","visibility":"public","classification":"internal"},
+    "ConnectRPC::Async::Internal::H2::Owned::Stream#engine_error": {"kind":"method","visibility":"private","parameters":"error","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#exchange": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#exchange=": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::H2::Owned::Stream#fail": {"kind":"method","visibility":"public","parameters":"error","classification":"internal"},

@@ -682,7 +682,7 @@ module ConnectRPC
               raise @input.failed(RequestBodyTimeout.new("HTTP/2 request body made no progress within " \
                                                          "request_body_timeout"))
             rescue HTTP2::Error => e
-              raise @input.failed(Owned.error(e))
+              raise @input.failed(engine_error(e))
             end
 
             # The head, and the body in an output task this one waits for.
@@ -806,7 +806,7 @@ module ConnectRPC
               @engine.write_headers(fields, end_stream: ended)
               @ended_write = ended
             rescue HTTP2::Error => e
-              raise Owned.error(e)
+              raise engine_error(e)
             end
 
             def output(body, trailer)
@@ -826,7 +826,7 @@ module ConnectRPC
             ensure
               @closing.resolve(true)
               if failure
-                body.close(failure.is_a?(HTTP2::Error) ? Owned.error(failure) : failure)
+                body.close(failure.is_a?(HTTP2::Error) ? engine_error(failure) : failure)
                 fail(failure)
               else
                 body.close(unsent)
@@ -851,7 +851,7 @@ module ConnectRPC
               raise ResponseBodyTimeout, "HTTP/2 response body received no flow-control credit within " \
                                          "response_body_timeout"
             rescue HTTP2::Error => e
-              raise Owned.error(e)
+              raise engine_error(e)
             end
 
             def check_grpc(fields)
@@ -896,15 +896,23 @@ module ConnectRPC
               nil
             end
 
+            # What a caller gets for an engine error: once retirement ended the
+            # stream, the retirement's.
+            def engine_error(error)
+              return Owned.error(error) unless @retired
+
+              @connection.resource.retirement_error || UnusableConnection.new("HTTP/2 connection closed")
+            end
+
             # A complete stream's output finishes its body's close itself. A
             # stream that closes before `accept` returned it has no worker.
             def closed(outcome)
               @closed = true
               # The engine's reader can find the socket ended before the host
-              # closes the engine. Retirement, which ended it, is still why.
+              # closes the engine. Retirement, which ended it, is still why, and
+              # may not have its error yet.
               @retired = outcome.result == :connection_lost && @connection.retired?
-              @close_error = @connection.resource&.retirement_error if @retired
-              @close_error ||= outcome.error && Owned.error(outcome.error)
+              @close_error = outcome.error && Owned.error(outcome.error) unless @retired
               # A lost one is still there when the connection reports its end.
               @connection.forget(self) unless @accepted || outcome.result == :connection_lost
               return if outcome.result == :complete

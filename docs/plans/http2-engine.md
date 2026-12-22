@@ -2462,6 +2462,9 @@ behind the seam.
     down first and closes the engine after that (`close!`). A response that goes
     on in between fails with `UnusableConnection` at its next head or chunk, and
     a body that ends there closes with the retirement's error and is no failure.
+    A write or a request body read that waits on the engine then can get the
+    retirement's error before the cancel reaches it, where today it always gets
+    the cancel. A handler can rescue that error; the cancel follows.
     After `close!` the engine refuses every write, trailer and control frame.
     What waited for the engine's write guard or for credit before the abort,
     a control frame that was already queued, and the reset that ends such a
