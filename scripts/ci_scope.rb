@@ -39,17 +39,18 @@ module CIScope # rubocop:disable Metrics/ModuleLength
     "otel" => %w[connectrpc-otel],
     "prometheus" => %w[connectrpc-prometheus],
     "yabeda" => %w[connectrpc-yabeda],
-    "health" => %w[connectrpc-health],
+    "health" => %w[connectrpc-health connectrpc-http2],
     "sentry" => %w[connectrpc-sentry],
     "hyper" => %w[connectrpc-hyper],
     "hyper_msrv" => %w[connectrpc-hyper],
     "hyper_gems" => %w[connectrpc-hyper],
     "hyper_windows" => %w[connectrpc-hyper],
     "http2" => %w[connectrpc-http2],
-    # The Async server role on the owned engine, non-gating.
+    # The server role on the owned engine. Health and the browser tasks run it too.
     "async_owned" => %w[connectrpc-async connectrpc-http2],
+    "falcon_owned" => %w[connectrpc-falcon connectrpc-http2],
     # Browser tasks run from the OTel bundle, then the Async, Falcon and Rack web conformance.
-    "browser_grpc_web" => %w[connectrpc-otel connectrpc-async connectrpc-falcon connectrpc-rack],
+    "browser_grpc_web" => %w[connectrpc-otel connectrpc-async connectrpc-falcon connectrpc-rack connectrpc-http2],
     # Rack, Async and Falcon example bundles plus the Rails 8.1 lane.
     "examples" => %w[connectrpc-rack connectrpc-on-rails connectrpc-async connectrpc-falcon]
   }.freeze
@@ -57,8 +58,9 @@ module CIScope # rubocop:disable Metrics/ModuleLength
   # Path dependencies that only an opt-in development selection loads: a
   # change to one selects the jobs that name it, not its dependent's whole
   # closure. connectrpc-async loads connectrpc-http2 only for
-  # CONNECTRPC_ASYNC_H2_ENGINE=owned, which async_owned runs.
-  OPT_IN_PATHS = { "connectrpc-async" => %w[connectrpc-http2] }.freeze
+  # CONNECTRPC_ASYNC_H2_ENGINE=owned; the others host or run its server.
+  OPT_IN_PATHS = %w[connectrpc-async connectrpc-falcon connectrpc-otel connectrpc-health]
+                 .to_h { |name| [name, %w[connectrpc-http2]] }.freeze
 
   # Lowest-allowed matrix leaf => package, in matrix order.
   FLOORS = {

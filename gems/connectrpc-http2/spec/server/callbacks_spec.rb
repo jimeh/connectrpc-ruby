@@ -408,6 +408,24 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "callbacks" do
     end
   end
 
+  it "gives reject the first content-type of the whole block, also past the header list limit" do
+    pads = Array.new(10) { |index| ["x-#{index}", "x" * 100] }
+    late = [%w[content-type text/plain], %w[content-type text/html]]
+    { [*PeerFrames::REQUEST, *late, *pads] => ["text/plain", true],
+      [*PeerFrames::REQUEST, *pads, *late] => ["text/plain", false],
+      [*PeerFrames::REQUEST, *pads] => [nil, false] }.each do |fields, (type, kept)|
+      reactor do
+        seen = []
+        pair = connect(reject: ->(rejection) { seen.push(rejection) && nil }, settings: { max_header_list_size: 1_000 })
+        pair.peer.headers(1, fields)
+        pair.peer.take(:rst_stream)
+        expect(seen.map(&:content_type)).to eq([type])
+        expect(seen.first.content_type).to be_frozen
+        expect(seen.first.headers.assoc("content-type")).to eq(kept ? late.first : nil)
+      end
+    end
+  end
+
   it "runs callbacks in the order of their events, also for a nested one" do
     reactor do
       pair = connect

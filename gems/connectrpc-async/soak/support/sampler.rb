@@ -96,16 +96,36 @@ module Soak
 
     # HTTP/2 resources (client and server).
 
+    # What a connection still holds for its calls, by what a problem calls it.
+    # A server's can be the owned engine's (CONNECTRPC_ASYNC_H2_ENGINE), whose
+    # adapter and engine each keep the streams they have not let go of.
+    def held(connection)
+      return owned_held(connection) if connection.engine == :owned
+
+      { "open streams" => connection.streams.size, "registered frame writers" => connection.writers.size,
+        "guard waiters" => connection.guard_waiting? ? 1 : 0,
+        "unfinished stream outputs" => connection.outputs_pending? ? 1 : 0 }
+    end
+
+    # The engine counts guard waiters among its writers.
+    def owned_held(connection)
+      engine = ivar(connection, :@h2)
+      { "open streams" => [ivar(connection, :@live).size, engine.stream_count].max,
+        "registered frame writers" => engine.writers.size, "running body closes" => ivar(connection, :@closers).size,
+        "unfinished stream outputs" => connection.output_tasks.size }
+    end
+
+    def held_problems(connection, label)
+      held(connection).filter_map { |name, count| "#{label} has #{count} #{name}" unless count.zero? }
+    end
+
     def h2_live_problems(resource, label)
       problems = []
       problems << "#{label} is finished" if resource.finished?
       connection = resource.connection
       return problems << "#{label} has no connection" unless connection
 
-      problems << "#{label} has #{connection.streams.size} open streams" unless connection.streams.empty?
-      problems << "#{label} has registered frame writers" unless connection.writers.empty?
-      problems << "#{label} has guard waiters" if connection.guard_waiting?
-      problems << "#{label} has unfinished stream output" if connection.outputs_pending?
+      problems.concat(held_problems(connection, label))
       problems << "#{label} has running tracked tasks" unless resource.tasks.all?(&:finished?)
       problems
     end
@@ -116,8 +136,8 @@ module Soak
       problems << "#{label} raw socket open" if resource.raw && !resource.raw.closed?
       connection = resource.connection
       problems << "#{label} reader running" if connection&.reader_task && !connection.reader_task.finished?
-      problems << "#{label} writers registered" if connection && !connection.writers.empty?
-      problems << "#{label} output unfinished" if connection&.outputs_pending?
+      problems << "#{label} writers registered" if connection && !connection.writer_tasks.empty?
+      problems << "#{label} output unfinished" if connection && !held(connection)["unfinished stream outputs"].zero?
       tasks = h2_owned_tasks(resource)
       problems << "#{label} has #{tasks.count { |task| !task.finished? }} running tasks" unless tasks.all?(&:finished?)
       problems
@@ -198,6 +218,21 @@ module Soak
     end
 
     def stream_window(stream) = [stream.remote_window.available, stream.local_window.available]
+
+    # Each open stream of a server connection: the unread input bytes it retains
+    # and its remaining receive credit.
+    def server_streams(connection)
+      unless connection.engine == :owned
+        return connection.streams.values.map do |stream|
+          { retained: stream_retained(stream), credit: stream_window(stream).last }
+        end
+      end
+
+      ivar(connection, :@live).values.map do |stream|
+        { retained: ivar(ivar(stream.engine, :@buffer), :@chunks).sum(&:bytesize),
+          credit: ivar(stream.engine, :@state).receive_window }
+      end
+    end
 
     # The client stream of the transport's only in-flight stream operation with a response.
     def client_streams(transport)
@@ -366,29 +401,34 @@ module Soak
     # remaining receive credit, or nil when no stream exists.
     def server_ingress(server)
       session_live(server).select { |resource| resource.is_a?(INTERNAL::Resource) && resource.connection }
-                          .flat_map { |resource| resource.connection.streams.values }
-                          .map { |stream| { retained: stream_retained(stream), credit: stream_window(stream).last } }
+                          .flat_map { |resource| server_streams(resource.connection) }
                           .max_by { |state| state[:retained] }
     end
 
     # High-water mark of the payload bytes any one HTTP/2 ingress queue
     # (client response or server request input) retains, observed after every
-    # push, which is the only way a queue grows. Covers every thread.
+    # push, which is the only way a queue grows. The owned engine keeps request
+    # input in a buffer of its own. Covers every thread.
     class IngressMeter
       def initialize
         @lock = Mutex.new
         @peak = 0
         lock = @lock
         meter = self
-        @trace = TracePoint.new(:return) do |event|
-          bytes = event.self.instance_variable_get(:@chunks).sum(&:bytesize)
-          lock.synchronize { meter.raise_peak(bytes) }
+        pushes = [INTERNAL::IngressQueue.instance_method(:push)]
+        pushes << ConnectRPC::HTTP2::InputBuffer.instance_method(:<<) if defined?(ConnectRPC::HTTP2)
+        @traces = pushes.map do |push|
+          trace = TracePoint.new(:return) do |event|
+            bytes = event.self.instance_variable_get(:@chunks).sum(&:bytesize)
+            lock.synchronize { meter.raise_peak(bytes) }
+          end
+          trace.enable(target: push)
+          trace
         end
-        @trace.enable(target: INTERNAL::IngressQueue.instance_method(:push))
       end
 
       def peak = @lock.synchronize { @peak }
-      def stop = @trace.disable
+      def stop = @traces.each(&:disable)
 
       def raise_peak(bytes)
         @peak = bytes if bytes > @peak

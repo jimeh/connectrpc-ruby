@@ -140,10 +140,6 @@ module Bench
       return problems << ruby_problem if ruby_problem
 
       packages.each do |package, roles|
-        if (refusal = Engine.refusal(@engine, package))
-          problems << refusal
-          next
-        end
         unless Dir.exist?(File.join(ROOT, BUNDLE_DIRS.fetch(package), "ruby", abi))
           problems << "the #{package} bundle for Ruby #{@ruby} is missing; run `#{setup_command(package)}`"
           next

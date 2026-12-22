@@ -1189,10 +1189,11 @@ all four targets except these justified exceptions:
   passing them means keeping a deprecated check.
 
 That is 145 of 147 on Async h2c, Async TLS and Falcon TLS, and 144 on Falcon
-h2c. `5.1/8,9,11,12` and `5.1.1/2` pass through the
+h2c. All four are measured and pinned since phase 2b (`async-*-owned` and
+`falcon-*-owned`). `5.1/8,9,11,12` and `5.1.1/2` pass through the
 [closed-stream table](#frames-on-closed-streams); phase 1a confirms that
 h2spec accepts a connection error where the table sends one. The
-inventory gains an engine dimension, so the upstream engine's result and the
+inventory has an engine dimension, so the upstream engine's result and the
 owned engine's are both pinned while both run. The upstream baseline changed
 with PR #366 (the 14 header validation cases and `5.1.1/2` pass: 137 of 147 on
 three targets, 136 on Falcon h2c), and can change again before the flip, so the
@@ -1225,8 +1226,9 @@ above stay, because they test the integration.
   async `List` and io-stream, which outlive both engines.
 - **An inventory per example, not per file.** `spec/engine_inventory.yml` in
   the Async and Falcon gems says for every example which role it tests, its
-  peer, the engine it applies to, whether it is in the prototype's set, and any
-  approved behaviour change. Files mix these, so a file has one rule and lists
+  peer, the engine it applies to, and any approved behaviour change. Until phase
+  2b it also said whether it was in the prototype's set, which the owned lanes
+  ran. They now run every example that the owned engine serves (`h2_owned`). Files mix these, so a file has one rule and lists
   the examples that differ from it by description. `engine_inventory_spec.rb`
   fails when a loaded example has no classification or a rule matches nothing,
   so a new spec file needs an entry. Phase 0a measured role and peer by tracing
@@ -1288,10 +1290,19 @@ Two more jobs run HTTP/2 hosts and need owned-engine evidence too:
 (`async:conformance:web`, `falcon:conformance:web`), and `health`, which runs
 the grpc-go health interop; their durations were not measured for this plan.
 Wall time stays the same only while enough runners are free to run the extra
-jobs in parallel. Inferred: the owned lanes stay outside `CI result` until
-phase 2b makes them pass, then become required. New jobs need their
-`CIScope::JOBS` mapping (`spec/ci_scope_spec.rb` enforces it). The manual
-h2spec workflow gains the same dimension.
+jobs in parallel. New jobs need their `CIScope::JOBS` mapping
+(`spec/ci_scope_spec.rb` enforces it).
+
+Built in phase 2b: the owned lanes are required. They are two jobs of their own,
+`async_owned` and `falcon_owned`, not a matrix dimension, because an engine
+change would otherwise run every upstream lane too. Each runs what the engine
+serves: the `h2_owned` examples, h2spec, server conformance and gRPC-Web, and
+the Go peers. The upstream jobs already run the rest, such as the client role,
+HTTP/1 and the packages. `health` and `browser_grpc_web` run their owned engine
+part as one more step. The manual h2spec workflow has the engine as a
+matrix dimension. On 2026-12-22 the four owned jobs took 21 runner-minutes in run
+[51084559157](https://github.com/jimeh/connectrpc-ruby/actions/runs/51084559157)
+(Async 6 and 7, Falcon 4 each).
 
 The engine gem also needs its own job for its suite, on both Rubies.
 
@@ -1367,9 +1378,8 @@ The server and the client comparison run separately, each before its own flip. T
 server's has the `host-*` and `push-*` groups, the soak and the probes, about 9.2
 hours. The client's has the `warm-*`, `fresh-*` and `fleet-*` groups, about 3.3.
 The report of each names the other role's items as left out, which is expected.
-**To do before the server comparison:** `bench:load-soak` takes one engine for both
-roles and refuses `owned` while the client has no owned engine, although the gate
-judges only its servers. The soak has to accept an upstream client there.
+Under `owned`, `bench:load-soak` runs every lane with an upstream client, as the gate
+judges only its servers.
 
 **Baseline.** Two upstream passes of the whole matrix ran on 2026-12-20. All 256
 cells settled under the rules below and no limit changed. The
@@ -2273,10 +2283,10 @@ behind the seam.
   - The selector requires the engine gem only when `owned` is selected. The
     gemspec does not name it; the Async Gemfile has it as a path gem, so
     `async:package` checks that an installed archive runs without it and that
-    `owned` then fails with a `LoadError` naming it. Falcon's Gemfile does not
-    have it: Falcon runs the owned engine in no phase before 2b, and the tools
-    refuse it. `CIScope::OPT_IN_PATHS` keeps the path gem out of Async's
-    dependents, so an engine change selects `http2` and `async_owned`, not
+    `owned` then fails with a `LoadError` naming it. Since phase 2b the Falcon,
+    OpenTelemetry and health Gemfiles have it too.
+    `CIScope::OPT_IN_PATHS` keeps the path gem out of Async's
+    dependents, so an engine change selects the jobs with an owned lane, not
     every Async consumer.
   - Callbacks never yield. What may wait (a refused stream's admission, a PING
     violation, stopping an output task) goes to a queue that the adapter's work
@@ -2330,7 +2340,7 @@ behind the seam.
     when the worker is cancelled while it waits.
   - A gRPC request's trailers over `GRPCProtocol::FIELD_LIMIT` reset the
     stream with ENHANCE_YOUR_CALM as they arrive, as today, and the body's end
-    raises instead of exposing them. The engine's `max_header_list_size` alone
+    raises instead of exposing them, where today it ends cleanly without them. The engine's `max_header_list_size` alone
     admits them when it is set above 65,536. Content short of its
     `content-length` takes precedence (see the differences below).
   - Connection errors that the engine's model detects itself, with no
@@ -2373,10 +2383,11 @@ behind the seam.
     do not retry, but no client gets that reset. Phase 2b measured it
     ([below](#phases-2a-and-2b-server-parity)).
   - A gRPC request over the header list limit whose `content-type` comes after
-    the limit gets 431 instead of RST_STREAM(ENHANCE_YOUR_CALM): the engine's
-    `Rejection` drops the fields past the limit, so the adapter cannot tell it
-    is gRPC. Fixing it changes the engine's API.
-  - A request with two `content-type` fields gets 415 instead of 400.
+    the limit got 431 instead of RST_STREAM(ENHANCE_YOUR_CALM), because the
+    engine's `Rejection` drops the fields past the limit. Phase 2b fixed it with
+    `Rejection#content_type`.
+  - A request with two `content-type` fields got 415 instead of 400. Phase 2b
+    fixed it.
   - A gRPC request whose content ends short of its `content-length` and whose
     trailers are over `GRPCProtocol::FIELD_LIMIT` is not reset with
     ENHANCE_YOUR_CALM. The engine's `trailers` raises the short content's
@@ -2386,14 +2397,14 @@ behind the seam.
     stream as the trailers arrive. Measuring them would need an engine API
     change. `owned_adapter_spec.rb` states it.
   - Malformed or duplicate `content-length` resets the stream with
-    PROTOCOL_ERROR before dispatch (the `content-length` kind; two examples of
-    `backend_headers_spec.rb` are not yet branched).
+    PROTOCOL_ERROR before dispatch (the `content-length` kind).
   - After a peer's GOAWAY on a connection with no open streams, both engines
     close at once. The owned one sends its own GOAWAY first
     ([below](#phases-2a-and-2b-server-parity)).
-- **Not done (phase 2b):** gRPC-Web. Raw-first retirement beyond abort came in
-  part 1 of [phase 2b](#phases-2a-and-2b-server-parity), and the Rack fallback's
-  delivery order, HEAD and body timeouts in part 2. Receive window growth,
+- **Left for later phases then, and built since:** raw-first retirement beyond
+  abort came in part 1 of [phase 2b](#phases-2a-and-2b-server-parity), the Rack
+  fallback's delivery order, HEAD and body timeouts in part 2, and gRPC-Web and
+  Falcon in part 3. Receive window growth,
   two-phase drains, `ServerKeepalive` enforcement, `control_timeout`, the 100 ms
   control write and the receive window spec probes came in
   [phase 2a](#phases-2a-and-2b-server-parity).
@@ -2460,8 +2471,12 @@ behind the seam.
     it too. If the peer sends content after its END_STREAM, or a request body times
     out after our END_STREAM, or the peer ends its request once our reset is queued,
     and the peer then leaves before our reset is written, the drain reports false
-    where today's reports true. Accepted, as the safe side. A stream that is reset
-    before a worker accepted its request does not count, as today.
+    where today's reports true. Accepted, as the safe side.
+  - If the client breaks the protocol in the same read as its request, so that the
+    stream is reset before a worker accepts it, the stream does not count as open. A
+    client that leaves a drain before that reset is written then leaves it true.
+    Today's is false if the reader writes the reset itself, as after a flow-control
+    overflow.
   - A peer that breaks the protocol and leaves before our GOAWAY is written fails
     the drain. Today's reports true. Accepted, as the safe side.
   - One PING too many ends the open streams at once, so a response that a handler
@@ -2558,8 +2573,10 @@ behind the seam.
       open and the body's close still runs, the call counts as completed. Today it
       counts as aborted, though the body's close got no error either way.
     - If the client resets a stream that we reset too, while END_STREAM is still
-      being written, the body's close gets the client's reset. Today it gets
-      STREAM_CLOSED or, after a request body timeout, no error.
+      being written, the body's close gets the client's reset, and the call counts
+      as aborted. Today the close gets STREAM_CLOSED if the application closed the
+      request with an error. Otherwise, as after a request body timeout or malformed
+      trailers, it gets no error, and the call can count as completed.
     - If writing the NO_ERROR reset that follows END_STREAM fails, the response
       body's close and the call get no error, as the whole response was written.
       The call still counts as aborted if retirement starts before it ends. Today
@@ -2572,12 +2589,55 @@ behind the seam.
       Such a response is malformed (RFC 9113 section 8.1.1). Go's HTTP/2 server
       refuses content past the length in `Write`, and does not check a short end.
       Kept until Jim decides.
-- **2b, still to do:** gRPC-Web, Falcon, and the rows of the work list below that
-  still have examples left.
-- **Evidence:** the full Async and Falcon suites, including the #350 timer
-  cases (`server_data_credit_spec.rb:139, 159`) and its retirement example,
-  conformance and Go interop on both engines in CI after 2b; the owned lanes
-  then become required.
+- **2b, part 3 (built): rejected and malformed requests, gRPC-Web, Falcon and CI.**
+  - Falcon needed no change in its own code: its HTTP/2 connections run on the
+    `ServerSession` it shares with Async, and so on the owned adapter. Its HTTP/1
+    resource stays as it is. gRPC-Web needed its share of gRPC's field limits: a
+    raised `max_header_list_size` leaves its headers and trailers, in both
+    directions, bound by `GRPCProtocol::FIELD_LIMIT`, as today.
+  - A request whose header fields protocol-http finds invalid, such as two
+    `content-type` fields, gets 400 without reaching the session, its admission or
+    its hooks, as today. The adapter answers it from its dispatch worker.
+  - A request trailer that protocol-http does not take as a trailer resets the
+    stream with PROTOCOL_ERROR as it arrives, as today, and none of the trailers
+    reach the application, nor does content that it had not read yet. Two
+    exceptions are below.
+  - A gRPC request over the header list limit is reset with ENHANCE_YOUR_CALM, as
+    today, also if its `content-type` comes after the limit. For that the engine's
+    public API gains `Rejection#content_type` (Jim, 2026-12-22): the first
+    `content-type` of the whole field block, which the decoder already kept.
+  - The owned engine writes a 431 as a control frame, without a worker. The two
+    examples that hold such a worker stay with today's engine, and two of the owned
+    engine's own state what holds there.
+  - The lifecycle campaign, `bench`'s `falcon-h2` entry and every lane of
+    `bench:load-soak`, the controls included, run on either engine.
+  - Client-visible or application-visible differences from today's engine:
+    - When an application cancels its own request task, as Falcon's Rack fallback
+      can, the stream is reset with INTERNAL_ERROR, which is what net/http does for
+      `ErrAbortHandler`. Today it stays unanswered until its connection retires
+      (`abandoned-request`, approved by Jim, 2026-12-22; four Falcon examples).
+    - The 400 has no content. Today's has a `text/plain` body with the name of
+      protocol-http's error class. A request with two `content-type` fields of which
+      only the second is gRPC's also gets it when it is over gRPC's field limit,
+      where today's is reset with ENHANCE_YOUR_CALM.
+    - Header fields that protocol-http fails to parse with another error get that
+      400 too. Two `authorization` fields, one of them not valid UTF-8, raise
+      `Encoding::CompatibilityError`, which ends the whole connection today.
+    - A forbidden trailer after content that is short of its `content-length` is not
+      reset, like an oversized gRPC one ([above](#part-2-the-owned-adapter)): the
+      body raises the short content's `EOFError`, and the application can still
+      respond. One that arrives when the response has already ended is not reset
+      either, since its stream is then complete.
+    - A 431 that waits to be written takes no place in the stream limit, and is
+      dropped if the client resets its stream. What bounds them is the engine's limit
+      on control frames that wait (`Limits#control_frames`, 1,024), which ends the
+      connection. Today each one holds a stream and a worker until it is written.
+- **Evidence** (2026-12-22, Ruby 3.4.12 and 4.0.9): the full Async and Falcon
+  suites on both engines, including the #350 timer cases
+  (`server_data_credit_spec.rb`) and its retirement example. On owned, h2spec,
+  conformance with gRPC-Web and Go interop for both hosts, the browser fixture and
+  the health interop. On 3.4.12, one short run each of `async:soak`, `falcon:soak`,
+  `bench:load-soak` and `bench`'s `falcon-h2` entry on owned.
 - **Size:** 800 to 1,300 lines for both. Basis (inferred): the units that move
   or are rebuilt are `ReceiveWindows` (209 measured lines), `BDPEstimator`
   (96), `WriteWatchdog` (107), `ResponseOutput` (95), and `HeadBody` with
@@ -2628,10 +2688,10 @@ behind the seam.
   | 2b, done | Retirement beyond abort | 13 | 0 | |
   | 2b, done | A writer that enters after retirement | 4 | 0 | |
   | 2b, done | Admission at HEADERS | 2 | 0 | |
-  | 2b | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | 4 | `header_list_size_spec.rb` |
-  | 2b | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | 5 | `soak_harness_spec.rb` |
-  | 2b | A forbidden request trailer is dropped, not reset | 1 | 1 | `server_request_fields_spec.rb` |
-  | 2b | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | 2 | `backend_headers_spec.rb` |
+  | 2b, done | Header list rejection: `content-type` past the limit (an engine API change), a held 431 | 4 | 0 | |
+  | 2b, done | The lifecycle campaign's sampler reads today's engine (`streams`, `writers`) | 5 | 0 | |
+  | 2b, done | A forbidden request trailer is dropped, not reset | 1 | 0 | |
+  | 2b, done | Duplicate `content-type` (415, not 400), and `content-length` not yet branched | 2 | 0 | |
 
   2a leaves 38 of the 862 failing, the same ones on both Rubies. It also adds 20
   shared examples, which pass on both engines, so the set is now 882. It fixed the 33
@@ -2647,8 +2707,17 @@ behind the seam.
 
   Part 2 fixed the 12 of the body timeout and fallback rows, and adds 14 shared
   examples, which pass on both engines. Of the set's 907 examples 12 still fail, the
-  same ones on both Rubies: the rows above with examples left. The prototype set
-  passes 312 of 312 on 3.4.12 and 4.0.9.
+  same ones on both Rubies. The prototype set passes 312 of 312 on 3.4.12 and
+  4.0.9.
+
+  Part 3 fixed 10 of those 12, and the two that hold a 431's worker are now
+  today's engine's own, so none is left. The lanes now run every server example
+  on owned, 945 for Async and 342 for Falcon: 1,255 shared by both engines, of
+  which 17 state an approved change, and 32 of the owned engine's own.
+
+  Phase 3 inherits two bounds to judge. Unwritten 431s are bounded only by
+  `Limits#control_frames`, and a Rack streaming body has no limit on what it
+  queues, on either engine.
 
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC
@@ -2669,10 +2738,10 @@ behind the seam.
     owned engine returns 40,000 bytes of connection credit where today's
     returns 32,768. The approved `connection-credit` change covers it.
 
-  `header_list_size_spec.rb:433` and `:480` wait for a worker that writes
-  the 431 under the frame guard; the owned engine writes it through its own
-  reject and starts no worker, so 2b either counts that stream another way or
-  states owned's expectation.
+  Two examples of `header_list_size_spec.rb` wait for a worker that writes the
+  431 under the frame guard. The owned engine writes it through its own reject
+  and starts no worker, so they are `engine: upstream`, and two `engine: owned`
+  ones state its expectation.
 
   The seven client-role examples outside the set that failed with the owned
   Host (`retirement_reader_spec.rb`, `dynamic_receive_window_spec.rb`,

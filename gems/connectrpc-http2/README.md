@@ -110,8 +110,10 @@ stream, and its `ContentLengthError`, because a peer could otherwise fill the lo
 - `admit:` is called with each new stream. A false result refuses it with
   `REFUSED_STREAM`, after which a client may safely retry.
 - `reject:` is called with a `Rejection` for a request that is never delivered:
-  `reason` is `:malformed`, `:header_list_size` or `:extended_connect`. It may
-  return the head of a response, or nil for a plain reset.
+  `reason` is `:malformed`, `:header_list_size` or `:extended_connect`. Over the
+  header list limit, `headers` has only the fields that fit, and `content_type`
+  still has the first `content-type` of all of them. The callback may return the
+  head of a response, or nil for a plain reset.
 - `ServerStream#on_end`, `#on_reset` and `#on_close` run a block when the request
   ends, when the client resets the stream, and when the stream closes.
 - `observer:` takes a subclass of `Observer`, which is told about frames, resets,

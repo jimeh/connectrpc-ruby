@@ -28,6 +28,20 @@ class FalconGatedBody < Protocol::HTTP::Body::Readable
 end
 
 RSpec.describe "Falcon Rack fallback completion" do
+  # What the client of a request that its application abandoned over HTTP/2
+  # gets. Its stream stays unanswered until the connection retires, or, with
+  # the abandoned-request change, is reset at once.
+  def expect_abandoned(task, host, pending)
+    reset = engine_change?("abandoned-request")
+    error = task.with_timeout(2) { pending.wait } if reset
+    expect(task.with_timeout(2) { host.close(grace: reset ? 1 : 0.03) }).to be(reset)
+    error ||= task.with_timeout(2) { pending.wait }
+    return expect(error).to be_a(EOFError) unless reset
+
+    # async-http's error for a stream reset with INTERNAL_ERROR.
+    expect(error).to be_a(Protocol::HTTP::RemoteError)
+  end
+
   def fallback(origin, protocol, path = "/fallback", method: "GET")
     protocol == :h2 ? h2(origin, path, method: method) : http1(origin, path, method: method, body: nil)
   end
@@ -122,7 +136,7 @@ RSpec.describe "Falcon Rack fallback completion" do
             request = ->(path) { Protocol::HTTP::Request["GET", path, {}, nil, scheme: "http", authority: "localhost"] }
             pending = task.async do
               connection.call(request.call("/stop")).read
-            rescue EOFError => e
+            rescue EOFError, Protocol::HTTP::RemoteError => e
               e
             end
           else
@@ -132,13 +146,11 @@ RSpec.describe "Falcon Rack fallback completion" do
           task.with_timeout(2) { requests.dequeue.wait }
           expect(completed).to be_empty
           if protocol == :h2
-            # As before the request task, HTTP/2 leaves this stream
-            # unanswered, without a reset, while its connection serves another
-            # stream. Only the connection's retirement ends it.
+            # As before the request task, today's engine leaves this stream
+            # unanswered while its connection serves another stream.
             expect(task.with_timeout(2) { connection.call(request.call("/sibling")).read }).to eq("/sibling")
-            expect(pending).not_to be_finished
-            expect(host.close(grace: 0.03)).to be(false)
-            expect(task.with_timeout(2) { pending.wait }).to be_a(EOFError)
+            expect(pending).not_to be_finished unless engine_change?("abandoned-request")
+            expect_abandoned(task, host, pending)
           else
             expect(pending.wait.first).to eq(500)
           end
@@ -284,10 +296,8 @@ RSpec.describe "Falcon Rack fallback completion" do
           expect(closes).to eq([true])
           expect(completed).to be_empty
           if protocol == :h2
-            # A cancelled handler leaves its HTTP/2 stream unanswered, as an
-            # app-raised Async::Stop does, until the connection retires.
-            expect(host.close(grace: 0.03)).to be(false)
-            expect(task.with_timeout(2) { pending.wait }).to be_a(EOFError)
+            # As for an app-raised Async::Stop.
+            expect_abandoned(task, host, pending)
           else
             expect(task.with_timeout(2) { pending.wait }.first).to eq(500)
             expect(host.close(grace: 1)).to be(true)
@@ -342,10 +352,8 @@ RSpec.describe "Falcon Rack fallback completion" do
             expect(closes).to eq([true])
             expect(completed).to be_empty
             if protocol == :h2
-              # The abandoned stream stays unanswered until retirement, as for a
-              # handler cancelled as the response arrives.
-              expect(task.with_timeout(2) { host.close(grace: 0.03) }).to be(false)
-              expect(task.with_timeout(2) { pending.wait }).to be_a(EOFError)
+              # As for a handler cancelled as the response arrives.
+              expect_abandoned(task, host, pending)
             else
               # The client gets the adapter's failure response, not the
               # abandoned one.

@@ -721,9 +721,6 @@ RSpec.describe Bench::Gate do
 
     it "judges each of the soak's two memory figures after GC by the memory limit, and only shows the others" do
       stub_const("Bench::Gate::Plan::SOAK", schedule)
-      # An owned engine that runs every lane, as after phase 2b; today's refuses
-      # the Falcon lanes, so its soak does not pass.
-      stub_const("Bench::LoadSoak::Report::OWNED_UNSUPPORTED", {})
       rendered = render(compared(items: %w[soak], rounds: 1)) do |unit|
         next BenchGateSpec.soak_events(unit) if unit.engine == "upstream"
 

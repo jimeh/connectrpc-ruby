@@ -39,7 +39,8 @@ module EngineProbe
     # the peer's GOAWAY ended with no stream open.
     ANSWERS_GOAWAY = true
     # The approved changes of engine_inventory.yml that this engine makes.
-    CHANGES = %w[content-length peer-reset-discard peer-reset-code connection-credit credit-coalescing].freeze
+    CHANGES = %w[content-length peer-reset-discard peer-reset-code connection-credit credit-coalescing
+                 abandoned-request].freeze
     # The request whose HEADERS `server_stream` writes for its peer.
     REQUEST = [[":method", "POST"], [":scheme", "http"], [":authority", "localhost"], [":path", "/"]].freeze
 
@@ -417,7 +418,10 @@ module EngineProbe
         @stream.engine.close
       end
 
-      def grpc! = @stream.instance_variable_set(:@grpc, true)
+      def grpc! = @stream.instance_variable_set(:@grpc, :grpc)
+      # Only request trailers over the limit leave one. Oversized request
+      # headers never make a stream, and a response's own raise to its writer.
+      def grpc_error = @stream.instance_variable_get(:@trailer_error)
 
       # A block with a :status goes through the adapter's head write, and one
       # without, trailers, through its output of an empty body, which `respond`
@@ -467,15 +471,11 @@ module EngineProbe
         end
       end
 
+      def after_headers(&block) = after_frame(::Protocol::HTTP2::HeadersFrame) { block.call }
+
       def after_data(&block)
-        target = @stream.engine
-        Owned.intercept(engine) do
-          define_method(:write_frame) do |frame, stream|
-            super(frame, stream).tap do
-              data = frame.is_a?(::Protocol::HTTP2::DataFrame)
-              block.call if data && stream.equal?(target) && !frame.flag_set?(::Protocol::HTTP2::END_STREAM)
-            end
-          end
+        after_frame(::Protocol::HTTP2::DataFrame) do |frame|
+          block.call unless frame.flag_set?(::Protocol::HTTP2::END_STREAM)
         end
       end
 
@@ -488,10 +488,10 @@ module EngineProbe
         end
         output = -> { @stream.output_task }
         hook do
-          define_method(:fail) do |error|
-            next super(error) unless output.call&.current?
+          define_method(:fail) do |error, **options|
+            next super(error, **options) unless output.call&.current?
 
-            block.call(-> { super(error) })
+            block.call(-> { super(error, **options) })
           end
         end
       end
@@ -549,6 +549,16 @@ module EngineProbe
       def state = @stream.engine.instance_variable_get(:@state)
       def engine = @stream.engine.instance_variable_get(:@engine)
       def engine_model = engine.model
+
+      # The block runs under the write guard.
+      def after_frame(type, &block)
+        target = @stream.engine
+        Owned.intercept(engine) do
+          define_method(:write_frame) do |frame, stream|
+            super(frame, stream).tap { block.call(frame) if stream.equal?(target) && frame.is_a?(type) }
+          end
+        end
+      end
 
       def hook(&) = Owned.intercept(@stream, &)
       def hook_engine(&) = Owned.intercept(@stream.engine, &)

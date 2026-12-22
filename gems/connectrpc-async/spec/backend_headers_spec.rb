@@ -30,10 +30,22 @@ RSpec.describe "HTTP/2 backend header boundaries" do
       connection = Async::HTTP::Protocol::HTTP2.client(raw)
       bytes = AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: "abcdefgh"))
       expect(bytes.bytesize).to eq(10)
-      %w[+10 0xa 1_0].each do |length|
-        status, body = raw_request(connection, origin,
-                                   [["content-length", length], %w[x-repeat a], %w[x-repeat b]], bytes,
-                                   trailers: [%w[x-repeat ignored]])
+      call = lambda do |length|
+        raw_request(connection, origin, [["content-length", length], %w[x-repeat a], %w[x-repeat b]], bytes,
+                    trailers: [%w[x-repeat ignored]])
+      end
+      lengths = %w[+10 0xa 1_0]
+      if engine_change?("content-length")
+        lengths.each do |length|
+          expect { call.call(length) }.to raise_error(Protocol::HTTP2::StreamError) do |error|
+            expect(error.code).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+          end
+        end
+        expect(observed).to be_empty
+        lengths = %w[10 010 10]
+      end
+      lengths.each do |length|
+        status, body = call.call(length)
         expect(status).to eq(200)
         expect(AsyncHelpers::MESSAGE.decode(body).name).to eq("abcdefgh")
       end

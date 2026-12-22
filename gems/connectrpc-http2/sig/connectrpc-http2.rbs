@@ -109,6 +109,7 @@ module ConnectRPC
     class Rejection < Data
       attr_reader reason: :malformed | :header_list_size | :extended_connect
       attr_reader headers: fields
+      attr_reader content_type: String?
     end
 
     interface _Clock

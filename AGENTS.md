@@ -154,7 +154,8 @@ separate authorization (see [releasing](docs/releasing.md)). Its
 enforces that. The `http2:` bundle uses `vendor/http2` and `coverage/http2`. The
 property test's `reference_model.rb` is written from RFC 9113, never from the
 model. A change of the model or the runtime also needs `http2:interop` (Go
-1.27.3) and `http2:h2spec`, which `http2:verify` leaves out and CI runs.
+1.27.3) and `http2:h2spec`, which `http2:verify` leaves out and CI runs, and
+`async:test:owned` and `falcon:test:owned`, the required lanes of both hosts on it.
 
 Public API changes must update the owning gem's signatures, the supported/SPI
 inventory and focused caller evidence. Read [RBS guidance](docs/rbs.md) before

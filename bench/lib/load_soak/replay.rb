@@ -15,12 +15,8 @@ module Bench
 
       def check
         environment(take("environment"))
-        unsupported = Report.unsupported(@engine)
-        %i[async falcon].each do |pkg|
-          lane = "controls-#{pkg}"
-          unsupported.key?(lane) ? refused(lane) : Report.check_controls(pkg, take("controls", lane))
-        end
-        Report::LANES.each_key { |lane| unsupported.key?(lane) ? refused(lane) : workload(lane) }
+        %i[async falcon].each { |pkg| Report.check_controls(pkg, take("controls", "controls-#{pkg}")) }
+        Report::LANES.each_key { |lane| workload(lane) }
         take("passed", @lane)
         raise "extra events" unless @index == @events.size
       end
@@ -39,16 +35,9 @@ module Bench
         event
       end
 
-      # A lane the engine cannot run has one event, and nothing else.
-      def refused(lane)
-        @lane = lane
-        take("unsupported", lane)
-      end
-
       def environment(event)
         %w[revision dirty cpu_model logical_cpus kernel].each { |key| event.fetch(key) }
         settings = event.fetch("settings")
-        @engine = settings.fetch("engine", Engine::DEFAULT)
         @duration, @roll = settings.values_at("duration", "roll_every")
         raise "missing revision" if event["revision"].to_s.empty?
         raise "missing Ruby" if settings["ruby"].to_s.empty?

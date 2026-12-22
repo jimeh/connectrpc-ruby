@@ -104,51 +104,6 @@ RSpec.describe Bench::LoadSoak::Report do
     )
   end
 
-  # The owned server engine runs only the transport and async lanes; the
-  # others are refused in place, and the run never reads as passed.
-  it "reports the lanes the owned engine cannot run as not run, never as passed" do
-    refused = Bench::LoadSoak::Report::OWNED_UNSUPPORTED.keys
-    owned = lines.filter_map do |line|
-      event = JSON.parse(line)
-      event["settings"] = event["settings"].merge("engine" => "owned") if event["type"] == "environment"
-      next event unless refused.include?(event["lane"])
-      next if event["lane"] == "rack" && event["type"] == "passed"
-
-      { "type" => "unsupported", "lane" => event["lane"], "at" => event["at"], "engine" => "owned",
-        "message" => Bench::LoadSoak::Report::OWNED_UNSUPPORTED.fetch(event["lane"]) }
-    end
-    owned = owned.chunk_while do |a, b|
-      a["type"] == "unsupported" && a.slice("type", "lane") == b.slice("type", "lane")
-    end
-                 .map(&:first)
-    owned << owned.last.slice("lane", "at").merge("type" => "passed")
-    summary = described_class.render(owned.map(&:to_json))
-    expect(summary.lines[2].strip).to eq("**passed, except #{refused.join(', ')}, which were not run**")
-    expect(summary).to include("falcon was not run on the owned engine: the owned engine does not serve Falcon.")
-    expect(Bench::LoadSoak::Summary.new(owned.map(&:to_json))).not_to be_passed
-    expect(described_class.unsupported("upstream")).to eq({})
-  end
-
-  # The owned server engine has no observer for peer resets or credit waits,
-  # so its zeros would read as measured. Its client side keeps its counts.
-  it "marks the server counters the owned engine cannot produce unavailable" do
-    owned = lines.map do |line|
-      event = JSON.parse(line)
-      if event["type"] == "prepared" && event["lane"] == "async" && event["role"] == "server"
-        event["environment"] = event["environment"].merge("h2_engine" => { "client" => "upstream",
-                                                                           "server" => "owned" })
-      end
-      event.to_json
-    end
-    async = described_class.render(owned).split("\n## async").last.split("\n## ").first
-    server, driver = async.split("### driver")
-    rows = server.lines.grep(/^\| `(?:fallback_reset|after_eof|credit\.[^`]+)`/)
-    expect(rows.size).to be >= 4
-    expect(rows).to all(match(/\| unavailable on the owned engine \|/))
-    expect(server.lines.grep(/^\| `eof`/)).to all(match(%r{\| \d+ / \d+ \|}))
-    expect(driver).not_to include("unavailable")
-  end
-
   it "omits unsupported Rack gauges even in legacy snapshots" do
     rack = described_class.render(lines).split("## rack").last
     expect(rack).to include("Drain took", "`requests`")

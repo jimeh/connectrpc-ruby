@@ -15,14 +15,22 @@
 #              or none (no HTTP/2 peer connection, such as a bare socket)
 #   engine:    any (must pass on each engine that has the role), upstream
 #              (tests code that is deleted with the upstream engine), or none
-#   prototype: true for the server prototype's set (phase 1b)
-#   change:    an approved behaviour change the owned engine makes to it
+#   change:    an approved behaviour change the owned engine makes to it, which
+#              connectrpc-async's engine_inventory.yml describes in full
 #
-# Role, engine and prototype select examples as the RSpec tags h2_role, h2_engine and
-# h2_prototype; docs/development.md lists the selections. An example with
+# Role and engine select examples as the RSpec tags h2_role and h2_engine, and
+# h2_owned is set for those that the owned engine serves, which falcon:test:owned
+# runs; docs/development.md lists the selections. An example with
 # engine any and role server or both also fails unless the selected engine
 # served every server connection it made, and there was at least one.
-changes: {}
+changes:
+  abandoned-request: >-
+    When an application cancels its own request task, the owned engine resets
+    the stream with INTERNAL_ERROR. Today that stream stays unanswered until its
+    connection retires.
+  connection-credit: >-
+    The owned engine's connection WINDOW_UPDATE takes all the credit due when it
+    is written, so a refused request's whole body can return at once.
 files:
   body_cleanup_spec.rb:
     role: none
@@ -115,6 +123,9 @@ files:
     peer: none
     engine: none
     except:
+      - { match: "app-raised Async::Stop over h2", role: server, peer: async-http, engine: any, change: abandoned-request }
+      - { match: "/when the handler is cancelled as the response arrives over h2\\z/", role: server, peer: async-http, engine: any, change: abandoned-request }
+      - { match: "/after the handler abandoned it.* over h2\\z/", role: server, peer: async-http, engine: any, change: abandoned-request }
       - { match: "/over h2\\z/", role: server, peer: async-http, engine: any }
       - { match: "/\\bHTTP/2\\b/", role: server, peer: async-http, engine: any }
   rails_fiber_isolation_spec.rb:
@@ -156,6 +167,7 @@ files:
     peer: raw
     engine: any
     except:
+      - { match: "refuses a stream at HEADERS, before reading its DATA", change: connection-credit }
       - { match: "proves a valid resumable positive control,", peer: async-http }
       - { match: "Falcon shared reviewed HTTP/2 TLS and wire lifecycle raw-aborts", role: client }
       - { match: "cancels Context when the host resets", role: both }

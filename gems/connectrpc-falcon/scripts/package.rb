@@ -66,7 +66,8 @@ Bundler.with_unbundled_env do
     FileUtils.cp_r(File.join(root, "spec/fixtures/generation/echo"), File.join(working, "generated"))
     environment = { "GEM_HOME" => File.join(temporary, "home"), "GEM_PATH" => File.join(temporary, "home"),
                     "RUBYOPT" => nil, "RUBYLIB" => nil, "RUBYGEMS_GEMDEPS" => nil,
-                    "CONNECTRPC_FALCON_INSTALLED" => "1", **Activation.environment(installed: true) }
+                    "CONNECTRPC_FALCON_INSTALLED" => "1", "CONNECTRPC_ASYNC_H2_ENGINE" => nil,
+                    **Activation.environment(installed: true) }
     ENV.each_key { |name| environment[name] = nil if name.start_with?("BUNDLE_", "BUNDLER_") }
     commands = [
       [RbConfig.ruby, "-S", "gem", "install", "--norc", archives.first, "--local", "--no-document"],

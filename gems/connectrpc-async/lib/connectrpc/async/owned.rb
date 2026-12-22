@@ -7,7 +7,6 @@ module ConnectRPC
         # The server role on the connectrpc-http2 engine, loaded only when
         # CONNECTRPC_ASYNC_H2_ENGINE=owned (docs/plans/http2-engine.md). It
         # implements the seam above in terms of ServerConnection and ServerStream.
-        # Not yet here: gRPC-Web, and what the plan's phase 2b still lists.
         #
         # Engine callbacks never yield, so whatever may wait runs in a task:
         # refuse_admission, violate and stopping an output task in the work task,
@@ -327,11 +326,11 @@ module ConnectRPC
                 engine_stream.reset(CODES::PROTOCOL_ERROR)
                 return false
               end
-              if stream.grpc? && GRPCFields.oversized?(fields)
+              if stream.oversized?(fields)
                 engine_stream.reset(CODES::ENHANCE_YOUR_CALM)
                 return false
               end
-              if @admission && !@admission.send(:reserve_admission, stream)
+              if !stream.bad_request? && @admission && !@admission.send(:reserve_admission, stream)
                 later(:refuse, stream)
                 return false
               end
@@ -354,9 +353,8 @@ module ConnectRPC
             def rejection_reply(rejection)
               case rejection.reason
               when :header_list_size
-                fields = rejection.headers
-                pseudo = fields.select { |name, _| name.start_with?(":") }
-                return if GRPCFields.content_type(fields.assoc("content-type")&.last) ||
+                pseudo = rejection.headers.select { |name, _| name.start_with?(":") }
+                return if GRPCFields.content_type(rejection.content_type) ||
                           RequestFields.validate(pseudo) != :valid
 
                 [[":status", "431"]]
@@ -381,7 +379,7 @@ module ConnectRPC
                 if stream.closed?
                   written = false
                 else
-                  response = yield(request)
+                  response = stream.bad_request? ? ::Protocol::HTTP::Response[400, {}, nil] : yield(request)
                   if (refused = response.equal?(REFUSAL))
                     response = nil
                     written = stream.refuse
@@ -397,9 +395,9 @@ module ConnectRPC
               rescue Exception => e # rubocop:disable Lint/RescueException -- cancellation also ends the exchange
                 error = e
                 stream.force_output if e.is_a?(::Async::Cancel) && @resource.finished?
-                raise unless e.is_a?(StandardError)
-
+                # Also when the application cancelled its own request.
                 stream.fail(e)
+                raise unless e.is_a?(StandardError)
               ensure
                 finish_request(stream, request, (response unless stream.body_taken?), written, error, refused)
               end
@@ -626,7 +624,8 @@ module ConnectRPC
               @cancellation = CancellationSource.new
               length = engine.headers.assoc("content-length")&.last
               @declared_length = Integer(length, 10) if length
-              @grpc = GRPCFields.content_type(engine.headers.assoc("content-type")&.last) == :grpc
+              read_head
+              @grpc = GRPCFields.content_type(engine.headers.assoc("content-type")&.last)
               engine.on_reset do |code|
                 # Also once END_STREAM is committed, when the outcome does not tell.
                 @reset ||= Owned.error(peer_reset(code)) unless end_stream_sent?
@@ -635,13 +634,13 @@ module ConnectRPC
               end
               engine.on_end do
                 @request_ended = true
-                reject_trailers if @grpc
+                reject_trailers
               end
               engine.on_close { |outcome| closed(outcome) }
             end
 
             def id = @engine.id
-            def grpc? = @grpc
+            def grpc? = @grpc == :grpc
             def closed? = @closed
 
             # Until its last frame is written, unless the peer reset it. After an
@@ -700,25 +699,41 @@ module ConnectRPC
               nil
             end
 
+            # Whether the fields of a gRPC or gRPC-Web request are over gRPC's own
+            # limit, which a larger header list limit leaves in place.
+            def oversized?(fields) = !@grpc.nil? && GRPCFields.oversized?(fields)
+
+            # Whether protocol-http finds the header fields invalid, such as two
+            # content-type fields. As today, such a request gets 400 without
+            # reaching the session, its admission or its hooks. Values that it
+            # cannot join raise other errors, which must not leave this callback:
+            # the engine would end the connection.
+            def bad_request?
+              return @bad_request unless @bad_request.nil?
+
+              @headers.to_h
+              @bad_request = false
+            rescue StandardError
+              @bad_request = true
+            end
+
             def request(io)
-              pseudo = {}
-              headers = ::Protocol::HTTP::Headers.new
-              @engine.headers.each do |name, value|
-                value = value.b unless value.valid_encoding?
-                if name.start_with?(":") then pseudo[name] = value
-                elsif name != "content-length" then headers.add(name, value)
-                end
-              end
               @input = Input.new(self, @declared_length) unless @engine.headers_only?
-              @request = Request.new(self, io, pseudo[":scheme"], pseudo[":authority"], pseudo[":method"],
-                                     pseudo[":path"], "HTTP/2", headers, @input, pseudo[":protocol"],
-                                     ->(status, fields = nil) { interim(status, fields) })
+              Request.new(self, io, *@pseudo.values_at(":scheme", ":authority", ":method", ":path"), "HTTP/2",
+                          @headers, @input, @pseudo[":protocol"],
+                          ->(status, fields = nil) { interim(status, fields) })
             end
 
             # Every error raised here ends the body. Others, such as a caller's
             # own timeout, pass through.
             def read_input(timeout)
               chunk = @engine.read(timeout: timeout)
+              # The engine still returns the content of a message that ended. As
+              # today, a forbidden trailer takes it back and an oversized one does not.
+              if @trailer_error && (chunk.nil? || @trailer_error.code == CODES::PROTOCOL_ERROR)
+                raise @input.failed(@trailer_error)
+              end
+
               trailers unless chunk
               chunk
             rescue HTTP2::TimeoutError
@@ -763,9 +778,10 @@ module ConnectRPC
 
             def refuse = @engine.reset(CODES::CANCEL)
 
-            # Ends the stream with a reset, unless it is closed.
-            def fail(error)
-              code = if @grpc && error.is_a?(ConnectRPC::Error) && error.code == "resource_exhausted"
+            # Ends the stream with a reset, unless it is closed. `calm` says whether
+            # an exhausted resource resets it with ENHANCE_YOUR_CALM.
+            def fail(error, calm: grpc?)
+              code = if calm && error.is_a?(ConnectRPC::Error) && error.code == "resource_exhausted"
                        CODES::ENHANCE_YOUR_CALM
                      else
                        CODES::INTERNAL_ERROR
@@ -843,6 +859,19 @@ module ConnectRPC
 
             private
 
+            # Splits the request's head into pseudo-header fields and the
+            # headers that the application gets.
+            def read_head
+              @pseudo = {}
+              @headers = ::Protocol::HTTP::Headers.new
+              @engine.headers.each do |name, value|
+                value = value.b unless value.valid_encoding?
+                if name.start_with?(":") then @pseudo[name] = value
+                elsif name != "content-length" then @headers.add(name, value)
+                end
+              end
+            end
+
             # Forces a cancellation that the task already deferred, or else
             # one that it defers now.
             def stop_once(task)
@@ -913,7 +942,8 @@ module ConnectRPC
                 @stopped ||= @closed
                 close_body(body, e)
               ensure
-                fail(e)
+                # Today only a body that fails has that code for gRPC-Web too.
+                fail(e, calm: !@grpc.nil?)
               end
               raise
             else
@@ -986,27 +1016,26 @@ module ConnectRPC
 
             # Request trailers become the request's trailing headers at its end.
             def trailers
-              raise @input.failed(@trailer_error) if @trailer_error
-
               fields = @engine.trailers or return
-              headers = @request.headers
-              headers.trailer!
-              fields.each do |name, value|
-                headers.add(name, value, trailer: true)
-              rescue ::Protocol::HTTP::InvalidTrailerError
-                nil
-              end
+              @headers.trailer!
+              fields.each { |name, value| @headers.add(name, value, trailer: true) }
             end
 
-            # gRPC trailers over its field limit are reset as they arrive, as
-            # today, and the request's end raises instead of exposing them.
+            # Trailers that protocol-http does not take as trailers, and gRPC ones
+            # over its field limit, are reset as they arrive, as today, and the
+            # request's end raises instead of exposing any of them.
             def reject_trailers
-              fields = @engine.trailers
-              return unless fields && GRPCFields.oversized?(fields)
+              fields = @engine.trailers or return
+              message, code =
+                if fields.any? { |name, _| !(rule = @headers.policy[name]) || !rule.trailer? }
+                  ["Forbidden request trailer", CODES::PROTOCOL_ERROR]
+                elsif oversized?(fields)
+                  ["gRPC field block exceeds byte limit", CODES::ENHANCE_YOUR_CALM]
+                end
+              return unless code
 
-              @trailer_error = ::Protocol::HTTP2::StreamError.new("gRPC field block exceeds byte limit",
-                                                                  CODES::ENHANCE_YOUR_CALM)
-              @engine.reset(CODES::ENHANCE_YOUR_CALM)
+              @trailer_error = ::Protocol::HTTP2::StreamError.new(message, code)
+              @engine.reset(code)
             rescue HTTP2::Error
               # Including ContentLengthError: content short of its
               # content-length wins, since the engine raises that before it

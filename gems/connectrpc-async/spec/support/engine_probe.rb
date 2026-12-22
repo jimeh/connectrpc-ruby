@@ -116,9 +116,10 @@ module EngineProbe
       "expected the #{expected} engine, but #{others.join(' and ')} served a connection" if others.any?
     end
 
-    # Examples of the owned adapter itself run only when it is selected.
+    # Examples that belong to one engine run only when it is selected.
     def exclude_unselected(config)
-      config.filter_run_excluding(h2_engine: :owned) unless expected == Owned::NAME
+      others = ENGINES.map { |engine| engine::NAME.to_sym } - [expected.to_sym]
+      config.filter_run_excluding(h2_engine: ->(engine) { others.include?(engine) })
     end
 
     # Tags each example with its inventory fields and, for one that applies to

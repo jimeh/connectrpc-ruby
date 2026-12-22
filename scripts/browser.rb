@@ -152,9 +152,11 @@ if $PROGRAM_NAME == __FILE__
   when "test"
     require_relative "h2_engine"
     # The fixture serves a Falcon host and an Async host to the browser.
-    H2Engine.check!("browser fixture", roles: %w[server], host: %w[falcon async])
+    engine = H2Engine.check!("browser fixture", roles: %w[server], host: %w[falcon async])
     BrowserTools.bundle
-    exec(RbConfig.ruby, File.join(BrowserTools::ROOT, "gems/connectrpc-otel/scripts/run.rb"), "browser", *ARGV)
+    BrowserTools.run(engine.env, RbConfig.ruby, File.join(BrowserTools::ROOT, "gems/connectrpc-otel/scripts/run.rb"),
+                     "browser", *ARGV)
+    engine.confirm!
   else raise "Usage: browser.rb setup|generation:build|generation:check|test"
   end
 end

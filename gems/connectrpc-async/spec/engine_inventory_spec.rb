@@ -28,8 +28,14 @@ RSpec.describe EngineInventory do
     exceptions = [{ "match" => "as a client", "role" => "client" }, { "match" => "client", "role" => "none" }]
     inventory("a_spec.rb" => { **rule, "except" => exceptions }) do |subject|
       expect(subject.classify("a_spec.rb", "resets as a client")).to include("role" => "client", "peer" => "raw")
-      expect(subject.classify("a_spec.rb", "resets")).to include("role" => "server", "prototype" => false)
+      expect(subject.classify("a_spec.rb", "resets")).to include("role" => "server", "change" => nil)
     end
+  end
+
+  it "tags what the owned engine serves: the examples of a server that are not today's engine's own" do
+    served = [%w[any server], %w[any both], %w[owned server], %w[any client], %w[upstream server], %w[none none]]
+             .select { |engine, role| described_class.owned?("engine" => engine, "role" => role) }
+    expect(served).to eq([%w[any server], %w[any both], %w[owned server]])
   end
 
   {
@@ -43,7 +49,7 @@ RSpec.describe EngineInventory do
     "a file without a role" =>
       [{ "a_spec.rb" => rule.except("role") }, ['a_spec.rb: unknown role nil for "resets"']],
     "a misspelled field" =>
-      [{ "a_spec.rb" => { **rule, "prototpye" => true } }, ['a_spec.rb: unknown field "prototpye"']],
+      [{ "a_spec.rb" => { **rule, "chnage" => "resets" } }, ['a_spec.rb: unknown field "chnage"']],
     "an undescribed change" =>
       [{ "a_spec.rb" => { **rule, "change" => "other" } }, ['a_spec.rb: unknown change "other" for "resets"']],
     "a deleted file" =>

@@ -910,7 +910,7 @@ examples that still reach in directly are
 spec file needs an entry. The classification also sets RSpec tags:
 
 ```sh
-mise run async:test -- --tag h2_prototype                       # the server prototype's set
+mise run async:test -- --tag h2_owned                           # what the owned engine serves
 mise run async:test -- --tag h2_engine:any --tag '~h2_role:client'  # the dual-engine server set
 mise run async:test -- --tag h2_engine:upstream                 # today's engine only
 ```
@@ -918,39 +918,41 @@ mise run async:test -- --tag h2_engine:upstream                 # today's engine
 Combine one selecting tag with excluding ones: RSpec runs an example that has
 any of several selecting tags, and keeps only the last of two filters on the
 same tag. An example in the dual-engine server set fails unless the selected
-engine served every server connection it made. A file whose entry says
-`engine: owned` tests the owned engine's adapter, and runs only when `owned` is
-selected.
+engine served every server connection it made. An example whose entry says
+`engine: owned` or `engine: upstream` runs only when that engine is selected.
 
 `CONNECTRPC_ASYNC_H2_ENGINE` requests the engine. It is development tooling, not
 a supported setting. The gem reads it once, when it is required, and raises
 `ArgumentError` for a name it has no engine for. `upstream`, the default, serves
 both roles on async-http and protocol-http2 and loads no engine gem. `owned`
 serves the server role on [the engine gem](#http2-engine-development) through
-the `Owned` adapter and leaves the client role on `upstream`. What it does not do
-yet is listed in
-[the plan](plans/http2-engine.md#part-2-the-owned-adapter). The Async bundle
-has the engine gem as a path gem; the gemspec does not name it, and an
-installation without it raises a `LoadError` that names it when `owned` is
-selected.
+the `Owned` adapter and leaves the client role on `upstream`. Where it differs
+from `upstream` is listed in
+[the plan](plans/http2-engine.md#phases-2a-and-2b-server-parity). The Async,
+Falcon, OpenTelemetry and health bundles have the engine gem as a path gem. No
+gemspec names it, and an installation without it raises a `LoadError` that names
+it when `owned` is selected.
 
 The probe of each engine is in `engine_probe/`, and `EngineProbe::ENGINES` lists
 them. An example of the dual-engine server set whose expectation differs by
 engine names a `change:` kind in the inventory, which tags it `h2_change`, and
 branches on `engine_change?(kind)`. The `changes:` map at the top of
-`spec/engine_inventory.yml` describes each kind. Two tasks run the owned engine:
+`spec/engine_inventory.yml` describes each kind. These tasks run the owned engine:
 
 ```sh
-mise run async:test:owned      # the prototype set on the owned engine
-mise run async:h2spec:owned    # h2spec against the Async host on the owned engine
+mise run async:test:owned      # the h2_owned set on the owned engine
+mise run falcon:test:owned
+mise run async:h2spec:owned    # h2spec against the host on the owned engine
+mise run falcon:h2spec:owned
 ```
 
 Tools that start a ConnectRPC host or client check the selection before any
 expensive setup (`scripts/h2_engine.rb`). They print
 `HTTP/2 engine: server=NAME client=NAME` to stderr, refuse `owned` when they run
-the client role or a Falcon or HTTP/1 host, and fail when a process they start
-reports another engine than the one selected. Under `owned`, native conformance
-needs `async server`.
+only the client role or an HTTP/1 host, and fail when a process they start
+reports another engine than the one selected. Under `owned`, a run of both roles
+has its client half on `upstream`, so `mise run async:conformance server` leaves
+that out.
 
 ### Async property tests
 
@@ -1559,12 +1561,13 @@ check that RFC 9113 dropped ([target](plans/http2-engine.md#h2spec-target)). The
 `h2spec` task and its workflow leave this engine out, as the engine's own CI job
 runs it.
 
-`mise run async:h2spec:owned` runs the Async h2c and TLS targets with
-`CONNECTRPC_ASYNC_H2_ENGINE=owned`. Their results are `async-h2c-owned` and
-`async-tls-owned`, complete entries that take the place of the common list and
-equal the engine's own: 145 pass, and `5.3.1/1–2` fail. The CI job
-`async_owned` sets up in gating steps, then runs it and `async:test:owned` with
-`mise run --skip-deps` on both Rubies without gating on their results.
+`mise run async:h2spec:owned` and `mise run falcon:h2spec:owned` run each host's
+h2c and TLS targets with `CONNECTRPC_ASYNC_H2_ENGINE=owned`. Their results are
+complete entries, such as `async-h2c-owned`, that take the place of the common
+list. Three of them equal the engine's own: 145 pass, and `5.3.1/1–2` fail.
+`falcon-h2c-owned` passes 144, as `3.5/2` fails there too: Falcon serves HTTP/1.1
+on the same cleartext port and tells HTTP/2 by its preface. The CI jobs
+`async_owned` and `falcon_owned` run both tasks on both Rubies.
 
 ## Lifecycle campaign
 
@@ -1821,11 +1824,8 @@ and a run fails, naming the side, if its measured side does. A run record has
 variants, including the fleet's `async-idle` and `async-streams`, `async-host`
 and `falcon-h2`. `owned` serves the server role only, so under it a server side
 reports `owned` and a client side `upstream`, and the preflight expects that
-pair. It refuses the Falcon package, whose bundle has no engine gem, so select
-groups without Falcon entries. `bench:load-soak` takes the same option. Under
-`owned` it refuses the Falcon and Rack lanes and the controls, whose counters
-the owned engine does not produce yet, and its summary lists them as not run,
-so the soak does not pass.
+pair. `bench:load-soak` takes the same option and runs every lane on either
+engine.
 
 `--plant ROLE=KIND` (repeatable, development only) injects a fault into every
 selected run to check that the harness catches it on real sides:

@@ -2515,12 +2515,11 @@ this package works around, and each one names the workaround to delete. See
 The [HTTP/2 engine plan](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/plans/http2-engine.md)
 replaces the async-http and protocol-http2 hooks with an owned connection and
 stream layer, leaving frame and HPACK rows as its only HTTP/2 rows.
-Its prototype runs only in development: `CONNECTRPC_ASYNC_H2_ENGINE=owned`
-serves the `Host` on the unreleased connectrpc-http2 gem and leaves the client
-`Transport` and Falcon on these hooks. It needs that gem, which this gemspec
-does not name. Its header list rejection, request trailers and gRPC-Web do not
-yet match these hooks in every case
-([gaps](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/plans/http2-engine.md#part-2-the-owned-adapter)).
+It runs only in development: `CONNECTRPC_ASYNC_H2_ENGINE=owned` serves the
+`Host`, and Falcon's HTTP/2 connections, on the unreleased connectrpc-http2 gem
+and leaves the client `Transport` on these hooks. It needs that gem, which this
+gemspec does not name. The plan lists
+[where it differs](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/plans/http2-engine.md#phases-2a-and-2b-server-parity).
 Without the variable, nothing here changes.
 
 ### Verification evidence
