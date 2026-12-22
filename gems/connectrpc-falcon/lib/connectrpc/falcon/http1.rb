@@ -62,11 +62,16 @@ module ConnectRPC
 
     # Framed request input. Whichever task reads it reports each read to the
     # connection's resource: framing completion starts disconnect detection,
-    # and a failed read can signal processing (HTTP1Resource#read_failed).
+    # and a failed read can signal processing (HTTP1Resource#read_failed). A
+    # failed read also ends persistence, as on net/http. Nothing says where the
+    # body goes on after malformed framing and the parser keeps no error, so
+    # every later read, such as the unread remainder's, raises the same error
+    # here instead of parsing from wherever the failed one stopped.
     module HTTP1RequestBody
       def initialize(connection, ...)
         super
         @resource = connection.resource
+        @read_error = nil
       end
 
       def read
@@ -74,14 +79,23 @@ module ConnectRPC
         # handled as its cause. One already being handled when this read
         # began says nothing about this read's transport.
         ambient = $ERROR_INFO
+        raise @read_error if @read_error.is_a?(::Protocol::HTTP::Error)
+
         chunk = super
       rescue StandardError => e
-        @resource&.read_failed(e, ambient)
+        # The read that first raised a framing error has reported it.
+        unless e.equal?(@read_error)
+          @read_error = e
+          @resource.connection.persistent = false if @resource
+          @resource&.read_failed(e, ambient)
+        end
         raise
       else
         @resource&.body_read(self)
         chunk
       end
+
+      def read_failed? = !!@read_error
     end
     private_constant :HTTP1RequestBody
 
@@ -95,8 +109,9 @@ module ConnectRPC
     end
     private_constant :HTTP1ChunkedBody
 
-    # Input read to the peer's EOF, such as a request whose transfer coding
-    # is not chunked. Its framing never completes, so it starts no watcher.
+    # Input read to the peer's EOF. protocol-http1 before 0.42 reads a request
+    # whose transfer coding is not chunked this way; later versions reject it.
+    # Its framing never completes, so it starts no watcher.
     class HTTP1RemainderBody < ::Protocol::HTTP1::Body::Remainder
       include HTTP1RequestBody
     end
@@ -298,6 +313,18 @@ module ConnectRPC
       attr_accessor :resource
       attr_reader :request_fields, :request_expires
 
+      # Since 0.42, protocol-http1 answers 400 to a head over 32 KiB or 1,024
+      # fields. These options raise both limits past the point where
+      # read_line? raises, so max_request_head_bytes alone decides. They also
+      # bound each trailer section, which max_request_head_bytes does not
+      # count, so they never go below upstream's default.
+      def self.head_limits(max_request_head_bytes)
+        return {} unless ::Protocol::HTTP1.const_defined?(:DEFAULT_HEAD_SIZE_LIMIT)
+
+        limit = max_request_head_bytes + ::Protocol::HTTP1::DEFAULT_HEAD_SIZE_LIMIT
+        { head_size_limit: limit, field_count_limit: limit }
+      end
+
       def close_read
         # Forced retirement has failed raw TCP and closes it, the TLS socket
         # and this stream once every task has left them, so only the read
@@ -364,11 +391,14 @@ module ConnectRPC
       # connection close; frame it normally instead so the response can be
       # sent. The connection still closes afterwards: a proxy that tunnels on
       # the client's offer alone would forward later bytes uninspected.
-      def read_request_body(method, headers)
+      # protocol-http1 0.42 added the version, which decides whether a
+      # transfer coding is allowed. Before that, read_body's second argument
+      # meant the opposite and there was no third.
+      def read_request_body(method, headers, *rest)
         return super if method == ::Protocol::HTTP::Methods::CONNECT || !headers[::Protocol::HTTP1::UPGRADE]
 
         self.persistent = false
-        read_body(headers)
+        rest.empty? ? read_body(headers) : read_body(headers, true, rest.first)
       end
 
       def read_fixed_body(length) = HTTP1FixedBody.new(self, length)
@@ -397,11 +427,13 @@ module ConnectRPC
 
       # Only Rack fallback apps send interim responses, from their own task,
       # so a failure signals the fallback's token before the app sees it.
-      def write_interim_response(version, status, headers, reason = nil)
+      # Before 0.43, protocol-http1 fails on nil headers after it wrote the
+      # status line.
+      def write_interim_response(version, status, headers = nil, reason = nil)
         raise Unsupported, "Protocol switching is unsupported" if Integer(status, exception: false) == 101
 
         begin
-          super
+          super(version, status, headers || {}, reason)
         rescue StandardError => e
           @resource.write_failed(e)
           raise
@@ -438,8 +470,8 @@ module ConnectRPC
         end
       end
 
-      # Match the writer's positional arguments. Unreleased protocol-http1
-      # adds a fifth `request` argument (socketry/protocol-http1#65).
+      # Match the writer's positional arguments. protocol-http1 0.42 added a
+      # fifth `request` argument (socketry/protocol-http1#65).
       # rubocop:disable-next Style/OptionalBooleanParameter
       def write_body(version, body, head = false, trailer = nil, *rest)
         retirement = @resource.input_retirement
@@ -674,9 +706,10 @@ module ConnectRPC
       end
 
       # Like net/http, a reusable connection stays open only when the read
-      # reached EOF; otherwise its head says it closes after the reply.
+      # reached EOF and no earlier read failed; otherwise its head says it
+      # closes after the reply.
       def settle_reuse
-        if framed_complete?
+        if framed_complete? && !@framed.read_failed?
           @retiring = false
         else
           @connection.persistent = false
@@ -877,7 +910,7 @@ module ConnectRPC
         @max_request_head_bytes = max_request_head_bytes
         @request_body_timeout = request_body_timeout
         @unary_route = unary_route
-        @connection = HTTP1Connection.new(stream, "HTTP/1.1")
+        @connection = HTTP1Connection.new(stream, "HTTP/1.1", **HTTP1Connection.head_limits(max_request_head_bytes))
         @connection.resource = self
         @shared_progress = progress
         @progress = ::Async::Condition.new

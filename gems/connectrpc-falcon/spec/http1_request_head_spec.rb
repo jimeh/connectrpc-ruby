@@ -52,6 +52,16 @@ RSpec.describe "Falcon HTTP/1 request head limit" do
     end
   end
 
+  it "dispatches more than 1,024 small fields to Rack" do
+    reactor do
+      with_host(server, false, rack_app: rack) do |_host, peer|
+        peer.write("#{prefix}#{Array.new(1_500) { |index| "X-#{index}: y\r\n" }.join}\r\n")
+        expect(peer.head.first).to eq(204)
+        expect(seen).to eq(["/app"])
+      end
+    end
+  end
+
   it "counts through the final CRLF, excluding chunks, trailers and subsequent pipeline bytes" do
     reactor do
       core = server(echo: lambda do |message, _context|
@@ -60,7 +70,7 @@ RSpec.describe "Falcon HTTP/1 request head limit" do
       end)
       head = request_head(AsyncHelpers::ECHO::ECHO, :chunked, media: "application/proto", extra: "X-Pad: \t value\r\n")
       bytes = AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: "echo"))
-      body = "#{upload(bytes, :chunked)}0\r\nX-Tail: yes\r\n\r\n"
+      body = "#{upload(bytes, :chunked)}0\r\n#{"X-Tail: #{'y' * 4_000}\r\n" * 2}\r\n"
       # One more space makes the final blank line cross the limit.
       oversized = head.sub("X-Pad:", "X-Pad: ")
       with_host(core, false, rack_app: rack, http1_max_request_head_bytes: head.bytesize) do |_host, peer|
@@ -97,10 +107,12 @@ RSpec.describe "Falcon HTTP/1 request head limit" do
   end
 
   it "keeps the upstream line length failure when a line exceeds both limits" do
+    # A BadRequest since protocol-http1 0.42, which async-http answers.
+    answered = Protocol::HTTP1::LineLengthError.include?(Protocol::HTTP::BadRequest)
     reactor do
       with_host(server, false, http1_max_request_head_bytes: 100) do |_host, peer|
         peer.write("#{prefix}X-Pad: #{'x' * 8192}\r\n")
-        expect(through_close(peer)).to eq("")
+        expect(through_close(peer)).to answered ? start_with("HTTP/1.1 400 ") : eq("")
       end
     end
   end

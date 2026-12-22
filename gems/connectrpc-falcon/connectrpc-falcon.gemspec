@@ -32,7 +32,9 @@ Gem::Specification.new do |spec|
   # read_request_body, read_fixed_body, read_chunked_body, read_remainder_body, close_read,
   # write_body, write_response and write_interim_response, and calls only its public read_body,
   # receive_end_stream!, state and persistent=. It relies on protocol-http1's reader and writer
-  # calling those overrides. The Falcon suite exercises them on every fresh resolution.
+  # calling those overrides, and on the head_size_limit: and field_count_limit: options, which
+  # raise the limits that 0.42 added above the documented request head limit. The Falcon suite
+  # exercises them on every fresh resolution.
   {
     "connectrpc-async" => local_requirement, "falcon" => [">= 0.57.0", "< 1"], "protocol-rack" => [">= 0.23.0", "< 1"],
     "async-service" => [">= 0.25.0", "< 1"], "async-utilization" => [">= 0.5.0", "< 1"],

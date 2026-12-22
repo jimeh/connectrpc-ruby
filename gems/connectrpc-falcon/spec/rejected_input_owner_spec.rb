@@ -16,7 +16,8 @@ RSpec.describe "Falcon rejected-input absolute time ownership" do
     connection.define_singleton_method(:read_line) { "f4240" }
     connection.define_singleton_method(:persistent=) { |value| (@persistence ||= []) << value }
     connection.define_singleton_method(:persistence) { @persistence || [] }
-    framed = Protocol::HTTP1::Body::Chunked.new(connection, Protocol::HTTP::Headers.new)
+    connection.define_singleton_method(:resource) { nil }
+    framed = ConnectRPC::Falcon.const_get(:HTTP1ChunkedBody).new(connection, Protocol::HTTP::Headers.new)
     body = Struct.new(:body, :closes) do
       def read = body.read
       def close = self.closes += 1
@@ -64,6 +65,8 @@ RSpec.describe "Falcon rejected-input absolute time ownership" do
       connection, body, resource, raw, reads = fixture(clock)
       lines = ["10000", "0", ""]
       connection.define_singleton_method(:read_line) { lines.shift }
+      # Reads the trailer section since protocol-http1 0.42.
+      connection.define_singleton_method(:read_trailer_fields) { [] }
       connection.define_singleton_method(:read) { |_| "\r\n" }
       connection.define_singleton_method(:receive_end_stream!) { nil }
       owner = owner_type.new(body, raw: raw, connection: connection, resource: resource, headers: {})

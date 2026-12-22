@@ -75,11 +75,13 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
     end
   end
 
-  # A request whose transfer coding is not chunked is read to EOF
-  # (protocol-http1's Remainder). Its reads report like framed input, but its
-  # framing never completes, so no watcher starts.
+  # Before 0.42, protocol-http1 reads a request whose transfer coding is not
+  # chunked to EOF (its Remainder), so these run in the dependency floors lane.
+  # Later versions answer it with 400. Its reads report like framed input, but
+  # its framing never completes, so no watcher starts.
   { reset: "canceled", half_close: "OK" }.each do |how, code|
-    it "finishes #{code} when the client #{how.to_s.tr('_', '-')}s during a read-to-EOF body" do
+    it "finishes #{code} when the client #{how.to_s.tr('_', '-')}s during a read-to-EOF body",
+       unless: Protocol::HTTP1.const_defined?(:DEFAULT_HEAD_SIZE_LIMIT) do
       reactor do |task|
         probe = cancellation_probe
         watchers = observe_watchers
@@ -177,6 +179,9 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
               expect(error.cause).to be_a(Errno::EPIPE)
             end
           end
+          # A later read raises the same error, with the same unrelated cause.
+          expect { body.read }.to raise_error(Protocol::HTTP1::BadRequest)
+          expect(resource.connection.persistent).to be(false)
           expect(token).not_to be_cancelled
           expect(resource.instance_variable_get(:@peer_gone)).to be_nil
         end

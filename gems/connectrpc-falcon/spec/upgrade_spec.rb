@@ -77,6 +77,21 @@ RSpec.describe "Falcon HTTP/1.1 Upgrade offers" do
     end
   end
 
+  # RFC 9112 section 6.1. protocol-http1 checks it since 0.42, given the version.
+  it "rejects a transfer coding in an HTTP/1.0 request that carries an offer",
+     if: Protocol::HTTP1.const_defined?(:DEFAULT_HEAD_SIZE_LIMIT) do
+    reactor do
+      seen = []
+      rack = ->(env) { [200, {}, [seen.push(env["PATH_INFO"]).last]] }
+      falcon(rack_app: rack) do |_host, origin|
+        request = "POST /upload HTTP/1.0\r\nHost: localhost\r\nTransfer-Encoding: chunked\r\n" \
+                  "#{websocket_offer}\r\n5\r\nhello\r\n0\r\n\r\n"
+        expect(offered(origin, request).values_at(0, 2)).to eq([400, true])
+        expect(seen).to be_empty
+      end
+    end
+  end
+
   it "exposes a WebSocket offer to Rack and rejects every way of accepting it" do
     reactor do
       offers = []
@@ -114,6 +129,7 @@ RSpec.describe "Falcon HTTP/1.1 Upgrade offers" do
         request = env["protocol.http.request"]
         request.send_interim_response(103, { "link" => "</app.css>; rel=preload" })
         request.interim_response.call(100)
+        request.connection.write_interim_response(request.version, 103)
         [200, { "content-type" => "text/plain" }, ["hinted"]]
       end
       falcon(rack_app: rack) do |_host, origin|
@@ -122,6 +138,7 @@ RSpec.describe "Falcon HTTP/1.1 Upgrade offers" do
         status, fields = peer.head
         expect([status, fields["link"]]).to eq([103, ["</app.css>; rel=preload"]])
         expect(peer.head).to eq([100, {}])
+        expect(peer.head).to eq([103, {}])
         expect(read_response(peer).values_at(0, 2)).to eq([200, "hinted"])
       ensure
         peer&.close

@@ -202,7 +202,11 @@ head over TCP or TLS, including requests for the Rack fallback. Set
 Falcon counts the request line and header fields as sent, including whitespace
 and every CRLF through the final blank line. Each pipelined request starts a
 fresh count. Body bytes, chunk framing and trailers do not count. The upstream
-8,192-byte line guard still applies first.
+8,192-byte line guard still applies first. A line that the guard rejects gets
+an HTTP 400 before the connection closes with protocol-http1 0.42 or later;
+earlier versions close it without a response. This setting replaces the 32 KiB
+head and 1,024-field limits that 0.42 added. From that version, each trailer
+section is limited to `http1_max_request_head_bytes` plus 32 KiB.
 
 On the first complete line that takes the total over the limit, Falcon stops
 parsing before routing, writes an empty HTTP 431 response with
@@ -833,14 +837,15 @@ Following pipelined requests are never parsed or dispatched. Admission/socket
 ownership lasts until retirement and original processing join. Earlier owner
 shutdown can shorten either phase; failed delivery receives no success grace.
 
-Since 0.3.1, a Connect unary request whose response is ready before its body
-has been read gets the same read before the head, with the same limits and
-bounds, once processing finishes. As on `net/http`, the connection stays open
-for the next request when the read reaches EOF. Otherwise the response carries
-`Connection: close`, and the connection closes after the same 500 ms wait. An
-unanswered `Expect: 100-continue` request skips the read and closes. Admission
-ends with delivery; the socket is held through the wait. A close or `drain_tls`
-waits for a stalled unary read until its grace, as it does for streaming input.
+Since 0.3.1, a Connect unary request whose response is ready before its body has
+been read gets the same read before the head, with the same limits and bounds,
+once processing finishes. As on `net/http`, the connection stays open for the
+next request when the read reaches EOF and no earlier read of the body failed.
+Otherwise the response carries `Connection: close`, and the connection closes
+after the same 500 ms wait. An unanswered `Expect: 100-continue` request skips
+the read and closes. Admission ends with delivery; the socket is held through
+the wait. A close or `drain_tls` waits for a stalled unary read until its grace,
+as it does for streaming input.
 Native gRPC unary over HTTP/1, unhandled paths and Rack fallback keep
 async-http's handling of unread input. Before 0.3.1 async-http
 answered first and then read a unary remainder with no byte cap, bounded only
@@ -920,11 +925,12 @@ Core's own HTTP/1 read before the rejection has no timeout either. The read is
 part of original processing, so processing completion, lifecycle observation
 and processing-duration metrics for a rejected Web call include it.
 
-When the read reaches EOF, the connection stays open for the next request.
-When the remainder is above the limit, stalls, expires or is malformed, the
-rejection is still delivered with `Connection: close`, and the connection then
-closes after the 500 ms wait without reading. An unanswered
-`Expect: 100-continue` request skips the read. Admission ends with delivery.
+When the read reaches EOF, the connection stays open for the next request,
+unless an earlier read of the body failed. Then, or when the remainder is above
+the limit, stalls, expires or is malformed, the rejection is still delivered
+with `Connection: close`, and the connection then closes after the 500 ms wait
+without reading. An unanswered `Expect: 100-continue` request skips the read.
+Admission ends with delivery.
 Cancellation, host drain and owner abort retain control: they retire only the
 affected connection, closing raw TCP before body/TLS cleanup, without delivering
 the response. The original RPC processing outcome remains separate from aborted

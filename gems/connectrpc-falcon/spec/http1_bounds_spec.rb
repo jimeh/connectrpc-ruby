@@ -17,10 +17,11 @@ RSpec.describe "Connect H1 framed input retirement bounds" do
     connection.define_singleton_method(:close_read) { events << :close_read }
     connection.define_singleton_method(:receive_end_stream!) { nil }
     connection.define_singleton_method(:read_line) { "f4240" }
+    connection.define_singleton_method(:resource) { nil }
     framed = if framing == :fixed
-               Protocol::HTTP1::Body::Fixed.new(connection, length)
+               ConnectRPC::Falcon.const_get(:HTTP1FixedBody).new(connection, length)
              else
-               Protocol::HTTP1::Body::Chunked.new(connection, Protocol::HTTP::Headers.new)
+               ConnectRPC::Falcon.const_get(:HTTP1ChunkedBody).new(connection, Protocol::HTTP::Headers.new)
              end
     body = Struct.new(:body) do
       def read = body.read

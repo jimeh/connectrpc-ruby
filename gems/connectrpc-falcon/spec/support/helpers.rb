@@ -10,8 +10,8 @@ module FalconHelpers
     raise "Timed out waiting for #{message}; last observed: #{observed.inspect}"
   end
 
-  def falcon(server: self.server, scheme: "http", **)
-    bound = ConnectRPC::Falcon::Endpoint.parse("#{scheme}://127.0.0.1:0").bound
+  def falcon(server: self.server, scheme: "http", socket_timeout: nil, **)
+    bound = ConnectRPC::Falcon::Endpoint.parse("#{scheme}://127.0.0.1:0", timeout: socket_timeout).bound
     host = ConnectRPC::Falcon::Server.new(server: server, endpoint: bound, **)
     host.run
     yield host, "#{scheme}://127.0.0.1:#{bound.sockets.first.local_address.ip_port}"
