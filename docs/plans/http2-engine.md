@@ -354,7 +354,8 @@ Server side, as phase 0c built it. The last column is the
 | `each { \|request\| ... }` returning a response or `H2::REFUSAL` | same | `accept`, with a task per stream; `REFUSAL` resets with CANCEL, as an accepted stream cannot be refused with REFUSED_STREAM |
 | `goaway_notice(debug)`, `queue_ping(payload)`, `goaway(debug, code:)`, each returning a handle to wait on | `ServerUpkeep` | `goaway_notice`, `ping`, then `goaway`, or `abort` for a code other than `NO_ERROR`; the handle is a promise that a transient task resolves with `flush` |
 | `send_ping(payload)`, both roles | `KeepaliveMonitor` | `ping`, `flush` |
-| `open_stream_count`, `busy?`, `writer_tasks`, both roles | `Resource` | For `open_stream_count`, the adapter's streams whose last frame is not written yet, as `stream_count` falls when END_STREAM is committed; `stream_count`, `writers`, and the adapter's output tasks |
+| `open_streams?`, `busy?`, `writer_tasks`, both roles | `Resource`, `ServerUpkeep` | For `open_streams?`, whether any of the adapter's streams has its last frame unwritten, as `stream_count` falls when END_STREAM is committed; `stream_count`, `writers`, the adapter's output tasks, and the workers that close a response body |
+| `open_stream_count`, both roles | Observers, probes and the soak | The number of those streams |
 | `cancel_processing`, `output_tasks`, both roles | `Resource` | The adapter's, over streams whose cancellation or output task is still live, including ones the engine already removed |
 | `reader_task`, both roles | `Resource` | The adapter's reader task, which outlasts the engine's `reader` until the end is decided, as today's reader does |
 | `final_goaway`, `goaway_received?`, both roles | `Resource` | `goaway` and `flush`; `goaway_received` |
@@ -432,8 +433,8 @@ The seam keeps three properties:
   phase 0a lists, and reads `Protocol::HTTP::Response` bodies the way
   `ResponseOutput` does today (`connection.rb:597-603, 646-678`): a
   passthrough body that ends normally gets END_STREAM before it closes; a
-  body that fails closes before the stream is reset; streaming bodies keep
-  async-http's order.
+  body that fails closes before the stream is reset. No host passes a
+  streaming body on ([2b, part 2](#phases-2a-and-2b-server-parity)).
 - **Specs talk to the seam.** A spec that needs engine internals asserts on
   seam state (stream state, outcome, window, queue depth) through a small
   spec-only probe, not on instance variables.
@@ -905,10 +906,17 @@ to debit. Credit waiters wake on stream credit, connection credit, a SETTINGS
 change, the end of their stream and connection failure; each rechecks under
 the guard. The credit timer expires only a wait that has no credit: a writer
 with credit that is queued for the guard is bounded by the frame write timeout
-instead, which is #350's distinction. Empty DATA with END_STREAM needs no
-credit (§6.9.1). `SETTINGS_INITIAL_WINDOW_SIZE` changes apply to every
-stream's send window, which may go negative (§6.9.2); the reader applies them,
-and writers only read windows under the guard.
+instead, which is #350's distinction. One timer spans a frame's waits
+(`Timing::Bound`): it starts at the first moment without credit, runs on when a
+sibling takes the credit first, and stops once the frame has its turn. If it
+expires while the writer is queued for the guard without credit, it raises into
+that writer. That is the one place where the engine raises into a fiber, and it
+is safe because the writer is marked as queued only until it gets the guard. If
+credit is there at the expiry, the writer goes on, and times out at once if it
+then loses that credit. An expiry looks only at its own writer. Empty DATA
+with END_STREAM needs no credit (§6.9.1). `SETTINGS_INITIAL_WINDOW_SIZE`
+changes apply to every stream's send window, which may go negative (§6.9.2);
+the reader applies them, and writers only read windows under the guard.
 
 **Write scheduling stays the single FIFO frame guard.** One `Async::Semaphore`
 serializes frame writes, as `Connection#synchronize` does
@@ -1049,7 +1057,8 @@ What is left to try, by what it could give:
   the handling of a failed write rely on.
 - Probe less often once the windows no longer grow: 1 to 2 points, but it departs
   from grpc-go's rule.
-- Let the adapter stop counting at the first open stream: about 1 point.
+- Let the adapter stop counting at the first open stream: about 1 point. Built
+  since, in part 2 of [phase 2b](#phases-2a-and-2b-server-parity).
 
 These would probably not close the gap for Connect, so the margin itself may need a
 decision before [phase 4](#phase-4-gono-go-and-the-server-flip).
@@ -1155,7 +1164,7 @@ trade-off, recorded under [risks](#risks).
 | `ControlWriter`, `WriteWatchdog` | Control path, write deadlines | Generic versions in the engine gem: today both call `Resource` directly (`server_upkeep.rb:33-140, 234-340`). Built in phase 1b as one `WriteWatchdog` that times frame writes and the control queue, and ends the connection when its `wait` returns |
 | `ServerUpkeep`, `KeepaliveMonitor` | Idle, age, drain and PING policy | Stay in connectrpc-async, through the seam |
 | `Resource` | Retirement | Unchanged, through the seam |
-| `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset; streaming bodies keep async-http's order |
+| `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset. Streaming bodies would keep async-http's order, but no host passes one on (2b, part 2) |
 | protocol-http `Request`, `Response`, bodies | Rack fallback, Falcon middleware, `Application` | Unchanged types, built by the adapter; the engine API does not use them |
 
 Units that move into the engine gem are copied there in the phase that needs
@@ -2382,15 +2391,13 @@ behind the seam.
   - After a peer's GOAWAY on a connection with no open streams, both engines
     close at once. The owned one sends its own GOAWAY first
     ([below](#phases-2a-and-2b-server-parity)).
-- **Not done (phase 2b):** the Rack fallback's delivery order, HEAD and its body
-  close, and gRPC-Web. Raw-first retirement beyond abort came in part 1 of
-  [phase 2b](#phases-2a-and-2b-server-parity). Receive window growth,
+- **Not done (phase 2b):** gRPC-Web. Raw-first retirement beyond abort came in
+  part 1 of [phase 2b](#phases-2a-and-2b-server-parity), and the Rack fallback's
+  delivery order, HEAD and body timeouts in part 2. Receive window growth,
   two-phase drains, `ServerKeepalive` enforcement, `control_timeout`, the 100 ms
   control write and the receive window spec probes came in
   [phase 2a](#phases-2a-and-2b-server-parity).
   The gRPC field limits on outgoing heads and trailers pass their examples.
-  Body timeouts work on the write and the read, but not with today's deadline
-  and sibling rules.
 - **Evidence** (2026-12-21, Ruby 3.4.12 unless stated): the prototype set
   passes 79 of 79 on owned on 3.4.12 and 4.0.9, with the engine assertion on.
   `async:h2spec:owned`: 145 pass, 2 fail, 0 differences on both Rubies. Owned
@@ -2498,8 +2505,46 @@ behind the seam.
   - A retired connection leaves no task and no socket
     (`ended_connection_spec.rb`), after an abort during a response, a frame error
     and a peer's GOAWAY.
-- **2b, still to do:** `request_body_timeout`, `response_body_timeout`, HEAD,
-  gRPC trailers and gRPC-Web, the Rack fallback delivery order, Falcon.
+- **2b, part 2 (built): fallback bodies, HEAD and body timeouts.**
+  - A response body closes with what became of its response. After a read or a
+    write that failed, the close comes first and the reset follows. At the
+    body's end, END_STREAM or the trailers come first, and the close gets nil only
+    if they were written before any reset from the peer. Otherwise it gets, in
+    this order, the peer's reset, the retirement's error, the stream's own error,
+    or the error of that last write. The adapter reads the engine's outcome only
+    then, because a last frame that fails adds its error after `on_close` ran.
+  - The dispatch worker owns a body until its close or its output task starts, so
+    a body closes once on every path. A HEAD response's body closes on the worker,
+    after the head is built and before HEADERS. A close on the worker counts among
+    `writer_tasks`, so retirement interrupts one that defers its cancel.
+  - An output that resets its own stream, as after a timeout, is not cancelled for
+    it. The body's close can take its time, and holds the admission slot.
+  - `response_body_timeout` follows today's rules through the engine's
+    `Timing::Bound` ([D4](#d4-flow-control-and-write-scheduling)).
+    `request_body_timeout` already did. The adapter now records that timeout
+    before it resets the stream, whose listeners can read the body.
+  - Streaming bodies (`stream?`) have no path of their own: **no host would reach
+    it, on either engine**. `ServerSession` wraps every HTTP/2 response's body in
+    a `CompletionBody`, whose `stream?` is false. So a Rack streaming body is read
+    through `read`, where protocol-http queues what the body writes without a
+    limit: on both engines, one whose client took 5 bytes wrote 1,000,000. If the
+    host starts to pass `stream?` on, the adapter needs that path.
+  - The host asks `open_streams?`, which stops at the first open stream, in place
+    of `open_stream_count.zero?`. With 100 open streams the check takes 0.7 µs
+    instead of 7.1 µs, and with one 0.7 µs instead of 0.5 µs (Ruby 3.4.12).
+  - Client-visible or application-visible differences from today's engine:
+    - A NO_ERROR reset closes an unsent body with a `StreamError` of that code,
+      not STREAM_CLOSED (`peer-reset-code`, approved by Jim, 2026-12-22).
+    - A HEAD body's close holds no frame guard, so its siblings go on meanwhile.
+    - Request content that arrives in the same reactor turn as the
+      `request_body_timeout` expires still counts, before the reader resumes.
+      Today the timer wins. Kept, as the engine always looks at what a wait is
+      ready for first.
+    - If a reset comes after END_STREAM was written, while the request is still
+      open and the body's close still runs, the call counts as completed. Today it
+      counts as aborted, though the body's close got no error either way.
+- **2b, still to do:** gRPC-Web, Falcon, and the rows of the work list below that
+  still have examples left.
 - **Evidence:** the full Async and Falcon suites, including the #350 timer
   cases (`server_data_credit_spec.rb:139, 159`) and its retirement example,
   conformance and Go interop on both engines in CI after 2b; the owned lanes
@@ -2549,8 +2594,8 @@ behind the seam.
   | 2a, done | Two-phase drains | 13 | 0 | |
   | 2a, done | The too_many_pings GOAWAY of a read goes out in the same control write as the ACKs | 1 | 0 | |
   | 2a, done | Keepalive's `control_timeout` and the 100 ms control write | 10 | 0 | |
-  | 2b | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 14 | 3 | `server_data_credit_spec.rb` (2), `server_keepalive_spec.rb` |
-  | 2b | Rack fallback delivery and close errors, HEAD | 10 | 9 | `fallback_delivery_window_spec.rb` (6), `fallback_close_retirement_spec.rb` (2), `host_fallback_spec.rb` |
+  | 2b, done | Body timeouts with today's deadlines and sibling rules, the #350 timer cases | 14 | 0 | |
+  | 2b, done | Rack fallback delivery and close errors, HEAD | 10 | 0 | |
   | 2b, done | Retirement beyond abort | 13 | 0 | |
   | 2b, done | A writer that enters after retirement | 4 | 0 | |
   | 2b, done | Admission at HEADERS | 2 | 0 | |
@@ -2565,11 +2610,16 @@ behind the seam.
   retirement and one admission example. The body timeout examples depend neither
   on the shorter control bounds nor on the control writer waking before the
   watchdog, as two perturbations show. Which part of 2a fixed them was not
-  isolated, so 2b still has to check the deadlines and sibling rules themselves.
+  isolated. Part 2 of 2b checked the deadlines and sibling rules themselves.
 
   Part 1 of 2b fixed the 13 that were left of its three rows, and one of the
   fallback's: a body cut off by a lost connection now closes with that error. 24
-  are left, the same ones on both Rubies.
+  were left, the same ones on both Rubies.
+
+  Part 2 fixed the 12 of the body timeout and fallback rows, and adds two shared
+  examples, which pass on both engines. Of the set's 895 examples 12 still fail, the
+  same ones on both Rubies: the rows above with examples left. The prototype set
+  passes 296 of 296 on 3.4.12 and 4.0.9.
 
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC
@@ -2580,12 +2630,12 @@ behind the seam.
   - `fallback_delivery_window_spec.rb:371` (4 examples): a reset read while
     a stream's END_STREAM DATA or trailers flush leaves the engine's
     outcome `:complete`, decided when END_STREAM was committed, so the
-    body's close gets nil instead of the reset. The Rack body's close gets the
-    reset, as today; a later part of 2b builds it.
+    body's close got nil instead of the reset. The Rack body's close gets the
+    reset, as today. Part 2 built it.
   - `host_fallback_spec.rb:173`: the adapter reports a peer's NO_ERROR reset
     of an unsent body as code 0, the code that the peer sent; today's engine
-    reports STREAM_CLOSED (5). An approved change of the owned engine; a later
-    part of 2b adapts the example.
+    reports STREAM_CLOSED (5). An approved change of the owned engine, which the
+    example states under `peer-reset-code`.
   - `support/server_keepalive_examples.rb:1989`: at HEADERS refusal the
     owned engine returns 40,000 bytes of connection credit where today's
     returns 32,768. The approved `connection-credit` change covers it.

@@ -167,7 +167,7 @@ RSpec.describe "Host native fallback" do
   # rack.response_finished callbacks, so ConnectRPC::Rack finishes aborted.
   [
     [Protocol::HTTP2::Error::CANCEL, Protocol::HTTP2::Error::CANCEL],
-    # A NO_ERROR reset closes the stream without an error of its own.
+    # A NO_ERROR reset closes the stream without an error of its own today.
     [Protocol::HTTP2::Error::NO_ERROR, Protocol::HTTP2::Error::STREAM_CLOSED]
   ].each do |code, reported|
     it "closes an unsent fallback body with an error when the client resets with code #{code} first" do
@@ -194,7 +194,7 @@ RSpec.describe "Host native fallback" do
         wait_until(task, "fallback body close") { !closes.empty? }
         expect(closes.size).to eq(1)
         expect(closes.first).to be_a(Protocol::HTTP2::StreamError)
-        expect(closes.first.code).to eq(reported)
+        expect(closes.first.code).to eq(engine_change?("peer-reset-code") ? code : reported)
       ensure
         call&.stop
         connection&.close

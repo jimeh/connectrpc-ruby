@@ -451,7 +451,7 @@ module ConnectRPC
         # Whether a client PING is one too many, decided without yielding. The
         # connection queues the PING's ACK before it reports the violation.
         def ping_violation?
-          !@violated && !!@strikes&.violation?(calls: @resource.connection.open_stream_count.positive?)
+          !@violated && !!@strikes&.violation?(calls: @resource.connection.open_streams?)
         end
 
         def acknowledged(payload)
