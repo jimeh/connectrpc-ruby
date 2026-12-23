@@ -109,7 +109,7 @@ module ConnectRPC
 
       def call_with_publication(request, publication:, lifecycle: nil, resource: nil)
         publication.on_publish do |response|
-          response.body = ::Falcon::Body::RequestFinished.new(response.body, @request_active) if response&.body
+          response.body = RequestFinished.new(response.body, @request_active) if response&.body
         end
         call_native(request, lifecycle: lifecycle, publication: publication, resource: resource)
       end
@@ -126,7 +126,7 @@ module ConnectRPC
         if response&.body && !publication
           # Empty bodies can still own completion callbacks. Preserve their
           # wire length while retaining the metric until close finishes.
-          response.body = ::Falcon::Body::RequestFinished.new(response.body, @request_active)
+          response.body = RequestFinished.new(response.body, @request_active)
           wrapped = true
         end
         response

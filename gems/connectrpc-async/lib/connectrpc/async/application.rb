@@ -150,7 +150,9 @@ module ConnectRPC
           return call(request, lifecycle: lifecycle)
         end
 
-        body = web ? Internal::GRPCWebBody.new(publication) : Internal::OutputBody.new
+        # Only the owned engine's response frames changed (docs/plans/http2-engine.md).
+        join = stream&.connection&.engine == :owned
+        body = web ? Internal::GRPCWebBody.new(publication, join: join) : Internal::OutputBody.new(join: join)
         trailers = ::Protocol::HTTP::Headers.new if grpc
         output = if web
                    Internal::GRPCWebServerOutput.new(body)
@@ -221,7 +223,7 @@ module ConnectRPC
         response = @server.call(path: path, http_method: request.method, headers: call_headers(request),
                                 input: Internal::Input.new(request.body), query: query || "", lifecycle: lifecycle,
                                 cancellation: (stream || h1)&.processing_cancellation)
-        body = response.body.empty? ? nil : [response.body]
+        body = response.body.empty? ? nil : Internal::UnaryBody.new([response.body])
         ::Protocol::HTTP::Response[response.status, Internal.fields(response.headers), body]
       ensure
         stream&.detach_cancellation

@@ -44,9 +44,10 @@ module ConnectRPC
     #   be below the initial 65,535.
     # - `control_frames`: how many frames the engine may owe the peer (SETTINGS
     #   and PING replies, resets, window updates) before the connection fails.
-    # - `frame_write_timeout`: how many seconds one frame may take to reach the
-    #   socket before the connection fails, or nil. On Linux a TCP peer that
-    #   still takes bytes gets the same time again.
+    # - `frame_write_timeout`: how many seconds one write of a stream may take to
+    #   reach the socket before the connection fails, or nil. A write is one
+    #   frame, or one DATA frame with the response's head or trailers. On Linux a
+    #   TCP peer that still takes bytes gets the same time again.
     # - `control_write_timeout`: the same for one control frame.
     # - `control_timeout`: how many seconds a control frame may take to be
     #   written from when it was queued, or nil. While it waits for a frame that

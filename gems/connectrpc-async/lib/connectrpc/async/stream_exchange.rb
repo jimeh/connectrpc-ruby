@@ -6,10 +6,16 @@ module ConnectRPC
       # One queued fragment and the output task's one in-flight fragment. Queue
       # ownership transfers before waking the producer; no wire-flush promise.
       class OutputBody < ::Protocol::HTTP::Body::Readable
+        # The size of an envelope's prefix, which core writes on its own.
+        PREFIX = 5
+
         attr_reader :queued_bytes, :maximum_queued_bytes
 
-        def initialize
-          super
+        # `join`: whether a payload is added to its envelope's prefix while that is
+        # still queued, so that they are one fragment.
+        def initialize(join: false)
+          super()
+          @join = join
           @changed = ::Async::Condition.new
           @fragment = nil
           @queued_bytes = @maximum_queued_bytes = 0
@@ -19,8 +25,13 @@ module ConnectRPC
         # Whether the producer closed its side, committing END_STREAM.
         def write_closed? = @ended
 
+        # Whether the rest can be read without waiting for the producer.
+        def complete? = @ended
+
         def write(bytes, timeout: nil)
           raise ArgumentError, "Output fragments must fit one frame" if bytes.bytesize > 16_384
+
+          return queue(@fragment.b << bytes) if joins?(bytes)
 
           expires = Internal.now + timeout if timeout
           while @fragment && !@closed && !@retired
@@ -39,9 +50,7 @@ module ConnectRPC
           raise(@error || IOError.new("Output is closed")) if @closed || @ended
           raise IOError, "HTTP/2 response ended before the request" if @retired
 
-          @fragment = bytes.dup.freeze
-          @queued_bytes = bytes.bytesize
-          @maximum_queued_bytes = [@maximum_queued_bytes, @queued_bytes].max
+          queue(bytes.dup)
           @changed.signal
           nil
         end
@@ -84,6 +93,24 @@ module ConnectRPC
           @changed.signal
           nil
         end
+
+        private
+
+        def joins?(bytes)
+          @join && !@ended && @fragment&.bytesize == PREFIX && bytes.bytesize <= 16_384 - PREFIX
+        end
+
+        def queue(fragment)
+          @fragment = fragment.freeze
+          @queued_bytes = fragment.bytesize
+          @maximum_queued_bytes = [@maximum_queued_bytes, @queued_bytes].max
+          nil
+        end
+      end
+
+      # The content of a unary Connect response, all of it there from the start.
+      class UnaryBody < ::Protocol::HTTP::Body::Buffered
+        def complete? = true
       end
 
       # Publication and processing completion are independent single-assignment
@@ -114,6 +141,7 @@ module ConnectRPC
           return if @completed
 
           @completed = true
+          @succeeded = error.nil?
           begin
             @body&.close(error) if error
           rescue StandardError => e
@@ -140,6 +168,8 @@ module ConnectRPC
         end
 
         def published? = @published
+        # Whether processing has completed, without an error.
+        def succeeded? = !!@succeeded
 
         def response
           tag, value = @head.wait
@@ -163,6 +193,10 @@ module ConnectRPC
         # Even an empty body must retain this completion boundary.
         def empty? = false
         def length = nil
+
+        # Whether the rest of an RPC's response can be read without waiting, and no
+        # error can follow it. Never for another body, such as a Rack fallback's.
+        def complete? = @publication.succeeded? && @body.respond_to?(:complete?) && @body.complete?
 
         def read
           bytes = super
@@ -212,8 +246,8 @@ module ConnectRPC
       # ALL terminal bytes wait for the original processor, including an outer
       # application's ensure. The consumer only slices already prepared bytes.
       class GRPCWebBody < OutputBody
-        def initialize(publication)
-          super()
+        def initialize(publication, **)
+          super(**)
           @publication = publication
           @terminal_offset = 0
         end

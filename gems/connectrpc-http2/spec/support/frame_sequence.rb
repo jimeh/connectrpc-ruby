@@ -304,6 +304,21 @@ module FrameSequence
       end
     end
 
+    # The first write of a head, content and an end that are given together.
+    def deliver(id, status, size, ending)
+      with(id) do |stream|
+        head = [[":status", status.to_s]] if status
+        trailers = [["x-sum", id.to_s]] if ending == :trailers
+        delivery = @model.deliver(stream, "d" * size, head: head, trailers: trailers, end_stream: ending == :end)
+        frames = @model.commit_delivery(stream, delivery)
+        next :blocked unless frames
+
+        written = frames.map { |frame| frame.is_a?(FRAMES::HeadersFrame) ? decode(frame) : frame.unpack.to_s.bytesize }
+        @model.complete(frames)
+        [written, frames.map(&:end_stream?)]
+      end
+    end
+
     def reset(id, code) = with(id) { |stream| @model.reset(stream, code) }
     def send_goaway(code) = %i[failing closed].include?(phase) ? nil : @model.goaway(code, "")
 
@@ -417,12 +432,20 @@ module FrameSequence
       return [:change_settings, { window: window, table: one(0, 99, 4096) }] if chance?(@small ? 0.15 : 0.06)
       return take(id) if chance?(@small ? 0.5 : 0.25)
 
-      case @random.rand(10)
+      case @random.rand(12)
       when 0..3 then [:respond, id, one(103, 200, 200, 204, 304, 404), chance?(0.2)]
       when 4..6 then fix_empty([:send_data, id, one(0, 1, 10, 20_000, 60_000), chance?(0.4)])
       when 7 then [:send_trailers, id, chance?(0.3)]
+      when 8..9 then delivery(id)
       else [:reset, id, one(0, 8, 2, 7)]
       end.then { |operation| @role == :client && operation.first == :respond ? open : operation }
+    end
+
+    # As with `fix_empty`, it has something to send.
+    def delivery(id)
+      status = one(nil, 103, 200, 200, 200, 204, 304)
+      size = one(0, 1, 10, 20_000, 60_000)
+      [:deliver, id, status, size, status || size.positive? ? one(nil, :end, :trailers) : one(:end, :trailers)]
     end
 
     def window = @small ? one(0, 8, 400) : one(0, 8, 400, 65_535, 100_000)
@@ -580,6 +603,6 @@ module FrameSequence
   # require, so messages_spec.rb covers its rule.
   def self.unreached(role, covered)
     kinds = %i[receive_headers receive_data receive_reset receive_window_update].product(KINDS.fetch(role))
-    [*kinds, *(:short_end if role == :server)] - covered.keys
+    [*kinds, *([:short_end, %i[deliver live]] if role == :server)] - covered.keys
   end
 end

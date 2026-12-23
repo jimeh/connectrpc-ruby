@@ -12,7 +12,7 @@ module ConnectRPC
       # What a failed read or write of the socket raises.
       ERRORS = [IOError, SystemCallError, ::OpenSSL::SSL::SSLError].freeze
 
-      # Collects a frame, and gives it to the socket in one write.
+      # Collects what is written until `flush` gives it to the socket in one write.
       class Output
         def initialize(io)
           @io = io
@@ -50,9 +50,10 @@ module ConnectRPC
       # Reads bytes and drops them. Returns nil at the end.
       def discard = @input.read_partial
 
+      # Writes a frame, or an Array of them, at once.
       def write(frame)
         done = false
-        @writer.write_frame(frame)
+        frame.is_a?(Array) ? frame.each { |one| @writer.write_frame(one) } : @writer.write_frame(frame)
         @writer.flush
         done = true
       ensure

@@ -564,9 +564,24 @@ module ConnectRPC
     end
     private_constant :ListenerApplication
 
+    # For a wrapper that only observes the close of its body: answers for that
+    # body whether the rest of an RPC's response can be read without waiting.
+    module Completeness
+      def complete? = body.respond_to?(:complete?) && body.complete?
+    end
+    private_constant :Completeness
+
+    # Falcon's wrapper, which counts an active request until its body closes.
+    class RequestFinished < ::Falcon::Body::RequestFinished
+      include Completeness
+    end
+    private_constant :RequestFinished
+
     # Upstream write ensure and cancellation can both close a body. Mark before
     # entering callbacks so a blocked rack.response_finished cannot reenter.
     class CloseOnce < ::Protocol::HTTP::Body::Wrapper
+      include Completeness
+
       def close(error = nil)
         return if @closed
 

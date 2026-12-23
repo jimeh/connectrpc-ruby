@@ -30,6 +30,8 @@ module ConnectRPC
       # Whether the request was only a head. Does not change later.
       def headers_only? = @state.headers_only?
       def outcome = @state.outcome
+      # Whether the final response head was sent, or is being written.
+      def head_sent? = @state.outgoing.phase != :head
 
       # Up to 16 KiB of content, or nil at its end. Lets the peer send as much
       # again. Content that arrived before the peer's END_STREAM is still
@@ -69,15 +71,19 @@ module ConnectRPC
       # for the peer to take more: from the first moment without credit until a
       # frame goes out, also when other streams take the credit in between. It
       # never ends the writing of a frame: see Limits#frame_write_timeout.
-      def write(bytes, end_stream: false, timeout: nil)
+      #
+      # `head` is the final response head, sent before `bytes`, and `trailers` end
+      # the response after them. What is ready of a response goes out together:
+      # the head and the trailers each share the write of the DATA frame next to
+      # them. The head does not wait for credit. What the stream does not take, such
+      # as invalid trailers, raises before anything is sent.
+      def write(bytes, head: nil, trailers: nil, end_stream: false, timeout: nil)
         Timing.check(timeout, :timeout)
         # The caller may change its string while this waits for credit, and
         # methods of its own on it could wait while a frame is committed.
         bytes = String.new(bytes).freeze
-        check { model.check_sending(@state, bytes.bytesize, end_stream) }
-        offset = 0
-        offset += write_data(bytes, offset, end_stream, timeout) while offset < bytes.bytesize
-        close_write if end_stream && bytes.empty?
+        delivery = check { model.deliver(@state, bytes, head: head, trailers: trailers, end_stream: end_stream) }
+        write_next(delivery, timeout) until delivery.done?
       end
 
       # Ends the response. A CONNECT tunnel has no trailers.
@@ -181,15 +187,13 @@ module ConnectRPC
         end
       end
 
-      # Writes one frame of `bytes` from `offset` on and returns its size. A
-      # sibling can take the connection's credit before it is this writer's turn.
-      # It then waits again, with the same bound.
-      def write_data(bytes, offset, ended, timeout) # rubocop:disable Metrics -- one loop with its bound
-        ready = -> { model.send_credit?(@state) || !@state.sending? }
+      # Makes the next write of `delivery`. A sibling can take the connection's credit
+      # before it is this writer's turn. It then waits again, with the same bound.
+      def write_next(delivery, timeout) # rubocop:disable Metrics -- one loop with its bound
+        ready = -> { delivery.free? || model.send_credit?(@state) || !@state.sending? }
         bound = nil
         loop do
-          frame = transmit(bound) { model.commit_data(@state, bytes, offset, end_stream: ended) } if ready.call
-          return frame.length if frame
+          return if ready.call && transmit(bound) { model.commit_delivery(@state, delivery) }
 
           if timeout && !bound
             bound = Timing::Bound.new(@engine.clock, timeout, &ready)

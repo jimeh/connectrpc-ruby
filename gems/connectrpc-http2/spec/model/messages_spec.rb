@@ -225,6 +225,7 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
         peer, stream = tunnel(role)
         [trailers, []].each do |fields|
           expect { peer.model.commit_trailers(stream, fields) }.to raise_error(state_error)
+          expect { peer.model.deliver(stream, "x", trailers: fields) }.to raise_error(state_error)
         end
         peer.headers(1, trailers, end_stream: true)
         expect_malformed(peer, stream)
@@ -279,6 +280,46 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
       expect(frame.unpack.getbyte(0)).to eq(0x20)
     end
 
+    # What a delivery writes, by what it is made of. Only its last frame ends
+    # the stream.
+    end_stream = { end_stream: true }
+    {
+      "a head and content" => ["ab", { head: ok }, [[:headers, 1, ok, false], [:data, 1, "ab", false]]],
+      "a head, content and the end" =>
+        ["ab", { head: ok, **end_stream }, [[:headers, 1, ok, false], [:data, 1, "ab", true]]],
+      "a head, content and trailers" =>
+        ["ab", { head: ok, trailers: trailers },
+         [[:headers, 1, ok, false], [:data, 1, "ab", false], [:headers, 1, trailers, true]]],
+      "a head and trailers" =>
+        ["", { head: ok, trailers: trailers }, [[:headers, 1, ok, false], [:headers, 1, trailers, true]]],
+      "only a head" => ["", { head: ok }, [[:headers, 1, ok, false]]],
+      "a head and the end" => ["", { head: ok, **end_stream }, [[:headers, 1, ok, true]]],
+      "content and trailers without fields" =>
+        ["ab", { head: ok, trailers: [] }, [[:headers, 1, ok, false], [:data, 1, "ab", true]]]
+    }.each do |name, (bytes, options, frames)|
+      it "puts #{name} into one write" do
+        peer = server
+        stream = peer.headers(1)
+        delivery = peer.model.deliver(stream, bytes, **options)
+        expect(peer.write(peer.model.commit_delivery(stream, delivery))).to eq(frames)
+        ended = frames.last.last
+        expect([delivery.done?, stream.outcome.end_written?]).to eq([true, ended])
+        expect(stream.outcome.result).to eq(ended ? :complete : nil)
+      end
+    end
+
+    { "the end" => [end_stream, [[:data, 1, "", true]]],
+      "trailers" => [{ trailers: trailers }, [[:headers, 1, trailers, true]]],
+      "trailers without fields" => [{ trailers: [] }, [[:data, 1, "", true]]] }.each do |name, (options, frames)|
+      it "puts #{name} alone into one write after the head" do
+        peer = server
+        stream = peer.headers(1)
+        peer.write(peer.model.commit_headers(stream, ok))
+        delivery = peer.model.deliver(stream, "", **options)
+        expect(peer.write(peer.model.commit_delivery(stream, delivery))).to eq(frames)
+      end
+    end
+
     # Each call raises, and the stream then still takes the correct one.
     {
       "content before the head" => [state_error, nil, ->(model, stream) { model.commit_data(stream, "x") }],
@@ -306,6 +347,23 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
       "empty content without END_STREAM" => [ArgumentError, 2, ->(model, stream) { model.commit_data(stream, "") }],
       "trailers with a pseudo-header field" => [ArgumentError, 0, lambda do |model, stream|
         model.commit_trailers(stream, ok)
+      end],
+      "a delivery without a head" => [state_error, nil, ->(model, stream) { model.deliver(stream, "x") }],
+      "a delivery with a second head" => [state_error, 2, ->(model, stream) { model.deliver(stream, "ab", head: ok) }],
+      "a delivery with an interim head" => [ArgumentError, nil, lambda do |model, stream|
+        model.deliver(stream, "ab", head: [%w[:status 103]])
+      end],
+      "a delivery with a malformed head" => [ArgumentError, nil, lambda do |model, stream|
+        model.deliver(stream, "ab", head: [%w[x y]])
+      end],
+      "a delivery over its head's length" => [state_error, nil, lambda do |model, stream|
+        model.deliver(stream, "abc", head: [*ok, length[2]])
+      end],
+      "a delivery that ends short" => [state_error, nil, lambda do |model, stream|
+        model.deliver(stream, "a", head: [*ok, length[2]], trailers: trailers)
+      end],
+      "a delivery with invalid trailers" => [ArgumentError, nil, lambda do |model, stream|
+        model.deliver(stream, "ab", head: ok, trailers: ok)
       end]
     }.each do |name, (error, content_length, call)|
       it "refuses #{name} and changes nothing" do

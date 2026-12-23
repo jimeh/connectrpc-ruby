@@ -32,7 +32,8 @@ module ConnectRPC
       def stream_opened(stream); end
 
       # A frame of `stream` is about to be written, for which the caller holds
-      # the write guard. Resets and window updates are not reported.
+      # the write guard. Each of the frames that share a write is reported, before
+      # the first is written. Resets and window updates are not reported.
       def stream_writing(stream, type, length); end
 
       # A `write` on `stream` is about to wait for flow-control credit. Called once

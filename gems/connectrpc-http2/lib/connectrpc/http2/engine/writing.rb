@@ -3,10 +3,12 @@
 module ConnectRPC
   module HTTP2
     class Engine
-      # Every frame goes through one first-in first-out guard, which is held for
-      # one frame or header block, so streams and control frames take turns.
+      # Every frame goes through one first-in first-out guard, so streams and
+      # control frames take turns. A turn is one write: a frame or header block, or
+      # a DATA frame together with its stream's own head and trailers.
       module Writing
-        # Writes the frame that the block commits, or nothing if it returns nil.
+        # Writes what the block commits, a frame or an Array of a stream's frames,
+        # or nothing if it returns nil. Below, that is the frame in either case.
         # `stream` is the one a caller writes on, and `bound` its Timing::Bound, which
         # may end the wait for the guard, but nothing after it.
         #
@@ -82,9 +84,12 @@ module ConnectRPC
         end
 
         def announce(frame, stream)
-          @callbacks.isolate { @observer.stream_writing(stream, frame.type, frame.length) } if @observer
+          frames = frame.is_a?(Array) ? frame : [frame]
+          if @observer
+            frames.each { |one| @callbacks.isolate { @observer.stream_writing(stream, one.type, one.length) } }
+          end
           # The model does not report this to others that write on the stream.
-          @sends.wake if frame.flag_set?(::Protocol::HTTP2::END_STREAM)
+          @sends.wake if frames.last.flag_set?(::Protocol::HTTP2::END_STREAM)
         end
 
         def launch_control(parent)

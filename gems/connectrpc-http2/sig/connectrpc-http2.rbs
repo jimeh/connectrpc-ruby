@@ -166,7 +166,8 @@ module ConnectRPC
       def read: (?timeout: Numeric?) -> String?
       def trailers: () -> fields?
       def write_headers: (fields headers, ?end_stream: bool) -> void
-      def write: (String bytes, ?end_stream: bool, ?timeout: Numeric?) -> void
+      def head_sent?: () -> bool
+      def write: (String bytes, ?head: fields?, ?trailers: fields?, ?end_stream: bool, ?timeout: Numeric?) -> void
       def write_trailers: (fields trailers) -> void
       def close_write: () -> void
       def close_read: () -> void
