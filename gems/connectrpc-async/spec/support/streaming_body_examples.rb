@@ -19,8 +19,8 @@ module StreamingBodyHelpers
   end
 
   # The most writes that can return without credit: the output holds the first
-  # chunk and one more is queued.
-  AHEAD = 2
+  # chunk and eight more are queued.
+  AHEAD = 9
 
   def streaming_client(task, body, settings: { KeepaliveClient::INITIAL_WINDOW_SIZE => 5 }, clock: nil,
                        on_close: nil, **)
@@ -227,6 +227,31 @@ RSpec.shared_examples "a streaming fallback body" do
       Array.new(3) { Async::Task.current.async { write.call } }.each(&:wait)
     end
     expect_cleanups_to_finish(3, each_writer) { |cleanup| Async::Task.current.defer_cancel(&cleanup) }
+  end
+
+  # Closing the queue wakes the write, which Async can cancel first. That wake-up
+  # would end the sleep. The clock shows whether it did.
+  it "leaves the cleanup's own waits alone after the client resets the stream" do
+    reactor do |task|
+      written = []
+      slept = []
+      body = lambda do |stream|
+        write_on(stream, written, [])
+      ensure
+        Async::Task.current.defer_cancel do
+          start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+          sleep(0.05)
+          slept << (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start)
+        end
+      end
+      streaming_client(task, body) do |client, _probe|
+        stream = open_page(client)
+        wait_for_stall(task, client, stream, written)
+        cancel_page(client, stream)
+        wait_until(task, "the end of the cleanup") { !slept.empty? }
+        expect(slept).to match([be >= 0.05])
+      end
+    end
   end
 
   # Leaves a task of the current one idle while its cleanup fails.
@@ -538,24 +563,26 @@ RSpec.shared_examples "a streaming fallback body" do
     end
   end
 
-  it "makes a thread that writes wait, and ends its write when the client resets the stream" do
+  it "makes a thread that writes wait, and ends its writes when the client resets the stream" do
     reactor do |task|
       written = []
       raised = []
       thread = nil
       body = lambda do |stream|
         thread = Thread.new do
-          write_on(stream, written, raised)
-        rescue StandardError
-          nil
+          2.times do
+            write_on(stream, written, raised)
+          rescue StandardError, Async::Cancel # which the join would raise in the example's task
+            nil
+          end
         end
       end
       streaming_client(task, body) do |client, probe|
         stream = open_page(client)
         wait_for_stall(task, client, stream, written)
         cancel_page(client, stream)
-        wait_until(task, "the end of the thread's write") { raised.any? && !probe.closes.empty? }
-        expect(raised).to eq([Protocol::HTTP::Body::Writable::Closed])
+        wait_until(task, "the end of the thread's writes") { raised.size == 2 && !probe.closes.empty? }
+        expect(raised).to eq([Protocol::HTTP::Body::Writable::Closed] * 2)
       ensure
         thread&.kill&.join
       end

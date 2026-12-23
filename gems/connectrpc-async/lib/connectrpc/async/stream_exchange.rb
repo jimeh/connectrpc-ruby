@@ -1,5 +1,7 @@
 # frozen_string_literal: true
 
+require "English"
+
 module ConnectRPC
   module Async
     module Internal
@@ -213,37 +215,101 @@ module ConnectRPC
       # The response of a fallback application whose body streams: one that writes
       # to a stream it is called with, as a Rack body without `each` does.
       # protocol-http runs such a body from its `read` and queues what it writes
-      # without a limit. Here a write waits until the output took the one before
-      # it, so that the body writes as fast as its client reads.
+      # without a limit. Here a write waits while eight chunks are queued, so that
+      # the body writes as fast as its client reads.
       class StreamingBody < ::Protocol::HTTP::Body::Wrapper
-        # At most one chunk waits here. A thread can write, too.
+        # Lets the wake-ups that a fiber is still due pass, by coming after them.
+        # Whoever interrupts a wait that has just been woken leaves one behind, which
+        # would end the fiber's next wait: a sleep returns, and a wait for a process
+        # never does.
+        class Wakeups
+          def self.flush = ::Fiber.current_scheduler && new.flush
+
+          def initialize = @fiber = ::Fiber.current
+
+          # Another interruption that comes meanwhile takes the place of the first,
+          # unless that is a cancellation.
+          def flush
+            interruption = $ERROR_INFO
+            ::Fiber.scheduler.push(self)
+            begin
+              ::Fiber.scheduler.transfer until @passed
+            rescue ::Async::Cancel, StandardError => e
+              interruption = e unless interruption.is_a?(::Async::Cancel)
+              retry
+            end
+            raise interruption if interruption
+          end
+
+          # The scheduler's side, which takes this for a fiber.
+          def alive? = @fiber.alive?
+
+          def transfer
+            @passed = true
+            @fiber.transfer
+          end
+        end
+        private_constant :Wakeups
+
+        # A few chunks wait here, since each change between a thread that writes and
+        # the output can take 100 ms beside a busy thread.
         class Queue < ::Protocol::HTTP::Body::Writable
+          CHUNKS = 8
+
           def initialize
-            super(queue: @slot = Thread::SizedQueue.new(1))
+            super(queue: @slots = Thread::SizedQueue.new(CHUNKS))
+            @leaving = Thread::Mutex.new
           end
 
           # What was written before an error is still read.
           def read
-            chunk = @slot.pop
+            chunk = @slots.pop
             raise @error if chunk.nil? && @error
 
             chunk
           end
 
-          # The writer may reuse its buffer, as IO.copy_stream does. After a
-          # cancellation, a write that waited fails, so that whoever waits for its
-          # task does not go on as if it had succeeded. A later write raises the
-          # cancellation, as protocol-http has it: that write may be in a cleanup, and
-          # Async goes on to the tasks below one that ends cancelled.
+          # The writer may reuse its buffer, as IO.copy_stream does.
           def write(chunk)
-            super(chunk.dup)
+            raise ended if closed?
+
+            waiting = true
+            @slots.push(chunk.dup)
+            waiting = false
           rescue ClosedQueueError
-            raise @error.is_a?(StandardError) ? @error : Closed
+            waiting = false
+            raise failed
+          ensure
+            leave if waiting
           end
 
           def close_write(error = nil)
             @error ||= error
             super
+          end
+
+          private
+
+          # What a write raises that waited for the end. After a cancellation it
+          # fails, so that whoever waits for its task does not go on as if it had
+          # succeeded.
+          def failed = @error.is_a?(StandardError) ? @error : Closed
+
+          # What a later write raises. In a task that is the cancellation, as
+          # protocol-http has it: the write may be in a cleanup, and Async goes on to
+          # the tasks below one that ends cancelled.
+          def ended = @error && ::Async::Task.current? ? @error : failed
+
+          # Each read wakes one write that waits. If that one is interrupted instead,
+          # it has to wake another, or the rest wait beside an empty queue. A larger
+          # limit is what wakes one, if no other thread has set it already. That one
+          # waits again if the queue is full.
+          def leave
+            @leaving.synchronize do
+              @slots.max = CHUNKS + 1
+              @slots.max = CHUNKS
+            end
+            Wakeups.flush
           end
         end
         private_constant :Queue

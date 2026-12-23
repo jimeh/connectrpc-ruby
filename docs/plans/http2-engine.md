@@ -2663,7 +2663,7 @@ behind the seam.
     `request_body_timeout` already did. The adapter now records that timeout
     before it resets the stream, whose listeners can read the body.
   - Streaming bodies (`stream?`) have no path of their own on either engine. The
-    session's `StreamingBody` runs one with a queue of one chunk, and the output
+    session's `StreamingBody` runs one with a queue of eight chunks, and the output
     reads it through `read` like any other body (#393, 2026-12-23). Until then
     protocol-http ran the body from its `read` and queued what it wrote without a
     limit: one whose client took 5 bytes wrote 1,000,000.
@@ -2672,6 +2672,15 @@ behind the seam.
       It would also miss a body in an upstream wrapper that hides `stream?`, such
       as protocol-http's `Completable`, which protocol-rack uses for
       `rack.response_finished`, and would let an application's thread write frames.
+    - The queue is a `Thread::SizedQueue`, since threads write, too. It was one
+      chunk long at first. Beside a thread that keeps the CPU busy, each change
+      between a writing thread and the output takes 100 to 200 ms, so 40 chunks took
+      8.1 s with one slot and 1.0 s with eight. Jim chose eight (2026-12-23).
+    - A read wakes one write. If that write is interrupted before it runs,
+      `SizedQueue` wakes no other, and the fiber's next wait ends at once, because
+      its wake-up is still due. So an interrupted write raises the queue's limit for
+      a moment, which wakes another write, and lets its own wake-up pass before it
+      goes on.
     - An output that ends early closes the queue, so that a write that waits raises,
       before it runs the body's close, which may wait for the writer. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's

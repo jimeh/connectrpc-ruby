@@ -207,20 +207,24 @@ Since 0.5.9, a fallback body that streams, one that writes to a stream it is
 called with, writes only as fast as the client reads. This covers a Rack body
 without `each` behind protocol-rack's adapter and
 `Protocol::HTTP::Body::Streamable`, also inside protocol-http body wrappers. A
-write waits until the output has taken the chunk before it, so apart from what
-the client gave credit for, the Host holds at most two chunks and the one whose
-write waits. Before 0.5.9 such a body could write its whole response into
-memory. The other rules above hold for it too:
+write waits while eight chunks are queued. A response whose client has stopped
+reading therefore costs up to nine chunks, the queued ones and the one being
+sent, and one more for each write that waits. A body that writes 16 KiB at a time
+holds 160 KiB, and 128 such responses, the default `max_requests`, hold 20 MiB.
+The Host does not limit the size of a chunk, so write large data in pieces.
+Before 0.5.9 such a body could write its whole response into memory. The other
+rules above hold for it too:
 
 - The response can end before the body does, because the client resets the stream
-  or leaves, `response_body_timeout` expires or the connection retires. A write
-  that waits, in a task or a thread, then raises the error that ended the response,
-  or `Protocol::HTTP::Body::Writable::Closed` after a cancellation. This comes
-  before the body's `close` and the callbacks, which may wait for the writer. A
-  later write raises that error, too, or `Async::Cancel`, which is no
-  `StandardError`, after a cancellation, as before 0.5.9. Async also cancels the
-  task of `call`, and then the tasks that it started, except transient ones, each
-  when its parent has ended.
+  or leaves, `response_body_timeout` expires or the connection retires. Async then
+  cancels the task of `call`, and after it the tasks that it started, except
+  transient ones, each when its parent has ended. A write that waits, and any later
+  one, raises. In a task that is usually `Async::Cancel`, which is no
+  `StandardError`, so release what the body holds in an `ensure`, not a `rescue`.
+  It can also be the error that ended the response, or
+  `Protocol::HTTP::Body::Writable::Closed` if the body's `close` or a callback
+  waits, since a write that waits is ended before those run. A thread's write
+  raises that error, or `Closed` after a cancellation.
 - That cancellation can reach a task whose write has raised, and interrupt a
   cleanup that itself waits, such as one that unsubscribes over the network. Run
   such a cleanup in `Async::Task.current.defer_cancel { ... }`.
@@ -235,7 +239,7 @@ memory. The other rules above hold for it too:
   gives no credit for that, `response_body_timeout` ends the response. Before
   0.5.9 the client waited for its end. A body that closes its stream has ended its
   response: a write that still waits in another task raises, and an error that comes
-  later does not reach the client.
+  later reaches the client only if the end of the response was not yet sent.
 - `call` may return with its stream open, and a task or a thread can go on
   writing. The Host cannot tell when such a writer gives up, so the response, and
   its slot, stay open until the writer closes the stream, the client resets it or

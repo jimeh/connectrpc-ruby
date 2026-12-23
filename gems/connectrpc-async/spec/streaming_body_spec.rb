@@ -68,4 +68,92 @@ RSpec.describe "Host streaming fallback body" do
       end
     end
   end
+
+  # Here the example reads the body, in place of the output, to choose what
+  # happens between a read and the write that it wakes.
+  describe "several writes that wait" do
+    let(:slots) { StreamingBodyHelpers::AHEAD - 1 }
+    let(:writers) { [] }
+
+    # Yields the number of each write for a writer to be started, and returns the
+    # body once the queue is full and the rest of the writes wait.
+    def full_body(task, count, waiting)
+      started = Async::Promise.new
+      call = lambda do |stream|
+        stream.write("start")
+        started.wait
+        count.times { |i| writers << yield(stream, i.to_s) }
+      end
+      streaming = Protocol::HTTP::Body::Streamable::ResponseBody.new(call, nil)
+      body = AsyncHelpers::INTERNAL::StreamingBody.bound(Protocol::HTTP::Response[200, {}, streaming]).body
+      expect(body.read).to eq("start")
+      started.resolve(true)
+      wait_until(task, "the writes") { writers.size == count && writers.drop(slots).all?(&waiting) }
+      body
+    end
+
+    def expect_all_to_go_on(task, body)
+      reader = task.async { loop { body.read } }
+      wait_until(task, "the other writes") { writers.none?(&:alive?) }
+    ensure
+      reader&.stop
+    end
+
+    # Each read wakes the write that has waited longest, which is stopped then.
+    it "go on after as many tasks as the queue holds were stopped when their turn came" do
+      reactor do |task|
+        body = full_body(task, (3 * slots) + 2, :alive?) do |stream, chunk|
+          Async::Task.current.async { stream.write(chunk) }
+        end
+        slots.times do
+          body.read
+          writers.find(&:alive?).tap(&:stop).wait
+        end
+        expect_all_to_go_on(task, body)
+      ensure
+        body&.close
+      end
+    end
+
+    # Reading the queue empty wakes all but two of the writes.
+    it "go on when all threads whose turn has come are interrupted" do
+      reactor do |task|
+        body = full_body(task, (2 * slots) + 2, ->(thread) { thread.status == "sleep" }) do |stream, chunk|
+          Thread.new do
+            stream.write(chunk)
+          rescue StandardError
+            nil
+          end
+        end
+        slots.times { body.read }
+        writers[slots, slots].each { |thread| thread.raise("interrupted") }
+        expect_all_to_go_on(task, body)
+      ensure
+        body&.close
+        writers.each { |thread| thread.kill.join }
+      end
+    end
+
+    it "end cancelled when a cancellation follows another interruption" do
+      reactor do |task|
+        went_on = []
+        fibers = []
+        body = full_body(task, slots + 1, :alive?) do |stream, chunk|
+          Async::Task.current.async do
+            fibers << Fiber.current
+            stream.write(chunk)
+          rescue IOError
+            went_on << chunk
+          end
+        end
+        body.read
+        Fiber.scheduler.raise(fibers.last, IOError, "interrupted")
+        writers.last.stop
+        writers.last.wait
+        expect([writers.last.cancelled?, went_on]).to eq([true, []])
+      ensure
+        body&.close
+      end
+    end
+  end
 end

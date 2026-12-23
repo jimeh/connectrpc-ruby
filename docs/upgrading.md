@@ -27,16 +27,15 @@ The [changelog](../CHANGELOG.md) lists every change.
   is nil, after a Rack fallback's `rack.input` read failed, unless the
   application closed the input.
 - On the Async `Host` and Falcon, a Rack streaming body, one without `each`, now
-  waits in `stream.write` while the client does not read, instead of queueing its
-  whole response in memory. When the response ends first, because its client goes
-  away or `response_body_timeout` expires, a write that waits raises, and the
-  body's task is cancelled. Release what the body holds in an `ensure`, inside
-  `Async::Task.current.defer_cancel { ... }` if that has to wait, and close the
-  stream only after the last write. A body
-  that raises now fails its response, with `RST_STREAM(INTERNAL_ERROR)` over
-  HTTP/2 and a closed connection over HTTP/1.1. Previously the client waited for
-  the rest, or got a response that looked complete if the body closed its stream
-  in an `ensure`. See
+  waits in `stream.write` once eight chunks are queued for a client that does not
+  read, instead of queueing its whole response in memory. When the response ends
+  first, because its client goes away or `response_body_timeout` expires, a write
+  that waits raises, and the body's task is cancelled. Release what the body holds
+  in an `ensure`, inside `Async::Task.current.defer_cancel { ... }` if that has to
+  wait, and close the stream only after the last write. A body that raises now
+  fails its response, with `RST_STREAM(INTERNAL_ERROR)` over HTTP/2 and a closed
+  connection over HTTP/1.1. Previously the client waited for the rest, or got a
+  response that looked complete if the body closed its stream in an `ensure`. See
   [Fallback application](../gems/connectrpc-async/README.md#fallback-application).
 
 ### Fixes

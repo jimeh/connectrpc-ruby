@@ -126,6 +126,33 @@ RSpec.describe "Rack streaming body" do
       end
     end
 
+    # HTTP/1 closes the body without the cancellation that ended the response.
+    it "ends the late write of a thread after the host closed" do
+      reactor do
+        late = Thread::Queue.new
+        thread = nil
+        body = lambda do |stream|
+          stream.write("part")
+          thread = Thread.new do
+            late.pop
+            stream.write("late")
+          rescue StandardError, Async::Cancel => e
+            e.class
+          end
+        end
+        falcon(rack_app: streaming_app(body, StreamingBodyHelpers::Probe.new([], [], nil))) do |host, origin|
+          page(origin) do |response|
+            expect(response.body.read).to eq("part")
+            host.close(grace: 0.05)
+            late.push(true)
+            expect(thread.value).to eq(Protocol::HTTP::Body::Writable::Closed)
+          end
+        end
+      ensure
+        thread&.kill&.join
+      end
+    end
+
     it "leaves the buffer of a write to the body, as IO.copy_stream needs" do
       reactor do
         body = lambda do |stream|
