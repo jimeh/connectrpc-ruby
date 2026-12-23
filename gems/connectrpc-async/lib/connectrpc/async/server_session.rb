@@ -487,7 +487,7 @@ module ConnectRPC
             end
             application_work = work
             work = -> { lifecycle.send(:with_processing_completion, &application_work) } if lifecycle && publication
-            result = lifecycle ? lifecycle.activate(&work) : work.call
+            result = Internal::StreamingBody.bound(lifecycle ? lifecycle.activate(&work) : work.call, request.body)
             publication.publish(result) if publication && !publication.published?
             returned = result unless publication
             nil

@@ -609,6 +609,7 @@ files:
     engine: any
     except:
       - { match: "Direct streaming SPI cancellation composition arbitrates", role: none, peer: none, engine: none }
+  streaming_body_spec.rb: { role: server, peer: raw, engine: any }
   streaming_spec.rb: { role: both, peer: own, engine: any }
   task_retention_spec.rb:
     role: both

@@ -203,6 +203,33 @@ that waits there for another response on the same connection to finish stalls,
 because that response needs the guard to write END_STREAM, and the connection's
 other streams stall with it.
 
+Since 0.5.9, a fallback body that streams, one that writes to a stream it is
+called with, writes only as fast as the client reads. This covers a Rack body
+without `each` behind protocol-rack's adapter and
+`Protocol::HTTP::Body::Streamable`, also inside protocol-http body wrappers. A
+write waits until the output has taken the chunk before it, so apart from what
+the client gave credit for, the Host holds at most two chunks and the one whose
+write waits. Before 0.5.9 such a body could write its whole response into
+memory. The other rules above hold for it too:
+
+- A waiting write ends with the response. When the client resets the stream or
+  the connection retires, the body's task is cancelled. A reset cancels it once,
+  after its `close` and the callbacks have run, so a `close` that waits for `call`
+  to return stalls until the connection retires.
+  `response_body_timeout` applies as for any fallback response, and the write
+  then raises its error, an `IOError`. A write from another task or a thread
+  raises the error that ended the response, or
+  `Protocol::HTTP::Body::Writable::Closed` after a cancellation.
+- The admission slot is held until the body's `call` has returned, also when that
+  is after its `close`.
+- A body that raises resets its stream with `INTERNAL_ERROR`, and its `close` gets
+  the error, also if it closed its stream while the error passed. Before 0.5.9
+  the client then got a response that looked complete, or waited for its end.
+- `call` may return with its stream open, and a task or a thread can go on
+  writing. The Host cannot tell when such a writer gives up, so the response, and
+  its slot, stay open until the writer closes the stream, the client resets it or
+  the connection retires.
+
 The fallback inherits the Host's HTTP/2-only listener, so it serves only
 HTTP/2 clients: h2c with prior knowledge, or TLS with ALPN `h2`. For example,
 one Host can serve RPCs and Prometheus metrics:

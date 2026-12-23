@@ -26,6 +26,15 @@ The [changelog](../CHANGELOG.md) lists every change.
   HTTP/1.1 connection stayed open until `idle_timeout`, or without limit if that
   is nil, after a Rack fallback's `rack.input` read failed, unless the
   application closed the input.
+- On the Async `Host` and Falcon, a Rack streaming body, one without `each`, now
+  waits in `stream.write` while the client does not read, instead of queueing its
+  whole response in memory. A write can therefore raise when the response ends
+  first: when its client goes away or `response_body_timeout` expires. Release
+  what the body holds in an `ensure`. A body that raises now fails its response,
+  with `RST_STREAM(INTERNAL_ERROR)` over HTTP/2 and a closed connection over
+  HTTP/1.1. Previously the client waited for the rest, or got a response that
+  looked complete if the body closed its stream in an `ensure`. See
+  [Fallback application](../gems/connectrpc-async/README.md#fallback-application).
 
 ### Fixes
 

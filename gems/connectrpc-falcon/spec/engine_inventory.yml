@@ -198,6 +198,12 @@ files:
       - { match: "signals a sibling and completes retirement", role: both, peer: own }
       - { match: "shares connection retirement across overlapping drains", role: both, peer: own }
   stream_interceptors_spec.rb: { role: none, peer: none, engine: none }
+  streaming_body_spec.rb:
+    role: server
+    peer: raw
+    engine: any
+    except:
+      - { match: "over Falcon's HTTP/1.1", role: none, peer: none, engine: none }
   streaming_spec.rb: { role: both, peer: own, engine: any }
   task_retention_spec.rb: { role: none, peer: none, engine: none }
   teardown_outcome_spec.rb: { role: none, peer: none, engine: none }

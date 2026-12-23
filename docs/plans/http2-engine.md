@@ -435,8 +435,8 @@ The seam keeps three properties:
   phase 0a lists, and reads `Protocol::HTTP::Response` bodies the way
   `ResponseOutput` does today (`connection.rb:597-603, 646-678`): a
   passthrough body that ends normally gets END_STREAM before it closes; a
-  body that fails closes before the stream is reset. No host passes a
-  streaming body on ([2b, part 2](#phases-2a-and-2b-server-parity)).
+  body that fails closes before the stream is reset. A Rack streaming body is
+  read like any other ([2b, part 2](#phases-2a-and-2b-server-parity)).
 - **Specs talk to the seam.** A spec that needs engine internals asserts on
   seam state (stream state, outcome, window, queue depth) through a small
   spec-only probe, not on instance variables.
@@ -1271,7 +1271,7 @@ operator can end the slow-body slot exhaustion (F4) with
 | `ControlWriter`, `WriteWatchdog` | Control path, write deadlines | Generic versions in the engine gem: today both call `Resource` directly (`server_upkeep.rb:33-140, 234-340`). Built in phase 1b as one `WriteWatchdog` that times frame writes and the control queue, and ends the connection when its `wait` returns |
 | `ServerUpkeep`, `KeepaliveMonitor` | Idle, age, drain and PING policy | Stay in connectrpc-async, through the seam |
 | `Resource` | Retirement | Unchanged, through the seam |
-| `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset. Streaming bodies would keep async-http's order, but no host passes one on (2b, part 2) |
+| `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset. Streaming bodies are read as passthrough ones, so they have the same order (2b, part 2) |
 | protocol-http `Request`, `Response`, bodies | Rack fallback, Falcon middleware, `Application` | Unchanged types, built by the adapter; the engine API does not use them |
 
 Units that move into the engine gem are copied there in the phase that needs
@@ -2662,12 +2662,18 @@ behind the seam.
     `Timing::Bound` ([D4](#d4-flow-control-and-write-scheduling)).
     `request_body_timeout` already did. The adapter now records that timeout
     before it resets the stream, whose listeners can read the body.
-  - Streaming bodies (`stream?`) have no path of their own: **no host would reach
-    it, on either engine**. `ServerSession` wraps every HTTP/2 response's body in
-    a `CompletionBody`, whose `stream?` is false. So a Rack streaming body is read
-    through `read`, where protocol-http queues what the body writes without a
-    limit: on both engines, one whose client took 5 bytes wrote 1,000,000. If the
-    host starts to pass `stream?` on, the adapter needs that path.
+  - Streaming bodies (`stream?`) have no path of their own on either engine. The
+    session's `StreamingBody` runs one with a queue of one chunk, and the output
+    reads it through `read` like any other body (#393, 2026-12-23). Until then
+    protocol-http ran the body from its `read` and queued what it wrote without a
+    limit: one whose client took 5 bytes wrote 1,000,000.
+    - Passing `stream?` and `call` on would have needed a path in the owned
+      adapter, and changes to today's, whose streaming path never closes the body.
+      It would also miss a body in an upstream wrapper that hides `stream?`, such
+      as protocol-http's `Completable`, which protocol-rack uses for
+      `rack.response_finished`, and would let an application's thread write frames.
+    - The body's fiber is a child of the output task, so `dispatch_finished?`
+      waits for it, and the admission slot with it.
   - The host asks `open_streams?`, which stops at the first open stream, in place
     of `open_stream_count.zero?`. With 100 open streams the check takes 0.7 µs
     instead of 7.1 µs, and with one 0.7 µs instead of 0.5 µs (Ruby 3.4.12).
@@ -2839,8 +2845,8 @@ behind the seam.
 
   Two bounds were left to judge. [Phase 3](#phase-3-hardening-on-the-owned-engine)
   kept the first and did not take up the second. Unwritten 431s are bounded only by
-  `Limits#control_frames`, and a Rack streaming body has no limit on what it
-  queues, on either engine.
+  `Limits#control_frames`. A Rack streaming body had no limit on what it queues, on
+  either engine, which #393 fixed.
 
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC

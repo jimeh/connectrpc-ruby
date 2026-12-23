@@ -210,6 +210,120 @@ module ConnectRPC
         end
       end
 
+      # The response of a fallback application whose body streams: one that writes
+      # to a stream it is called with, as a Rack body without `each` does.
+      # protocol-http runs such a body from its `read` and queues what it writes
+      # without a limit. Here a write waits until the output took the one before
+      # it, which in turn waits for the client's flow-control credit.
+      class StreamingBody < ::Protocol::HTTP::Body::Wrapper
+        # At most one chunk waits here. A thread can write, too.
+        class Queue < ::Protocol::HTTP::Body::Writable
+          # The fiber that runs the body.
+          attr_writer :fiber
+
+          def initialize = super(queue: Thread::SizedQueue.new(1))
+
+          def fiber_writing? = !!@fiber_writing
+
+          # A write that the end interrupts fails as a later one does.
+          def write(chunk)
+            own = Fiber.current.equal?(@fiber)
+            @fiber_writing = true if own
+            super
+          rescue ClosedQueueError
+            retry
+          ensure
+            @fiber_writing = false if own
+          end
+        end
+        private_constant :Queue
+
+        # Returns the response, with its body wrapped if it is one that streams,
+        # also below the wrappers of middleware, which hide `stream?` and `call`.
+        def self.bound(response, input)
+          streaming = response&.body
+          streaming = streaming.body while streaming.is_a?(::Protocol::HTTP::Body::Wrapper)
+          if streaming.is_a?(::Protocol::HTTP::Body::Streamable::Body)
+            response.body = new(response.body, streaming, input)
+          end
+          response
+        end
+
+        def initialize(body, streaming, input)
+          super(body)
+          @streaming = streaming
+          @input = input
+          @queue = queue = Queue.new
+          streaming.define_singleton_method(:read) { queue.read }
+        end
+
+        def read
+          start unless @started
+          super
+        end
+
+        # A write that still waits ends first, as the application's own close and
+        # its callbacks may wait for whoever writes.
+        def close(error = nil)
+          @started = true
+          cancelled = cancels_write?(error)
+          end_writes(error) unless cancelled
+          super
+        ensure
+          # Last, as starting a task yields, and retirement can interrupt that.
+          end_writes_after_output if cancelled
+        end
+
+        private
+
+        # Later writes raise `error`, and so does the output's next read. Neither
+        # gets a cancellation this way: it is another task's, and a writer may be
+        # a thread.
+        def end_writes(error)
+          error = Queue::Closed.new("Response body has ended") unless error.is_a?(StandardError)
+          @ended = error
+          @queue.close_write(error)
+        end
+
+        # Whether the body's own write waits, and the cancellation of the output
+        # task, whose child the body is, will interrupt it. Ending that write here
+        # as well would interrupt the body's cleanup.
+        def cancels_write?(error)
+          error.is_a?(::Async::Cancel) && @queue.fiber_writing? && @output.equal?(::Async::Task.current?)
+        end
+
+        # That cancellation can still miss the write: the body may defer it, or
+        # rescue it and write again, and an output whose close raises fails
+        # instead. This child started after the body, so it is cancelled after it.
+        def end_writes_after_output
+          @output.async(finished: false) do
+            @output.wait
+          rescue StandardError
+            nil
+          ensure
+            end_writes(nil)
+          end
+        end
+
+        # The body's fiber is a child of the output task, which counts as running
+        # until this one ends, and so holds the admission slot. A body that
+        # returns can still leave its stream to a task or a thread. One that
+        # raises fails the response, unless its end was already read.
+        def start
+          @started = true
+          @output = ::Async::Task.current?
+          Fiber.schedule do
+            @queue.fiber = Fiber.current
+            @streaming.call(::Protocol::HTTP::Body::Stream.new(@input, @queue))
+          rescue Exception => e # rubocop:disable Lint/RescueException -- a body cut short never ends the response
+            # What ended the response is no failure of the body.
+            ended = e.equal?(@ended)
+            end_writes(e)
+            raise unless ended
+          end
+        end
+      end
+
       class ServerOutput
         def initialize(body)
           @body = body
