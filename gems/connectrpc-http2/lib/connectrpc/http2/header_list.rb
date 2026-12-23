@@ -81,7 +81,7 @@ module ConnectRPC
         TABLE_SIZE_UPDATES = 2
 
         # The bytes of a block that are decoded between two calls of `progress`:
-        # up to 0.5 ms as one-byte fields, and about 0.02 ms of a Huffman code.
+        # under 1 ms as fields of one or two bytes, about 0.02 ms of a Huffman code.
         PROGRESS = 64
 
         def initialize(buffer, context, string_limit:, table_size_limit:)

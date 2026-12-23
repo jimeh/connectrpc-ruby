@@ -1760,6 +1760,7 @@
     "ConnectRPC::HTTP2::Engine::Reading#abandon_handshake": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#apply": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#busy?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::Engine::Reading#decode": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#drop_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#end_turn": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#exchange_prefaces": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
@@ -1771,6 +1772,7 @@
     "ConnectRPC::HTTP2::Engine::Reading#read_on": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#receive_frame": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#report": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
+    "ConnectRPC::HTTP2::Engine::Reading#share_turn": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#start_turn": {"kind":"method","visibility":"private","parameters":"","classification":"internal"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/engine/writing.rb": {
@@ -1809,7 +1811,7 @@
     "ConnectRPC::HTTP2::Fields::Head": {"kind":"Data","visibility":"public","members":["request_method","status","content_length","protocol"],"options":[],"classification":"internal"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/header_list.rb": {
-    "ConnectRPC::HTTP2::HeaderList.decode": {"kind":"method","visibility":"public","parameters":"block, context, limit:, table_size_limit:, fragments: [block.bytesize]","classification":"internal"},
+    "ConnectRPC::HTTP2::HeaderList.decode": {"kind":"method","visibility":"public","parameters":"block, context, limit:, table_size_limit:, fragments: [block.bytesize], &","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList.fragments": {"kind":"method","visibility":"public","parameters":"block_size, frame","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList.limit": {"kind":"method","visibility":"public","parameters":"value","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Collector#<<": {"kind":"method","visibility":"public","parameters":"field","classification":"internal"},
@@ -1817,11 +1819,12 @@
     "ConnectRPC::HTTP2::HeaderList::Collector#count": {"kind":"method","visibility":"private","parameters":"field","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Collector#fields": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Collector#initialize": {"kind":"method","visibility":"public","parameters":"decompressor, fragments, limit","classification":"internal"},
-    "ConnectRPC::HTTP2::HeaderList::Decompressor#decode": {"kind":"method","visibility":"public","parameters":"list","classification":"internal"},
+    "ConnectRPC::HTTP2::HeaderList::Decompressor#decode": {"kind":"method","visibility":"public","parameters":"list, &progress","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Decompressor#initialize": {"kind":"method","visibility":"public","parameters":"buffer, context, string_limit:, table_size_limit:","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Decompressor#integer_byte": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Decompressor#read_bytes": {"kind":"method","visibility":"public","parameters":"length","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Decompressor#read_header": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::HeaderList::Decompressor#read_huffman": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Decompressor#read_integer": {"kind":"method","visibility":"public","parameters":"bits","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Decompressor#read_string": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Fields#content_type": {"kind":"attribute","visibility":"public","classification":"internal"},
@@ -1831,6 +1834,10 @@
     "ConnectRPC::HTTP2::HeaderList::Fields#list_size": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Fields#note": {"kind":"method","visibility":"public","parameters":"name, value, size","classification":"internal"},
     "ConnectRPC::HTTP2::HeaderList::Fields#pseudo_header?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"}
+  },
+  "gems/connectrpc-http2/lib/connectrpc/http2/huffman.rb": {
+    "ConnectRPC::HTTP2::Huffman.decode": {"kind":"method","visibility":"public","parameters":"encoded, size","classification":"internal"},
+    "ConnectRPC::HTTP2::Huffman.decode_piece": {"kind":"method","visibility":"private","parameters":"encoded, index, stop, state, decoded","classification":"internal"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/input_buffer.rb": {
     "ConnectRPC::HTTP2::InputBuffer#<<": {"kind":"method","visibility":"public","parameters":"bytes","classification":"internal"},
@@ -1989,7 +1996,7 @@
   "gems/connectrpc-http2/lib/connectrpc/http2/model/field_coding.rb": {
     "ConnectRPC::HTTP2::Model::FieldDecoder#acknowledge": {"kind":"method","visibility":"public","parameters":"size","classification":"internal"},
     "ConnectRPC::HTTP2::Model::FieldDecoder#check_reduced": {"kind":"method","visibility":"private","parameters":"block","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::FieldDecoder#decode": {"kind":"method","visibility":"public","parameters":"frame, limit:, table_size_limit:","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::FieldDecoder#decode": {"kind":"method","visibility":"public","parameters":"frame, limit:, table_size_limit:, &","classification":"internal"},
     "ConnectRPC::HTTP2::Model::FieldDecoder#initialize": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Model::FieldEncoder#encode": {"kind":"method","visibility":"public","parameters":"fields","classification":"internal"},
     "ConnectRPC::HTTP2::Model::FieldEncoder#initialize": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
@@ -2031,18 +2038,18 @@
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb": {
     "ConnectRPC::HTTP2::Model::Receiving#admit": {"kind":"method","visibility":"private","parameters":"id, head, message, fields, ended","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::Receiving#apply": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::Receiving#decode": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Receiving#apply": {"kind":"method","visibility":"private","parameters":"frame, fields","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Receiving#decode": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#end_incoming": {"kind":"method","visibility":"private","parameters":"stream","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#enforce_budgets": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#enqueue_reply": {"kind":"method","visibility":"private","parameters":"id, closing, reply","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#malformed": {"kind":"method","visibility":"private","parameters":"stream, message","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#note_headers": {"kind":"method","visibility":"private","parameters":"id","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#note_stream": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::Receiving#receive": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Receiving#receive": {"kind":"method","visibility":"public","parameters":"frame, fields = decode(frame)","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#receive_data": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#receive_error": {"kind":"method","visibility":"public","parameters":"error, type: nil, stream_id: nil","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::Receiving#receive_headers": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Receiving#receive_headers": {"kind":"method","visibility":"private","parameters":"frame, fields","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#receive_late_reset": {"kind":"method","visibility":"private","parameters":"stream, id, code","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#receive_on_closed": {"kind":"method","visibility":"private","parameters":"id, frame","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#receive_preface": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
@@ -2058,7 +2065,8 @@
     "ConnectRPC::HTTP2::Model::Receiving#report_end": {"kind":"method","visibility":"private","parameters":"stream, closed","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#stream_error": {"kind":"method","visibility":"private","parameters":"stream, code, message","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#stream_limit_broken?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::Receiving#stream_limit_reached?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"}
+    "ConnectRPC::HTTP2::Model::Receiving#stream_limit_reached?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::Model::Receiving#undecodable": {"kind":"method","visibility":"private","parameters":"error","classification":"internal"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/model/record.rb": {
     "ConnectRPC::HTTP2::Model::Record#add_frame": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},

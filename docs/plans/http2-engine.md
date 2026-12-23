@@ -512,7 +512,8 @@ applies on the client today.
    cannot be taken back, and records `write_failed` on the stream.
 2. **Receive transitions are applied by the reader alone.** The reader applies
    each whole frame (with its CONTINUATIONs) synchronously, without yielding
-   between reading a stream's state and changing it. It never writes a frame
+   between reading a stream's state and changing it. It decodes the field block of
+   HEADERS before that, [in pieces](#decoding-a-field-block). It never writes a frame
    itself. Replies it owes (SETTINGS ACK, PING ACK, RST_STREAM, WINDOW_UPDATE,
    GOAWAY) are decided by the reader and queued on the control writer. Their
    state effects apply at once, except those the
@@ -688,6 +689,37 @@ How each actor reports to the outcome owner:
 - **Retirement:** `connection_lost(error)` for every stream not yet closed,
   after cancelling processing and before stopping outputs, in the order
   `Resource#abort` uses today.
+
+#### Decoding a field block
+
+A block can take tens of milliseconds to decode, and the whole reactor would wait.
+So a HEADERS frame is received in two parts. `Model::Connection#decode` turns the
+block into fields, or into the error that makes it undecodable, and calls back
+after every 64 bytes of it, between two fields and within a Huffman-coded string.
+`#receive` then applies the frame with that result, in one step as before. The
+model has no clock and does not know Async: the reader decides in the callback
+whether other tasks get a turn, once 1 ms passed.
+
+Whatever happens in such a turn has the effect it has before the frame arrived:
+
+- Decoding changes only the HPACK state of what is received, which nothing but the
+  reader uses. The reader reads nothing else meanwhile, so blocks are decoded, and
+  frames applied, in wire order.
+- The stream opens when the frame is applied. A GOAWAY that fixes the cutoff during
+  the decode does not cover it, so it is refused with `REFUSED_STREAM`, and the
+  client may send it again. An error GOAWAY does not cover it either. A stream that
+  closes during the decode of its trailers ignores them, by the
+  [table](#frames-on-closed-streams).
+- Once the connection ended, decoding stops at the next callback. `receive` then
+  only notes the stream id, as for any frame after the end. A cancel of the reader
+  arrives in its turn, and ends the connection.
+- `close` goes on: its GOAWAY goes out, and it waits for the peer to leave, at most
+  1 s, whether the reader decodes, pauses or waits for input. An idle or keepalive
+  deadline that passes acts through a GOAWAY or the end of the connection, as above.
+- Our own SETTINGS can be written during a decode. The limits are those enforced
+  when it began, because the block was sent before the peer could see the new ones.
+- One thing is noted early: for a client, that the response began. HEADERS are
+  evidence against a retry from their arrival.
 
 #### The HTTP message on a stream
 
@@ -1163,14 +1195,14 @@ supplies it.
 
 | Limit | Default | Parity | Enforced in the owned engine | Tracked |
 | --- | --- | --- | --- | --- |
-| Reader scheduling checkpoint | Yield after 32 applied frames, or once 1 ms has passed since the last yield, whichever comes first. The time counts every socket read, so large header blocks and frames split into many TLS records count in full | Go: one goroutine per connection, no rule. C-core's `max_requests_per_read = 32` counts request starts per read, not frames | Reader loop, after a whole frame is applied, never mid-frame; also while a draining connection discards input | #353 (merged, current stack) |
+| Reader scheduling checkpoint | Yield after 32 applied frames, or once 1 ms has passed since the last yield, whichever comes first. The time counts every socket read, so large header blocks and frames split into many TLS records count in full. Within a field block, yield each time 1 ms passed | Go: one goroutine per connection, no rule. C-core's `max_requests_per_read = 32` counts request starts per read, not frames | Reader loop, after a whole frame is applied; also [between two pieces of a field block](#decoding-a-field-block), before its frame is applied; also while a draining connection discards input | #353 (merged, current stack) |
 | Undispatched streams per connection | Never above the stream limit: a stream reset before dispatch leaves the queue at once | async-http enqueues at HEADERS and skips closed streams only at dequeue, which grew to 227,160 entries under rapid reset before #353. Its checkpoint now lets the queue drain every 32 frames | Dispatch queue | #359 |
 | <a id="early-resets"></a>Early resets: peer resets of streams not yet accepted | A net count that rises with each and falls, not below zero, when the application accepts a stream. Over 10 times the stream limit, at least 100, or over 1,000 without a stream limit, GOAWAY `ENHANCE_YOUR_CALM` with `too_many_early_resets`. Not an option | h2's 20 is a gauge of reset streams still in its accept queue (see [reference implementations](#reference-implementations)). net/http counts early resets only once a connection reaches its handler cap. grpc-go blocks the reader on its handler quota | `Model::Budgets`, on RST_STREAM and on `accept`; the connection fails once the frame had its whole effect | #359 (built, owned engine) |
 | Stream errors that the peer causes | `Limits#stream_errors`, 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` with `too_many_stream_errors`. [Which ones count](#what-the-budgets-count) is below | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`, which h2 also lets its caller change. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | `Model::Budgets`, once per event; the connection fails once the frame had its whole effect | #359 (built, owned engine) |
 | Running handlers | `max_requests: 128` host-wide (unchanged). The engine gem's `run` also starts no more blocks per connection than the stream limit | No cap per process in Go, but x/net starts at most `MAX_CONCURRENT_STREAMS` handlers per connection (`serverConn.scheduleHandler`); the grpc gem uses a 30-thread pool | `ServerSession`; `ServerConnection#run` | existing |
 | Concurrent streams | `max_concurrent_streams: 100`, at most `max_requests`, enforced before the ACK, `REFUSED_STREAM` | net/http 250; grpc-go `MaxUint32`; C-core unlimited | Reader at HEADERS | existing |
 | Field list size | 64 KiB, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as name + value + 32 while decoding; over the limit, keep decoding to stay in sync and refuse the stream: 431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC, trailers and an incomplete request. A fragment larger than twice (the unused budget plus the limit), or any further fragment once the list is over, ends the connection with `PROTOCOL_ERROR` | net/http about 1 MiB; grpc-go 1.85 16 MiB (an 8 KiB switch exists, off by default); C-core 8 KiB soft, 16 KiB hard; h2 16 MiB | #354's bounded collector inside the decode step | #354 (merged, current stack) |
-| CPU time of large field lists | After a HEADERS frame whose list counts more than 8,192 bytes or is over the limit, the reader does not read that connection for 3 times the thread CPU time that applying the frame took. Not an option | Not found in the references read. Go decodes on the connection's own goroutine, so it needs no rule | Reader, after the frame is applied, on the connection's clock | new (built, owned engine) |
+| CPU time of large field lists | After a HEADERS frame whose list counts more than 8,192 bytes or is over the limit, the reader does not read that connection for 3 times the thread CPU time that decoding and applying the frame took, without that of the tasks that ran meanwhile. Not an option | Not found in the references read. Go decodes on the connection's own goroutine, so it needs no rule | Reader, after the frame is applied, on the connection's clock | new (built, owned engine) |
 | Encoded field block | At most 8 CONTINUATIONs, so 147,456 bytes at our frame size | Go fails the connection when a fragment exceeds twice the remaining field budget | protocol-http2 frame layer (`Continued::LIMIT`) | report F9 |
 | HPACK dynamic table | 4,096 bytes, the default; table size updates above it are a `COMPRESSION_ERROR` | RFC 7541 default | protocol-hpack `table_size_limit:` | existing |
 | HPACK input | Connection `COMPRESSION_ERROR` for an integer over nine continuation bytes or above 2^32-1, a truncated integer or string, a string literal over the field list limit, and more than two table size updates or one after a field | x/net `readVarInt` and `maxStrLen`; RFC 7541 §4.2 | `HeaderList::Decompressor` in the decode step | #354 (merged, current stack) |
@@ -1213,10 +1245,12 @@ The pause covers every inbound frame of the connection, so all its streams wait
 for content, WINDOW_UPDATE, resets and PING answers, and deadlines go on. Writers
 with credit and `accept` continue. What one
 list costs to decode has no tight bound of its own, only what 9 frames can hold with
-the defaults, 147 KB. The lists we tried that fill them took 45 to 58 ms on Ruby
-3.4.12, whatever the length of their Huffman codes: long Huffman-coded strings in all
-fragments but the last, where the list passes the limit, and then thousands of fields
-of one or two bytes. A pause of about 175 ms follows. It has no cap, and each large
+the defaults, 147 KB. The costliest we know of takes 38 to 48 ms on Ruby 3.4.12: long
+Huffman-coded strings in all fragments but the last, where the list passes the limit,
+and then thousands of fields of one or two bytes. Decoding it in pieces keeps it from
+holding up siblings, and the pause keeps it from taking most of the CPU: without one,
+[a single connection takes all of it](#phase-3-hardening-on-the-owned-engine). The
+pause after that list is up to about 145 ms. It has no cap, and each large
 list has its own. The end of the connection, `stop`, a cancel and a graceful
 `close` end it at once, and a connection that is closing does not pause. CPU time
 instead of elapsed time keeps other work on the machine out of it, and the size
@@ -2971,6 +3005,8 @@ behind the seam.
   | | Falcon | under the limit, four runs | 17.2 to 24.6 during | 40% | over it | 6.9 to 73.8 | 99% |
   | `large-list-flood`, also with a list in 9 frames | Async | **fail**, two runs | 59.0 and 60.0 during | 35% to 36% | fail, two runs | 174 and 182 during, from 61 and 62 calls | 100% |
   | | Falcon | **fail**, two runs | 59.7 and 60.8 during | 35% | fail, two runs | 172 and 180 during, from 93 and 61 calls | 97% to 100% |
+  | The same, [decoded in pieces](#decoding-a-field-block) | Async | pass, five runs | 4.1 to 8.9, then 9.0 to 12.6 | 38% | | | |
+  | | Falcon | pass, four runs | 4.2 to 9.0, then 9.9 to 10.7 | 37% to 38% | | | |
   | `empty-data-flood` | Async | pass | 5.3 to 4.6 | 100% | pass | 4.5 to 4.7 | 100% |
   | | Falcon | pass | 4.4 to 4.5 | 97% | pass | 4.3 to 4.4 | 100% |
   | `hpack-bomb-frame` | Async | pass | 4.9 to 10.1 | 15% | pass | 5.5 to 9.1 | 14% |
@@ -2978,18 +3014,61 @@ behind the seam.
 
   - A client that opens a new connection as soon as one ends keeps the Async host's
     CPU busy, at 93% to 96%. The budgets end the connection, not the client.
-  - **Open: `large-list-flood` fails on the owned engine.** The reviews found lists in
-    several frames that cost more than one in a single frame, and the probe now sends
-    the costliest we know of as well. The limit is 25 ms. The pause keeps the reactor
-    at under 40% CPU, but cannot divide the 58 ms that decoding one such list takes.
-    A faster Huffman decoder is not enough: protocol-hpack's takes 4 bits at a time,
-    and with a prototype that takes whole bytes these lists still took 22 to 31 ms,
-    much of it for the short fields in the last fragment. So the gate also needs those
-    to cost less, or the decoding to yield to other connections or to stop
-    earlier. That is separate work.
+  - **`large-list-flood` needed decoding in pieces.** The reviews found lists in
+    several frames that cost more than one in a single frame, and the probe sends the
+    costliest we know of as well. The pause kept the reactor at under 40% CPU, but
+    could not divide the 45 to 58 ms that decoding one such list took. A prototype of a
+    faster Huffman decoder alone left 22 to 31 ms.
   - Today's engine leaves the sibling fewer calls in 10 s than the 100 that the
     harness asks for, so it marks that p99 as not measured, which makes the verdict a
     failure. The table's figures for that list only describe those few calls.
+- **Decoding in pieces** (2026-12-23, owned engine, Ruby 3.4.12). How it works is in
+  [D3](#decoding-a-field-block).
+  - The longest step between two looks at the clock was 0.6 to 1.0 ms of CPU time, for
+    fields of two bytes that each replace an entry of the dynamic table, and otherwise
+    a garbage collection, up to 5.5 ms. Applying a valid list of 1,800 fields adds
+    0.6 ms. So a list holds the reactor for about 2 ms at a time.
+  - protocol-hpack decodes a Huffman-coded string in one call, 13 ms for one of 64 KiB.
+    `HTTP2::Huffman` walks protocol-hpack's own table, and can stop after every
+    64 bytes. A spec compares the two on random and malformed codes. It allocates no
+    String per byte, so it is faster for short strings, and the costliest list went
+    from 57 to 73 ms to 38 to 48. It has no table of its own.
+  - Ordinary calls: the block of a first request, 279 bytes, takes 78 µs instead of 115
+    to 118, with 75 objects instead of 408. A later one, 10 bytes of indexes, takes
+    15.5 to 16.8 µs instead of 16.1 to 16.3, with the same 26 objects. A whole call on
+    the engine's echo server went from 304 to 307 µs of its CPU time to 269 to 276, four
+    runs each.
+  - `rapid-reset`, `malformed-flood` and `hpack-bomb-frame` still pass on both hosts:
+    12.7, 17.5 and 8.0 ms on Async and 9.2, 10.4 and 6.4 ms on Falcon, one run each.
+  - x/net would not end the probe's connections earlier. Its `readMetaFrame` (v0.65.0),
+    given each block with our limit, read all nine frames of the costliest and called
+    the list truncated, as we do. It differs in two ways that do not matter here. It
+    ends the connection at a CONTINUATION that follows an invalid field, where we decode
+    the rest of the block and reset the stream. And it does not Huffman-decode dropped
+    literals that do not go into the dynamic table, where we decode and check them.
+  - The pause stays at 3 times. It no longer decides what one attack connection does to
+    a sibling, but it bounds the CPU and helps when several attack at once. A sibling on
+    the engine's echo server, with every attack connection sending the probe's lists,
+    pinned to one CPU and with another worker busy on the machine:
+
+    | Attack connections | Pause | Median, ms | p99, ms | CPU |
+    | --- | --- | --- | --- | --- |
+    | 1, 5 s, one run | 3 | 0.6 | 4.8 | 30% |
+    | | 2 | 0.7 | 13.0 | 37% |
+    | | 1 | 1.0 | 4.0 | 54% |
+    | | none | 2.0 | 4.0 | 100% |
+    | 4, 4 s, two runs | 3 | 2.4 and 3.1 | 10.6 and 16.2 | 74% and 75% |
+    | | 2 | 4.3 and 4.6 | 22.7 and 14.0 | 84% and 80% |
+    | | 1 | 5.8 and 6.0 | 9.7 and 18.9 | 97% and 88% |
+    | | none | 7.8 and 7.8 | 23.8 and 12.6 | 96% and 99% |
+    | 8, 4 s, two runs | 3 | 8.6 and 9.4 | 19.7 and 22.3 | 91% and 87% |
+    | | none | 16.9 and 16.6 | 34.4 and 24.2 | 97% and 99% |
+    | 16, 5 s, one run | 3 | 22.5 | 112.1 | 80% |
+
+  - **Several connections still hold up siblings.** Each one that decodes takes its turn
+    of 1 to 2 ms, so a turn of the reactor grows with their number. Before the change,
+    4 connections gave a p99 of 119 ms. After it, 8 stay near the limit of 25 ms and 16
+    do not. Nothing here limits how many connections one client opens.
 - **Control queue:** it stays at 1,024 frames. An unwritten 431 of our hosts holds
   817 bytes and a reset 497, so a full queue is under 1 MB. A caller of the engine
   gem whose `reject` returns large fields holds more.
@@ -3003,7 +3082,7 @@ behind the seam.
     at the first stream error after 1,024 over its life. A proxy that puts many users on one
     long connection is the likeliest to notice.
   - After a large field list, all streams of its connection wait, for 3 times
-    what it took, for what the client sends next. That was up to about 175 ms for
+    what it took, for what the client sends next. That is up to about 145 ms for
     the costliest list we know of. No list is refused that was accepted before.
     Two examples of `reader_fairness_spec.rb` state it (`header-list-pause`): the
     flood's next read may come only after the sibling's call. The shared keepalive
