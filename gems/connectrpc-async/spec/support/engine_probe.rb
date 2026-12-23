@@ -182,6 +182,10 @@ module EngineProbe
   def engine_bound(name) = EngineProbe.selected.bound(name)
   def stub_engine_bound(name, value) = EngineProbe.selected.stub_bound(self, name, value)
 
+  # Keeps the server's reader from pausing after a large field list, for an
+  # example whose clock only it moves: there the pause would never end.
+  def without_header_list_pause = EngineProbe.selected.without_header_list_pause(self)
+
   # Whether the selected server engine makes the approved change `name` to
   # the running example, which then states the engine's own expectation.
   def engine_change?(name) = EngineProbe.change?(RSpec.current_example.metadata, name)

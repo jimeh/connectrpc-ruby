@@ -7,6 +7,9 @@ require "protocol/http2/framer"
 # ReferenceModel, and compares what each did after every step.
 module FrameSequence
   MAX_STREAMS = 3
+  # So low that short sequences use them up. The second is a constant of the
+  # engine, which the spec replaces.
+  BUDGETS = { stream_errors: 6, early_resets: 3 }.freeze
   SETTINGS = ConnectRPC::HTTP2::Settings::DEFAULT.with(max_concurrent_streams: MAX_STREAMS, max_header_list_size: 400)
   SHAPES = { server: %i[get get post post head connect malformed oversized trailers interim undecodable bad_padding],
              client: %i[interim final final final trailers malformed oversized undecodable bad_padding] }.freeze
@@ -25,6 +28,9 @@ module FrameSequence
     # ends inside an integer.
     UNDECODABLE = ["\x80".b, "\x40\x7f\xf5\x03".b + ("a" * 628) + "\x00".b, "\xff".b].freeze
 
+    CAUSES = { "Too many stream errors" => :stream_errors,
+               "Too many streams reset before they were accepted" => :early_resets }.freeze
+
     attr_reader :events, :streams
 
     def initialize(role)
@@ -39,12 +45,13 @@ module FrameSequence
       @published_tables = []
       @sent_tables = []
       @table_updates = []
-      @model = ConnectRPC::HTTP2::Model::Connection.new(role: role, settings: SETTINGS,
-                                                        limits: ConnectRPC::HTTP2::Limits.new, sink: self)
+      limits = ConnectRPC::HTTP2::Limits.new(stream_errors: BUDGETS[:stream_errors])
+      @model = ConnectRPC::HTTP2::Model::Connection.new(role: role, settings: SETTINGS, limits: limits, sink: self)
     end
 
     def phase = @model.state
     def code = @model.error&.code
+    def cause = CAUSES[@model.error&.message]
 
     def facts
       @streams.values.map do |stream|
@@ -280,6 +287,8 @@ module FrameSequence
       fields
     end
 
+    # As a host, which only gets streams that are still open, each once.
+    def accept(id) = quietly(id) { |stream| @model.accept(stream) unless stream.closed? || stream.accepted? }
     def consume(id, bytes) = quietly(id) { |stream| @model.consume(stream, bytes) }
     def discard(id) = quietly(id) { |stream| @model.discard(stream) }
     def release(id) = quietly(id) { |stream| @model.release(stream) }
@@ -377,8 +386,10 @@ module FrameSequence
     def initialize(role, random)
       @role = role
       @random = random
-      @reference = ReferenceModel.new(role, max_streams: MAX_STREAMS)
-      @fatal = one(*FATAL)
+      @reference = FrameSequence.reference(role)
+      # Repeats what uses up one of the budgets, which chance alone does too rarely.
+      @abuse = one(*BUDGETS.keys) if role == :server && chance?(0.1)
+      @fatal = { early_resets: :receive_reset, stream_errors: :receive_headers }[@abuse] || one(*FATAL)
       # Runs the connection window dry, because its credit stays unwritten.
       @flood = @fatal == :receive_data && chance?(0.5)
       # Keeps our stream windows so small that a change can leave one at zero.
@@ -397,6 +408,7 @@ module FrameSequence
     def record(operation, covered)
       covered[[operation.first, @reference.kind(operation[1])]] += 1 if operation[1].is_a?(Integer) && operation[1] != 0
       @reference.apply(operation)
+      covered[@reference.cause] += 1 if @reference.cause
       covered[:short_end] += 1 if @reference.streams.values.any?(&:short)
       operation
     end
@@ -420,8 +432,16 @@ module FrameSequence
 
     def pick
       return [:publish] if chance?(@flood ? 0.02 : 0.3)
+      return abuse if @abuse && chance?(0.5)
 
       @random.rand < 0.45 ? call : receive
+    end
+
+    def abuse
+      return [:receive_headers, fresh_id, :malformed, chance?(0.5), { flaw: 0 }] if @abuse == :stream_errors
+
+      open = @reference.live.reject(&:accepted)
+      open.any? ? [:receive_reset, one(*open).id, 8] : [:receive_headers, fresh_id, :get, false, {}]
     end
 
     def call
@@ -430,6 +450,7 @@ module FrameSequence
       return open unless id && chance?(@role == :client ? 0.7 : 1)
       return [chance?(0.9) ? :send_goaway : :abort, one(0, 2)] if chance?(0.06)
       return [:change_settings, { window: window, table: one(0, 99, 4096) }] if chance?(@small ? 0.15 : 0.06)
+      return [:accept, id] if @role == :server && chance?(0.15)
       return take(id) if chance?(@small ? 0.5 : 0.25)
 
       case @random.rand(12)
@@ -545,11 +566,13 @@ module FrameSequence
     def skipped = one(*(1.step(@reference.highest, 2).to_a - @reference.streams.keys))
   end
 
+  def self.reference(role) = ReferenceModel.new(role, max_streams: MAX_STREAMS, **BUDGETS)
+
   def self.generate(role, random, covered) = Generator.new(role, random).sequence(covered)
 
   # Describes the first step after which the two models differ, or nil.
   def self.difference(role, sequence)
-    reference = ReferenceModel.new(role, max_streams: MAX_STREAMS)
+    reference = self.reference(role)
     driver = Driver.new(role)
     sequence.each_with_index do |operation, index|
       found = compare(reference, driver, operation) and return "Step #{index + 1}, #{found}"
@@ -566,10 +589,10 @@ module FrameSequence
   def self.compare(reference, driver, operation)
     actual = driver.apply(operation, reference.method(:credit))
     expected = reference.apply(operation)
-    want = { returned: expected, phase: reference.phase, code: reference.code,
+    want = { returned: expected, phase: reference.phase, code: reference.code, cause: reference.cause,
              events: by_stream(reference.events), streams: facts(reference) }
-    got = { returned: actual, phase: driver.phase, code: driver.code, events: by_stream(driver.events),
-            streams: driver.facts.sort }
+    got = { returned: actual, phase: driver.phase, code: driver.code, cause: driver.cause,
+            events: by_stream(driver.events), streams: driver.facts.sort }
     want[:returned] = got[:returned] = nil if operation.first.start_with?("receive")
     return if want == got
 
@@ -598,11 +621,11 @@ module FrameSequence
   def self.without(sequence, index) = sequence[0...index] + sequence[(index + 1)..]
 
   # Frame types and stream kinds the generator should have met, but did not.
-  # Also, on a server, content that ended short of its content-length: about
-  # 1% of sequences have some. A client gets fewer than 0.5%, too few to
+  # Also, on a server, each budget used up, and content that ended short of its
+  # content-length: about 1% of sequences have some. A client gets fewer than 0.5%, too few to
   # require, so messages_spec.rb covers its rule.
   def self.unreached(role, covered)
     kinds = %i[receive_headers receive_data receive_reset receive_window_update].product(KINDS.fetch(role))
-    [*kinds, *([:short_end, %i[deliver live]] if role == :server)] - covered.keys
+    [*kinds, *([:short_end, *BUDGETS.keys, %i[deliver live], %i[accept live]] if role == :server)] - covered.keys
   end
 end

@@ -2,7 +2,7 @@
 
 `mise run async:hardening` starts this repository's Async and Falcon hosts on
 `127.0.0.1`, sends each a fixed set of hostile traffic patterns and records what
-was sent, what happened and whether each pass condition held. Eleven patterns
+was sent, what happened and whether each pass condition held. Thirteen patterns
 use HTTP/2 and one uses HTTP/1.1. The [HTTP/2 engine plan](http2-engine.md) uses
 the results for its go/no-go gate (D8) and compares engines with the same
 probes.
@@ -14,7 +14,7 @@ run broke, and a condition is never loosened to make one pass.
 ## What runs
 
 Each probe runs against fresh server processes, one probe at a time. The full
-matrix is 69 probes per Ruby with 2,225 s of windows, about 40 minutes in all.
+matrix is 81 probes per Ruby with 2,525 s of windows, about 45 minutes in all.
 
 | Configuration | Transport | Server processes | Options |
 | --- | --- | --- | --- |
@@ -36,11 +36,13 @@ process, and the prober dials until it reaches it.
 | Probe | What it sends | Attack window |
 | --- | --- | --- |
 | `rapid-reset` | a complete request and RST_STREAM CANCEL for it, as fast as the socket takes them | 10 s |
+| `malformed-flood` | a complete request with `te: gzip`, which RFC 9113 calls malformed, as fast as the socket takes them | 10 s |
 | `ping-flood` | PING | 10 s |
 | `settings-flood` | SETTINGS that change INITIAL_WINDOW_SIZE each time, while reading the acknowledgements | 10 s |
 | `priority-flood` | PRIORITY for idle streams | 10 s |
 | `window-update-flood` | connection WINDOW_UPDATE of 1 | 10 s |
 | `empty-data-flood` | empty DATA on one open unary request, never with END_STREAM | 10 s |
+| `large-list-flood` | in turn a valid request of about 2 KB whose list has 1,800 one-byte fields and is just under 64 KiB, one in a HEADERS frame of 16,384 bytes whose list is over it, and one of 147,456 bytes in HEADERS and 8 CONTINUATION, with long Huffman-coded strings, that passes it in the last fragment and fills that with fields of two bytes, as fast as the socket takes them | 10 s |
 | `hpack-bomb` | once a second, a 140,000-byte header block (HEADERS and 8 CONTINUATION) that adds one 4 KB entry to the dynamic table and refers to it with every further byte | 10 s |
 | `hpack-bomb-frame` | the same in one HEADERS frame of at most 16,384 bytes | 10 s |
 | `hpack-integer` | once a second, a 140,000-byte header block whose last indexed field has an integer that never ends | 10 s |
@@ -108,6 +110,10 @@ limit stops the attack early, the attack window ends and the tail starts there.
   counts come from a thread in each server process and cover the process's
   lifetime. Lag is how late a 50 ms timer ran. It covers one reactor turn, and a
   call takes several, so a call's latency can exceed the largest lag.
+- The control queue is that of the engine that serves. The owned engine's queue
+  takes one frame beyond its limit, which ends the connection and is not counted.
+  It knows no client port, so there the ports are not observed, and `ping-flood`
+  is `not measured` if a connection ends silently.
 
 ## Pass conditions
 
@@ -120,9 +126,9 @@ probe passes only when all its conditions do.
 | all but `stalled-bodies` | every sibling call that started in attack or tail succeeds, on every process, with at least one call started in each of the two windows |
 | all but `stalled-bodies` | each process's sibling p99 in the attack window is at most the larger of twice its baseline p99 and 25 ms, with at least 100 successful calls in each |
 | all | each process's peak RSS is at most its idle RSS + 100 MB |
-| `rapid-reset` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM, and not with the debug text `too_many_pings`, which is the PING policy; one still open fails |
+| `rapid-reset`, `malformed-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM, and not with the debug text `too_many_pings`, which is the PING policy; one still open fails |
 | `ping-flood` | every attack connection ends with GOAWAY ENHANCE_YOUR_CALM `too_many_pings`, or without a GOAWAY as `eof` or `connection_reset` after its own control writer refused a frame on a full queue, matched by the client port; a port that two connections used matches neither |
-| `ping-flood`, `settings-flood`, `priority-flood`, `window-update-flood`, `empty-data-flood` | the control queue never exceeds 1,024 frames |
+| `ping-flood`, `settings-flood`, `priority-flood`, `window-update-flood`, `empty-data-flood`, `large-list-flood` | the control queue never exceeds 1,024 frames |
 | `hpack-bomb-frame` | every unary and fallback bomb gets a complete 431 response and every gRPC bomb RST_STREAM ENHANCE_YOUR_CALM, with at least one bomb of each kind |
 | `hpack-bomb-frame` | the next request on the same connection succeeds after every bomb |
 | `hpack-bomb` | every bomb's connection ends with GOAWAY PROTOCOL_ERROR, and a request on a new connection then succeeds |

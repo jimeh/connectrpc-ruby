@@ -12,8 +12,7 @@ uses it yet. It is being built in phases, described in
 ## What exists today
 
 The server: `ServerConnection` and `ServerStream` serve HTTP/2 over h2c and TLS
-on [async](https://github.com/socketry/async). The client comes later, and so do
-limits against abusive peers, such as one that resets every request it sends.
+on [async](https://github.com/socketry/async). The client comes later.
 
 ### A server
 
@@ -156,6 +155,8 @@ header list and 64 KiB stream windows by default. `Limits` are local:
   window.
 - `control_frames`, 1,024: how many replies a connection may owe the peer, such as
   PING answers. One more ends it.
+- `stream_errors`, 1,024: how many streams a client may break the protocol on before
+  the server ends the connection; see below.
 - `frame_write_timeout`, 60 seconds: how long a frame, with the head or trailers that
   share its write, may take to reach the socket. On Linux, a TCP peer that still takes
   bytes gets the same time again. nil turns it off.
@@ -172,6 +173,63 @@ that, so `limits.with(frame_write_timeout: 5)` keeps the control timeouts that
 `limits` has.
 
 There is no limit on how long a connection may be idle.
+
+### Clients that make a server work for nothing
+
+A server ends a connection with `ENHANCE_YOUR_CALM` when its client uses up one of
+two budgets. The frame that does so has its whole effect first, resets included, and
+the GOAWAY says why.
+
+- **Early resets** (`too_many_early_resets`). A client may reset ten times
+  `max_concurrent_streams` requests before `accept` returned them, but at least 100,
+  and 1,000 without a stream limit. Each stream that `accept` returns takes one off
+  the count. With the default of 100 streams that is 1,000.
+- **Stream errors** (`too_many_stream_errors`). `Limits#stream_errors` counts over the
+  connection's life. It counts malformed requests, extended CONNECT, DATA or HEADERS
+  after the end of a stream, content past its `content-length` or its window, bad
+  WINDOW_UPDATE and PRIORITY frames, DATA on an id that was skipped, and requests past
+  a stream limit that the client acknowledged. It does not count requests or trailers
+  over the header list limit, DATA after the client's own reset, streams that `admit:`
+  or a drain refused, or resets by the application.
+
+A client whose callers give up soon can meet the first budget without meaning harm.
+Suppose 100 callers with deadlines of 20 ms share a connection to a server that is too
+busy to accept anything: their resets pile up until it accepts again. Such a client
+sees its connection end and opens another.
+
+Resets after `accept` have no limit. The handler has started by then, so `accept` and
+the stream limit bound that work, but a client that waits for this before each reset
+can still keep one reactor busy.
+
+A large field list costs much more to decode than to send, and other connections of
+the reactor wait meanwhile. After a HEADERS frame whose list is above 8,192 bytes, or
+above `max_header_list_size`, a server therefore reads nothing from that connection
+for three times the CPU time that the frame took. With the
+defaults, lists that fill the 147 KB a header block may take needed up to 58 ms on our
+machine, and so a wait of about 175 ms. The wait has no cap, and each such list has its
+own. Nothing divides the decoding itself, which other connections still wait for.
+Every inbound frame of the
+connection waits, for all its streams: content, resets, WINDOW_UPDATE and PING
+answers. Timeouts that run meanwhile go on. Streams that have flow-control credit
+still write, and `accept` still returns streams that arrived before. `close`, `stop`
+and the end of the connection end the wait at once, and there is none while a
+connection closes. A connection that only drains still waits. A client that sends
+large lists in normal use gets at most a quarter of the reactor's time for reading
+them.
+
+These have no budget of their own:
+
+- Empty or small DATA frames. Each takes the server a few microseconds, and the
+  reader yields to other connections after 32 frames or a millisecond.
+- A header block that never ends. It holds its connection and at most 147 KB, for as
+  long as the host lets a connection wait for its client.
+- Requests over the stream limit from a client that never acknowledged SETTINGS. They
+  are refused.
+- Replies that the client does not read. `control_frames` bounds them, at under 1 MB
+  with the default. A `reject:` that returns a head with large fields holds more.
+
+All of this is for one connection. A client that opens several has the budgets of
+each, so a host that faces the internet also needs a limit on connections.
 
 ### Growing receive windows
 

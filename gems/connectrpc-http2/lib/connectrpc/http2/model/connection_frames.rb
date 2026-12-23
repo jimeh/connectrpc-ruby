@@ -19,7 +19,7 @@ module ConnectRPC
           return malformed(stream, "WINDOW_UPDATE of 0") if increment.zero?
 
           if stream.send_window + increment > MAX_WINDOW
-            return close_with_reset(stream, ErrorCode::FLOW_CONTROL_ERROR, "Stream window overflow")
+            return stream_error(stream, ErrorCode::FLOW_CONTROL_ERROR, "Stream window overflow")
           end
 
           stream.adjust_send_window(increment)

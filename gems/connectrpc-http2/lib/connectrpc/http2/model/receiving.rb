@@ -12,6 +12,27 @@ module ConnectRPC
         def receive(frame)
           return note_stream(frame) if ended?
 
+          apply(frame)
+          enforce_budgets unless client? || ended?
+        end
+
+        # Framer#read_frame, or read_connection_preface, raised `error`. `type`
+        # and `stream_id` are those that Framer#read_header returned, if it did.
+        def receive_error(error, type: nil, stream_id: nil)
+          return if ended?
+
+          note_headers(stream_id) if type == ::Protocol::HTTP2::HeadersFrame::TYPE
+          case error
+          when ::Protocol::HTTP2::ProtocolError then fail_connection(error.code, error.message, cause: error)
+          when ::Protocol::HTTP2::Error
+            fail_connection(ErrorCode::PROTOCOL_ERROR, error.message, cause: error)
+          else lose(error)
+          end
+        end
+
+        private
+
+        def apply(frame)
           note_headers(frame.stream_id) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           return receive_preface(frame) unless @peer_preface
 
@@ -31,21 +52,12 @@ module ConnectRPC
           end
         end
 
-        # Framer#read_frame, or read_connection_preface, raised `error`. `type`
-        # and `stream_id` are those that Framer#read_header returned, if it did.
-        def receive_error(error, type: nil, stream_id: nil)
-          return if ended?
-
-          note_headers(stream_id) if type == ::Protocol::HTTP2::HeadersFrame::TYPE
-          case error
-          when ::Protocol::HTTP2::ProtocolError then fail_connection(error.code, error.message, cause: error)
-          when ::Protocol::HTTP2::Error
-            fail_connection(ErrorCode::PROTOCOL_ERROR, error.message, cause: error)
-          else lose(error)
-          end
+        # Last, so that the frame has its whole effect and nothing is queued after
+        # the GOAWAY.
+        def enforce_budgets
+          message, debug = @budgets.exceeded(@local.stream_limit)
+          fail_connection(ErrorCode::ENHANCE_YOUR_CALM, message, debug: debug) if message
         end
-
-        private
 
         def note_stream(frame)
           return if client? || !frame.is_a?(::Protocol::HTTP2::HeadersFrame) || frame.stream_id.even?
@@ -90,12 +102,12 @@ module ConnectRPC
 
         def receive_stream_data(stream, frame, length)
           if stream.remote_ended?
-            return close_with_reset(stream, ErrorCode::STREAM_CLOSED, "DATA after the end of the stream")
+            return stream_error(stream, ErrorCode::STREAM_CLOSED, "DATA after the end of the stream")
           end
           # Our own SETTINGS can make the window negative, where empty DATA is
           # still allowed.
           if length > stream.receive_window && length.positive?
-            return close_with_reset(stream, ErrorCode::FLOW_CONTROL_ERROR, "DATA exceeds the stream window")
+            return stream_error(stream, ErrorCode::FLOW_CONTROL_ERROR, "DATA exceeds the stream window")
           end
 
           # `unpack` strips padding. A frame without a payload has nil.
@@ -128,8 +140,11 @@ module ConnectRPC
         end
 
         def decode(frame)
-          @decoder.decode(frame, limit: @local.enforced(:max_header_list_size),
-                                 table_size_limit: @local.enforced(:header_table_size))
+          fields = @decoder.decode(frame, limit: @local.enforced(:max_header_list_size),
+                                          table_size_limit: @local.enforced(:header_table_size))
+          @list_size = fields.list_size
+          @list_exceeded = fields.exceeded?
+          fields
         rescue ::Protocol::HPACK::Error => e
           fail_connection(ErrorCode::COMPRESSION_ERROR, e.message, cause: e)
           nil
@@ -140,7 +155,7 @@ module ConnectRPC
 
         def receive_stream_headers(stream, frame, fields)
           if stream.remote_ended?
-            close_with_reset(stream, ErrorCode::STREAM_CLOSED, "HEADERS after the end of the stream")
+            stream_error(stream, ErrorCode::STREAM_CLOSED, "HEADERS after the end of the stream")
           elsif fields.exceeded?
             close_with_reset(stream, ErrorCode::ENHANCE_YOUR_CALM, "Header list exceeds the limit")
           elsif stream.incoming.phase == :head
@@ -184,7 +199,12 @@ module ConnectRPC
           id = frame.stream_id
           @closed_streams.skip(@highest_id.zero? ? 1 : @highest_id + 2, id - 2, memory_limit)
           @highest_id = id
-          return refuse(id) if @cutoff || stream_limit_reached?
+          return refuse(id) if @cutoff
+
+          if stream_limit_reached?
+            @budgets.stream_error if stream_limit_broken?
+            return refuse(id)
+          end
 
           ended = frame.end_stream?
           return reject(id, ended, :header_list_size, fields) if fields.exceeded?
@@ -202,6 +222,13 @@ module ConnectRPC
         def stream_limit_reached?
           limit = @local.stream_limit
           limit && stream_count >= limit
+        end
+
+        # Whether the client had to know that it opens a stream too many. It may
+        # not have read a refusal that is still queued, nor a lower limit, nor any.
+        def stream_limit_broken?
+          limit = @local.enforced(:max_concurrent_streams)
+          limit && @local.seen? && @open >= limit
         end
 
         def admit(id, head, message, fields, ended)
@@ -229,6 +256,7 @@ module ConnectRPC
           reply = @sink.reject(Rejection.new(reason: reason, headers: fields.freeze,
                                              content_type: fields.content_type&.freeze))
           over_limit = reason == :header_list_size
+          @budgets.stream_error unless over_limit
           unless reply
             code = over_limit ? ErrorCode::ENHANCE_YOUR_CALM : ErrorCode::PROTOCOL_ERROR
             return enqueue_reset(id, closing, code)
@@ -246,7 +274,13 @@ module ConnectRPC
           enqueue_on_closed(id, closing, ->(_) { @replies.delete(closing) }) { headers_frame(id, reply, true) }
         end
 
-        def malformed(stream, message) = close_with_reset(stream, ErrorCode::PROTOCOL_ERROR, message)
+        def malformed(stream, message) = stream_error(stream, ErrorCode::PROTOCOL_ERROR, message)
+
+        # The peer broke the protocol on an open stream.
+        def stream_error(stream, code, message)
+          @budgets.stream_error
+          close_with_reset(stream, code, message)
+        end
 
         def end_incoming(stream)
           stream.incoming.finish
@@ -272,6 +306,8 @@ module ConnectRPC
           when :protocol_error then return fail_connection(ErrorCode::PROTOCOL_ERROR, "Stream id was skipped")
           when :answer
             if @closed_streams.answer?(id, closing, memory_limit)
+              # Some clients send DATA after their own reset in normal use.
+              @budgets.stream_error unless closing.how == :peer_reset
               enqueue_reset(id, closing, ErrorCode::STREAM_CLOSED, record: @records[id]&.record)
             end
           end
@@ -284,6 +320,7 @@ module ConnectRPC
           stream = @records[id]
           return receive_late_reset(stream, id, code) unless stream && !stream.closed?
 
+          @budgets.reset_early unless stream.accepted?
           refused = client? && code == ErrorCode::REFUSED_STREAM
           error = StreamError.new("Stream reset by the peer with code #{code}", code: code, remote: true)
           stream.record.peer_reset(refused ? :refused : :peer_reset, code, error)
@@ -306,7 +343,7 @@ module ConnectRPC
         def receive_priority(frame)
           stream = @records[frame.stream_id]
           if stream && !stream.closed?
-            close_with_reset(stream, ErrorCode::FRAME_SIZE_ERROR, "Invalid PRIORITY size")
+            stream_error(stream, ErrorCode::FRAME_SIZE_ERROR, "Invalid PRIORITY size")
           elsif idle?(frame.stream_id)
             fail_connection(ErrorCode::FRAME_SIZE_ERROR, "Invalid PRIORITY size")
           end

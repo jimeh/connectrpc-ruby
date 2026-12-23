@@ -20,7 +20,12 @@ module ConnectRPC
           @acknowledged = Settings.new(max_concurrent_streams: settings.max_concurrent_streams,
                                        max_header_list_size: settings.max_header_list_size)
           @published = []
+          @seen = false
         end
+
+        # Whether the peer acknowledged any of our settings, so that it knows our
+        # limits. Before that, those above are ours alone.
+        def seen? = @seen
 
         # Returns the SETTINGS parameters that change from the ones queued
         # before. A server never sends ENABLE_PUSH (RFC 9113 section 6.5.2).
@@ -43,8 +48,10 @@ module ConnectRPC
         # The oldest unacknowledged settings, or nil when there are none.
         def acknowledge
           settings = @published.shift
-          @acknowledged = settings if settings
-          settings
+          return unless settings
+
+          @seen = true
+          @acknowledged = settings
         end
 
         # nil is unlimited.

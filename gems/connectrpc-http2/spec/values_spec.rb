@@ -29,16 +29,20 @@ RSpec.describe ConnectRPC::HTTP2 do
   end
 
   describe ConnectRPC::HTTP2::Limits do
-    it "defaults to the initial window, 1,024 control frames and 60 seconds, and checks its ranges" do
+    it "defaults to the initial window, 1,024 control frames and stream errors and 60 seconds, and checks its ranges" do
       expect(described_class.new.to_h)
-        .to eq(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60, control_timeout: 60,
-               control_write_timeout: 60, receive_window_limit: nil)
+        .to eq(connection_window: 65_535, control_frames: 1_024, stream_errors: 1_024, frame_write_timeout: 60,
+               control_timeout: 60, control_write_timeout: 60, receive_window_limit: nil)
       expect(described_class.new(connection_window: 0x7fff_ffff, control_frames: 1).control_frames).to eq(1)
       [65_534, 0x8000_0000, nil].each do |value|
         expect { described_class.new(connection_window: value) }.to raise_error(ArgumentError, /connection_window/)
       end
-      [0, nil].each do |value|
-        expect { described_class.new(control_frames: value) }.to raise_error(ArgumentError, /control_frames/)
+      %i[control_frames stream_errors].each do |name|
+        [0, -1, 1.0, nil].each do |value|
+          expect { described_class.new(name => value) }.to raise_error(ArgumentError, /#{name}/)
+          expect { described_class.new.with(name => value) }.to raise_error(ArgumentError, /#{name}/)
+        end
+        expect(described_class.new.with(name => 1).public_send(name)).to eq(1)
       end
       [nil, 1, 0x7fff_ffff].each do |value|
         expect(described_class.new(receive_window_limit: value).receive_window_limit).to eq(value)

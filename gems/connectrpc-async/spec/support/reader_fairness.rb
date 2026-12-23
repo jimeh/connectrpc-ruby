@@ -246,7 +246,9 @@ module ReaderFairness
   end
 
   # The call completes while the flood still has input for its reader, its
-  # connection is still open and it is still being read.
+  # connection is still open and it is still being read. With the
+  # header-list-pause change, the call can fit in one pause of that reader, so
+  # its next read may come later.
   def expect_served_during_flood(typed, flood)
     read_before = flood.frames
     reply = typed.echo(AsyncHelpers::MESSAGE.new(name: "sibling"))
@@ -254,6 +256,9 @@ module ReaderFairness
 
     expect(flood.writes_left).to be_positive, "the call waited until the flood's input ended"
     expect(reply.message.name).to eq("sibling")
+    if engine_change?("header-list-pause")
+      wait_until(Async::Task.current, "the flood's next read") { flood.frames > read_before }
+    end
     expect(flood.frames).to be > read_before
     expect(flood.connection).not_to be_closed
   end

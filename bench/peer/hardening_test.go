@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"crypto/tls"
 	"errors"
@@ -796,5 +797,88 @@ func TestHardeningBombsTakeTurnsAsEveryKindOfRequest(t *testing.T) {
 		if request := <-served; request != requests[kind] {
 			t.Errorf("a %s bomb was %q", kind, request)
 		}
+	}
+}
+
+// Reads back what one batch of each header flood puts on the wire.
+func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
+	_, config := hardeningListener(t, "malformed-flood")
+	run, err := newHardeningRun(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hostile := newAttack(run, t.Context())
+	defer hostile.release()
+	const limit = 65_536 // both hosts' default
+	valid := func(wire, list int, te string) bool {
+		return wire < 2_100 && list > limit*9/10 && list <= limit && te == ""
+	}
+	oversized := func(wire, list int, _ string) bool { return wire == maxFrameSize && list > limit }
+	split := func(wire, list int, _ string) bool { return wire == 9*maxFrameSize && list > limit }
+	malformed := func(wire, _ int, te string) bool { return wire < 100 && te == "gzip" }
+	for _, test := range []struct {
+		name  string
+		start func(*attack, map[string]any) floodStep
+		batch int
+		turns []func(wire, list int, te string) bool
+	}{
+		{"malformed", malformedFlood, floodBatch, []func(int, int, string) bool{malformed}},
+		{"large lists", largeListFlood, 3, []func(int, int, string) bool{valid, oversized, split}},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			var wire bytes.Buffer
+			facts := map[string]any{}
+			conn := &rawH2{framer: http2.NewFramer(&wire, &wire), nextID: 1}
+			if err := test.start(hostile, facts)(conn); err != nil {
+				t.Fatal(err)
+			}
+			frames := uint64(0)
+			decoder := hpack.NewDecoder(4_096, nil)
+			decoder.SetMaxStringLength(limit) // as the servers, which end the connection
+			for index := range test.batch {
+				frame, err := conn.framer.ReadFrame()
+				headers, ok := frame.(*http2.HeadersFrame)
+				if !ok || !headers.StreamEnded() || headers.StreamID != uint32(2*index+1) {
+					t.Fatalf("request %d starts with %v, %v", index, frame, err)
+				}
+				frames++
+				wire, list, before, te := 0, 0, 0, ""
+				decoder.SetEmitFunc(func(field hpack.HeaderField) {
+					list += int(field.Size())
+					if field.Name == "te" {
+						te = field.Value
+					}
+				})
+				decode := func(fragment []byte) {
+					wire, before = wire+len(fragment), list
+					if _, err := decoder.Write(fragment); err != nil {
+						t.Fatal(err)
+					}
+				}
+				decode(headers.HeaderBlockFragment())
+				for ended := headers.HeadersEnded(); !ended; frames++ {
+					frame, err := conn.framer.ReadFrame()
+					more, ok := frame.(*http2.ContinuationFrame)
+					if !ok {
+						t.Fatalf("request %d goes on with %v, %v", index, frame, err)
+					}
+					decode(more.HeaderBlockFragment())
+					ended = more.HeadersEnded()
+				}
+				if err := decoder.Close(); err != nil {
+					t.Fatal(err)
+				}
+				// The servers end the connection for a fragment that follows one.
+				if before > limit {
+					t.Fatalf("request %d passes the limit before its last fragment", index)
+				}
+				if !test.turns[index%len(test.turns)](wire, list, te) {
+					t.Fatalf("request %d has %d bytes for a list of %d, and te %q", index, wire, list, te)
+				}
+			}
+			if streams := *facts["streams"].(*uint64); streams != uint64(test.batch) || conn.frames != frames {
+				t.Errorf("counted %d streams and %d frames, not %d and %d", streams, conn.frames, test.batch, frames)
+			}
+		})
 	}
 }

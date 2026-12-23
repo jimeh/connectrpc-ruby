@@ -45,6 +45,9 @@ module EngineProbe
       def bound(name) = BOUNDS.fetch(name).then { |owner, constant| owner.const_get(constant) }
       def stub_bound(example, name, value) = example.stub_const(BOUNDS.fetch(name).join("::"), value)
 
+      # This engine's reader never pauses.
+      def without_header_list_pause(_example) = nil
+
       def server_stream(io) = INTERNAL::RequestStream.create(INTERNAL::ServerConnection.new(IO::Stream(io)), 1)
       def client_stream(io) = INTERNAL::ClientConnection.new(IO::Stream(io)).create_response.stream
 

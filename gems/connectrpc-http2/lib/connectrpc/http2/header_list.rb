@@ -28,6 +28,13 @@ module ConnectRPC
       class Fields < Array
         # The first content-type value in the block.
         attr_reader :content_type
+        # What every field counts together, as the limit does.
+        attr_reader :list_size
+
+        def initialize
+          super
+          @list_size = 0
+        end
 
         def exceeded? = !!@exceeded
         def exceeded! = @exceeded = true
@@ -36,7 +43,8 @@ module ConnectRPC
         def pseudo_header? = !!@pseudo_header
 
         # Names are opaque bytes: casecmp? would raise on invalid UTF-8.
-        def note(name, value)
+        def note(name, value, size)
+          @list_size += size
           @pseudo_header ||= name.start_with?(":")
           @content_type ||= value if name.casecmp("content-type")&.zero?
         end
@@ -190,10 +198,10 @@ module ConnectRPC
 
         def count(field)
           name, value = field
-          @fields.note(name, value)
+          size = name.bytesize + value.bytesize + FIELD_OVERHEAD
+          @fields.note(name, value, size)
           return if @fields.exceeded?
 
-          size = name.bytesize + value.bytesize + FIELD_OVERHEAD
           if @size + size > @limit
             @fields.exceeded!
           else

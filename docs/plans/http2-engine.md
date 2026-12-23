@@ -840,8 +840,9 @@ therefore cause many resets, but never more than one per DATA frame it sends. Th
 control queue bounds those that are unwritten: it holds 1,024 frames, and the
 connection fails when another is queued while it is full. x/net keeps no record of
 skipped ids, resets on every such frame and relies on its own queue limit of
-10,000. Whether these resets also count towards the budget for induced stream
-errors is [open question 12](#open-questions-for-jim).
+10,000. These resets also count towards the
+[budget for stream errors](#d5-the-hardening-policy-set), except for DATA after the
+client's own reset.
 
 #### Frame rules the engine adds
 
@@ -1164,11 +1165,12 @@ supplies it.
 | --- | --- | --- | --- | --- |
 | Reader scheduling checkpoint | Yield after 32 applied frames, or once 1 ms has passed since the last yield, whichever comes first. The time counts every socket read, so large header blocks and frames split into many TLS records count in full | Go: one goroutine per connection, no rule. C-core's `max_requests_per_read = 32` counts request starts per read, not frames | Reader loop, after a whole frame is applied, never mid-frame; also while a draining connection discards input | #353 (merged, current stack) |
 | Undispatched streams per connection | Never above the stream limit: a stream reset before dispatch leaves the queue at once | async-http enqueues at HEADERS and skips closed streams only at dequeue, which grew to 227,160 entries under rapid reset before #353. Its checkpoint now lets the queue drain every 32 frames | Dispatch queue | #359 |
-| Peer resets of streams not yet dispatched | Provisional. Proposed: a net early-reset counter that rises when the peer resets a stream before dispatch and falls, not below zero, when a stream of that connection is dispatched. Over the limit, GOAWAY `ENHANCE_YOUR_CALM`. The limit is set in phase 3 and must exceed twice the stream limit, the legitimate burst #359 names (see below) | h2's 20 is a gauge of reset streams still in its accept queue (see [reference implementations](#reference-implementations)). net/http counts early resets only once a connection reaches its handler cap. grpc-go blocks the reader on its handler quota | Reader, on RST_STREAM for an undispatched stream | #359 |
-| Locally induced stream errors | 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | Outcome owner, on each `commit_reset` the peer's protocol error caused. Whether resets that answer DATA on closed streams count is open question 12 | #359 |
+| <a id="early-resets"></a>Early resets: peer resets of streams not yet accepted | A net count that rises with each and falls, not below zero, when the application accepts a stream. Over 10 times the stream limit, at least 100, or over 1,000 without a stream limit, GOAWAY `ENHANCE_YOUR_CALM` with `too_many_early_resets`. Not an option | h2's 20 is a gauge of reset streams still in its accept queue (see [reference implementations](#reference-implementations)). net/http counts early resets only once a connection reaches its handler cap. grpc-go blocks the reader on its handler quota | `Model::Budgets`, on RST_STREAM and on `accept`; the connection fails once the frame had its whole effect | #359 (built, owned engine) |
+| Stream errors that the peer causes | `Limits#stream_errors`, 1,024 over the connection's life, then GOAWAY `ENHANCE_YOUR_CALM` with `too_many_stream_errors`. [Which ones count](#what-the-budgets-count) is below | h2: `DEFAULT_LOCAL_RESET_COUNT_MAX = 1024`, which h2 also lets its caller change. C-core pauses reads at 10,000 induced frames, with a 20,000 hard limit | `Model::Budgets`, once per event; the connection fails once the frame had its whole effect | #359 (built, owned engine) |
 | Running handlers | `max_requests: 128` host-wide (unchanged). The engine gem's `run` also starts no more blocks per connection than the stream limit | No cap per process in Go, but x/net starts at most `MAX_CONCURRENT_STREAMS` handlers per connection (`serverConn.scheduleHandler`); the grpc gem uses a 30-thread pool | `ServerSession`; `ServerConnection#run` | existing |
 | Concurrent streams | `max_concurrent_streams: 100`, at most `max_requests`, enforced before the ACK, `REFUSED_STREAM` | net/http 250; grpc-go `MaxUint32`; C-core unlimited | Reader at HEADERS | existing |
 | Field list size | 64 KiB, advertised as `SETTINGS_MAX_HEADER_LIST_SIZE`, counted as name + value + 32 while decoding; over the limit, keep decoding to stay in sync and refuse the stream: 431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC, trailers and an incomplete request. A fragment larger than twice (the unused budget plus the limit), or any further fragment once the list is over, ends the connection with `PROTOCOL_ERROR` | net/http about 1 MiB; grpc-go 1.85 16 MiB (an 8 KiB switch exists, off by default); C-core 8 KiB soft, 16 KiB hard; h2 16 MiB | #354's bounded collector inside the decode step | #354 (merged, current stack) |
+| CPU time of large field lists | After a HEADERS frame whose list counts more than 8,192 bytes or is over the limit, the reader does not read that connection for 3 times the thread CPU time that applying the frame took. Not an option | Not found in the references read. Go decodes on the connection's own goroutine, so it needs no rule | Reader, after the frame is applied, on the connection's clock | new (built, owned engine) |
 | Encoded field block | At most 8 CONTINUATIONs, so 147,456 bytes at our frame size | Go fails the connection when a fragment exceeds twice the remaining field budget | protocol-http2 frame layer (`Continued::LIMIT`) | report F9 |
 | HPACK dynamic table | 4,096 bytes, the default; table size updates above it are a `COMPRESSION_ERROR` | RFC 7541 default | protocol-hpack `table_size_limit:` | existing |
 | HPACK input | Connection `COMPRESSION_ERROR` for an integer over nine continuation bytes or above 2^32-1, a truncated integer or string, a string literal over the field list limit, and more than two table size updates or one after a field | x/net `readVarInt` and `maxStrLen`; RFC 7541 §4.2 | `HeaderList::Decompressor` in the decode step | #354 (merged, current stack) |
@@ -1176,7 +1178,7 @@ supplies it.
 | `content-length` against DATA | Stream `PROTOCOL_ERROR` as soon as DATA exceeds it, whether or not the application reads. Content that ends short resets nothing, and its `read` raises `ContentLengthError`, as in Go. Exceptions in [the message model](#the-http-message-on-a-stream) | RFC 9113 §8.1.1; h2spec `8.1.2.6/1–2`; x/net `processData` and `endStream` | Stream, on receive | #351 |
 | Control frame queue | 1,024 queued frames, then the connection fails | x/net `maxQueuedControlFrames = 10000`; grpc-go throttles reads at 10,000 | `ControlWriter::MAX_PENDING` (unchanged) | existing |
 | PING enforcement | `ServerKeepalive` defaults (`min_time: 5`, third strike sends `too_many_pings`) | grpc-go `MinTime` 5 min, 2 strikes; the grpc gem 5 min, 2 strikes | `ServerUpkeep` (unchanged) | existing |
-| Empty and small non-final DATA frames | None until phase 3 shows what one adds over the scheduling checkpoint (open question 3) | h2: 100 empty frames per connection beyond a per-stream allowance, and a budget that small frames drain and large or released ones refill (see [reference implementations](#reference-implementations)) | Reader | new |
+| Empty and small non-final DATA frames | None beyond the scheduling checkpoint, decided from phase 3's measurements (Jim, 2026-12-23) | h2: 100 empty frames per connection beyond a per-stream allowance, and a budget that small frames drain and large or released ones refill (see [reference implementations](#reference-implementations)) | Reader | new |
 | PRIORITY, PRIORITY_UPDATE, SETTINGS and unknown-frame floods | Scheduling checkpoint only; measured in the probe lane | No count limit found in the references read for this plan | Reader | report F1 |
 | WINDOW_UPDATE | Zero increment is `PROTOCOL_ERROR`; overflow past 2^31-1 is `FLOW_CONTROL_ERROR` | RFC 9113 §6.9, §6.9.1 | Reader | existing in protocol-http2, rebuilt. The report's zero-increment finding (F10) came from a probe that ignored x/net's refusal to write a zero increment |
 | Request body progress | `request_body_timeout: 60` per wait (unchanged) | No per-read bound in Go | Stream input timer | existing |
@@ -1184,28 +1186,54 @@ supplies it.
 | Response credit | `response_body_timeout: 60` per wait for unary and client-streaming responses; streaming responses exempt | Go: no credit bound | Egress credit wait | existing (#156, #350) |
 | Frame write | `frame_write_timeout: 60`, renewed by TCP_INFO progress | Go `WriteByteTimeout` off | `WriteWatchdog` (unchanged) | existing |
 | Idle and handshake | `idle_timeout: 60`, `handshake_timeout: 10` | grpc-go: idle infinite, handshake 120 s | `ServerSession`, `ServerUpkeep` (unchanged) | existing |
-| Stalled header block | Open question 4. Today a CONTINUATION that never arrives holds the reader inside `read_frame`. With no other active stream, the report measured the connection ending at idle expiry plus the drain; with another active stream, that keepalive ends it is inferred, not measured | Not found in the references read | Reader | report §6 |
+| Stalled header block | No limit of its own (Jim, 2026-12-23). A CONTINUATION that never arrives holds the reader inside `read_frame` and at most 147 KB. Measured: with no other stream the connection ended at idle expiry, after 60.0 s; with another stream it was still open after 80 s, when the test ended. From the code, it lasts as long as that stream does, which the body timeouts and keepalive bound | Not found in the references read | Reader; `ServerUpkeep` | report §6 |
 
 Every new limit gets a raw-frame spec that trips it and a spec showing that
 legitimate traffic near it passes. For the reset budgets that means #359's
-two cases: a client cancelling twice the stream limit in normal use, and
-briefly delayed dispatch. Those specs decide the early-reset limit; until they
-pass, the budget is not unconditional. None is exposed as an option at first,
+two cases, a client cancelling twice the stream limit in normal use and briefly
+delayed dispatch, in pairs and in bursts. Hosts get no option for any of them,
 except those #354 and #357 already make options.
 
-The DATA budgets cannot simply copy h2. `IngressQueue#push` merges payloads
-into chunks (`ingress.rb:17-31`), so the engine no longer knows frame sizes
-when the application reads, and h2's refund needs them. An existing spec also
-sends 512 padding-only frames and expects success (`ingress_spec.rb:58-73`),
-while h2 counts those as empty. Phase 3 measures the cost of such floods
-behind the scheduling checkpoint, then adopts h2's accounting, a Ruby-specific
-one, or none. A budget must pass long-lived streaming calls, a multiplexed
-client and the Go and connect-es peers.
+<a id="what-the-budgets-count"></a>**What the budgets count.** Both are the
+server's, for one connection.
+
+| Counts as a stream error | Does not count |
+| --- | --- |
+| A malformed request or an extended CONNECT, once, whether a response, a reset or both answer it | A request that `admit` or a drain refuses |
+| DATA or HEADERS after END_STREAM, malformed trailers, content over its `content-length` or its stream's window, a WINDOW_UPDATE of 0 or past 2^31-1 on a stream, a PRIORITY of the wrong size on an open stream | A reset that the application asks for |
+| DATA on an id that the client skipped, or on a stream that both sides had ended | DATA after the client's own reset, which async-http sends in normal use |
+| A request over the stream limit, if the client has acknowledged our SETTINGS and its open streams alone reach the limit that it may know | Any other refusal for the stream limit, such as when a queued refusal of a stream that the client already reset takes the last place |
+| | A request or trailers over the field list limit. The setting is advisory, and the pause bounds the cost |
+
+An early reset is the client's RST_STREAM for an open stream that `accept` has not
+returned. One after that does not count: the stream limit bounds how many handlers
+run at once, not how fast a client replaces them.
+
+The pause covers every inbound frame of the connection, so all its streams wait
+for content, WINDOW_UPDATE, resets and PING answers, and deadlines go on. Writers
+with credit and `accept` continue. What one
+list costs to decode has no tight bound of its own, only what 9 frames can hold with
+the defaults, 147 KB. The lists we tried that fill them took 45 to 58 ms on Ruby
+3.4.12, whatever the length of their Huffman codes: long Huffman-coded strings in all
+fragments but the last, where the list passes the limit, and then thousands of fields
+of one or two bytes. A pause of about 175 ms follows. It has no cap, and each large
+list has its own. The end of the connection, `stop`, a cancel and a graceful
+`close` end it at once, and a connection that is closing does not pause. CPU time
+instead of elapsed time keeps other work on the machine out of it, and the size
+test keeps a garbage collection during a small request from causing a pause.
+
+DATA gets no budget because the [measurements](#phase-3-hardening-on-the-owned-engine)
+show no need: 1.7 million empty frames in 10 s left a sibling's p99 at 4.3 ms.
+h2's accounting would not carry over in any case. `IngressQueue#push` merges
+payloads into chunks (`ingress.rb:17-31`), so the engine no longer knows frame
+sizes when the application reads, and h2's refund needs them. An existing spec
+also sends 512 padding-only frames and expects success (`ingress_spec.rb:58-73`),
+while h2 counts those as empty.
 
 The early-reset counter keeps three things apart that h2's single gauge
 combines: dispatch queue occupancy (the row above it, bounded by the stream
 limit), handler admission (`max_requests`, in `ServerSession`) and protocol
-accounting (the counter itself and the 1,024 induced-error count). A gauge of
+accounting (the counter itself and the count of stream errors). A gauge of
 reset streams still queued would not work here, because the owned engine
 removes a reset stream from the queue at once, so the gauge would never rise.
 
@@ -1223,7 +1251,7 @@ them:
 | Message size | `request_limit` and `request_wire_limit`, 4 MiB by default (`Protocol::DEFAULT_LIMIT`) | `ConnectRPC::Server` (`lib/connectrpc/server.rb:11-12`) |
 | Rack fallback | Owns its own body handling; the engine only delivers it | The application's Rack stack |
 
-Until the owned engine is the default, #359 is not on the current stack, so the
+#359's budgets are on the owned engine only. Until that is the default, the
 rapid-reset CPU cost after #353 (hardening report F2 residue) stays open. That
 is decision 2's trade-off, recorded under [risks](#risks). On both engines, an
 operator can end the slow-body slot exhaustion (F4) with
@@ -1441,7 +1469,7 @@ fails.
 server groups and 12 of the 26 client groups: `*-16b-c1`, `*-1k-c1`, `*-1k-c64`,
 `*-64k-c8` and `*-1m-c8`, for Connect and gRPC. They cover one call at a time, 64
 at once, and the larger messages. With the whole matrix a comparison of both roles
-takes about 18.7 hours, with these groups about 12.5. Jim chose them on 2026-12-20,
+takes about 19 hours, with these groups about 13. Jim chose them on 2026-12-20,
 before any run on the owned engine and before the baseline's results arrived. Both
 Rubies, the four passes, the three rounds and every limit stay, and so do the
 memory groups, the soak and the probes.
@@ -1454,7 +1482,7 @@ groups are down to `*-fresh-*-1k-c1`, without `*-fresh-*-1k-c8`. `bench:gate run
 set counts as an incomplete gate.
 
 The server and the client comparison run separately, each before its own flip. The
-server's has the `host-*` and `push-*` groups, the soak and the probes, about 9.2
+server's has the `host-*` and `push-*` groups, the soak and the probes, about 9.6
 hours. The client's has the `warm-*`, `fresh-*` and `fleet-*` groups, about 3.3.
 The report of each names the other role's items as left out, which is expected.
 Under `owned`, `bench:load-soak` runs every lane with an upstream client, as the gate
@@ -1562,8 +1590,9 @@ distances round their error up in the same way. RSS after GC had up to 5.7 point
 | Probe | Pass condition |
 | --- | --- |
 | All | A sibling connection's calls all succeed, with p99 latency, read after the body, within the larger of 2× its unloaded p99 and 25 ms. Peak RSS stays within 100 MB of the idle process. The stalled-body probe replaces the first condition |
-| Rapid reset | The connection ends with GOAWAY `ENHANCE_YOUR_CALM` from the early-reset or induced-error budget |
-| Control-frame floods (PING, SETTINGS, PRIORITY, WINDOW_UPDATE, empty DATA) | PING floods end with `too_many_pings` or the full-queue failure. The control queue never exceeds 1,024 frames. Empty DATA ends by the budget if phase 3 adopts one |
+| Rapid reset, and malformed requests | The connection ends with GOAWAY `ENHANCE_YOUR_CALM` from the early-reset or stream-error budget |
+| Large field lists, valid and over the limit | The first condition judges them |
+| Control-frame floods (PING, SETTINGS, PRIORITY, WINDOW_UPDATE, empty DATA) | PING floods end with `too_many_pings` or the full-queue failure. The control queue never exceeds 1,024 frames |
 | HPACK bomb in one frame | Only the stream is refused over the field list limit (431, or RST_STREAM `ENHANCE_YOUR_CALM` for gRPC), and a later request on the same connection succeeds |
 | HPACK bomb across CONTINUATION frames | The connection ends with GOAWAY `PROTOCOL_ERROR`, because a fragment exceeds the remaining budget or follows an exceeded list. A new connection is then served |
 | Malformed HPACK input (an integer that runs on for 140 KB) | The connection ends with GOAWAY `COMPRESSION_ERROR`. A new connection is then served |
@@ -1913,7 +1942,8 @@ the others still run, then the connection fails once with `INTERNAL_ERROR`.
   `control_timeout` and `control_write_timeout`, which are
   `frame_write_timeout` unless given (nil means no bound), and
   `receive_window_limit`, nil by default: only a value above
-  `initial_window_size` lets the receive windows grow. Closed stream memory
+  `initial_window_size` lets the receive windows grow. 3 adds `stream_errors`,
+  1,024 (D5). Closed stream memory
   stays internal (open question 5).
 - Local settings are fixed at construction, but for `initial_window_size`, which
   growth raises.
@@ -2807,7 +2837,8 @@ behind the seam.
   on owned, 945 for Async and 342 for Falcon: 1,255 shared by both engines, of
   which 17 state an approved change, and 32 of the owned engine's own.
 
-  Phase 3 inherits two bounds to judge. Unwritten 431s are bounded only by
+  Two bounds were left to judge. [Phase 3](#phase-3-hardening-on-the-owned-engine)
+  kept the first and did not take up the second. Unwritten 431s are bounded only by
   `Limits#control_frames`, and a Rack streaming body has no limit on what it
   queues, on either engine.
 
@@ -2869,16 +2900,128 @@ behind the seam.
 
 ### Phase 3: hardening on the owned engine
 
-- **Scope:** #359's budgets, with the early-reset counter's definition and
-  limit settled from its burst and delayed-dispatch specs; #357's deadline,
-  which is built in `ServerSession` and so runs on both engines;
-  the decision on empty and small DATA budgets, from measurements; the
-  `async:hardening` lane (#360) run on both engines.
-- **Evidence:** the probe matrix under both gate configurations, on both
-  Rubies, Async and a two-worker Falcon; a trip spec and a near-limit
-  legitimate-traffic spec per budget.
-- **Size:** 300 to 500 lines, the least certain estimate here: no existing
-  code does this work.
+- **Scope:** #359's budgets; #357's deadline, which is built in `ServerSession`
+  and so runs on both engines; the decision on empty and small DATA budgets, from
+  measurements; the `async:hardening` lane (#360) run on both engines.
+- **Built:** `Model::Budgets` with the two counters, and the reader's pause after a
+  large field list, all in the engine gem and for its server role
+  ([D5](#d5-the-hardening-policy-set)). Jim settled the four decisions behind them
+  on 2026-12-23. How it works:
+  - The counters only record. The connection fails at the end of
+    `Model::Connection#receive`, after the frame that used a budget up had its whole
+    effect: the reset or reply is queued, the connection credit returned and the
+    stream's end reported. Nothing is queued after the GOAWAY, so `flush` still says
+    that every frame was written. A failure that came first stays, so a control
+    queue that the same frame overflows still ends the connection without a GOAWAY.
+  - The model has no clock. It says whether the last field list was large, and the
+    reader measures and waits.
+  - The hosts needed no change. They get a budget as a
+    `Protocol::HTTP2::ProtocolError` with its message and code 11, on the path of
+    any other connection failure. As with those, a client that sent GOAWAY before,
+    and has no stream open, counts as having left, so the host sees no error then.
+    The client still gets the GOAWAY.
+  - The probes gained `malformed-flood` and `large-list-flood`
+    ([hardening probes](hardening-probes.md)). The harness now also observes the
+    control queue of the owned engine. Before, it reported 0 there without having
+    looked.
+- **Measured before the change** (2026-12-23, owned engine, Async host, default
+  configuration, Ruby 3.4.12): one attack connection for 10 s on loopback, with
+  server and prober on separate CPUs, one run each unless noted. "p99" is the
+  sibling connection's, before and during the attack. Every sibling call succeeded,
+  the server used a whole CPU, and its peak RSS was at most 56 MB.
+
+  | Traffic | Volume | p99, ms |
+  | --- | --- | --- |
+  | HEADERS and RST_STREAM (`rapid-reset`) | about 90,000 streams | 4.2 to 10.0 |
+  | 64 HEADERS, then their resets | 76,000 streams | 4.6 to 10.6 |
+  | A reset only after dispatch was proven | 21,600 streams | 4.7 to 18.3 (today's engine: 25,500 streams, 3.8 to 15.1) |
+  | Malformed requests | 222,000 streams | 5.1 to 12.9 |
+  | Requests over the stream limit | 116,000 | 4.6 to 13.9 |
+  | DATA on skipped ids | 624,000 frames | 5.2 to 11.6 |
+  | HEADERS, RST_STREAM and DATA | 48,000 of each | 3.6 to 11.6 |
+  | Empty DATA | 1.71 million frames | 3.6 to 4.3 |
+  | DATA of 1 byte | 1.26 million frames | 4.1 to 6.2 |
+  | Empty DATA with 255 bytes of padding | 839,000 frames | 4.6 to 5.8 |
+  | 16 KB field lists over the limit, two runs | 968 and 1,060 | 3.5 to 81 and 4.1 to 80 (today's engine: 74.9) |
+  | Valid lists of about 1,800 fields, two runs | 2,938 and 2,970 | 4.5 to 57 and 4.4 to 62 |
+
+  - Large field lists were the only traffic that held up siblings for long. With a
+    prototype pause of 3 times the CPU time, two runs each gave a p99 of 15.0 and
+    16.4 ms for lists over the limit, at 37% and 36% CPU, and 14.3 ms twice for
+    valid ones, at 58% CPU. A pause of 1 times that was not enough: 23.7 ms at 58%
+    CPU and 45.8 ms at 98%, one run each.
+  - The early-reset counter's peak was 200 for a client that cancelled twice a
+    stream limit of 100, and 400 for four times. With a limit of 32 it was 64 and
+    128. It made no difference whether dispatch was prompt, was held up for 200 ms
+    or found every handler busy. A client with 100 callers that cancelled 13% of its
+    calls peaked at 38, a flood at 62,098, and resets after dispatch at 0.
+- **Measured after the change** (2026-12-23, Ruby 3.4.12, 10 s, one run each unless
+  noted): the probes that these budgets touch, on both engines, on the Async host
+  in the `default` configuration and on Falcon with two workers in
+  `recommended-tls`. "p99" is the attacked process's sibling, before and during the
+  attack. Every sibling call succeeded, and the control queue held at most 23 frames.
+
+  | Probe | Host | Owned engine | p99, ms | CPU | Today's engine | p99, ms | CPU |
+  | --- | --- | --- | --- | --- | --- | --- | --- |
+  | `rapid-reset` | Async | pass, 34 connections ended | 4.4 to 12.2 | 96% | fail, stays open | 5.8 to 10.1 | 100% |
+  | | Falcon | pass, 54 ended | 4.3 to 9.2 | 55% | fail, stays open | 4.6 to 8.5 | 100% |
+  | `malformed-flood` | Async | pass, 90 ended | 4.4 to 16.2 | 93% | fail, stays open | 3.3 to 14.3 | 99% |
+  | | Falcon | pass, 41 ended | 3.1 to 10.5 | 50% | fail, stays open | 3.2 to 11.0 | 97% |
+  | `large-list-flood`, one-frame lists | Async | under the limit, four runs | 16.7 to 21.3 during | 41% to 42% | over it | 4.1 to 78.5 | 100% |
+  | | Falcon | under the limit, four runs | 17.2 to 24.6 during | 40% | over it | 6.9 to 73.8 | 99% |
+  | `large-list-flood`, also with a list in 9 frames | Async | **fail**, two runs | 59.0 and 60.0 during | 35% to 36% | fail, two runs | 174 and 182 during, from 61 and 62 calls | 100% |
+  | | Falcon | **fail**, two runs | 59.7 and 60.8 during | 35% | fail, two runs | 172 and 180 during, from 93 and 61 calls | 97% to 100% |
+  | `empty-data-flood` | Async | pass | 5.3 to 4.6 | 100% | pass | 4.5 to 4.7 | 100% |
+  | | Falcon | pass | 4.4 to 4.5 | 97% | pass | 4.3 to 4.4 | 100% |
+  | `hpack-bomb-frame` | Async | pass | 4.9 to 10.1 | 15% | pass | 5.5 to 9.1 | 14% |
+  | | Falcon | pass | 6.3 to 13.7 | 16% | pass | 5.8 to 9.5 | 15% |
+
+  - A client that opens a new connection as soon as one ends keeps the Async host's
+    CPU busy, at 93% to 96%. The budgets end the connection, not the client.
+  - **Open: `large-list-flood` fails on the owned engine.** The reviews found lists in
+    several frames that cost more than one in a single frame, and the probe now sends
+    the costliest we know of as well. The limit is 25 ms. The pause keeps the reactor
+    at under 40% CPU, but cannot divide the 58 ms that decoding one such list takes.
+    A faster Huffman decoder is not enough: protocol-hpack's takes 4 bits at a time,
+    and with a prototype that takes whole bytes these lists still took 22 to 31 ms,
+    much of it for the short fields in the last fragment. So the gate also needs those
+    to cost less, or the decoding to yield to other connections or to stop
+    earlier. That is separate work.
+  - Today's engine leaves the sibling fewer calls in 10 s than the 100 that the
+    harness asks for, so it marks that p99 as not measured, which makes the verdict a
+    failure. The table's figures for that list only describe those few calls.
+- **Control queue:** it stays at 1,024 frames. An unwritten 431 of our hosts holds
+  817 bytes and a reset 497, so a full queue is under 1 MB. A caller of the engine
+  gem whose `reject` returns large fields holds more.
+- **Client-visible differences** from today's engine, which has none of these:
+  - A connection ends with GOAWAY `ENHANCE_YOUR_CALM` and `too_many_early_resets`
+    after more than 10 times the stream limit in early resets. That can meet a
+    client without bad intent. 100 callers with deadlines of 20 ms on an overloaded
+    server peaked at 17,658 (43,406 calls cancelled, 13 finished). They lose the
+    connection and open another.
+  - A connection ends with GOAWAY `ENHANCE_YOUR_CALM` and `too_many_stream_errors`
+    at the first stream error after 1,024 over its life. A proxy that puts many users on one
+    long connection is the likeliest to notice.
+  - After a large field list, all streams of its connection wait, for 3 times
+    what it took, for what the client sends next. That was up to about 175 ms for
+    the costliest list we know of. No list is refused that was accepted before.
+    Two examples of `reader_fairness_spec.rb` state it (`header-list-pause`): the
+    flood's next read may come only after the sibling's call. The shared keepalive
+    examples run without the pause, as their clock moves only when they move it.
+- **What this does not cover:**
+  - The budgets are for one connection. A client with several has the budgets of
+    each, and nothing counts per address or for the whole process.
+  - A client that never acknowledges SETTINGS is not charged for requests over the
+    stream limit. They are refused.
+  - A client that resets each stream only once it was accepted has no limit. It
+    reached 2,160 streams/s at full CPU, with a sibling p99 of 18.3 ms (today's
+    engine: 15.1).
+  - The figures are from one attack connection on one machine over loopback, mostly
+    from one run each.
+- **Evidence:** a trip spec and a near-limit legitimate-traffic spec per budget,
+  and the property test, whose reference model knows both budgets and whose
+  sequences use up each, and the probes above. The whole matrix under both gate
+  configurations, on both Rubies, is part of the gate in phase 4.
 - **Unblocks:** the gate.
 
 ### Phase 3b: release tooling for a second release unit
@@ -3055,8 +3198,7 @@ Adopted:
   WINDOW_UPDATE and RST_STREAM. Round 2 corrected the rest.
 - **The reset budget.** h2's 20 is a gauge of reset streams still queued,
   which never rises when reset streams leave the queue at once. D5 now
-  proposes a defined counter and leaves its limit to #359's specs (open
-  question 8).
+  defines a counter of its own (open question 8).
 - **Phase gating.** The draft's prototype had to pass h2spec cases that
   phase 3 implemented, and #350 timer cases that phase 2 introduced. Basic
   state and frame validation and the `content-length` check moved into
@@ -3145,12 +3287,12 @@ C-core figures beyond the issues and the report.
 2. **h2spec `5.3.1/1–2`.** Keep them as justified RFC 9113 exceptions
    (recommended: the self-dependency check belongs to the deprecated RFC 7540
    priority scheme) or implement the check for a full pass?
-3. **Empty and small DATA budgets.** Decide in phase 3 from measurements
-   (recommended: h2's accounting does not fit our coalescing buffer as it is),
-   or commit to a budget now?
-4. **Stalled header blocks.** Bound the time from a HEADERS frame to its last
-   CONTINUATION (recommended: reuse `request_body_timeout`'s 60 s), or leave it
-   to keepalive as today?
+3. **Empty and small DATA budgets.** Answered on 2026-12-23: none. The scheduling
+   checkpoint is enough by phase 3's measurements
+   ([D5](#d5-the-hardening-policy-set)).
+4. **Stalled header blocks.** Answered on 2026-12-23: no limit of their own. One
+   holds at most 147 KB and the connection, which idle expiry ends if nothing else
+   is open ([D5](#d5-the-hardening-policy-set)).
 5. **Locally reset stream memory.** Count-bounded only (recommended, per the
    RFC's advice against timers), or h2's count plus 5 s?
 6. **Throughput margin.** Answered on 2026-12-20: a fixed 5% on calls/s and CPU
@@ -3158,10 +3300,9 @@ C-core figures beyond the issues and the report.
    widened ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
 7. **Deleting the old engine.** One minor release after the flip with
    `upstream` as an escape hatch (recommended), or in the flip release?
-8. **Early-reset accounting.** Use the net early-reset counter D5 proposes,
-   with a limit above twice the stream limit set from #359's burst and
-   delayed-dispatch specs (recommended), or a per-interval rate? h2's 20
-   does not transfer, because it is a queue gauge.
+8. **Early-reset accounting.** Answered on 2026-12-23: the net counter, with a
+   limit of 10 times the stream limit and at least 100
+   ([D5](#early-resets)). h2's 20 does not transfer, because it is a queue gauge.
 9. **Upstream.** Offer the owned engine's findings (validation, budgets) to
    socketry as issues under #92 once phase 3 lands, with your go-ahead per
    ask?
@@ -3172,12 +3313,11 @@ C-core figures beyond the issues and the report.
     the larger of 2× the sibling's own unloaded p99 and a fixed floor. The floor
     is 25 ms, final since 2026-12-20
     ([go/no-go gate](#gono-go-gate-for-flipping-the-default)).
-12. **Resets that answer DATA on closed streams.** For phase 3, with #359: do
-    they count towards the 1,024 induced stream errors that end a connection?
-    If they do, a long-lived async-http client that cancels many uploads on full
-    sockets could reach the limit in normal use, since each cancelled upload can
-    cause one. If they do not, only the control queue
-    limits a client that sends such DATA on purpose.
+12. **Resets that answer DATA on closed streams.** Answered on 2026-12-23: they
+    count towards the 1,024 stream errors that end a connection, except for DATA
+    after the client's own reset. A long-lived async-http client that cancels many
+    uploads on full sockets sends that in normal use. Only the control queue limits
+    a client that sends it on purpose ([D5](#what-the-budgets-count)).
 13. **Two rules stricter than both Go implementations.** Answered on 2026-12-20:
     keep both. RFC 9113 asks for or allows each, today's engine has the first, and
     we know of no client or server that breaks them.

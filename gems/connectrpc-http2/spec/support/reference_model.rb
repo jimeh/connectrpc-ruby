@@ -24,7 +24,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
   Stream = Struct.new(:id, :verb, :state, :sent, :received, :result, :code, :early, :peer_headers, :remote_ended,
                       :send_window, :receive_window, :expected, :got, :bodiless, :handed, :by,
-                      :silent, :reset_unwritten, :unread, :discarding, :released, :end_told, :short,
+                      :silent, :accepted, :reset_unwritten, :unread, :discarding, :released, :end_told, :short,
                       keyword_init: true) do
     def live? = %i[open half_closed_local half_closed_remote].include?(state)
     # Whether anyone can still ask for its outcome.
@@ -38,11 +38,14 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   end
 
   attr_reader :streams, :reserved, :events, :highest, :state, :code, :queue, :connection_receive, :connection_send,
-              :peer_window, :next_id
+              :peer_window, :next_id, :cause
 
-  def initialize(role, max_streams:, window: 65_535)
+  # `stream_errors` and `early_resets` are how many of each a server allows (D5).
+  def initialize(role, max_streams:, stream_errors:, early_resets:, window: 65_535)
     @role = role
     @max_streams = max_streams
+    @budgets = { stream_errors: stream_errors, early_resets: early_resets }
+    @used = { stream_errors: 0, early_resets: 0 }
     @window = window
     @published_windows = []
     @state = :preface
@@ -89,7 +92,9 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     note_headers(arguments.first) if name == :receive_headers
     return fail!(PROTOCOL) if name.start_with?("receive") && @state == :preface && name != :receive_settings
 
-    send(name, *arguments)
+    result = send(name, *arguments)
+    enforce_budgets if name.start_with?("receive") && server? && !dead?
+    result
   end
 
   # -- Frames from the peer
@@ -112,6 +117,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   def receive_settings_ack
     return fail!(PROTOCOL) if @published_windows.empty?
 
+    # Section 6.5.3: from here on the peer knows our stream limit.
+    @limit_known = true
     change_window { @window = @published_windows.shift }
   end
 
@@ -131,7 +138,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return fail!(FRAME_SIZE) if kind(id) == :idle
 
     stream = @streams[id]
-    reset_locally(stream, FRAME_SIZE) if stream&.live?
+    violation(stream, FRAME_SIZE) if stream&.live?
   end
 
   def receive_goaway(last, _code, id)
@@ -160,8 +167,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     end
 
     stream = @streams.fetch(id)
-    return reset_locally(stream, PROTOCOL) if increment.zero?
-    return reset_locally(stream, FLOW) if stream.send_window + increment > MAX_WINDOW
+    return violation(stream, PROTOCOL) if increment.zero?
+    return violation(stream, FLOW) if stream.send_window + increment > MAX_WINDOW
 
     stream.send_window += increment
   end
@@ -174,6 +181,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     when :idle then fail!(PROTOCOL)
     when :live
       stream.code = code unless stream.result
+      @used[:early_resets] += 1 unless stream.accepted
       notify_reset(stream)
       # Section 8.7: only a server can refuse a request.
       close(stream, code == REFUSED && !server? ? :refused : :peer_reset, by: :peer)
@@ -198,16 +206,16 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     when :local then return
     end
 
-    return reset_locally(stream, STREAM_CLOSED) if stream.remote_ended
+    return violation(stream, STREAM_CLOSED) if stream.remote_ended
     # Section 6.9.1: empty frames need no credit, also when SETTINGS made the
     # window negative.
-    return reset_locally(stream, FLOW) if total.positive? && total > stream.receive_window
+    return violation(stream, FLOW) if total.positive? && total > stream.receive_window
 
     stream.receive_window -= total
-    return reset_locally(stream, PROTOCOL) if stream.received == :head || (stream.bodiless && size.positive?)
+    return violation(stream, PROTOCOL) if stream.received == :head || (stream.bodiless && size.positive?)
 
     stream.got += size
-    return reset_locally(stream, PROTOCOL) if over_length?(stream)
+    return violation(stream, PROTOCOL) if over_length?(stream)
 
     stream.unread += size unless stream.discarding
     remote_end(stream, end_stream) do
@@ -337,9 +345,21 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     !(silent && size.positive?)
   end
 
+  # The application starts on a request, so it can no longer say that it did not
+  # (section 8.7), and a reset no longer finds it unprocessed.
+  def accept(id)
+    stream = @streams[id]
+    return unless stream&.handed && stream.live? && !stream.accepted
+
+    stream.accepted = true
+    @used[:early_resets] = [@used[:early_resets] - 1, 0].max
+    nil
+  end
+
   def reset(id, code)
     stream = @streams[id]
     return unless stream&.handed
+    return :raised if code == REFUSED && stream.accepted
     return false unless stream.live?
 
     # Section 8.7: from a server this code says that it did not act on the request.
@@ -455,6 +475,18 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
   private
 
+  # After the frame had its effect.
+  def enforce_budgets
+    @cause = @budgets.keys.find { |name| @used[name] > @budgets[name] }
+    fail!(CALM) if @cause
+  end
+
+  # Section 5.4.2: the peer broke a rule on one stream.
+  def violation(stream, code)
+    @used[:stream_errors] += 1
+    reset_locally(stream, code)
+  end
+
   # Section 8.7: whatever is in the frame, and whenever it comes, the peer
   # answered.
   def note_headers(id)
@@ -496,6 +528,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     return if @answered.include?(id)
 
     @answered << id
+    # Some clients send DATA after their own reset in normal use.
+    @used[:stream_errors] += 1 unless @streams[id]&.by == :peer
     @queue << [:reset, id, STREAM_CLOSED]
   end
 
@@ -504,8 +538,14 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     stream = Stream.new(id: id, verb: shape, state: :open, sent: :head, received: :content, got: 0,
                         unread: 0, send_window: @peer_window, receive_window: window, expected: details[:length])
     counted = holding
+    others = live.size
     @streams[id] = stream
-    return refuse(stream, end_stream) if (@cutoff && id > @cutoff) || counted >= @max_streams
+    if (@cutoff && id > @cutoff) || counted >= @max_streams
+      # Section 5.1.2: the peer opened too many only if it knew the limit, and to
+      # itself a stream that it reset before our refusal went out is closed.
+      @used[:stream_errors] += 1 if !@cutoff && @limit_known && others >= @max_streams
+      return refuse(stream, end_stream)
+    end
 
     # A list over the limit is turned away before anything looks at its fields.
     @processed = id unless shape == :oversized
@@ -532,6 +572,8 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   def reject(stream, shape, end_stream, details)
     stream.remote_ended = true if end_stream
     code = shape == :oversized ? CALM : PROTOCOL
+    # Section 10.5.1 lets a server turn away a large list, so sending one is no error.
+    @used[:stream_errors] += 1 unless shape == :oversized
     if details[:reply]
       @queue << [:reply, stream.id]
       code = NO_ERROR if shape == :oversized
@@ -541,16 +583,16 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
   end
 
   def next_block(stream, shape, end_stream, details)
-    return reset_locally(stream, STREAM_CLOSED) if stream.remote_ended
+    return violation(stream, STREAM_CLOSED) if stream.remote_ended
     return reset_locally(stream, CALM) if shape == :oversized
     return response_head(stream, shape, end_stream, details) if stream.received == :head
 
     valid = shape == :trailers && end_stream && stream.received == :content
-    valid ? remote_end(stream, true) : reset_locally(stream, PROTOCOL)
+    valid ? remote_end(stream, true) : violation(stream, PROTOCOL)
   end
 
   def response_head(stream, shape, end_stream, details)
-    return reset_locally(stream, PROTOCOL) unless shape == :final || (shape == :interim && !end_stream)
+    return violation(stream, PROTOCOL) unless shape == :final || (shape == :interim && !end_stream)
     return tell(stream, :interim) if shape == :interim
 
     status = details.fetch(:status)
@@ -559,7 +601,7 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     stream.bodiless = stream.received != :tunnel && (stream.verb == :head || [204, 304].include?(status))
     stream.expected = details[:length]
     # A head that ends the message before its content-length stays malformed.
-    return reset_locally(stream, PROTOCOL) if end_stream && short?(stream)
+    return violation(stream, PROTOCOL) if end_stream && short?(stream)
 
     remote_end(stream, end_stream) { tell(stream, :headers) }
   end

@@ -24,10 +24,8 @@ module Bench
         @handler_calls = @fallback_calls = 0
         @lag = 0.0
         @due = Bench.now
-        if ControlQueue.installed
-          @control_queue_max = 0
-          @control_queue_full_ports = []
-        end
+        @control_queue_max = 0 if ControlQueue.installed
+        @control_queue_full_ports = [] if ControlQueue.installed == :writer
         Stats.current = self
       end
 
@@ -70,15 +68,43 @@ module Bench
       def late = @lag = [@lag, (Bench.now - @due) / 1e6].max
     end
 
-    # Records the control writer's queue depth after each write, and the peer's
-    # port of each connection whose writer refused a frame because its queue was
-    # full. A revision or engine without these exact methods is reported as not
-    # observed.
+    # Records the depth of the serving engine's control queue after each frame
+    # it takes. On today's engine that is the control writer's, which also gives
+    # the peer's port of each connection whose writer refused a frame because its
+    # queue was full. A revision or engine without these exact methods is
+    # reported as not observed, and so are the ports on the owned engine, whose
+    # queue knows no socket.
     module ControlQueue
+      # The owned engine's queue. It takes one frame beyond its limit: the one
+      # that ends the connection, which today's writer refuses.
+      module Owned
+        def push(...)
+          super.tap { Stats.current&.control_queue(over_limit? ? @entries.size - 1 : @entries.size) }
+        end
+      end
+
       class << self
+        # :writer, :owned or nil, by what was found to observe.
         attr_reader :installed
 
         def install
+          Engine.observed&.fetch("server") == "owned" ? install_owned : install_writer
+        end
+
+        private
+
+        def install_owned
+          name = "ConnectRPC::HTTP2::Model::ControlQueue"
+          return unless ::Object.const_defined?(name)
+
+          queue = ::Object.const_get(name)
+          return unless %i[push over_limit?].all? { |method| queue.public_method_defined?(method) }
+
+          queue.prepend(Owned)
+          @installed = :owned
+        end
+
+        def install_writer
           internal = ::ConnectRPC::Async.const_get(:Internal)
           return unless internal.const_defined?(:ControlWriter, false)
 
@@ -88,7 +114,7 @@ module Bench
                         internal.const_get(:Resource).public_method_defined?(:raw)
 
           writer.prepend(self)
-          @installed = true
+          @installed = :writer
         end
       end
 

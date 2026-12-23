@@ -11,6 +11,12 @@ module ConnectRPC
         # would otherwise keep every other connection waiting.
         READS = 32
         SECONDS = 0.001
+        # A field list above this many bytes, or above our limit, costs the reactor
+        # far more than it costs the client: 147 KB on the wire can take 58 ms to
+        # decode. The connection that sent one then reads nothing for PAUSE times
+        # as long, so that decoding takes at most a quarter of the reactor's time.
+        LARGE_LIST = 8_192
+        PAUSE = 3
 
         private
 
@@ -59,7 +65,7 @@ module ConnectRPC
           start_turn
           until ended?
             receive_frame
-            end_turn unless ended?
+            pace unless ended?
           end
           read_on
           drop_input
@@ -95,15 +101,23 @@ module ConnectRPC
         end
 
         def receive_frame
+          @cost = nil
           frame = read { @transport.read_frame(@model.receive_frame_size) } or return
           report(frame) if @observer
+          apply(frame)
+        rescue StandardError, ScriptError => e
+          step { @model.abort(ErrorCode::INTERNAL_ERROR, message: "Could not apply a frame", cause: e) }
+        end
+
+        # `@cost` is the CPU time that a large field list took.
+        def apply(frame)
+          started = Timing::ThreadCPU.now if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           step do
             @model.receive(frame)
             sample(frame)
             count_streams
           end
-        rescue StandardError, ScriptError => e
-          step { @model.abort(ErrorCode::INTERNAL_ERROR, message: "Could not apply a frame", cause: e) }
+          @cost = Timing::ThreadCPU.now - started if started && @model.large_list?(LARGE_LIST)
         end
 
         # The first callback can end the connection, and with it the observer.
@@ -131,6 +145,15 @@ module ConnectRPC
         end
 
         def busy? = @model.state == :preface || @model.unfinished?
+
+        # Pauses after a large field list, but not while the connection closes:
+        # `close` waits until this task saw the peer leave.
+        def pace
+          return end_turn if over? || !@cost&.positive?
+
+          @changes.wait(@changes.deadline(PAUSE * @cost)) { over? }
+          start_turn
+        end
 
         def start_turn
           @reads = 0
