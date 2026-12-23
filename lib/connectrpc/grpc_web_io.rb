@@ -5,8 +5,10 @@ module ConnectRPC
     # Decode each complete quartet independently: padding is permitted at every
     # flush boundary, including inside a frame prefix or protobuf message.
     class Input
-      def initialize(input, representation:, wire_limit:, headers:) # rubocop:disable Metrics/MethodLength
+      # A read timeout is the time that this deadline, the call's, has left.
+      def initialize(input, representation:, wire_limit:, headers:, deadline:) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
         @input = input
+        @deadline = deadline
         @text = representation == :text
         @encoded_limit = (@text ? 4 : 1) * (5 + wire_limit)
         @decoded_limit = 5 + wire_limit
@@ -39,6 +41,14 @@ module ConnectRPC
             @decoded += @remainder.bytesize
             if @decoded > @decoded_limit
               raise Error.new(:resource_exhausted, "Framed request exceeds byte limit"), cause: nil
+            end
+
+            # An incomplete quartet decodes to nothing. The next read gets only
+            # the time that the call has left, not the full timeout again.
+            deadline = @deadline if @remainder.empty?
+            if deadline
+              deadline.check!
+              timeout = deadline.native_timeout
             end
           end
         end
@@ -92,10 +102,13 @@ module ConnectRPC
       def write(bytes, timeout: nil)
         size = @text ? 12_288 : 16_384
         offset = 0
+        # All fragments share one timeout.
+        expires = Deadline.new(timeout) if timeout && bytes.bytesize > size
         while offset < bytes.bytesize
           fragment = bytes.byteslice(offset, size) #: String
           @output.write(@text ? [fragment].pack("m0") : fragment, timeout: timeout)
           offset += fragment.bytesize
+          timeout = expires&.remaining
         end
         nil
       end

@@ -129,7 +129,7 @@ module ConnectRPC
 
       context = state.context = web_context(state, declaration)
       incoming = GRPCWeb::Input.new(input, representation: representation, wire_limit: @request_wire_limit,
-                                           headers: state.headers)
+                                           headers: state.headers, deadline: context.deadline)
       session = state.session = Streaming::Session.new(
         binding: @binding, method: declaration, codec: :proto, state: context, input: incoming, output: output,
         request_limit: @request_limit, response_limit: @response_limit,
