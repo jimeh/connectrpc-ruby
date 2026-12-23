@@ -607,6 +607,11 @@ RSpec.describe "bench hardening probes" do
       expect(written { push[queue.new(3), 5] }).to include("control_queue_max" => 4)
     end
 
+    it "is not observed when the engine has no such class" do
+      hide_const("ConnectRPC::HTTP2::Model::ControlQueue")
+      expect(installed).to be_nil
+    end
+
     it "is not measured when the queue cannot be observed" do
       stub_const("ConnectRPC::HTTP2::Model::ControlQueue", queue_class(:over_limit?))
       expect(installed).to be_nil

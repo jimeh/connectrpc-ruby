@@ -814,6 +814,7 @@ func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
 		return wire < 2_100 && list > limit*9/10 && list <= limit && te == ""
 	}
 	oversized := func(wire, list int, _ string) bool { return wire == maxFrameSize && list > limit }
+	split := func(wire, list int, _ string) bool { return wire == 5*maxFrameSize && list > limit }
 	malformed := func(wire, _ int, te string) bool { return wire < 100 && te == "gzip" }
 	for _, test := range []struct {
 		name  string
@@ -821,7 +822,7 @@ func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
 		turns []func(wire, list int, te string) bool
 	}{
 		{"malformed", malformedFlood, []func(int, int, string) bool{malformed}},
-		{"large lists", largeListFlood, []func(int, int, string) bool{valid, oversized}},
+		{"large lists", largeListFlood, []func(int, int, string) bool{valid, oversized, split}},
 	} {
 		t.Run(test.name, func(t *testing.T) {
 			var wire bytes.Buffer
@@ -830,17 +831,25 @@ func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
 			if err := test.start(hostile, facts)(conn); err != nil {
 				t.Fatal(err)
 			}
-			if streams := *facts["streams"].(*uint64); streams != floodBatch || conn.frames != floodBatch {
-				t.Errorf("counted %d streams and %d frames", streams, conn.frames)
-			}
+			frames := uint64(0)
 			decoder := hpack.NewDecoder(4_096, nil)
 			for index := range floodBatch {
 				frame, err := conn.framer.ReadFrame()
 				headers, ok := frame.(*http2.HeadersFrame)
-				if !ok || !headers.StreamEnded() || !headers.HeadersEnded() || headers.StreamID != uint32(2*index+1) {
-					t.Fatalf("frame %d is %v, %v", index, frame, err)
+				if !ok || !headers.StreamEnded() || headers.StreamID != uint32(2*index+1) {
+					t.Fatalf("request %d starts with %v, %v", index, frame, err)
 				}
-				block := headers.HeaderBlockFragment()
+				frames++
+				block := bytes.Clone(headers.HeaderBlockFragment())
+				for ended := headers.HeadersEnded(); !ended; frames++ {
+					frame, err := conn.framer.ReadFrame()
+					more, ok := frame.(*http2.ContinuationFrame)
+					if !ok {
+						t.Fatalf("request %d goes on with %v, %v", index, frame, err)
+					}
+					block = append(block, more.HeaderBlockFragment()...)
+					ended = more.HeadersEnded()
+				}
 				fields, err := decoder.DecodeFull(block)
 				if err != nil {
 					t.Fatal(err)
@@ -855,6 +864,9 @@ func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
 				if !test.turns[index%len(test.turns)](len(block), list, te) {
 					t.Fatalf("request %d has %d bytes for a list of %d, and te %q", index, len(block), list, te)
 				}
+			}
+			if streams := *facts["streams"].(*uint64); streams != floodBatch || conn.frames != frames {
+				t.Errorf("counted %d streams and %d frames, not %d and %d", streams, conn.frames, floodBatch, frames)
 			}
 		})
 	}

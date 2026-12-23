@@ -61,11 +61,11 @@ module ConnectRPC
     #
     # The two control timeouts are `frame_write_timeout` unless given. That is
     # decided in `new`, so `with(frame_write_timeout:)` leaves them as they were.
-    Limits = Data.define(:connection_window, :control_frames, :stream_errors, :frame_write_timeout, :control_timeout,
-                         :control_write_timeout, :receive_window_limit) do
-      def initialize(connection_window: 65_535, control_frames: 1_024, stream_errors: 1_024, frame_write_timeout: 60,
+    Limits = Data.define(:connection_window, :control_frames, :frame_write_timeout, :control_timeout,
+                         :control_write_timeout, :receive_window_limit, :stream_errors) do
+      def initialize(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60,
                      control_timeout: frame_write_timeout, control_write_timeout: frame_write_timeout,
-                     receive_window_limit: nil)
+                     receive_window_limit: nil, stream_errors: 1_024)
         check_window(connection_window, :connection_window, 65_535)
         check_window(receive_window_limit, :receive_window_limit, 1) unless receive_window_limit.nil?
         check_count(control_frames, :control_frames)

@@ -319,4 +319,15 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "budgets" do
     end
     expect_open(peer)
   end
+
+  # The engine pauses the reader after a large list.
+  it "calls a list large only for a server" do
+    list = [%w[:status 200], ["x-large", "a" * 200]]
+    peer = client
+    peer.headers(peer.request.id, list)
+    expect(peer.model).not_to be_large_list(100)
+    peer = server
+    peer.headers(1, [*request, *list.drop(1)])
+    expect(peer.model).to be_large_list(100)
+  end
 end

@@ -98,9 +98,9 @@ module ConnectRPC
         # The largest frame payload the peer may send now, for Framer#read_frame.
         def receive_frame_size = @local.enforced(:max_frame_size)
 
-        # Whether the field list of the HEADERS frame received last was larger than
-        # `bytes`, or than our limit.
-        def large_list?(bytes) = @list_exceeded || @list_size > bytes
+        # Whether the field list that a client sent last was larger than `bytes`, or
+        # than our limit. A client does not hold a server's lists against it.
+        def large_list?(bytes) = !client? && (@list_exceeded || @list_size > bytes)
 
         def queued = @control.queued
         def settled = @control.settled

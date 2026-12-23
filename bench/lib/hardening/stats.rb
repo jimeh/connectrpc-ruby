@@ -94,8 +94,11 @@ module Bench
         private
 
         def install_owned
-          queue = ::ConnectRPC::HTTP2::Model::ControlQueue
-          return unless %i[push over_limit?].all? { |name| queue.public_method_defined?(name) }
+          name = "ConnectRPC::HTTP2::Model::ControlQueue"
+          return unless ::Object.const_defined?(name)
+
+          queue = ::Object.const_get(name)
+          return unless %i[push over_limit?].all? { |method| queue.public_method_defined?(method) }
 
           queue.prepend(Owned)
           @installed = :owned

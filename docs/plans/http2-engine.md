@@ -1211,8 +1211,11 @@ run at once, not how fast a client replaces them.
 
 The pause covers every inbound frame of the connection, so all its streams wait
 for content, WINDOW_UPDATE, resets and PING answers, and deadlines go on. Writers
-with credit and `accept` continue. The largest frame takes about 20 ms, so a pause
-stays near 60 ms. The end of the connection, `stop`, a cancel and a graceful
+with credit and `accept` continue. The most expensive
+list that we know of with the defaults took 35 ms: 82 KB in HEADERS and 4
+CONTINUATION frames, with two Huffman-coded values of about 64 KiB and one-byte
+fields to the end of the last fragment. Its pause is about 105 ms. There is no cap,
+and each large list has its own pause. The end of the connection, `stop`, a cancel and a graceful
 `close` end it at once, and a connection that is closing does not pause. CPU time
 instead of elapsed time keeps other work on the machine out of it, and the size
 test keeps a garbage collection during a small request from causing a pause.
@@ -2912,7 +2915,9 @@ behind the seam.
     reader measures and waits.
   - The hosts needed no change. They get a budget as a
     `Protocol::HTTP2::ProtocolError` with its message and code 11, on the path of
-    any other connection failure.
+    any other connection failure. As with those, a client that sent GOAWAY before,
+    and has no stream open, counts as having left, so the host sees no error then.
+    The client still gets the GOAWAY.
   - The probes gained `malformed-flood` and `large-list-flood`
     ([hardening probes](hardening-probes.md)). The harness now also observes the
     control queue of the owned engine. Before, it reported 0 there without having
@@ -2960,8 +2965,10 @@ behind the seam.
   | | Falcon | pass, 54 ended | 4.3 to 9.2 | 55% | fail, stays open | 4.6 to 8.5 | 100% |
   | `malformed-flood` | Async | pass, 90 ended | 4.4 to 16.2 | 93% | fail, stays open | 3.3 to 14.3 | 99% |
   | | Falcon | pass, 41 ended | 3.1 to 10.5 | 50% | fail, stays open | 3.2 to 11.0 | 97% |
-  | `large-list-flood` | Async | pass, four runs | 16.7 to 21.3 during | 41% to 42% | fail | 4.1 to 78.5 | 100% |
-  | | Falcon | pass, four runs | 17.2 to 24.6 during | 40% | fail | 6.9 to 73.8 | 99% |
+  | `large-list-flood`, one-frame lists | Async | under the limit, four runs | 16.7 to 21.3 during | 41% to 42% | over it | 4.1 to 78.5 | 100% |
+  | | Falcon | under the limit, four runs | 17.2 to 24.6 during | 40% | over it | 6.9 to 73.8 | 99% |
+  | `large-list-flood`, with lists in several frames | Async | **fail**, two runs | 40.5 and 59.5 during | 38% to 39% | fail, two runs | 137 and 147 during | 100% |
+  | | Falcon | **fail**, two runs | 40.9 and 58.5 during | 36% to 38% | fail, two runs | 127 and 162 during | 98% to 99% |
   | `empty-data-flood` | Async | pass | 5.3 to 4.6 | 100% | pass | 4.5 to 4.7 | 100% |
   | | Falcon | pass | 4.4 to 4.5 | 97% | pass | 4.3 to 4.4 | 100% |
   | `hpack-bomb-frame` | Async | pass | 4.9 to 10.1 | 15% | pass | 5.5 to 9.1 | 14% |
@@ -2969,9 +2976,13 @@ behind the seam.
 
   - A client that opens a new connection as soon as one ends keeps the Async host's
     CPU busy, at 93% to 96%. The budgets end the connection, not the client.
-  - `large-list-flood` passes close to its 25 ms floor on Falcon. What is left is one
-    frame's decoding, up to 20 ms in a single step that the pause cannot divide, so
-    a gate run can fail there from noise.
+  - **Open: `large-list-flood` fails on the owned engine.** A review found the list in
+    several frames, and the probe now sends it as well. The pause keeps the reactor
+    at under 40% CPU, but cannot divide the 35 ms that decoding one such list takes,
+    and the limit is 25 ms. About 20 ms of it is protocol-hpack's Huffman decoding,
+    which goes 4 bits at a time. A prototype that takes whole bytes was 3.5 times as
+    fast on such values, which would bring the list to about 20 ms. That is separate
+    work, and the gate needs it.
 - **Control queue:** it stays at 1,024 frames. An unwritten 431 of our hosts holds
   817 bytes and a reset 497, so a full queue is under 1 MB. A caller of the engine
   gem whose `reject` returns large fields holds more.
@@ -2984,14 +2995,16 @@ behind the seam.
   - A connection ends with GOAWAY `ENHANCE_YOUR_CALM` and `too_many_stream_errors`
     at the first stream error after 1,024 over its life. A proxy that puts many users on one
     long connection is the likeliest to notice.
-  - After a large field list, all streams of its connection wait up to about 60 ms
-    for what the client sends next. No list is refused that was accepted before.
+  - After a large field list, all streams of its connection wait, for 3 times
+    what it took and up to about 105 ms, for what the client sends next. No list is refused that was accepted before.
     Two examples of `reader_fairness_spec.rb` state it (`header-list-pause`): the
     flood's next read may come only after the sibling's call. The shared keepalive
     examples run without the pause, as their clock moves only when they move it.
 - **What this does not cover:**
   - The budgets are for one connection. A client with several has the budgets of
     each, and nothing counts per address or for the whole process.
+  - A client that never acknowledges SETTINGS is not charged for requests over the
+    stream limit. They are refused.
   - A client that resets each stream only once it was accepted has no limit. It
     reached 2,160 streams/s at full CPU, with a sibling p99 of 18.3 ms (today's
     engine: 15.1).

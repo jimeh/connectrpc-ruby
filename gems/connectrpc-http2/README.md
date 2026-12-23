@@ -204,8 +204,11 @@ can still keep one reactor busy.
 A large field list costs much more to decode than to send, and other connections of
 the reactor wait meanwhile. After a HEADERS frame whose list is above 8,192 bytes, or
 above `max_header_list_size`, a server therefore reads nothing from that connection
-for three times the CPU time that the frame took. The largest frame that the defaults
-allow takes about 20 ms, so the wait stays near 60 ms. Every inbound frame of the
+for three times the CPU time that the frame took. The most expensive
+list we know of with the defaults, 82 KB in HEADERS and CONTINUATION frames, took
+35 ms, and so a wait of about 105 ms. The wait has no cap, and each such list has its
+own. Nothing divides the decoding itself, which other connections still wait for.
+Every inbound frame of the
 connection waits, for all its streams: content, resets, WINDOW_UPDATE and PING
 answers. Timeouts that run meanwhile go on. Streams that have flow-control credit
 still write, and `accept` still returns streams that arrived before. `close`, `stop`
@@ -220,6 +223,8 @@ These have no budget of their own:
   reader yields to other connections after 32 frames or a millisecond.
 - A header block that never ends. It holds its connection and at most 147 KB, for as
   long as the host lets a connection wait for its client.
+- Requests over the stream limit from a client that never acknowledged SETTINGS. They
+  are refused.
 - Replies that the client does not read. `control_frames` bounds them, at under 1 MB
   with the default. A `reject:` that returns a head with large fields holds more.
 

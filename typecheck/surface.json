@@ -2242,7 +2242,7 @@
     "ConnectRPC::HTTP2::ServerStream#write_trailers": {"kind":"method","visibility":"public","parameters":"fields","classification":"supported"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/settings.rb": {
-    "ConnectRPC::HTTP2::Limits": {"kind":"Data","visibility":"public","members":["connection_window","control_frames","stream_errors","frame_write_timeout","control_timeout","control_write_timeout","receive_window_limit"],"options":[],"classification":"supported"},
+    "ConnectRPC::HTTP2::Limits": {"kind":"Data","visibility":"public","members":["connection_window","control_frames","frame_write_timeout","control_timeout","control_write_timeout","receive_window_limit","stream_errors"],"options":[],"classification":"supported"},
     "ConnectRPC::HTTP2::Settings": {"kind":"Data","visibility":"public","members":["header_table_size","enable_push","max_concurrent_streams","initial_window_size","max_frame_size","max_header_list_size"],"options":[],"classification":"supported"}
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/timing.rb": {
