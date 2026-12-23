@@ -20,6 +20,10 @@ module ConnectRPC
     # later fragment fails the connection, so decoding past the limit
     # reaches at most the end of the current fragment, plus one field that
     # crosses out of it, whose literals the decompressor bounds.
+    #
+    # A block that is allowed can still take tens of milliseconds, so the caller
+    # can have a block called as decoding goes on, between two fields and within
+    # a Huffman-coded string.
     module HeaderList
       FIELD_OVERHEAD = 32
 
@@ -57,7 +61,8 @@ module ConnectRPC
       # reading integers through read_integer and literals through
       # read_string, and on read_string reading its length through
       # read_integer and slicing the literal through read_bytes. It reads no
-      # instance variables of its superclass, and replaces its decode.
+      # instance variables of its superclass, and replaces its decode, and its
+      # Huffman decoding with one that can be interrupted.
       class Decompressor < ::Protocol::HPACK::Decompressor
         # x/net/http2's readVarInt fails once its shift reaches 63, after
         # nine continuation bytes, which still admits every 32-bit value
@@ -74,6 +79,10 @@ module ConnectRPC
         # start of a block, at most two from an encoder. Uncounted, a block
         # of 147 KB of one-byte updates decoded in about 95 ms locally.
         TABLE_SIZE_UPDATES = 2
+
+        # The bytes of a block that are decoded between two calls of `progress`:
+        # under 1 ms as fields of one or two bytes, about 0.02 ms of a Huffman code.
+        PROGRESS = 64
 
         def initialize(buffer, context, string_limit:, table_size_limit:)
           super(buffer, context, table_size_limit: table_size_limit)
@@ -119,7 +128,7 @@ module ConnectRPC
         def read_string
           raise ::Protocol::HPACK::CompressionError, "Truncated HPACK string" if end?
 
-          string = super
+          string = peek_byte < 0x80 ? super : read_huffman
           if string.bytesize > @string_limit
             raise ::Protocol::HPACK::CompressionError, "HPACK string exceeds the header list limit"
           end
@@ -129,10 +138,21 @@ module ConnectRPC
 
         # RFC 7541 allows a block with only table size updates, which the
         # superclass rejects. read_header rejects one after a field.
-        def decode(list)
+        #
+        # Calls the block, if any, whenever about PROGRESS more bytes are
+        # decoded. It may leave with `throw`, `return` or an exception, after
+        # which the context is unusable.
+        def decode(list, &progress)
+          # A usual block is short, or not much longer, and does without the Proc.
+          @progress = progress if buffer.bytesize > PROGRESS
+          due = PROGRESS
           until end?
             field = context.decode(read_header)
             list << field if field
+            next if offset < due
+
+            @progress&.call
+            due = offset + PROGRESS
           end
           list
         end
@@ -151,6 +171,15 @@ module ConnectRPC
         end
 
         private
+
+        # As the superclass's read_string for a Huffman-coded literal.
+        def read_huffman
+          length = read_integer(7)
+          encoded = read_bytes(length)
+          raise ::Protocol::HPACK::CompressionError, "Truncated HPACK string" if encoded.bytesize < length
+
+          Huffman.decode(encoded, PROGRESS, &@progress).force_encoding(Encoding::UTF_8)
+        end
 
         def integer_byte = read_byte || raise(::Protocol::HPACK::CompressionError, "Truncated HPACK integer")
       end
@@ -232,11 +261,12 @@ module ConnectRPC
 
       # Decodes `block` with `context`, the connection's HPACK decoder state,
       # and returns its Fields. A `limit` of Float::INFINITY decodes without
-      # a header list limit, keeping the decompressor's other bounds.
-      def self.decode(block, context, limit:, table_size_limit:, fragments: [block.bytesize])
+      # a header list limit, keeping the decompressor's other bounds. `progress`
+      # is Decompressor#decode's.
+      def self.decode(block, context, limit:, table_size_limit:, fragments: [block.bytesize], &)
         decompressor = Decompressor.new(block, context, string_limit: limit, table_size_limit: table_size_limit)
         collector = Collector.new(decompressor, fragments, limit)
-        decompressor.decode(collector)
+        decompressor.decode(collector, &)
         collector.fields
       end
     end

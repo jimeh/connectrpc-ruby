@@ -33,8 +33,9 @@ module FrameSequence
 
     attr_reader :events, :streams
 
-    def initialize(role)
+    def initialize(role, covered)
       @role = role
+      @covered = covered
       @events = []
       @streams = {}
       @reserved = []
@@ -62,7 +63,13 @@ module FrameSequence
     end
 
     # Runs one operation on the model, with the reference's view of publishing.
-    def apply(operation, credit)
+    #
+    # `[:within, at, others, headers]` decodes the block of `headers` in pieces, and
+    # yields each of the others after `at` of them, or at the latest before the
+    # frame is applied.
+    def apply(operation, credit, &)
+      return within(*operation.drop(1), credit, &) if operation.first == :within
+
       @events.clear
       name, *arguments = operation
       @reaction = (arguments.pop[:reaction] if arguments.last.is_a?(Hash) && arguments.last.key?(:reaction))
@@ -111,6 +118,18 @@ module FrameSequence
 
     private
 
+    def within(at, others, headers, credit, &)
+      @interruption = lambda do
+        @interruption = nil
+        kept = @reaction
+        others.each(&)
+        @reaction = kept
+        @events.clear
+      end
+      @interrupt_at = at
+      apply(headers, credit)
+    end
+
     # What a caller may do from inside an event.
     def react(stream)
       reaction = @reaction
@@ -137,8 +156,22 @@ module FrameSequence
       yield frame if block_given?
       frame.payload = payload if payload
       frame.length = frame.payload.bytesize
-      @model.receive(frame)
+      @model.receive(frame, *([decode_in_pieces(frame)] if @interruption))
       nil
+    end
+
+    def decode_in_pieces(frame)
+      pieces = 0
+      fields = @model.decode(frame) { interrupt_decode if (pieces += 1) == @interrupt_at }
+      @interruption&.call
+      fields
+    end
+
+    # Only a connection that is still there decodes.
+    def interrupt_decode
+      @interruption.call
+      @covered[:within] += 1
+      @covered[:ended_within] += 1 if @model.ended?
     end
 
     def receive_settings(values)
@@ -400,7 +433,7 @@ module FrameSequence
       start = [chance?(0.97) ? [:receive_settings, settings] : receive]
       start += SMALL_WINDOWS if @small
       start.each { |operation| record(operation, covered) }
-      start + Array.new(@random.rand(10..80)) { record(survivable, covered) }
+      start + Array.new(@random.rand(10..80)) { chance?(0.05) ? within(covered) : record(survivable, covered) }
     end
 
     private
@@ -425,6 +458,15 @@ module FrameSequence
         trial.apply(operation)
         return operation unless trial.phase == :failing
       end
+    end
+
+    # HEADERS, with what the application and the writers do while their block is
+    # decoded. That must have the effect it has before the frame.
+    def within(covered)
+      others = Array.new(@random.rand(1..3)) { record(chance?(0.5) ? [:publish] : call, covered) }
+      # Chance alone ends the connection here in too few sequences.
+      others << record([:abort, 2], covered) if chance?(0.03)
+      [:within, @random.rand(1..4), others, record(receive_headers, covered)]
     end
 
     def chance?(probability) = @random.rand < probability
@@ -571,9 +613,10 @@ module FrameSequence
   def self.generate(role, random, covered) = Generator.new(role, random).sequence(covered)
 
   # Describes the first step after which the two models differ, or nil.
-  def self.difference(role, sequence)
+  # `covered` counts the decodes that something interrupted, or ended.
+  def self.difference(role, sequence, covered = Hash.new(0))
     reference = self.reference(role)
-    driver = Driver.new(role)
+    driver = Driver.new(role, covered)
     sequence.each_with_index do |operation, index|
       found = compare(reference, driver, operation) and return "Step #{index + 1}, #{found}"
     end
@@ -587,7 +630,12 @@ module FrameSequence
   end
 
   def self.compare(reference, driver, operation)
-    actual = driver.apply(operation, reference.method(:credit))
+    reference.arrived(operation) if operation.first == :within
+    inner = nil
+    actual = driver.apply(operation, reference.method(:credit)) { |other| inner ||= compare(reference, driver, other) }
+    return "within #{operation.inspect}, #{inner}" if inner
+
+    operation = operation.last if operation.first == :within
     expected = reference.apply(operation)
     want = { returned: expected, phase: reference.phase, code: reference.code, cause: reference.cause,
              events: by_stream(reference.events), streams: facts(reference) }
@@ -626,6 +674,7 @@ module FrameSequence
   # require, so messages_spec.rb covers its rule.
   def self.unreached(role, covered)
     kinds = %i[receive_headers receive_data receive_reset receive_window_update].product(KINDS.fetch(role))
-    [*kinds, *([:short_end, *BUDGETS.keys, %i[deliver live], %i[accept live]] if role == :server)] - covered.keys
+    [*kinds, *([:short_end, *BUDGETS.keys, %i[deliver live], %i[accept live]] if role == :server),
+     :within, :ended_within] - covered.keys
   end
 end

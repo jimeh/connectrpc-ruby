@@ -8,12 +8,38 @@ module ConnectRPC
       # go to the control queue. An event for a released stream is not reported.
       module Receiving
         # Applies one whole frame from Framer#read_frame. Once the connection
-        # ended, only the id of a stream that the peer opened counts.
-        def receive(frame)
+        # ended, only the id of a stream that the peer opened counts. `fields` is
+        # what `decode` returned for the frame.
+        def receive(frame, fields = decode(frame))
           return note_stream(frame) if ended?
 
-          apply(frame)
+          apply(frame, fields)
           enforce_budgets unless client? || ended?
+        end
+
+        # The part of `receive` that can take long: decodes the field block of a
+        # HEADERS frame. Returns its Fields, or the error that makes it undecodable,
+        # for `receive`, which must get this frame before any other is received.
+        #
+        # Calls the block, if any, again and again meanwhile. Others may use the
+        # connection there, as if the frame had not arrived yet: only the HPACK
+        # state of what is received changes in here, and the note that a response
+        # began, which counts from the frame's arrival. Stops once the connection
+        # ended, and then returns nil, as for a frame without fields or one that
+        # `receive` refuses for something else.
+        def decode(frame)
+          return if ended? || !frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+
+          note_headers(frame.stream_id)
+          return if !@peer_preface || FrameRules.violation(frame)
+
+          @decoder.decode(frame, limit: @local.enforced(:max_header_list_size),
+                                 table_size_limit: @local.enforced(:header_table_size)) do
+            yield if block_given?
+            return nil if ended?
+          end
+        rescue ::Protocol::HPACK::Error, ::Protocol::HTTP2::ProtocolError => e
+          e
         end
 
         # Framer#read_frame, or read_connection_preface, raised `error`. `type`
@@ -32,7 +58,8 @@ module ConnectRPC
 
         private
 
-        def apply(frame)
+        def apply(frame, fields)
+          # Also here, as the stream can have opened while the block was decoded.
           note_headers(frame.stream_id) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           return receive_preface(frame) unless @peer_preface
 
@@ -41,7 +68,7 @@ module ConnectRPC
 
           case frame
           when ::Protocol::HTTP2::DataFrame then receive_data(frame)
-          when ::Protocol::HTTP2::HeadersFrame then receive_headers(frame)
+          when ::Protocol::HTTP2::HeadersFrame then receive_headers(frame, fields)
           when ::Protocol::HTTP2::WindowUpdateFrame then receive_window_update(frame)
           when ::Protocol::HTTP2::ResetStreamFrame then receive_reset(frame)
           when ::Protocol::HTTP2::SettingsFrame then receive_settings(frame)
@@ -125,9 +152,11 @@ module ConnectRPC
           ended ? report_end(stream, closed) : return_stream_credit(stream)
         end
 
-        def receive_headers(frame)
-          fields = decode(frame) or return
+        def receive_headers(frame, fields)
+          return undecodable(fields) if fields.is_a?(::StandardError)
 
+          @list_size = fields.list_size
+          @list_exceeded = fields.exceeded?
           id = frame.stream_id
           stream = @records[id]
           if stream && !stream.closed?
@@ -139,18 +168,9 @@ module ConnectRPC
           end
         end
 
-        def decode(frame)
-          fields = @decoder.decode(frame, limit: @local.enforced(:max_header_list_size),
-                                          table_size_limit: @local.enforced(:header_table_size))
-          @list_size = fields.list_size
-          @list_exceeded = fields.exceeded?
-          fields
-        rescue ::Protocol::HPACK::Error => e
-          fail_connection(ErrorCode::COMPRESSION_ERROR, e.message, cause: e)
-          nil
-        rescue ::Protocol::HTTP2::ProtocolError => e
-          fail_connection(e.code, e.message, cause: e)
-          nil
+        def undecodable(error)
+          code = error.is_a?(::Protocol::HPACK::Error) ? ErrorCode::COMPRESSION_ERROR : error.code
+          fail_connection(code, error.message, cause: error)
         end
 
         def receive_stream_headers(stream, frame, fields)

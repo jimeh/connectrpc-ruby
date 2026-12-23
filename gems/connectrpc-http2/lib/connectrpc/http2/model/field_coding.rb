@@ -56,12 +56,12 @@ module ConnectRPC
 
         # The fields of a HEADERS frame and its CONTINUATIONs. Raises
         # Protocol::HPACK::Error or Protocol::HTTP2::ProtocolError, after
-        # which the context is unusable.
-        def decode(frame, limit:, table_size_limit:)
+        # which the context is unusable. The block is HeaderList.decode's.
+        def decode(frame, limit:, table_size_limit:, &)
           block = frame.unpack
           check_reduced(block) if @reduced
           HeaderList.decode(block, @context, limit: limit || Float::INFINITY, table_size_limit: table_size_limit,
-                                             fragments: HeaderList.fragments(block.bytesize, frame))
+                                             fragments: HeaderList.fragments(block.bytesize, frame), &)
         end
 
         private

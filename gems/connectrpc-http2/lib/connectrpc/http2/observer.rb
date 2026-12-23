@@ -11,7 +11,8 @@ module ConnectRPC
     class Observer
       # Every whole frame the peer sent, before it is applied. `type` is the
       # number of RFC 9113 section 6. `length` is the payload's, without
-      # CONTINUATION frames.
+      # CONTINUATION frames. HEADERS are reported once their block is decoded, and
+      # perhaps not at all if the connection ends meanwhile.
       def frame_received(type, stream_id, length); end
 
       # Every whole RST_STREAM frame the peer sent, right after `frame_received`

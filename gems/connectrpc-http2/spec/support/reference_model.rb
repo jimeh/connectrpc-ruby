@@ -99,6 +99,10 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
 
   # -- Frames from the peer
 
+  # The HEADERS of a `[:within, at, others, headers]` arrived, and apply later.
+  # From here on they are evidence that the server began to respond.
+  def arrived(operation) = dead? || note_headers(operation.last[1])
+
   def receive_settings(values)
     @state = :open if @state == :preface
     # Section 6.5.3: in the order they appear.

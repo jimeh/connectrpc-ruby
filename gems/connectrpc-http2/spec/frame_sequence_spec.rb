@@ -12,6 +12,8 @@ RSpec.describe "Frame sequences" do
     budgets = "ConnectRPC::HTTP2::Model::Budgets"
     stub_const("#{budgets}::EARLY_RESETS_PER_STREAM", 1)
     stub_const("#{budgets}::LEAST_EARLY_RESETS", FrameSequence::BUDGETS[:early_resets])
+    # So that short blocks come in pieces as well.
+    stub_const("ConnectRPC::HTTP2::HeaderList::Decompressor::PROGRESS", 1)
   end
 
   %i[server client].each do |role|
@@ -20,7 +22,7 @@ RSpec.describe "Frame sequences" do
       covered = Hash.new(0)
       runs.times do |index|
         sequence = FrameSequence.generate(role, Random.new(base + index), covered)
-        difference = FrameSequence.difference(role, sequence)
+        difference = FrameSequence.difference(role, sequence, covered)
         next unless difference
 
         shortest = FrameSequence.shrink(role, sequence)

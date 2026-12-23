@@ -12,7 +12,10 @@ module ConnectRPC
     # callers and one control task write. Internal, and the same for both roles.
     #
     # - `model` changes only inside `step`, or under the write guard in
-    #   `transmit`. Neither yields before the change is complete.
+    #   `transmit`. Neither yields before the change is complete. The reader
+    #   decodes field blocks outside of both. Another task can see one change by that:
+    #   a client's outcome says at once that response HEADERS arrived. It calls nothing
+    #   back, and nobody waits for it.
     # - `changes` wakes whoever waits for the connection, and `sends` whoever
     #   waits for credit or for a stream's last frame.
     class Engine

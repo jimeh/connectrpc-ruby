@@ -4,7 +4,8 @@ module ConnectRPC
   module HTTP2
     class Engine
       # The reader. It applies whole frames, and never writes or waits for a
-      # writer: the replies it owes go to the control queue.
+      # writer: the replies it owes go to the control queue. A field block is
+      # decoded before the step that applies its frame, as that can take long.
       module Reading # rubocop:disable Metrics/ModuleLength -- the whole of one task
         # The reader lets other tasks run after this many reads, or once this
         # many seconds passed since it last did. Input that is already there
@@ -12,9 +13,10 @@ module ConnectRPC
         READS = 32
         SECONDS = 0.001
         # A field list above this many bytes, or above our limit, costs the reactor
-        # far more than it costs the client: 147 KB on the wire can take 58 ms to
-        # decode. The connection that sent one then reads nothing for PAUSE times
-        # as long, so that decoding takes at most a quarter of the reactor's time.
+        # far more than it costs the client: 147 KB on the wire can take 48 ms to
+        # decode, in turns of SECONDS. The connection that sent one then reads
+        # nothing for PAUSE times as long, so that decoding takes at most a quarter
+        # of the reactor's time.
         LARGE_LIST = 8_192
         PAUSE = 3
 
@@ -70,9 +72,18 @@ module ConnectRPC
           read_on
           drop_input
         ensure
-          # Also when this task was cancelled, as nothing is read from now on.
+          end_input
+        end
+
+        # Also when this task was cancelled, as nothing is read from now on. A cancel
+        # within a decode leaves a frame that the model has not received. That comes
+        # last, whatever a callback raises: a host tells by an id that `goaway` returns
+        # only after the end was reported that a stream was lost.
+        def end_input
           @input_ended = true
           ended? ? @changes.wake : lose(IOError.new("The connection's reader stopped"))
+        ensure
+          step { @model.receive(@undecoded) } if @undecoded
         end
 
         # A write can find that the peer left before this task does. What the peer
@@ -103,21 +114,46 @@ module ConnectRPC
         def receive_frame
           @cost = nil
           frame = read { @transport.read_frame(@model.receive_frame_size) } or return
+          fields = decode(frame) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+          # No other task runs from here on, so what the observer raises waits until
+          # the frame is applied.
           report(frame) if @observer
-          apply(frame)
+          apply(frame, fields)
         rescue StandardError, ScriptError => e
           step { @model.abort(ErrorCode::INTERNAL_ERROR, message: "Could not apply a frame", cause: e) }
         end
 
-        # `@cost` is the CPU time that a large field list took.
-        def apply(frame)
-          started = Timing::ThreadCPU.now if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+        # `@cost` is the CPU time that a large field list took, without that of the
+        # tasks that ran meanwhile.
+        def apply(frame, fields)
           step do
-            @model.receive(frame)
+            @model.receive(frame, fields)
             sample(frame)
             count_streams
           end
-          @cost = Timing::ThreadCPU.now - started if started && @model.large_list?(LARGE_LIST)
+          @cost = @used + Timing::ThreadCPU.now if fields && @model.large_list?(LARGE_LIST)
+        end
+
+        def decode(frame)
+          @decoding = nil
+          @used = -Timing::ThreadCPU.now
+          @undecoded = frame
+          fields = @model.decode(frame) { share_turn }
+          @undecoded = nil
+          fields
+        end
+
+        # Lets other tasks run within a field block, each time SECONDS passed. They
+        # see the connection as it was before the frame, and can end it. The time
+        # counts from the first call, as `@turn` has the wait for the frame in it.
+        def share_turn
+          now = Timing::Monotonic.now
+          return if now - (@decoding ||= now) < SECONDS
+
+          @used += Timing::ThreadCPU.now
+          ::Async::Task.current.yield
+          @used -= Timing::ThreadCPU.now
+          @decoding = start_turn
         end
 
         # The first callback can end the connection, and with it the observer.

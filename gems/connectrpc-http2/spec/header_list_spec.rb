@@ -174,6 +174,84 @@ RSpec.describe ConnectRPC::HTTP2::HeaderList do
     expect { decode(huffman.call([["a", "!" * 81]]), 100) }.to too_long
   end
 
+  describe "Huffman-coded strings" do
+    huffman = Protocol::HPACK::Huffman
+
+    # The value of a field with this Huffman code, or the error.
+    def coded(code)
+      length = integer(code.bytesize)
+      length.setbyte(0, length.getbyte(0) | 0x80)
+      decode("\x00\x01a".b + length + code, 1_000_000).first.last.b
+    rescue Protocol::HPACK::CompressionError
+      :error
+    end
+
+    it "are what protocol-hpack makes of them, valid or not" do
+      seed = Integer(ENV.fetch("HEADER_LIST_SEED", Random.new_seed % 1_000_000))
+      random = Random.new(seed)
+      results = Array.new(5_000) do
+        code = huffman.encode(random.bytes(random.rand(0..90)))
+        case random.rand(4)
+        when 0 then code = random.bytes(random.rand(0..90))
+        when 1 then code += ["\x00", "\xff", "\xff\xff\xff\xff"].sample(random: random).b
+        when 2 then code.setbyte(-1, random.rand(256)) unless code.empty?
+        end
+        expected = begin
+          huffman.decode(code)
+        rescue Protocol::HPACK::CompressionError
+          :error
+        end
+        expect(coded(code)).to eq(expected), "HEADER_LIST_SEED=#{seed}: #{code.unpack1('H*')}"
+        expected == :error
+      end
+      expect(results.tally.values).to all(be > 500)
+    end
+
+    # RFC 7541 section 5.2, at the end of the first piece and in the next one.
+    it "fail for EOS, for padding over seven bits and for padding with a zero" do
+      [0, 63, 64].each do |before|
+        start = huffman.encode("&" * before) # Eight bits each.
+        expect(coded("#{start}\x1f".b)).to eq("#{'&' * before}a")
+        ["\x1f\xff", "\xff", "\x1e", "\x18", "\xff\xff\xff\xff", "\xff\xff\xff\xfc"].each do |ending|
+          expect(coded(start + ending.b)).to eq(:error), "#{before} bytes and #{ending.dump}"
+        end
+      end
+    end
+
+    it "fail when the block ends within one" do
+      expect { decode("\x00\x01a\x82\x1f".b, 100) }.to compression_error("Truncated HPACK string")
+    end
+  end
+
+  describe "progress" do
+    # What the block saw: how many fields were decoded by each call.
+    def progress(block)
+      seen = []
+      context = decoder
+      whole = decode(block, 65_536, context: Protocol::HPACK::Context.new)
+      kept = header_list.decode(block, context, limit: 65_536, table_size_limit: 4_096) { seen << context.table.size }
+      expect([kept, kept.list_size]).to eq([whole, whole.list_size])
+      seen
+    end
+
+    it "is reported after every 64 bytes of short fields" do
+      block = encode(Array.new(40) { |index| [format("f%02d", index), "v"] })
+      expect(block.bytesize).to eq(40 * 7)
+      expect(progress(block)).to eq([10, 20, 30, 40])
+    end
+
+    it "is reported after every 64 bytes within a Huffman-coded string" do
+      block = encode([["a", "&" * 6_400], %w[b c]], Protocol::HPACK::Context.new(huffman: :always))
+      expect(progress(block)).to eq([0] * 100)
+    end
+
+    it "is not reported for a block of 64 bytes, nor needed" do
+      expect(progress(fresh([["a", "v" * 60]]))).to eq([])
+      expect(progress(fresh([["a", "v" * 61]]))).to eq([2])
+      expect(decode(fresh([["a", "v" * 5_000]]), 65_536).size).to eq(1)
+    end
+  end
+
   it "accepts up to two table size updates at the start of a block only" do
     get = "\x82".b # :method GET
     expect(decode("\x20\x3f\xe1\x1f".b + get, 100)).to eq([%w[:method GET]])
