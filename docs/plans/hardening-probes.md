@@ -42,7 +42,7 @@ process, and the prober dials until it reaches it.
 | `priority-flood` | PRIORITY for idle streams | 10 s |
 | `window-update-flood` | connection WINDOW_UPDATE of 1 | 10 s |
 | `empty-data-flood` | empty DATA on one open unary request, never with END_STREAM | 10 s |
-| `large-list-flood` | in turn a valid request of about 2 KB whose list has 1,800 one-byte fields and is just under 64 KiB, one in a HEADERS frame of 16,384 bytes whose list is over it, and one of 81,920 bytes in HEADERS and 4 CONTINUATION, with two long Huffman-coded values, that passes it in the last fragment, as fast as the socket takes them | 10 s |
+| `large-list-flood` | in turn a valid request of about 2 KB whose list has 1,800 one-byte fields and is just under 64 KiB, one in a HEADERS frame of 16,384 bytes whose list is over it, and one of 147,456 bytes in HEADERS and 8 CONTINUATION, with long Huffman-coded strings, that passes it in the last fragment and fills that with fields of two bytes, as fast as the socket takes them | 10 s |
 | `hpack-bomb` | once a second, a 140,000-byte header block (HEADERS and 8 CONTINUATION) that adds one 4 KB entry to the dynamic table and refers to it with every further byte | 10 s |
 | `hpack-bomb-frame` | the same in one HEADERS frame of at most 16,384 bytes | 10 s |
 | `hpack-integer` | once a second, a 140,000-byte header block whose last indexed field has an integer that never ends | 10 s |

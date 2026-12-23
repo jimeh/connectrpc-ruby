@@ -204,9 +204,9 @@ can still keep one reactor busy.
 A large field list costs much more to decode than to send, and other connections of
 the reactor wait meanwhile. After a HEADERS frame whose list is above 8,192 bytes, or
 above `max_header_list_size`, a server therefore reads nothing from that connection
-for three times the CPU time that the frame took. The most expensive
-list we know of with the defaults, 82 KB in HEADERS and CONTINUATION frames, took
-35 ms, and so a wait of about 105 ms. The wait has no cap, and each such list has its
+for three times the CPU time that the frame took. With the
+defaults, lists that fill the 147 KB a header block may take needed up to 58 ms on our
+machine, and so a wait of about 175 ms. The wait has no cap, and each such list has its
 own. Nothing divides the decoding itself, which other connections still wait for.
 Every inbound frame of the
 connection waits, for all its streams: content, resets, WINDOW_UPDATE and PING

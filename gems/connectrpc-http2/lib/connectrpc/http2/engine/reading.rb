@@ -12,7 +12,7 @@ module ConnectRPC
         READS = 32
         SECONDS = 0.001
         # A field list above this many bytes, or above our limit, costs the reactor
-        # far more than it costs the client: 82 KB on the wire can take 35 ms to
+        # far more than it costs the client: 147 KB on the wire can take 58 ms to
         # decode. The connection that sent one then reads nothing for PAUSE times
         # as long, so that decoding takes at most a quarter of the reactor's time.
         LARGE_LIST = 8_192

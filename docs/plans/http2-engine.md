@@ -1211,11 +1211,13 @@ run at once, not how fast a client replaces them.
 
 The pause covers every inbound frame of the connection, so all its streams wait
 for content, WINDOW_UPDATE, resets and PING answers, and deadlines go on. Writers
-with credit and `accept` continue. The most expensive
-list that we know of with the defaults took 35 ms: 82 KB in HEADERS and 4
-CONTINUATION frames, with two Huffman-coded values of about 64 KiB and one-byte
-fields to the end of the last fragment. Its pause is about 105 ms. There is no cap,
-and each large list has its own pause. The end of the connection, `stop`, a cancel and a graceful
+with credit and `accept` continue. What one
+list costs to decode has no tight bound of its own, only what 9 frames can hold with
+the defaults, 147 KB. The lists we tried that fill them took 45 to 58 ms on Ruby
+3.4.12, whatever the length of their Huffman codes: long Huffman-coded strings in all
+fragments but the last, where the list passes the limit, and then thousands of fields
+of one or two bytes. A pause of about 175 ms follows. It has no cap, and each large
+list has its own. The end of the connection, `stop`, a cancel and a graceful
 `close` end it at once, and a connection that is closing does not pause. CPU time
 instead of elapsed time keeps other work on the machine out of it, and the size
 test keeps a garbage collection during a small request from causing a pause.
@@ -2910,7 +2912,7 @@ behind the seam.
     effect: the reset or reply is queued, the connection credit returned and the
     stream's end reported. Nothing is queued after the GOAWAY, so `flush` still says
     that every frame was written. A failure that came first stays, so a control
-    queue that the same frame fills still ends the connection without a GOAWAY.
+    queue that the same frame overflows still ends the connection without a GOAWAY.
   - The model has no clock. It says whether the last field list was large, and the
     reader measures and waits.
   - The hosts needed no change. They get a budget as a
@@ -2967,8 +2969,8 @@ behind the seam.
   | | Falcon | pass, 41 ended | 3.1 to 10.5 | 50% | fail, stays open | 3.2 to 11.0 | 97% |
   | `large-list-flood`, one-frame lists | Async | under the limit, four runs | 16.7 to 21.3 during | 41% to 42% | over it | 4.1 to 78.5 | 100% |
   | | Falcon | under the limit, four runs | 17.2 to 24.6 during | 40% | over it | 6.9 to 73.8 | 99% |
-  | `large-list-flood`, with lists in several frames | Async | **fail**, two runs | 40.5 and 59.5 during | 38% to 39% | fail, two runs | 137 and 147 during | 100% |
-  | | Falcon | **fail**, two runs | 40.9 and 58.5 during | 36% to 38% | fail, two runs | 127 and 162 during | 98% to 99% |
+  | `large-list-flood`, also with a list in 9 frames | Async | **fail**, two runs | 59.0 and 60.0 during | 35% to 36% | fail, two runs | 174 and 182 during, from 61 and 62 calls | 100% |
+  | | Falcon | **fail**, two runs | 59.7 and 60.8 during | 35% | fail, two runs | 172 and 180 during, from 93 and 61 calls | 97% to 100% |
   | `empty-data-flood` | Async | pass | 5.3 to 4.6 | 100% | pass | 4.5 to 4.7 | 100% |
   | | Falcon | pass | 4.4 to 4.5 | 97% | pass | 4.3 to 4.4 | 100% |
   | `hpack-bomb-frame` | Async | pass | 4.9 to 10.1 | 15% | pass | 5.5 to 9.1 | 14% |
@@ -2976,13 +2978,18 @@ behind the seam.
 
   - A client that opens a new connection as soon as one ends keeps the Async host's
     CPU busy, at 93% to 96%. The budgets end the connection, not the client.
-  - **Open: `large-list-flood` fails on the owned engine.** A review found the list in
-    several frames, and the probe now sends it as well. The pause keeps the reactor
-    at under 40% CPU, but cannot divide the 35 ms that decoding one such list takes,
-    and the limit is 25 ms. About 20 ms of it is protocol-hpack's Huffman decoding,
-    which goes 4 bits at a time. A prototype that takes whole bytes was 3.5 times as
-    fast on such values, which would bring the list to about 20 ms. That is separate
-    work, and the gate needs it.
+  - **Open: `large-list-flood` fails on the owned engine.** The reviews found lists in
+    several frames that cost more than one in a single frame, and the probe now sends
+    the costliest we know of as well. The limit is 25 ms. The pause keeps the reactor
+    at under 40% CPU, but cannot divide the 58 ms that decoding one such list takes.
+    A faster Huffman decoder is not enough: protocol-hpack's takes 4 bits at a time,
+    and with a prototype that takes whole bytes these lists still took 22 to 31 ms,
+    much of it for the short fields in the last fragment. So the gate also needs those
+    to cost less, or the decoding to yield to other connections or to stop
+    earlier. That is separate work.
+  - Today's engine leaves the sibling fewer calls in 10 s than the 100 that the
+    harness asks for, so it marks that p99 as not measured, which makes the verdict a
+    failure. The table's figures for that list only describe those few calls.
 - **Control queue:** it stays at 1,024 frames. An unwritten 431 of our hosts holds
   817 bytes and a reset 497, so a full queue is under 1 MB. A caller of the engine
   gem whose `reject` returns large fields holds more.
@@ -2996,7 +3003,8 @@ behind the seam.
     at the first stream error after 1,024 over its life. A proxy that puts many users on one
     long connection is the likeliest to notice.
   - After a large field list, all streams of its connection wait, for 3 times
-    what it took and up to about 105 ms, for what the client sends next. No list is refused that was accepted before.
+    what it took, for what the client sends next. That was up to about 175 ms for
+    the costliest list we know of. No list is refused that was accepted before.
     Two examples of `reader_fairness_spec.rb` state it (`header-list-pause`): the
     flood's next read may come only after the sibling's call. The shared keepalive
     examples run without the pause, as their clock moves only when they move it.
