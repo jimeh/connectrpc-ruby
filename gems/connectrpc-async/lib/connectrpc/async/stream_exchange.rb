@@ -253,19 +253,27 @@ module ConnectRPC
 
         # A few chunks wait here, since each change between a thread that writes and
         # the output can take 100 ms beside a busy thread.
+        #
+        # Ruby can crash when it wakes several waiters of a queue in one call, as
+        # `close`, `clear` and `max=` do, if one of them leaves meanwhile. So only
+        # the reader ever waits in `@slots`. Writes wait in `@signals`, where each
+        # push wakes one of them, and which must never be closed or cleared.
         class Queue < ::Protocol::HTTP::Body::Writable
           CHUNKS = 8
 
           def initialize
             super(queue: @slots = Thread::SizedQueue.new(CHUNKS))
-            @leaving = Thread::Mutex.new
+            @signals = Thread::Queue.new
           end
 
-          # What was written before an error is still read.
+          # What was written before an error is still read. Each write that waits
+          # needs a signal. One is also left if none waits, for a write that found no
+          # room and is about to.
           def read
             chunk = @slots.pop
             raise @error if chunk.nil? && @error
 
+            signal if @signals.empty? || @signals.num_waiting.positive?
             chunk
           end
 
@@ -273,21 +281,18 @@ module ConnectRPC
           def write(chunk)
             raise ended if closed?
 
-            waiting = true
-            @slots.push(chunk.dup)
-            waiting = false
-          rescue ClosedQueueError
-            raise unless closed?
-
-            waiting = false
-            raise failed
-          ensure
-            leave if waiting
+            push(chunk.dup)
           end
 
           def close_write(error = nil)
             @error ||= error
             super
+            signal_all
+          end
+
+          def close(error = nil)
+            super
+            signal_all
           end
 
           private
@@ -302,19 +307,33 @@ module ConnectRPC
           # the tasks below one that ends cancelled.
           def ended = @error && ::Async::Task.current? ? @error : failed
 
-          # Each read wakes one write that waits. If that one is interrupted instead,
-          # it has to wake another, or the rest wait beside an empty queue. Raising
-          # the limit does that, back to its value so that no write goes beyond it.
-          # Ruby wakes all of them when the limit is lowered. Those for which there is
-          # no room wait again, in the same order.
-          def leave
-            @leaving.synchronize do
-              @slots.max = CHUNKS - 1
-            ensure
-              @slots.max = CHUNKS
+          # A signal only tells a write to try again, so one too many does no harm. A
+          # write that ends without having written passes its own on, or the rest could
+          # wait beside a queue with room.
+          def push(chunk)
+            until (written = @slots.push(chunk, timeout: 0))
+              raise failed if closed?
+
+              waiting = true
+              @signals.pop
+              waiting = false
             end
-            Wakeups.flush
+          rescue ClosedQueueError
+            raise unless closed?
+
+            waiting = false
+            raise failed
+          ensure
+            signal unless written
+            Wakeups.flush if waiting
           end
+
+          def signal = @signals.push(true)
+
+          # `push` would pass a single signal on from write to write, but threads
+          # would then take turns with a busy one, up to 100 ms each. The one more is
+          # for a write that is about to wait.
+          def signal_all = (@signals.num_waiting + 1).times { signal }
         end
         private_constant :Queue
 

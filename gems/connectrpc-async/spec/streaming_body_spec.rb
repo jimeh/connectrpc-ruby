@@ -1,5 +1,6 @@
 # frozen_string_literal: true
 
+require "open3"
 require "protocol/http/body/completable"
 require "protocol/http/body/streamable"
 require_relative "support/streaming_body_examples"
@@ -160,6 +161,61 @@ RSpec.describe "Host streaming fallback body" do
       ensure
         body&.close
       end
+    end
+  end
+
+  # Ruby can crash when it wakes several waiters of one queue and the next of them
+  # leaves meanwhile. That takes a thread switch within microseconds, so here the
+  # scheduler makes the waiting thread leave while it wakes the task before it.
+  # Another thread then writes over the stack that the first one had.
+  describe "an application thread that is killed while the end of the response wakes the writes" do
+    let(:script) { <<~'RUBY' }
+      require "connectrpc/async"
+      Thread.new { sleep 20; abort "timed out" }
+      Thread.report_on_exception = false
+      killed = 0
+      fill = ->(depth) { depth.zero? || "x".sub(/x/) { fill.(depth - 1).to_s } }
+      Async::Scheduler.prepend(Module.new do
+        define_method(:unblock) do |blocker, fiber|
+          super(blocker, fiber)
+          thread, $next_waiter = $next_waiter, nil
+          next unless thread
+
+          thread.kill.join
+          Thread.new { fill.(50) }.join
+          killed += 1
+        end
+      end)
+
+      10.times do
+        Sync do |task|
+          stream = nil
+          written = 0
+          call = lambda do |output|
+            stream = output
+            loop do
+              output.write("x")
+              written += 1
+            end
+          end
+          streaming = Protocol::HTTP::Body::Streamable::ResponseBody.new(call, nil)
+          response = Protocol::HTTP::Response[200, {}, streaming]
+          body = ConnectRPC::Async.const_get(:Internal)::StreamingBody.bound(response).body
+          body.read
+          sleep 0.001 until written == 9
+          thread = Thread.new { stream.write("x") }
+          sleep 0.001 until thread.stop?
+          Thread.new { $next_waiter = thread; stream.close }.join
+          body.close
+        end
+      end
+      puts "killed #{killed}"
+    RUBY
+
+    # The crash would end the examples, too, so another process runs this.
+    it "does not crash Ruby" do
+      output, errors, status = Open3.capture3(RbConfig.ruby, "-e", script, rlimit_core: 0)
+      expect([output, status.success?]).to eq(["killed 10\n", true]), "stderr: #{errors[0, 2_000]}"
     end
   end
 end

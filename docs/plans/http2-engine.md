@@ -2676,26 +2676,32 @@ behind the seam.
       chunk long at first. Beside a thread that keeps the CPU busy, each change
       between a writing thread and the output takes 100 to 200 ms, so 40 chunks took
       8.1 s with one slot and 1.0 s with eight. Jim chose eight (2026-12-23).
-    - A read wakes one write. If that write is interrupted before it runs,
-      `SizedQueue` wakes no other, and the fiber's next wait ends at once, because
-      its wake-up is still due. So an interrupted write lowers the queue's limit for
-      a moment and raises it again, which wakes the others, and lets its own wake-up
-      pass before it goes on. A mutex and a condition variable would wake only one,
-      but the wake-up that is still due comes from the scheduler with those, too.
-      Ruby's master passes a lost turn on itself since 2026-12-23
-      ([Bug #22719](https://bugs.ruby-lang.org/issues/22719)), but still leaves the
-      wake-up due. No release has that yet.
-    - Ruby (3.4.12 and 4.0.9) can crash when it wakes all that wait in a
-      `Queue` or `SizedQueue`, as it does when the queue closes. It keeps a pointer to
-      the next waiter while it calls the fiber scheduler, and does not notice if a
-      thread switch lets that waiter leave. Here that takes a response with two or
-      more writes that wait, the first of them a task's, and an application that uses
-      a thread, too: one that closes the stream or is interrupted in its own write,
-      and so wakes the others, or one whose write waits and is interrupted just as the
-      queue closes. The switch has to come within those microseconds. A forced one
-      crashes, and about 34,000 rounds without one did not. Jim accepted this
-      (2026-12-23), because a task that is cancelled while a condition variable takes
-      its mutex back gets a `ThreadError` in place of the cancellation.
+    - Writes do not wait in that queue. One that finds no room waits for a signal
+      in a second queue, and then tries again. A read leaves a signal, and so does
+      a write that ends without having written, or an interrupted one would keep the
+      turn that it was given from the rest. One signal too many only makes a write
+      try again.
+    - The second queue is there because Ruby (3.3 to 4.0, and master on 2026-12-23)
+      can crash when it wakes all that wait in a `Queue` or `SizedQueue`, as closing
+      or resizing one does. It keeps a pointer to the next waiter while it calls the
+      fiber scheduler, and does not notice if a thread switch lets that waiter
+      leave. Waking one waiter is safe. So only the reader waits in the queue that
+      is closed, and the signals' queue is never closed. The first version let
+      writes wait in the `SizedQueue`, and crashed without a forced switch when
+      1,000 tasks waited in a write and a thread closed the stream. With few
+      waiters about 34,000 rounds did not crash, and Jim first accepted the risk.
+      He then chose this (2026-12-23), since on a busy server even a rare crash
+      could come daily.
+    - The end of a response signals all writes at once. Passed on from one to the
+      next, 60 threads that waited beside a busy one took 6.1 s to end, not 0.2 s.
+    - A mutex and a condition variable were the other choice. But a task that is
+      cancelled while the condition variable takes its mutex back gets a
+      `ThreadError` in place of the cancellation.
+    - An interrupted write whose signal has already woken it is still due that
+      wake-up, which would end the fiber's next wait at once. So the write lets it
+      pass before it goes on. Ruby's master still leaves it due, although it passes
+      a lost turn on itself since 2026-12-23
+      ([Bug #22719](https://bugs.ruby-lang.org/issues/22719)).
     - An output that ends early closes the queue, so that a write that waits raises,
       before it runs the body's close, which may wait for the writer. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's
