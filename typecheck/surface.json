@@ -2940,7 +2940,7 @@
     "ConnectRPC::GRPCWeb::Aggregate#write": {"kind":"method","visibility":"public","parameters":"bytes, timeout: nil","classification":"internal"},
     "ConnectRPC::GRPCWeb::Input#decode": {"kind":"method","visibility":"private","parameters":"bytes","classification":"internal"},
     "ConnectRPC::GRPCWeb::Input#finish_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
-    "ConnectRPC::GRPCWeb::Input#initialize": {"kind":"method","visibility":"public","parameters":"input, representation:, wire_limit:, headers:, deadline: nil","classification":"internal"},
+    "ConnectRPC::GRPCWeb::Input#initialize": {"kind":"method","visibility":"public","parameters":"input, representation:, wire_limit:, headers:, deadline:","classification":"internal"},
     "ConnectRPC::GRPCWeb::Input#read": {"kind":"method","visibility":"public","parameters":"length, timeout: nil","classification":"internal"},
     "ConnectRPC::GRPCWeb::Output#abort": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::GRPCWeb::Output#finish": {"kind":"method","visibility":"public","parameters":"terminal:","classification":"internal"},

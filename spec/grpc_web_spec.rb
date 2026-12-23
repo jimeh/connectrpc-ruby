@@ -477,12 +477,17 @@ RSpec.describe "gRPC-Web server" do
   end
 
   # Core's deadline and the stand-in host share this clock; only the host moves it.
-  def call_on_clock(representation, body:, input_waits: [], write_waits: [])
+  def stub_clock
     now = 0.0
     allow(Process).to receive(:clock_gettime).and_call_original
     allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+    ->(seconds = 0) { now += seconds }
+  end
+
+  def call_on_clock(representation, body:, input_waits: [], write_waits: [], &)
+    clock = stub_clock
     wait = lambda do |seconds, timeout|
-      now += [seconds, timeout].min
+      clock.call([seconds, timeout].min)
       raise IOError, "Host wait expired" if seconds >= timeout
     end
     source = StringIO.new(body)
@@ -500,30 +505,59 @@ RSpec.describe "gRPC-Web server" do
       nil
     end
     output.define_singleton_method(:finish) { |terminal:| written << terminal }
-    server.call_grpc_web(path: method.path, http_method: "POST", input: input, output: output, publish: ->(*) {},
-                         headers: { "content-type" => ["application/grpc-web#{'-text' if representation == :text}"],
-                                    "grpc-timeout" => ["300m"] })
-    [now, written]
+    server(&).call_grpc_web(path: method.path, http_method: "POST", input: input, output: output, publish: ->(*) {},
+                            headers: { "content-type" => ["application/grpc-web#{'-text' if representation == :text}"],
+                                       "grpc-timeout" => ["300m"] })
+    [clock.call, written]
   end
 
-  { "a binary read that stalls" => [:binary, [1.0]],
-    "text that arrives one character at a time" => [:text, [0.125] * 4] }.each do |label, (representation, waits)|
-    it "ends #{label} at the call's deadline" do
+  { "ends a binary read that stalls at the call's deadline" => [:binary, [1.0], 0.3, 4],
+    "ends text that arrives one character at a time at the call's deadline" => [:text, [0.125] * 4, 0.3, 4],
+    "accepts text that arrives one character at a time within the call's deadline" => [:text, [0.0625] * 4, 0.25, 0] }
+    .each do |label, (representation, waits, expected, status)|
+    it label do
       body = representation == :text ? text(frame("request")) : frame("request")
       elapsed, written = call_on_clock(representation, body: body, input_waits: waits)
-      written = written.unpack1("m0") if representation == :text
-      expect(elapsed).to be_within(1e-6).of(0.3)
-      expect(written.byteslice(5..)).to start_with("grpc-status: 4\r\n")
+      expect(elapsed).to be_within(1e-6).of(expected)
+      response = ConnectRPC::TransportResponse.new(status: 200, headers: {}, body: written)
+      expect(terminal(response, representation)).to start_with("grpc-status: #{status}\r\n")
     end
   end
 
-  it "ends a text response fragment that needs two writes at the call's deadline" do
-    message = "x" * 16_384
-    elapsed, written = call_on_clock(:text, body: text(frame(message)), write_waits: [0, 0.2, 0.2])
-    expect(elapsed).to be_within(1e-6).of(0.3)
-    sent = [frame(message).byteslice(0, 5), message.byteslice(0, 12_288)].map { |bytes| text(bytes) }.join
-    expect(written).to start_with(sent)
-    expect(written.byteslice(sent.bytesize..).unpack1("m0").byteslice(5..)).to start_with("grpc-status: 4\r\n")
+  # A portable input takes no timeout, so core can only decline the next read.
+  %i[binary text].each do |representation|
+    it "starts no further portable #{representation} read after the call's deadline" do
+      clock = stub_clock
+      source = StringIO.new(representation == :text ? text(frame("request")) : frame("request"))
+      reads = 0
+      input = Object.new
+      input.define_singleton_method(:read) do |_length|
+        reads += 1
+        clock.call(0.3)
+        source.read(1)
+      end
+      media = "application/grpc-web#{'-text' if representation == :text}"
+      response = server.call(path: method.path, http_method: "POST", input: input,
+                             headers: { "content-type" => [media], "grpc-timeout" => ["300m"] })
+      expect(terminal(response, representation)).to start_with("grpc-status: 4\r\n")
+      expect(reads).to eq(1)
+    end
+  end
+
+  # A binary message of two fragments is the reference for a text fragment of two writes.
+  { binary: [20_000, 16_384], text: [16_384, 12_288] }.each do |representation, (size, first)|
+    it "ends a #{representation} response message that needs two writes at the call's deadline" do
+      message = "x" * size
+      body = representation == :text ? text(frame("q")) : frame("q")
+      elapsed, written = call_on_clock(representation, body: body, write_waits: [0, 0.2, 0.2]) { message }
+      expect(elapsed).to be_within(1e-6).of(0.3)
+      sent = [frame(message).byteslice(0, 5), message.byteslice(0, first)]
+      sent = sent.map { |bytes| text(bytes) } if representation == :text
+      expect(written).to start_with(sent.join)
+      rest = written.byteslice(sent.sum(&:bytesize)..)
+      rest = rest.unpack1("m0") if representation == :text
+      expect(rest.byteslice(5..)).to start_with("grpc-status: 4\r\n")
+    end
   end
 
   it "accepts the exact fourfold padded request cap and rejects declared excess before input" do

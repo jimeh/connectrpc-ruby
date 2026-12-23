@@ -5,7 +5,8 @@ module ConnectRPC
     # Decode each complete quartet independently: padding is permitted at every
     # flush boundary, including inside a frame prefix or protobuf message.
     class Input
-      def initialize(input, representation:, wire_limit:, headers:, deadline: nil) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
+      # A read timeout is the time that this deadline, the call's, has left.
+      def initialize(input, representation:, wire_limit:, headers:, deadline:) # rubocop:disable Metrics/AbcSize, Metrics/MethodLength
         @input = input
         @deadline = deadline
         @text = representation == :text
@@ -44,8 +45,11 @@ module ConnectRPC
 
             # An incomplete quartet decodes to nothing. The next read gets only
             # the time that the call has left, not the full timeout again.
-            deadline = @deadline
-            timeout = deadline.native_timeout if deadline && @remainder.empty?
+            deadline = @deadline if @remainder.empty?
+            if deadline
+              deadline.check!
+              timeout = deadline.native_timeout
+            end
           end
         end
         return if @remainder.empty?

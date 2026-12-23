@@ -125,7 +125,7 @@ RSpec.describe "gRPC-Web input and output properties", :fuzz do
     data = +"".b
     finish = begin
       reader = web::Input.new(input, representation: cfg["representation"].to_sym, wire_limit: cfg["wire_limit"],
-                                     headers: headers)
+                                     headers: headers, deadline: nil)
       while (piece = reader.read(cfg["demand"]))
         unless piece.bytesize.between?(1, cfg["demand"])
           raise Fuzz::Failure.new("web-read", "a read returned #{piece.bytesize} bytes for #{cfg['demand']}")
