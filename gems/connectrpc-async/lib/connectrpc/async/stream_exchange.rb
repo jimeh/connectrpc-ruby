@@ -216,39 +216,90 @@ module ConnectRPC
       # without a limit. Here a write waits until the output took the one before
       # it, so that the body writes as fast as its client reads.
       class StreamingBody < ::Protocol::HTTP::Body::Wrapper
-        # At most one chunk waits here. A thread can write, too.
-        class Queue < ::Protocol::HTTP::Body::Writable
-          def initialize
-            super(queue: Thread::SizedQueue.new(1))
-            @writers = []
-            @cancelled = []
+        # The task that calls the body, below the output's. Async cancels it, and
+        # each task that it started once that one's parent has ended, when the
+        # output's cancellation has unwound the output, which is after the
+        # application's close. That may wait for them, so the output cancels this
+        # task before, and once: its own end does not interrupt their cleanup
+        # again, but the connection's retirement can.
+        class Call < ::Async::Task
+          def initialize(output)
+            super
+            @output = output
           end
 
-          # The writer may reuse its buffer, as IO.copy_stream does.
-          def write(chunk)
-            task = ::Async::Task.current?
-            @writers << task if task
-            super(chunk.dup)
-          rescue ClosedQueueError
-            raise(@cancelled.include?(task) ? ::Async::Cancel : @error || Closed)
-          ensure
-            @writers.delete(task) if task
+          def cancel(...)
+            if ::Async::Task.current?.equal?(@output)
+              return if @cancelled_by_output
+
+              @cancelled_by_output = true
+            end
+            super
           end
 
-          # Ends the writes that wait, and later ones. A task below `cancelled`
-          # that waits here sees its write cancelled, and any other writer raises
-          # `error`. Returns those tasks.
-          def end_writes(error, cancelled)
-            @cancelled = @writers.select { |task| below?(task, cancelled) } if cancelled
-            close_write(error)
-            @cancelled
+          # Raises the cancellation of a task that waited in a write, if the output
+          # cancelled it. Async raises it once the task that started that one has
+          # ended, which interrupts this wait. It does not raise it in a task that
+          # defers its cancellation, or after a parent that ended in another way.
+          def await_cancellation(task)
+            return unless @cancelled_by_output && started?(task)
+
+            sleep(0.1) while below_live_task?(task)
+            raise ::Async::Cancel
           end
 
           private
 
-          def below?(task, ancestor)
-            task = task.parent while task && !task.equal?(ancestor)
+          def started?(task)
+            task = task.parent while task && !task.equal?(self)
             !task.nil?
+          end
+
+          def below_live_task?(task)
+            until task.equal?(self)
+              task = task.parent
+              return true if task.alive?
+            end
+            false
+          end
+        end
+        private_constant :Call
+
+        # At most one chunk waits here. A thread can write, too.
+        class Queue < ::Protocol::HTTP::Body::Writable
+          # The body's call, once it runs.
+          attr_writer :call
+
+          def initialize
+            super(queue: @slot = Thread::SizedQueue.new(1))
+          end
+
+          # What was written before an error is still read.
+          def read
+            chunk = @slot.pop
+            raise @error if chunk.nil? && @error
+
+            chunk
+          end
+
+          # The writer may reuse its buffer, as IO.copy_stream does.
+          def write(chunk)
+            raise @error if @error
+
+            super(chunk.dup)
+          rescue ClosedQueueError
+            @call&.await_cancellation(::Async::Task.current?)
+            raise @error || Closed
+          end
+
+          # Later writes raise the error. Those that wait go on until close_write.
+          def refuse(error)
+            @error ||= error # rubocop:disable Naming/MemoizedInstanceVariableName
+          end
+
+          def close_write(error = nil)
+            refuse(error)
+            super
           end
         end
         private_constant :Queue
@@ -277,52 +328,36 @@ module ConnectRPC
           super
         end
 
-        # A write that still waits ends first, as the application's own close and
-        # its callbacks may wait for whoever writes. Async cancels the tasks below
-        # a cancelled output once that ends, so the output waits for those whose
-        # write it ended: their cleanup is not interrupted again.
+        # The body's call is cancelled, and other writes that wait end, before the
+        # application's own close and its callbacks, which may wait for whoever
+        # writes. Retirement can interrupt this, but not skip the close.
         def close(error = nil)
           @started = true
-          cancelled = @output if error.is_a?(::Async::Cancel) && @output.equal?(::Async::Task.current?)
-          writers = end_writes(error, cancelled)
+          @ended = error.is_a?(StandardError) ? error : Queue::Closed.new("Response body has ended")
+          @queue.refuse(@ended)
+          @call&.cancel if error.is_a?(::Async::Cancel)
+        ensure
+          @queue.close_write
           super
-          writers.each { |task| await(task) }
-          nil
         end
 
         private
 
-        # Later writes raise `error`, and so does the output's next read. Neither
-        # gets a cancellation this way, which is another task's.
-        def end_writes(error, cancelled = nil)
-          error = Queue::Closed.new("Response body has ended") unless error.is_a?(StandardError)
-          @ended ||= error
-          @queue.end_writes(error, cancelled)
-        end
-
-        # Async does not report the failure of a task that another waits for.
-        def await(task)
-          task.wait
-        rescue StandardError => e
-          Console.warn(task, "Task may have ended with unhandled exception.", exception: e)
-        end
-
-        # The body's fiber is a child of the output task, which counts as running
-        # until this one ends, and so holds the admission slot. A body that
-        # returns can still leave its stream to a task or a thread. One that
-        # raises fails the response, unless its end was already read.
+        # The output task counts as running until the body's tasks have ended, and
+        # so holds the admission slot. A body that returns can still leave its
+        # stream to a task or a thread. One that raises fails the response, unless
+        # its end was already read.
         def start
           @started = true
-          @output = ::Async::Task.current?
           stream = ::Protocol::HTTP::Body::Stream.new(@streaming.instance_variable_get(:@input), @queue)
-          Fiber.schedule do
+          @queue.call = @call = Call.new(::Async::Task.current) do
             @streaming.call(stream)
           rescue Exception => e # rubocop:disable Lint/RescueException -- a body cut short never ends the response
+            @queue.close_write(e.is_a?(StandardError) ? e : Queue::Closed.new("Response body was cut short"))
             # What ended the response is no failure of the body.
-            ended = e.equal?(@ended)
-            end_writes(e)
-            raise unless ended
+            raise unless e.equal?(@ended)
           end
+          @call.run
         end
       end
 

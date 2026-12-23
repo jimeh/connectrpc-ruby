@@ -2672,10 +2672,10 @@ behind the seam.
       It would also miss a body in an upstream wrapper that hides `stream?`, such
       as protocol-http's `Completable`, which protocol-rack uses for
       `rack.response_finished`, and would let an application's thread write frames.
-    - A cancelled output ends the body's waiting write through the queue, before
-      it runs the body's close, which may wait for the writer. It then waits for
-      the interrupted tasks before it ends, as Async cancels what is below it then,
-      and would interrupt their cleanup.
+    - A cancelled output cancels the body's task before it runs the body's close,
+      which may wait for that task. The cancellation that Async would deliver when
+      the output has ended is then skipped, so the cleanup of the body, and of the
+      tasks that it started, is interrupted once. Retirement can do it again.
     - The body's fiber is a child of the output task, so `dispatch_finished?`
       waits for it, and the admission slot with it.
   - The host asks `open_streams?`, which stops at the first open stream, in place

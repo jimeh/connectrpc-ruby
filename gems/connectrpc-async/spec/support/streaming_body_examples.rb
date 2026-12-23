@@ -78,6 +78,13 @@ module StreamingBodyHelpers
     expect(written.size).to eq(AHEAD)
   end
 
+  def expect_a_refusal(task, client)
+    refused = open_page(client)
+    wait_until(task, "a refusal") { client.wire.resets[refused] }
+    expect(client.wire.resets[refused]).to eq(KeepaliveClient::REFUSED_STREAM)
+  end
+
+  # A client that sends more than three PINGs is sent away, this one included.
   def expect_a_free_slot(task, client)
     ping_through(task, client, "released")
     served = open_page(client)
@@ -122,16 +129,19 @@ RSpec.shared_examples "a streaming fallback body" do
     end
   end
 
+  # The last page's write raises an IOError when the client leaves.
+  in_a_task = lambda do |writer|
+    Async::Task.current.async do
+      writer.call
+    rescue IOError
+      nil
+    end
+  end
+
   # The writer's cleanup is interrupted only once, and keeps the slot.
   {
     "the body's own" => lambda(&:call),
-    "that of a task which the body left behind" => lambda { |writer|
-      Async::Task.current.async do
-        writer.call
-      rescue IOError
-        nil # the last page's, when the client leaves
-      end
-    }
+    "that of a task which the body left behind" => in_a_task
   }.each do |name, start|
     it "interrupts a waiting write, #{name}, when the client resets the stream, and holds the slot until it ended" do
       reactor do |task|
@@ -152,16 +162,15 @@ RSpec.shared_examples "a streaming fallback body" do
           end
         end
         body = ->(stream) { start.call(-> { writer.call(stream) }) }
-        streaming_client(task, body, max_requests: 1) do |client, probe|
+        # The cleanup starts before the output ends.
+        streaming_client(task, body, on_close: -> { cleaning.wait }, max_requests: 1) do |client, probe|
           stream = open_page(client)
           wait_for_stall(task, client, stream, written)
           cancel_page(client, stream)
           cleaning.wait
           wait_until(task, "the completion callback") { !probe.closes.empty? }
-          refused = open_page(client)
-          wait_until(task, "a refusal") { client.wire.resets[refused] }
+          expect_a_refusal(task, client)
           expect([raised, cleaned]).to eq([[Async::Cancel], []])
-          expect(client.wire.resets).to eq({ refused => KeepaliveClient::REFUSED_STREAM })
           release.resolve(:cleaned)
           wait_until(task, "the end of the body") { raised.size == 2 }
           expect([cleaned, raised.last]).to eq([[:cleaned], Protocol::HTTP::Body::Writable::Closed])
@@ -173,9 +182,62 @@ RSpec.shared_examples "a streaming fallback body" do
     end
   end
 
-  # The close of the third runs before Async cancels the task that writes.
+  it "cancels a task that writes once, after the body that started it has ended, when both wait in a write" do
+    reactor do |task|
+      written = []
+      raised = []
+      stalled, unwinding, go_on, release = Array.new(4) { Async::Promise.new }
+      cleaned = []
+      body = lambda do |stream|
+        in_a_task.call(lambda do
+          write_on(stream, written, raised)
+        ensure
+          cleaned << release.wait
+        end)
+        stalled.wait
+        stream.write("the body's own")
+      ensure
+        unwinding.resolve(true)
+        go_on.wait
+      end
+      streaming_client(task, body, max_requests: 1) do |client, probe|
+        stream = open_page(client)
+        wait_for_stall(task, client, stream, written)
+        stalled.resolve(true)
+        ping_through(task, client, "bothwait")
+        cancel_page(client, stream)
+        unwinding.wait
+        wait_until(task, "the completion callback") { !probe.finished.empty? }
+        expect_a_refusal(task, client)
+        expect(raised).to eq([])
+        go_on.resolve(true)
+        wait_until(task, "the end of the task's write") { !raised.empty? }
+        expect_a_refusal(task, client)
+        expect([raised, cleaned]).to eq([[Async::Cancel], []])
+        release.resolve(:cleaned)
+        wait_until(task, "the end of the cleanup") { !cleaned.empty? }
+        expect(cleaned).to eq([:cleaned])
+        expect_a_free_slot(task, client)
+      end
+    end
+  end
+
+  # The second's writer is cancelled only after the body, and the third's cleanup
+  # waits for a task that ends only then. The last's close runs before the output's end.
   {
     "the body defers cancellation" => [->(write) { Async::Task.current.defer_cancel(&write) }, ->(_ended) {}],
+    "a task of the body defers cancellation" => [lambda { |write|
+      Async::Task.current.async { |writer| writer.defer_cancel(&write) }.wait
+    }, ->(_ended) {}],
+    "a task's cleanup waits for another task" => [lambda { |write|
+      idle = Async::Task.current.async { Async::Promise.new.wait }
+      writer = Async::Task.current.async do
+        write.call
+      ensure
+        idle.wait
+      end
+      writer.wait
+    }, ->(_ended) {}],
     "the body's close fails" => [lambda(&:call), ->(_ended) { raise "failed close" }],
     "the body's close waits for its call to return" => [lambda(&:call), lambda(&:wait)]
   }.each do |name, (around, on_close)|
@@ -198,6 +260,29 @@ RSpec.shared_examples "a streaming fallback body" do
           expect(probe.closes.size).to eq(1)
           expect_a_free_slot(task, client)
         end
+      end
+    end
+  end
+
+  it "cancels a body that waits for a task's write when the client resets the stream" do
+    reactor do |task|
+      written = []
+      raised = []
+      after = []
+      body = lambda do |stream|
+        Async::Task.current.async { write_on(stream, written, raised) }.wait
+        after << :delivered
+      rescue Exception => e # rubocop:disable Lint/RescueException -- the cancellation is the outcome
+        after << e.class
+        raise
+      end
+      streaming_client(task, body, max_requests: 1) do |client, probe|
+        stream = open_page(client)
+        wait_for_stall(task, client, stream, written)
+        cancel_page(client, stream)
+        wait_until(task, "the end of both") { !raised.empty? && !after.empty? && !probe.finished.empty? }
+        expect([after, raised]).to eq([[Async::Cancel], [Async::Cancel]])
+        expect_a_free_slot(task, client)
       end
     end
   end
@@ -270,7 +355,8 @@ RSpec.shared_examples "a streaming fallback body" do
         streaming_client(task, body, settings: {}) do |client, probe|
           stream = open_page(client)
           wait_until(task, "a reset") { client.wire.resets[stream] && !probe.closes.empty? }
-          expect(client.wire.resets[stream]).to eq(Protocol::HTTP2::Error::INTERNAL_ERROR)
+          expect([client.wire.data_bytes[stream], client.wire.resets[stream]])
+            .to eq([4, Protocol::HTTP2::Error::INTERNAL_ERROR])
           expect(probe.finished.map(&:message)).to eq(["failed body"])
           expect(probe.closes.size).to eq(1)
         end
