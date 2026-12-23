@@ -22,7 +22,7 @@ RSpec.describe "Frame sequences" do
       covered = Hash.new(0)
       runs.times do |index|
         sequence = FrameSequence.generate(role, Random.new(base + index), covered)
-        difference = FrameSequence.difference(role, sequence)
+        difference = FrameSequence.difference(role, sequence, covered)
         next unless difference
 
         shortest = FrameSequence.shrink(role, sequence)

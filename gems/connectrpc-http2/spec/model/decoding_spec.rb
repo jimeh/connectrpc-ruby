@@ -73,6 +73,7 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "decoding" do
     peer = client
     stream = peer.request
     sent = frame(peer, stream.id, [*ModelPeer::OK, *many])
+    peer.model.arrive(sent)
     peer.model.receive(sent, peer.model.decode(sent) { peer.model.lose(nil) })
     expect(stream.outcome).to have_attributes(result: :connection_lost, headers_received?: true)
   end

@@ -11,6 +11,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
 
   let(:admitted) { [] }
   let(:events) { RuntimeHelpers::Events.new }
+  let(:decoding) { { running: false, pieces: 0 } }
 
   # Every look at the clock ends a turn, or none does.
   def turns_end(now)
@@ -24,15 +25,31 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
             admit: ->(stream) { admitted << stream.id }, **)
   end
 
-  # Runs the block in another task once the HEADERS of `id` arrived, which finds
-  # them not applied yet.
+  # Runs the block in another task while the HEADERS of `id` are decoded, which
+  # finds them not applied yet.
   def meanwhile(id)
-    arrived = Async::Condition.new
-    events.handlers[:frame_received] = ->(type, stream, _) { arrived.signal if type == 1 && stream == id }
+    turn = Async::Condition.new
+    arrived = false
+    events.handlers[:frame_received] = ->(type, stream, _) { arrived = type == 1 && stream == id }
+    watch_decoding { turn.signal if arrived }
     Async::Task.current.async(finished: false) do
-      arrived.wait
-      expect(admitted).not_to include(id)
+      turn.wait
+      expect(decoding[:running]).to be(true)
       yield
+    end
+  end
+
+  # Runs the block at every callback of a decode, before the reader's.
+  def watch_decoding
+    allow(ConnectRPC::HTTP2::HeaderList).to receive(:decode).and_wrap_original do |original, *list, **limits, &progress|
+      decoding[:running] = true
+      original.call(*list, **limits) do
+        decoding[:pieces] += 1
+        yield
+        progress.call
+      end
+    ensure
+      decoding[:running] = false
     end
   end
 
@@ -113,47 +130,42 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
     reactor do
       pair = begin_connection
       stream = open_stream(pair)
-      reset = nil
-      events.handlers[:frame_received] = ->(type, *) { reset ||= Async { stream.reset } if type == 1 }
+      stream.on_end { raise "The trailers were applied" }
+      reset = meanwhile(1) { stream.reset }
       pair.peer.headers(1, list, end_stream: true)
       expect(pair.peer.take_one).to eq([:rst_stream, 1, codes::CANCEL])
-      events.handlers.clear
+      reset.wait
       pair.peer.headers(3, [*request, *list.last(30)])
       expect(pair.connection.accept.headers).to eq([*request, *list.last(30)])
       expect([stream.outcome.result, pair.connection.error]).to eq([:local_reset, nil])
+      expect { stream.trailers }.to raise_error(http2::StreamError)
     end
   end
 
   describe "ends soon" do
     endings = {
-      "stop" => ->(pair) { pair.connection.stop },
-      "an error" => ->(pair) { pair.connection.abort(codes::INTERNAL_ERROR) },
-      "a cancel of the reader" => ->(pair) { pair.connection.reader.cancel }
+      "stop" => [1, ->(pair) { pair.connection.stop }],
+      # Its GOAWAY says that the server did nothing with the stream.
+      "an error" => [0, ->(pair) { pair.connection.abort(codes::INTERNAL_ERROR) }],
+      "a cancel of the reader" => [1, ->(pair) { pair.connection.reader.cancel }]
     }
-    endings.each do |name, ending|
+    endings.each do |name, (last_id, ending)|
       it "with #{name}, and admits nothing" do
         turns_end(true)
         reactor do
           pair = begin_connection
-          decoded = 0
-          allow(http2::HeaderList).to receive(:decode).and_wrap_original do |original, *arguments, **options, &progress|
-            original.call(*arguments, **options) do
-              decoded += 1
-              progress.call
-            end
-          end
           reader = pair.connection.reader
           before = nil
           ended = meanwhile(1) do
-            before = decoded
+            before = decoding[:pieces]
             ending.call(pair)
           end
           pair.peer.headers(1, [*request, *list])
           ended.wait
           pair.peer.leave
           eventually("the reader's end") { reader.finished? }
-          expect(decoded - before).to be <= 2
-          expect([admitted, pair.connection.open?]).to eq([[], false])
+          expect(decoding[:pieces] - before).to be <= 2
+          expect([admitted, pair.connection.open?, pair.connection.goaway]).to eq([[], false, last_id])
         end
       end
     end

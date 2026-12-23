@@ -205,9 +205,11 @@ A large field list costs much more to decode than to send, and other connections
 the reactor wait meanwhile. After a HEADERS frame whose list is above 8,192 bytes, or
 above `max_header_list_size`, a server therefore reads nothing from that connection
 for three times the CPU time that the frame took. With the
-defaults, lists that fill the 147 KB a header block may take needed up to 58 ms on our
-machine, and so a wait of about 175 ms. The wait has no cap, and each such list has its
-own. Nothing divides the decoding itself, which other connections still wait for.
+defaults, lists that fill the 147 KB a header block may take needed up to 48 ms on our
+machine, and so a wait of about 145 ms. The wait has no cap, and each such list has its
+own. The reader decodes a block in turns of about a millisecond, and other connections
+go on between them. Many connections that decode at once still add up, as each takes
+its turns: with 16 of them, the slowest 1% of another client's calls took over 100 ms.
 Every inbound frame of the
 connection waits, for all its streams: content, resets, WINDOW_UPDATE and PING
 answers. Timeouts that run meanwhile go on. Streams that have flow-control credit

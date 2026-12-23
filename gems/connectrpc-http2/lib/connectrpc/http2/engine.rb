@@ -13,7 +13,7 @@ module ConnectRPC
     #
     # - `model` changes only inside `step`, or under the write guard in
     #   `transmit`. Neither yields before the change is complete. The reader
-    #   decodes field blocks outside of both, which changes nothing that another
+    #   decodes field blocks outside of both, as that changes nothing that another
     #   task can see.
     # - `changes` wakes whoever waits for the connection, and `sends` whoever
     #   waits for credit or for a stream's last frame.

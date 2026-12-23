@@ -712,14 +712,19 @@ Whatever happens in such a turn has the effect it has before the frame arrived:
   [table](#frames-on-closed-streams).
 - Once the connection ended, decoding stops at the next callback. `receive` then
   only notes the stream id, as for any frame after the end. A cancel of the reader
-  arrives in its turn, and ends the connection.
+  arrives in its turn, ends the connection, and notes the id as well.
 - `close` goes on: its GOAWAY goes out, and it waits for the peer to leave, at most
   1 s, whether the reader decodes, pauses or waits for input. An idle or keepalive
   deadline that passes acts through a GOAWAY or the end of the connection, as above.
 - Our own SETTINGS can be written during a decode. The limits are those enforced
   when it began, because the block was sent before the peer could see the new ones.
-- One thing is noted early: for a client, that the response began. HEADERS are
-  evidence against a retry from their arrival.
+- One thing is noted early, by `#arrive` in a step before the decode: for a client,
+  that the response began. HEADERS are evidence against a retry from their arrival.
+- A client's request can take the id of HEADERS that are being decoded, if a server
+  answers a stream before it opened. Such a response counts, although the id was idle
+  when it arrived. x/net v0.65.0 does the same: `ReadFrame` decodes the whole block
+  before `processHeaders` looks the stream up. A client cannot rule this out anyway,
+  as the server may just have sent its answer a moment later.
 
 #### The HTTP message on a stream
 

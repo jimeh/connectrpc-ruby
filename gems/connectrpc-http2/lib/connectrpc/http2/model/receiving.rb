@@ -17,19 +17,22 @@ module ConnectRPC
           enforce_budgets unless client? || ended?
         end
 
+        # A HEADERS frame arrived, which `decode` and then `receive` get next. From
+        # here on it is evidence that a response began, whatever happens meanwhile.
+        def arrive(frame)
+          note_headers(frame.stream_id) unless ended?
+        end
+
         # The part of `receive` that can take long: decodes the field block of a
         # HEADERS frame. Returns its Fields, or the error that makes it undecodable,
         # for `receive`, which must get this frame before any other is received.
         #
         # Calls the block, if any, again and again meanwhile. Others may use the
         # connection there, as if the frame had not arrived yet: only the HPACK
-        # state of what is received changes in here, and the note that a response
-        # began. Stops once the connection ended, and then returns nil, as for a
+        # state of what is received changes in here. Stops once the connection ended, and then returns nil, as for a
         # frame without fields or one that `receive` refuses for something else.
         def decode(frame)
           return if ended? || !frame.is_a?(::Protocol::HTTP2::HeadersFrame)
-
-          note_headers(frame.stream_id)
           return if !@peer_preface || FrameRules.violation(frame)
 
           @decoder.decode(frame, limit: @local.enforced(:max_header_list_size),

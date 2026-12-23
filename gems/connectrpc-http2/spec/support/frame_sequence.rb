@@ -33,8 +33,9 @@ module FrameSequence
 
     attr_reader :events, :streams
 
-    def initialize(role)
+    def initialize(role, covered)
       @role = role
+      @covered = covered
       @events = []
       @streams = {}
       @reserved = []
@@ -161,9 +162,17 @@ module FrameSequence
 
     def decode_in_pieces(frame)
       pieces = 0
-      fields = @model.decode(frame) { @interruption.call if (pieces += 1) == @interrupt_at }
+      @model.arrive(frame)
+      fields = @model.decode(frame) { interrupt_decode if (pieces += 1) == @interrupt_at }
       @interruption&.call
       fields
+    end
+
+    # Only a connection that is still there decodes.
+    def interrupt_decode
+      @interruption.call
+      @covered[:within] += 1
+      @covered[:ended_within] += 1 if @model.ended?
     end
 
     def receive_settings(values)
@@ -456,8 +465,6 @@ module FrameSequence
     # decoded. That must have the effect it has before the frame.
     def within(covered)
       others = Array.new(@random.rand(1..3)) { record(chance?(0.5) ? [:publish] : call, covered) }
-      covered[:within] += 1
-      covered[:ended_within] += 1 if @reference.dead?
       [:within, @random.rand(1..4), others, record(receive_headers, covered)]
     end
 
@@ -605,9 +612,10 @@ module FrameSequence
   def self.generate(role, random, covered) = Generator.new(role, random).sequence(covered)
 
   # Describes the first step after which the two models differ, or nil.
-  def self.difference(role, sequence)
+  # `covered` counts the decodes that something interrupted, or ended.
+  def self.difference(role, sequence, covered = Hash.new(0))
     reference = self.reference(role)
-    driver = Driver.new(role)
+    driver = Driver.new(role, covered)
     sequence.each_with_index do |operation, index|
       found = compare(reference, driver, operation) and return "Step #{index + 1}, #{found}"
     end
