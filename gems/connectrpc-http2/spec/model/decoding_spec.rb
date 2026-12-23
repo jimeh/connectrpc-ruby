@@ -35,14 +35,17 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "decoding" do
       peer.headers(1)
       sent = frame(peer, 3, [*ModelPeer::REQUEST, *many])
       pieces = 0
+      peer.model.arrive(sent)
       fields = peer.model.decode(sent) { ending.call(peer.model) if (pieces += 1) == 3 }
       expect([fields, pieces, peer.model.state]).to eq([nil, 3, state])
+      # Without a cutoff, this is the highest id that the peer opened.
+      last_id = state == :failing ? 1 : 3
+      expect(peer.model.goaway).to eq(last_id)
       peer.model.receive(sent, fields)
       expect([peer.streams.keys, peer.events(:ended).size]).to eq([[1], 1])
       # The GOAWAY says that the server did nothing with it, so it can be sent again.
       expect(peer.drain).to eq(state == :failing ? [[:goaway, 1, codes::INTERNAL_ERROR, ""]] : [])
-      # Without a cutoff, this is the highest id that the peer opened.
-      expect(peer.model.goaway).to eq(state == :failing ? 1 : 3)
+      expect(peer.model.goaway).to eq(last_id)
     end
   end
 

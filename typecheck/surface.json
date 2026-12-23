@@ -1762,7 +1762,6 @@
     "ConnectRPC::HTTP2::Engine::Reading#busy?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#decode": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#drop_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
-    "ConnectRPC::HTTP2::Engine::Reading#end_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#end_turn": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#exchange_prefaces": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#exchange_prefaces_by": {"kind":"method","visibility":"private","parameters":"deadline","classification":"internal"},

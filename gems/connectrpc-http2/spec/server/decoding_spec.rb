@@ -142,12 +142,25 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
     end
   end
 
+  it "tells the peer what is wrong with the block, also if the observer raised for its frame" do
+    reactor do
+      pair = begin_connection
+      events.handlers[:frame_received] = ->(type, *) { raise "observer" if type == 1 }
+      pair.peer.raw(0x1, 0x5, 1, "\x80".b)
+      expect(pair.peer.take(:goaway).last.first(3)).to eq([:goaway, 0, codes::COMPRESSION_ERROR])
+    end
+  end
+
   describe "ends soon" do
     endings = {
       "stop" => [1, ->(pair) { pair.connection.stop }],
       # Its GOAWAY says that the server did nothing with the stream.
       "an error" => [0, ->(pair) { pair.connection.abort(codes::INTERNAL_ERROR) }],
-      "a cancel of the reader" => [1, ->(pair) { pair.connection.reader.cancel }]
+      "a cancel of the reader" => [1, ->(pair) { pair.connection.reader.cancel }],
+      "a cancel of the reader, and one that the observer raises" => [1, lambda { |pair|
+        events.handlers[:ended] = ->(*) { raise Async::Cancel }
+        pair.connection.reader.cancel
+      }]
     }
     endings.each do |name, (last_id, ending)|
       it "with #{name}, and admits nothing" do
@@ -158,7 +171,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
           before = nil
           ended = meanwhile(1) do
             before = decoding[:pieces]
-            ending.call(pair)
+            instance_exec(pair, &ending)
           end
           pair.peer.headers(1, [*request, *list])
           ended.wait

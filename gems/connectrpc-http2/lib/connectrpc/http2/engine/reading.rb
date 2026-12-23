@@ -72,15 +72,9 @@ module ConnectRPC
           read_on
           drop_input
         ensure
-          end_input
-        end
-
-        # Also when the reader was cancelled, as nothing is read from now on. If that
-        # was within a decode, the id of the stream still counts.
-        def end_input
+          # Also when this task was cancelled, as nothing is read from now on.
           @input_ended = true
           ended? ? @changes.wake : lose(IOError.new("The connection's reader stopped"))
-          step { @model.receive(@undecoded) } if @undecoded
         end
 
         # A write can find that the peer left before this task does. What the peer
@@ -111,6 +105,8 @@ module ConnectRPC
         def receive_frame
           @cost = nil
           frame = read { @transport.read_frame(@model.receive_frame_size) } or return
+          # Before the observer, as a step raises what an observer raised before it.
+          step { @model.arrive(frame) } if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           report(frame) if @observer
           apply(frame)
         rescue StandardError, ScriptError => e
@@ -132,11 +128,7 @@ module ConnectRPC
         def decode(frame)
           @decoding = nil
           @used = -Timing::ThreadCPU.now
-          @undecoded = frame
-          step { @model.arrive(frame) }
-          fields = @model.decode(frame) { share_turn }
-          @undecoded = nil
-          fields
+          @model.decode(frame) { share_turn }
         end
 
         # Lets other tasks run within a field block, each time SECONDS passed. They

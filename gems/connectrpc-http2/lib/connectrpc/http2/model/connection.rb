@@ -191,7 +191,7 @@ module ConnectRPC
         # is 0, as servers open none.
         def goaway(code = ErrorCode::NO_ERROR, debug = "")
           Model.check_code(code)
-          return @cutoff || @highest_id if ended?
+          return @cutoff || [@highest_id, @arrived_id].max if ended?
 
           @cutoff ||= @highest_id
           debug = debug.b.freeze
@@ -312,9 +312,9 @@ module ConnectRPC
           # that frame (RFC 9113 section 5.1.2), and those a server refused,
           # which bounds the resets it owes.
           @closed_with_slot = 0
-          # The highest stream id the peer opened, and the highest that passed
-          # every check up to its header list size.
-          @highest_id = @validated_id = 0
+          # The highest stream id the peer opened, the highest that passed every
+          # check up to its header list size, and the highest whose HEADERS arrived.
+          @highest_id = @validated_id = @arrived_id = 0
           @next_id = 1
         end
 

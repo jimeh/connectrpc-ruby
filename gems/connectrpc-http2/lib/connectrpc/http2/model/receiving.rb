@@ -17,10 +17,11 @@ module ConnectRPC
           enforce_budgets unless client? || ended?
         end
 
-        # A HEADERS frame arrived, which `decode` and then `receive` get next. From
-        # here on it is evidence that a response began, whatever happens meanwhile.
+        # A HEADERS frame arrived, which `decode` and then `receive` get next. Notes
+        # what holds even if the connection ends meanwhile: that a response began, or
+        # which stream the peer opened.
         def arrive(frame)
-          note_headers(frame.stream_id) unless ended?
+          client? ? note_headers(frame.stream_id) : note_stream(frame)
         end
 
         # The part of `receive` that can take long: decodes the field block of a
@@ -29,8 +30,9 @@ module ConnectRPC
         #
         # Calls the block, if any, again and again meanwhile. Others may use the
         # connection there, as if the frame had not arrived yet: only the HPACK
-        # state of what is received changes in here. Stops once the connection ended, and then returns nil, as for a
-        # frame without fields or one that `receive` refuses for something else.
+        # state of what is received changes in here. Stops once the connection ended,
+        # and then returns nil, as for a frame without fields or one that `receive`
+        # refuses for something else.
         def decode(frame)
           return if ended? || !frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           return if !@peer_preface || FrameRules.violation(frame)
@@ -91,7 +93,7 @@ module ConnectRPC
         def note_stream(frame)
           return if client? || !frame.is_a?(::Protocol::HTTP2::HeadersFrame) || frame.stream_id.even?
 
-          @highest_id = [@highest_id, frame.stream_id].max
+          @arrived_id = [@arrived_id, frame.stream_id].max
         end
 
         # HEADERS from the server are evidence against a retry, also on a closed

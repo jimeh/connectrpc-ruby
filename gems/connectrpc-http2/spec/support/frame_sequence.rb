@@ -465,6 +465,8 @@ module FrameSequence
     # decoded. That must have the effect it has before the frame.
     def within(covered)
       others = Array.new(@random.rand(1..3)) { record(chance?(0.5) ? [:publish] : call, covered) }
+      # Chance alone ends the connection here in too few sequences.
+      others << record([:abort, 2], covered) if chance?(0.03)
       [:within, @random.rand(1..4), others, record(receive_headers, covered)]
     end
 
