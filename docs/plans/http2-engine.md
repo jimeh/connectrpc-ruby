@@ -724,8 +724,8 @@ Whatever happens in such a turn has the effect it has before the frame arrived:
   HEADERS are evidence against a retry from their arrival.
 - `Observer#frame_received` comes after the decode, right before the step. So nothing
   happens between the two, as for every other frame, and what an observer raises there
-  does not hide what is wrong with the frame. It is not called for a frame whose decode
-  the end of the connection stopped.
+  does not hide what is wrong with the frame. If the end of the connection stopped the
+  decode, it is called only while `ended` still waits, as it does behind a blocked write.
 - A client's request can take the id of HEADERS that are being decoded, if a server
   answers a stream before it opened. Such a response counts, although the id was idle
   when it arrived. x/net v0.65.0 does the same: `ReadFrame` decodes the whole block
