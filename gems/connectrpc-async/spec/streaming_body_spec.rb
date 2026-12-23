@@ -92,9 +92,13 @@ RSpec.describe "Host streaming fallback body" do
       body
     end
 
-    def expect_all_to_go_on(task, body)
-      reader = task.async { loop { body.read } }
-      wait_until(task, "the other writes") { writers.none?(&:alive?) }
+    # Yields the chunks for the example to read some and interrupt writers, and
+    # expects those of the others.
+    def expect_others_to_go_on(task, body, chunks = [])
+      interrupted = yield chunks
+      others = (writers - interrupted).map { |writer| writers.index(writer).to_s }
+      reader = task.async { loop { chunks << body.read } }
+      wait_until(task, "the other chunks") { (others - chunks).empty? }
     ensure
       reader&.stop
     end
@@ -105,11 +109,12 @@ RSpec.describe "Host streaming fallback body" do
         body = full_body(task, (3 * slots) + 2, :alive?) do |stream, chunk|
           Async::Task.current.async { stream.write(chunk) }
         end
-        slots.times do
-          body.read
-          writers.find(&:alive?).tap(&:stop).wait
+        expect_others_to_go_on(task, body) do |chunks|
+          Array.new(slots) do
+            chunks << body.read
+            writers.find(&:alive?).tap(&:stop).tap(&:wait)
+          end
         end
-        expect_all_to_go_on(task, body)
       ensure
         body&.close
       end
@@ -125,9 +130,10 @@ RSpec.describe "Host streaming fallback body" do
             nil
           end
         end
-        slots.times { body.read }
-        writers[slots, slots].each { |thread| thread.raise("interrupted") }
-        expect_all_to_go_on(task, body)
+        expect_others_to_go_on(task, body) do |chunks|
+          slots.times { chunks << body.read }
+          writers[slots, slots].each { |thread| thread.raise("interrupted") }
+        end
       ensure
         body&.close
         writers.each { |thread| thread.kill.join }

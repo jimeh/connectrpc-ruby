@@ -301,12 +301,14 @@ module ConnectRPC
           def ended = @error && ::Async::Task.current? ? @error : failed
 
           # Each read wakes one write that waits. If that one is interrupted instead,
-          # it has to wake another, or the rest wait beside an empty queue. A larger
-          # limit is what wakes one, if no other thread has set it already. That one
-          # waits again if the queue is full.
+          # it has to wake another, or the rest wait beside an empty queue. Raising
+          # the limit does that, back to its value so that no write goes beyond it.
+          # Ruby wakes all of them when the limit is lowered. Those for which there is
+          # no room wait again, in the same order.
           def leave
             @leaving.synchronize do
-              @slots.max = CHUNKS + 1
+              @slots.max = CHUNKS - 1
+            ensure
               @slots.max = CHUNKS
             end
             Wakeups.flush

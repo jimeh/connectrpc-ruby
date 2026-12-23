@@ -2678,9 +2678,10 @@ behind the seam.
       8.1 s with one slot and 1.0 s with eight. Jim chose eight (2026-12-23).
     - A read wakes one write. If that write is interrupted before it runs,
       `SizedQueue` wakes no other, and the fiber's next wait ends at once, because
-      its wake-up is still due. So an interrupted write raises the queue's limit for
-      a moment, which wakes another write, and lets its own wake-up pass before it
-      goes on.
+      its wake-up is still due. So an interrupted write lowers the queue's limit for
+      a moment and raises it again, which wakes the others, and lets its own wake-up
+      pass before it goes on. A mutex and a condition variable would wake only one,
+      but the wake-up that is still due comes from the scheduler with those, too.
     - An output that ends early closes the queue, so that a write that waits raises,
       before it runs the body's close, which may wait for the writer. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's
