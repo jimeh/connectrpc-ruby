@@ -23,8 +23,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   The option also bounds HTTP/2 request bodies. See [Request body timeout on
   HTTP/1.1](../gems/connectrpc-falcon/README.md#request-body-timeout-on-http11).
 - `connectrpc-falcon` now requires protocol-rack 0.23.1 or later. On 0.23.0, an
-  HTTP/1.1 connection stayed open without limit after a Rack fallback's
-  `rack.input` read failed, unless the application closed the input.
+  HTTP/1.1 connection stayed open until `idle_timeout`, or without limit if that
+  is nil, after a Rack fallback's `rack.input` read failed, unless the
+  application closed the input.
 
 ### Fixes
 
