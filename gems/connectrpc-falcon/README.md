@@ -815,8 +815,7 @@ must raise it.
   flush, which `request_body_timeout` does not bound.
 - The deadline of a Connect unary call does not interrupt a waiting read, on
   HTTP/1.1 or HTTP/2. If it has passed once this timeout ends the read, the call
-  reports `deadline_exceeded`. Streaming and gRPC-Web calls end at their
-  deadline.
+  reports `deadline_exceeded`.
 
 ### Request body deadline
 
@@ -1051,7 +1050,9 @@ app sees its error. A failed `rack.input` read keeps its outcome. Only a
 listener registered on the request's own thread starts the watcher: one
 registered from another thread still runs on a signal, such as a hard stop or
 a failed interim write, but starts no watcher, so the watcher's disconnect
-detection needs a same-thread listener, such as `ConnectRPC::Rack`'s.
+detection needs a same-thread listener, such as `ConnectRPC::Rack`'s. Since
+0.5.9, a fallback that reads the end of the body on another thread starts no
+watcher either. Before, that read blocked until the peer sent more or left.
 
 ## Interceptors
 

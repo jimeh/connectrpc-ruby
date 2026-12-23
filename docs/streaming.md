@@ -623,8 +623,9 @@ reads at most 256 KiB, though the last chunked read can pass that by less than
 whole read; progress never extends the deadline, and `grpc-timeout` does not
 apply. For server streams, `request_body_deadline` (since 0.5.9, off by default)
 bounds it too, and since 0.5.9 both options also bound core's own reads of the
-request. A stalled, expired or malformed remainder still receives the
-response. Only the connection task reads, once the original processor has
+request, so raise `request_body_timeout` if clients pause for longer than its
+60 seconds while they send one. A stalled, expired or malformed remainder still
+receives the response. Only the connection task reads, once the original processor has
 stopped reading input: it has finished, or it has produced response output,
 which core does only after a handler's last input read. During the read a
 separate task drains that output into memory, so processing never blocks on it;

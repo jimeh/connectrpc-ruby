@@ -151,15 +151,17 @@ module ConnectRPC
       # at the earliest limit: the socket's own timeout, request_body_timeout
       # for this one wait or, without an Async task, request_body_deadline.
       def wait_ready(io, event)
-        writable = event == :wait_writable
         seconds, error, message = [
-          [io.timeout, ::IO::TimeoutError, writable ? "write timeout" : "read timeout"],
+          [io.timeout, ::IO::TimeoutError, event == :wait_writable ? "write timeout" : "read timeout"],
           [@resource.input_timeout, RequestBodyTimeout, NO_PROGRESS],
           [(@expires - now if @expires && !::Async::Task.current?), RequestBodyTimeout, LATE]
         ].min_by { |limit, *| limit || Float::INFINITY }
         raise error, message if seconds&.negative?
+        return if io.public_send(event, seconds)
 
-        (writable ? io.wait_writable(seconds) : io.wait_readable(seconds)) or raise error, message
+        # A reactor that was blocked can fire its timers before it polls again,
+        # so bytes that arrived within request_body_timeout may still be unseen.
+        raise error, message unless message.equal?(NO_PROGRESS) && io.public_send(event, 0)
       end
 
       def read_failed? = !!@read_error
@@ -992,6 +994,7 @@ module ConnectRPC
       def initialize(stream, progress:, generation:, request_body_timeout: nil, unary_route: nil,
                      input_stream_route: nil, max_request_head_bytes: DEFAULT_MAX_REQUEST_HEAD_BYTES)
         @max_request_head_bytes = max_request_head_bytes
+        @thread = Thread.current
         @request_body_timeout = request_body_timeout
         @unary_route = unary_route
         @input_stream_route = input_stream_route
@@ -1116,8 +1119,10 @@ module ConnectRPC
 
       # Input hygiene reads only after processing stopped reading, so a read
       # it completes starts no watcher. A fallback starts one only once it
-      # has a listener.
+      # has a listener. A read completed on an application thread starts none,
+      # since the watcher would wait on that thread instead of the reactor.
       def body_read(body)
+        return unless Thread.current.equal?(@thread)
         return if @hygiene || @watcher || !(@armed || @listening) || @source.nil? || !body.equal?(@framed)
 
         watch if HTTP1StreamInput.complete?(body)

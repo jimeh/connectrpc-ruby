@@ -242,15 +242,39 @@ RSpec.describe "Falcon request body timeout" do
 
   it "never bounds a client stream's input" do
     reactor do |task|
+      waits = observe_waits
       _, collect, = methods
       core = target({ collect.path => ->(reader, _context) { reader.receive } })
       with_host(core, false, request_body_timeout: timeout) do |_host, peer|
         peer.write(request_head(collect, :chunked))
+        wait_until(task, "the read waits") { waits == [nil] }
         # The stimulus: the first message comes after more than the timeout.
         task.sleep(timeout + 0.1)
         peer.write(upload(frame("late"), :chunked, finish: true))
         expect(task.with_timeout(3) { peer.head }.first).to eq(200)
         expect(peer.body).to include("late")
+      end
+    end
+  end
+
+  # A fiber that an IO event resumes blocks the reactor between its poll and its
+  # timers, which then fire before the next poll.
+  it "counts bytes that arrived in time while the reactor was blocked" do
+    reactor do |task|
+      waits = observe_waits
+      message = encoded("late")
+      with_host(server, false, request_body_timeout: timeout) do |_host, peer|
+        peer.write(unary_head(:fixed, length: message.bytesize) + message.byteslice(0, 1))
+        wait_until(task, "the read waits") { waits == [timeout] }
+        reader, writer = IO.pipe
+        writer.write("x")
+        reader.wait_readable
+        peer.raw.write_nonblock(message.byteslice(1..))
+        # The stimulus: blocks the whole reactor for longer than the timeout.
+        Fiber.blocking { sleep(timeout + 0.1) }
+        expect(task.with_timeout(3) { unary_response(peer) }.values_at(0, 2)).to eq([200, message])
+      ensure
+        [reader, writer].compact.each(&:close)
       end
     end
   end

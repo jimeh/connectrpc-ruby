@@ -818,7 +818,8 @@ set `max_concurrent_streams` lower explicitly.
   finishes `canceled` and is not reported to `on_error`. Client-streaming and
   bidi RPCs are exempt, since they may idle between messages; keepalive and
   deadlines bound them. The value is finite positive seconds; nil turns the bound off.
-  Since 0.5.9 it also bounds these waits on [Falcon's
+  Raise it if clients pause for longer than 60 seconds during an upload. Since
+  0.5.9 it also bounds these waits on [Falcon's
   HTTP/1.1](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#request-body-timeout-on-http11).
 - Since 0.5.9, `request_body_deadline` bounds the whole request body, like Go's
   `ReadTimeout`. It is off by default. `request_body_timeout` bounds each wait
