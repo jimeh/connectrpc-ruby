@@ -60,7 +60,8 @@ module ConnectRPC
           http1: lambda { |stream, **options|
             HTTP1Resource.new(stream, request_body_timeout: request_body_timeout,
                                       max_request_head_bytes: http1_max_request_head_bytes,
-                                      unary_route: method(:http1_unary_route?), **options)
+                                      unary_route: method(:http1_unary_route?),
+                                      input_stream_route: method(:input_stream_route?), **options)
           },
           stop_accepting: method(:stop_accepting), on_request_rejected: -> { @request_total.increment },
           keepalive: keepalive, max_concurrent_streams: max_concurrent_streams,

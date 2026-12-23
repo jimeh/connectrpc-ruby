@@ -596,7 +596,9 @@ Since 0.3.0, the same hosts limit streams per HTTP/2 connection
 reset a stalled request body (`request_body_timeout`, default 60 seconds) with
 `CANCEL`, except for client and bidi streams. Since 0.5.9, an opt-in
 `request_body_deadline` also ends a body that keeps arriving but takes too long,
-with the same exception, on HTTP/2 and on Falcon's HTTP/1.1. `close(grace:)`,
+with the same exception, on HTTP/2 and on Falcon's HTTP/1.1. Since 0.5.9,
+`request_body_timeout` also ends a request on Falcon's HTTP/1.1 whose handler
+waits that long for body bytes, except for client streams. `close(grace:)`,
 managed Falcon worker stop and `drain_tls` use the same two-phase GOAWAY drain,
 with debug data `graceful_stop` or `tls_rotation`, and keep serving streams
 opened before its cutoff. For Rails and Rack hosts the proxy owns these limits
@@ -692,7 +694,8 @@ reason `:canceled`, while its handler still runs when:
 - the peer's EOF arrives after the request body is complete, including a
   client half-close (`shutdown(SHUT_WR)`) and a TLS `close_notify`;
 - the peer resets the connection, or its TLS session fails;
-- a request body read fails because the peer reset or closed early;
+- a request body read fails because the peer reset or closed early, or, since
+  0.5.9, because `request_body_timeout` or `request_body_deadline` expired;
 - a response write fails on the transport;
 - the host stops hard: `close(grace:)` once its grace expires or with
   `grace: 0`, and owner abort.

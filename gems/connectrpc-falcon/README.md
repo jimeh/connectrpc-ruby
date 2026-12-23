@@ -742,12 +742,11 @@ Since 0.3.0, `max_concurrent_streams:` (default 100) and `request_body_timeout:`
 `Host`: a stream over the connection's limit or over full `max_requests`
 admission is refused with `REFUSED_STREAM` while its HEADERS are read, before
 any of its DATA, and a stalled request body other than a client or bidi stream
-is reset with `CANCEL`. On HTTP/1.1, `request_body_timeout` bounds only the
-[read of unread input](#http11-input-retirement) before a Connect or rejected
-gRPC-Web response. A
-refusal for full admission counts once in `requests_total`. See [Stream
+is reset with `CANCEL`. A refusal for full admission counts once in
+`requests_total`. See [Stream
 admission](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission). HTTP/1 requests keep
-the bare 503 when admission is full.
+the bare 503 when admission is full. For `request_body_timeout` on HTTP/1.1, see
+[Request body timeout on HTTP/1.1](#request-body-timeout-on-http11).
 
 Since 0.3.0, `stream_receive_window:` (default 65,536) and
 `connection_receive_window:` (default 16 MiB) size native HTTP/2 request
@@ -787,6 +786,38 @@ server_options do
 end
 ```
 
+### Request body timeout on HTTP/1.1
+
+Since 0.5.9, `request_body_timeout:` (default 60 seconds, nil turns it off) also
+ends an HTTP/1.1 request whose handler waits that long for request body bytes.
+Before, it bounded only the [read of unread input](#http11-input-retirement)
+before a Connect or rejected gRPC-Web response, so a client that sent a request
+head and stopped could hold an admission slot and a connection without limit.
+An application whose clients pause for longer than 60 seconds during an upload
+must raise it.
+
+- It bounds the reads of unary and server-streaming RPCs and of a Rack
+  fallback's `rack.input`, on an application thread too. Client-streaming RPCs
+  are exempt, since they may idle between messages.
+- The failed read ends the call as an expired
+  [`request_body_deadline`](#request-body-deadline) does: it finishes
+  `canceled`, its Context is cancelled, it is not reported to `on_error`, and
+  the connection closes after the response. A fallback's read raises an
+  `IOError`, and the client gets the response the fallback then returns.
+- Any received byte starts the wait again, chunk framing, trailers and parts of
+  a TLS record included, so a client that keeps sending single bytes is bounded
+  only by `request_body_deadline`.
+- Only a waiting read is bounded. While nothing reads the body, the application
+  holds the slot by its own work. After a fallback's response, a body it left
+  unread or unclosed keeps `idle_timeout` and holds no slot.
+- Before it waits for more input, Falcon flushes response output that the
+  application has already written. A client that does not read can block that
+  flush, which `request_body_timeout` does not bound.
+- The deadline of a Connect unary call does not interrupt a waiting read, on
+  HTTP/1.1 or HTTP/2. If it has passed once this timeout ends the read, the call
+  reports `deadline_exceeded`. Streaming and gRPC-Web calls end at their
+  deadline.
+
 ### Request body deadline
 
 Since 0.5.9, `request_body_deadline:` (off by default) bounds the whole request
@@ -796,18 +827,17 @@ Falcon directly: without it, a client that sends a byte at a time can hold an
 admission slot indefinitely. On HTTP/2 it works as on the Async
 [`Host`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission).
 
-On HTTP/1.1 it bounds the reads of the body. No other option bounds a call's
-reads of its own input there. A read that is waiting at the deadline fails, and
-so does every later read of an incomplete body, even if more of it has arrived.
+On HTTP/1.1 it bounds the reads of the body, together with
+[`request_body_timeout`](#request-body-timeout-on-http11), which can end one
+earlier. A read that is waiting at the deadline fails, and so does every later
+read of an incomplete body, even if more of it has arrived.
 The call finishes `canceled`, its Context is cancelled and it is not reported to
 `on_error`. The client still gets that error, or the response a Rack fallback
-returns after its failed read, and the connection closes after it. Three cases
+returns after its failed read, and the connection closes after it. Two cases
 differ from HTTP/2:
 
 - While nothing reads the body, nothing happens at the deadline. The application
   then holds the slot by its own work, and releases it with its response.
-- A read on an application thread, outside an Async task, cannot be interrupted.
-  The deadline fails the next one.
 - A fallback can return without reading its input. An entirely unread body is
   then discarded until the deadline at most, and the connection ends if the body
   has not ended by then. A partly read one that the application did not close
@@ -952,10 +982,10 @@ and the 256 KiB limit bound the read. A client that sends a byte within every
 connection until the limit, or until drain grace or owner shutdown, as
 `net/http` without `ReadTimeout` does. With `request_body_timeout: nil` as well,
 a stalled client holds them until drain grace or owner shutdown, as for
-[Connect input](#http11-input-retirement). Only `request_body_deadline` bounds
-core's own HTTP/1 read before the rejection. The read is part of original
-processing, so processing completion, lifecycle observation and
-processing-duration metrics for a rejected Web call include it.
+[Connect input](#http11-input-retirement). The same two options bound core's own
+HTTP/1 read before the rejection. The read is part of original processing, so
+processing completion, lifecycle observation and processing-duration metrics for
+a rejected Web call include it.
 
 When the read reaches EOF, the connection stays open for the next request,
 unless an earlier read of the body failed. Then, or when the remainder is above

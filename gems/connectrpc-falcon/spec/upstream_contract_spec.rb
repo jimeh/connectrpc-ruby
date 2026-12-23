@@ -107,7 +107,8 @@ RSpec.describe "connectrpc-falcon upstream contract" do
                             "async-http #{Async::HTTP::VERSION}: Async::HTTP::Endpoint#tcp_endpoint expected " \
                             "protected tcp_endpoint() from Async::HTTP::Endpoint, found public tcp_endpoint() from " \
                             "Async::HTTP::Endpoint",
-                            "Verified with async-http #{contract::TESTED.fetch('async-http')}.")
+                            "Verified with async-http #{contract::TESTED.fetch('async-http')}, " \
+                            "io-stream #{contract::TESTED.fetch('io-stream')}.")
     end
   end
 
