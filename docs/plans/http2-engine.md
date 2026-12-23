@@ -3016,8 +3016,8 @@ behind the seam.
   | | Falcon | under the limit, four runs | 17.2 to 24.6 during | 40% | over it | 6.9 to 73.8 | 99% |
   | `large-list-flood`, also with a list in 9 frames | Async | **fail**, two runs | 59.0 and 60.0 during | 35% to 36% | fail, two runs | 174 and 182 during, from 61 and 62 calls | 100% |
   | | Falcon | **fail**, two runs | 59.7 and 60.8 during | 35% | fail, two runs | 172 and 180 during, from 93 and 61 calls | 97% to 100% |
-  | The same, [decoded in pieces](#decoding-a-field-block) | Async | pass, five runs | 4.1 to 8.9, then 9.0 to 12.6 | 38% | | | |
-  | | Falcon | pass, four runs | 4.2 to 9.0, then 9.9 to 10.7 | 37% to 38% | | | |
+  | The same, [decoded in pieces](#decoding-a-field-block) | Async | pass, nine runs | 2.9 to 9.0, then 9.0 to 12.6 | 37% to 40% | | | |
+  | | Falcon | pass, eight runs | 3.5 to 9.0, then 8.4 to 18.5 | 37% to 39% | | | |
   | `empty-data-flood` | Async | pass | 5.3 to 4.6 | 100% | pass | 4.5 to 4.7 | 100% |
   | | Falcon | pass | 4.4 to 4.5 | 97% | pass | 4.3 to 4.4 | 100% |
   | `hpack-bomb-frame` | Async | pass | 4.9 to 10.1 | 15% | pass | 5.5 to 9.1 | 14% |
@@ -3049,6 +3049,10 @@ behind the seam.
     15.5 to 16.8 µs instead of 16.1 to 16.3, with the same 26 objects. A whole call on
     the engine's echo server went from 304 to 307 µs of its CPU time to 269 to 276, four
     runs each.
+  - The runs in the table had a load average below 5 on 6 CPUs when they started. The
+    18.5 ms came while it rose to 7. Above that, other work on the machine decides the
+    result: at 10 one Async run failed with 31 ms, and at 20 to 35 the p99 was
+    about 25 ms or more before the attack began.
   - `rapid-reset`, `malformed-flood` and `hpack-bomb-frame` still pass on both hosts:
     12.7, 17.5 and 8.0 ms on Async and 9.2, 10.4 and 6.4 ms on Falcon, one run each.
   - x/net would not end the probe's connections earlier. Its `readMetaFrame` (v0.65.0),
