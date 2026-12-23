@@ -809,9 +809,9 @@ differ from HTTP/2:
 - A read on an application thread, outside an Async task, cannot be interrupted.
   The deadline fails the next one.
 - A fallback can return without reading its input. An entirely unread body is
-  then discarded until the deadline at most, and the connection ends. A partly
-  read one that the application did not close waits for `idle_timeout`. Neither
-  holds an admission slot.
+  then discarded until the deadline at most, and the connection ends if the body
+  has not ended by then. A partly read one that the application did not close
+  waits for `idle_timeout`. Neither holds an admission slot.
 
 ## Native streaming
 

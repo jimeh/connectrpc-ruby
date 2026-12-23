@@ -157,9 +157,11 @@ RSpec.describe "Falcon request body deadline" do
 
   it "leaves uploads that end in time and their connection alone" do
     reactor do |task|
-      with_host(server, false, request_body_deadline: deadline) do |_host, peer|
+      # Long enough that a busy machine cannot make an upload late.
+      ample = 1.5
+      with_host(server, false, request_body_deadline: ample) do |_host, peer|
         # The second request would be late if the first one's deadline applied.
-        [0.05, deadline].each do |pause|
+        [ample, 0].each do |pause|
           bytes = encoded("paused")
           peer.write(unary_head(:chunked) + upload(bytes.byteslice(0, 2), :chunked))
           task.sleep(0.05)

@@ -45,6 +45,7 @@ module ConnectRPC
       #
       # - `input_pending?`: whether the open stream has a request body whose
       #   END_STREAM has not arrived and that the application has not closed.
+      #   A peer's reset ends that before any listener hears of it.
       # - `expire_input`: does nothing unless `input_pending?`. Otherwise it
       #   fails the body with RequestBodyTimeout, for a blocked read and every
       #   later one, and then resets the stream with CANCEL.

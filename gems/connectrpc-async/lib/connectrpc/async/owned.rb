@@ -690,7 +690,8 @@ module ConnectRPC
             def bound_output(_clock, seconds) = @output_timeout = seconds
             def reclaim_input(_amount) = nil
             def input_stalled = @engine.reset(CODES::CANCEL)
-            def input_pending? = !@closed && !@request_ended && !!@input&.pending?
+            # A stream that the peer reset is settled before it closes.
+            def input_pending? = !@closed && !@settled && !@request_ended && !!@input&.pending?
 
             def expire_input
               stall_input("HTTP/2 request body did not end within request_body_deadline") if input_pending?

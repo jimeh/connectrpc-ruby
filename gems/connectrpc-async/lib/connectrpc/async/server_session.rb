@@ -574,7 +574,7 @@ module ConnectRPC
 
       # A child of the dispatch worker, so retirement ends it with the worker
       # and a listener it runs can close the host. Once it fires, the ending
-      # request leaves it to finish, and a drain that waits for it is woken.
+      # request leaves it to finish, so it reports its own end.
       def start_input_deadline(resource, stream)
         timer = @input_deadlines[stream] = ::Async::Task.new(::Async::Task.current, finished: false) do
           @clock.sleep(@request_body_deadline)

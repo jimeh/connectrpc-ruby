@@ -116,8 +116,11 @@ module ConnectRPC
         private :progress_timer
 
         # Whether the body can still grow: it has not ended or failed, and the
-        # application has not closed it.
-        def pending? = !@stream.nil? && !@error && !@queue.closed?
+        # application has not closed it. A stream that is ending signals its
+        # processing first, whose listeners can yield before it closes.
+        def pending?
+          !@stream.nil? && !@error && !@queue.closed? && !@stream.processing_cancellation&.cancelled?
+        end
 
         # Ends a pending body with RequestBodyTimeout and its stream with
         # CANCEL. Records the error before resetting the stream, so every read

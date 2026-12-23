@@ -74,12 +74,13 @@ RSpec.describe "Request body deadline" do
     end
   end
 
+  # A nil deadline is left out, as the option's default.
   def with_host(task, request_body_deadline: deadline, request_body_timeout: timeout, **)
     log = { invoked: [], completions: [], read: [], release: Async::Promise.new }
     host = ConnectRPC::Async::Host.new(
       server: rpc_server(log), fallback: fallback(log), idle_timeout: nil,
       keepalive: ConnectRPC::Async::ServerKeepalive.new(time: nil),
-      request_body_deadline: request_body_deadline, request_body_timeout: request_body_timeout, **
+      request_body_timeout: request_body_timeout, **{ request_body_deadline: request_body_deadline }.compact, **
     ).start
     session = host_session(host)
     clock = ConnectionPeer::FakeClock.new
@@ -314,6 +315,31 @@ RSpec.describe "Request body deadline" do
     end
   end
 
+  # Both engines signal the call before the stream closes, so its listener
+  # can yield while the bounds come due.
+  { "the deadline" => nil, "both bounds" => 20 }.each do |name, per_read|
+    it "keeps the peer's reset as the error with #{name} due while a listener hears of it" do
+      clock = nil
+      on_cancel do
+        clock.advance(45)
+        Async::Task.current.yield
+      end
+      reactor do |task|
+        with_host(task, request_body_timeout: per_read) do |fixture|
+          clock = fixture.clock
+          id = open_bounded(task, fixture, echo_path)
+          await_due(task, clock, per_read) if per_read
+          raw_reset(fixture.client, id)
+          wait_until(task, "call finished") { fixture.log[:completions].any? }
+          expect(clock.now).to eq(45)
+          expect([fixture.outcome.code, fixture.outcome.error.class.name])
+            .to eq(["canceled", "Protocol::HTTP2::StreamError"])
+          expect_open(task, fixture, "after045")
+        end
+      end
+    end
+  end
+
   it "ends its timer with a request that ends early" do
     reactor do |task|
       with_host(task) do |fixture|
@@ -397,8 +423,8 @@ RSpec.describe "Request body deadline" do
   end
 
   # The listener outlives the request it cancelled on the owned engine, which
-  # wakes the reader first. Only the timer is left to end the drain then.
-  it "lets a listener the deadline runs finish, and wakes a graceful close that waits for it" do
+  # wakes the reader first. The drain then waits for the timer alone.
+  it "lets a listener the deadline runs finish before a graceful close ends" do
     entered = Async::Promise.new
     release = Async::Promise.new
     listened = []
@@ -407,7 +433,7 @@ RSpec.describe "Request body deadline" do
       listened << release.wait
     end
     reactor do |task|
-      with_host(task) do |fixture|
+      with_host(task, request_body_timeout: nil) do |fixture|
         open_bounded(task, fixture, echo_path)
         fixture.clock.advance(45)
         entered.wait
@@ -424,13 +450,33 @@ RSpec.describe "Request body deadline" do
     end
   end
 
+  it "cuts off a listener the deadline runs when the close is forced" do
+    entered = Async::Promise.new
+    unwound = []
+    on_cancel do
+      entered.resolve(true)
+      Async::Promise.new.wait
+    ensure
+      unwound << true
+    end
+    reactor do |task|
+      with_host(task, request_body_timeout: nil) do |fixture|
+        open_bounded(task, fixture, echo_path)
+        fixture.clock.advance(45)
+        entered.wait
+        expect(task.with_timeout(2) { fixture.host.close(grace: 0) }).to be(false)
+        expect(unwound).to eq([true])
+      end
+    end
+  end
+
   [0, 5].each do |grace|
     it "lets a listener that the deadline runs close the host with grace #{grace}" do
       closed = []
       host = nil
       on_cancel { closed << host.close(grace: grace) }
       reactor do |task|
-        with_host(task) do |fixture|
+        with_host(task, request_body_timeout: nil) do |fixture|
           host = fixture.host
           open_bounded(task, fixture, echo_path)
           fixture.clock.advance(45)
