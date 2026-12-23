@@ -564,7 +564,7 @@ files:
     engine: any
     except:
       - { match: "detects a transient socket cap overshoot", role: client, peer: raw }
-      - { match: "detects a thread leaked in a measured round", role: none, peer: none, engine: none }
+      - { match: "detects threads leaked in a measured round", role: none, peer: none, engine: none }
       - { match: "detects an Async task leaked in a measured round", role: none, peer: none, engine: none }
       - { match: "detects a descriptor leaked in a measured round", role: none, peer: none, engine: none }
       - { match: "runs every cleanup after a failing one and reports the first error", role: none, peer: none, engine: none }
