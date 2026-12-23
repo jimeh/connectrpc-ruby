@@ -277,6 +277,8 @@ module ConnectRPC
             @slots.push(chunk.dup)
             waiting = false
           rescue ClosedQueueError
+            raise unless closed?
+
             waiting = false
             raise failed
           ensure

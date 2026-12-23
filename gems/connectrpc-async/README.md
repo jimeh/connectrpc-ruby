@@ -224,8 +224,8 @@ rules above hold for it too:
   It can also be the error that ended the response, or
   `Protocol::HTTP::Body::Writable::Closed` if the body's `close` or a callback
   waits, since a write that waits is ended before those run. A thread's write
-  raises that error, or `Closed` after a cancellation. Once `call` has raised, its
-  stream is closed, and any later write raises an `IOError`.
+  raises that error, or `Closed` after a cancellation. Once `call` has raised a
+  `StandardError`, its stream is closed, and any later write raises an `IOError`.
 - That cancellation can reach a task whose write has raised, and interrupt a
   cleanup that itself waits, such as one that unsubscribes over the network. Run
   such a cleanup in `Async::Task.current.defer_cancel { ... }`.

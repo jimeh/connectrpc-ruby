@@ -2682,6 +2682,18 @@ behind the seam.
       a moment and raises it again, which wakes the others, and lets its own wake-up
       pass before it goes on. A mutex and a condition variable would wake only one,
       but the wake-up that is still due comes from the scheduler with those, too.
+      Ruby's master passes a lost turn on itself since 2026-12-23
+      ([Bug #22719](https://bugs.ruby-lang.org/issues/22719)), but still leaves the
+      wake-up due. No release has that yet.
+    - Ruby (3.4.12 and 4.0.9) can crash when it wakes all that wait in a
+      `Queue` or `SizedQueue`, as it does when the queue closes. It keeps a pointer to
+      the next waiter while it calls the fiber scheduler, and does not notice if a
+      thread switch lets that waiter leave. Here that takes a response with a task
+      and a thread that both wait in a write, and the thread being interrupted within
+      those microseconds. A forced switch crashes every time, and about 6,700 rounds
+      without one did not. Jim accepted this (2026-12-23), because a task that is
+      cancelled while a condition variable takes its mutex back gets a `ThreadError`
+      in place of the cancellation.
     - An output that ends early closes the queue, so that a write that waits raises,
       before it runs the body's close, which may wait for the writer. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's
