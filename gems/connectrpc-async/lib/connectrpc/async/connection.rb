@@ -1119,6 +1119,7 @@ module ConnectRPC
 
         def initialize(...)
           @cancellation_source = CancellationSource.new
+          @signalled = @cancellation_source.token
           super
         end
 
@@ -1211,8 +1212,10 @@ module ConnectRPC
         # Bounds each handler wait for request body progress.
         def bound_input(clock, seconds) = @input&.bound_progress(clock, seconds)
 
-        # Whether the request body has yet to end and is still wanted.
-        def input_pending? = !closed? && !!@input&.pending?
+        # Whether the request body has yet to end and is still wanted. A
+        # stream that is ending signals its processing first, whose listeners
+        # can yield, and the processing detach, before the stream closes.
+        def input_pending? = !closed? && !@signalled.cancelled? && !!@input&.pending?
 
         # The whole request body took too long, whether or not anybody reads it.
         def expire_input

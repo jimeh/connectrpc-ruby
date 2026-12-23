@@ -56,15 +56,17 @@ RSpec.describe "Request body deadline" do
   end
 
   # Reads its input, unless the path says otherwise, and logs what it read,
-  # also when it was cancelled while it waited.
+  # also when it was cancelled while it waited. /open returns a response whose
+  # body does not end.
   def fallback(log)
     lambda do |request|
       log[:invoked] << request.path
+      log[:requests] << request
       request.body.close if request.path == "/close"
-      log[:release].wait unless request.path == "/read"
-      Protocol::HTTP::Response[200, {}, ["done"]]
+      log[:release].wait unless %w[/read /open].include?(request.path)
+      Protocol::HTTP::Response[200, {}, request.path == "/open" ? log[:output] : ["done"]]
     ensure
-      unless %w[/close /ignore].include?(request.path)
+      unless %w[/close /ignore /open].include?(request.path)
         begin
           log[:read] << request.body&.join
         rescue StandardError => e
@@ -76,7 +78,8 @@ RSpec.describe "Request body deadline" do
 
   # A nil deadline is left out, as the option's default.
   def with_host(task, request_body_deadline: deadline, request_body_timeout: timeout, **)
-    log = { invoked: [], completions: [], read: [], release: Async::Promise.new }
+    log = { invoked: [], requests: [], completions: [], read: [], release: Async::Promise.new,
+            output: Protocol::HTTP::Body::Writable.new }
     host = ConnectRPC::Async::Host.new(
       server: rpc_server(log), fallback: fallback(log), idle_timeout: nil,
       keepalive: ConnectRPC::Async::ServerKeepalive.new(time: nil),
@@ -90,6 +93,7 @@ RSpec.describe "Request body deadline" do
     yield RequestBodyDeadlineFixture.new(host, session, clock, client, log)
   ensure
     log[:release].resolve(true) unless log[:release].resolved?
+    log[:output].close
     close_keepalive_client(client)
     host&.close(grace: 0)
   end
@@ -122,6 +126,14 @@ RSpec.describe "Request body deadline" do
   def expect_open(task, fixture, payload)
     ping_through(task, fixture.client, payload)
     expect(fixture.resets).to eq({})
+  end
+
+  # The class of what a later read of an unread body raises, if anything.
+  def read_error(request)
+    request.body.read
+    nil
+  rescue StandardError => e
+    e.class.name
   end
 
   def expect_served(fixture)
@@ -316,26 +328,66 @@ RSpec.describe "Request body deadline" do
   end
 
   # Both engines signal the call before the stream closes, so its listener
-  # can yield while the bounds come due.
-  { "the deadline" => nil, "both bounds" => 20 }.each do |name, per_read|
-    it "keeps the peer's reset as the error with #{name} due while a listener hears of it" do
-      clock = nil
-      on_cancel do
-        clock.advance(45)
-        Async::Task.current.yield
+  # can yield while the deadline comes due.
+  it "keeps the peer's reset as the error when the deadline comes due while a listener hears of it" do
+    clock = nil
+    on_cancel do
+      clock.advance(45)
+      Async::Task.current.yield
+    end
+    reactor do |task|
+      with_host(task, request_body_timeout: nil) do |fixture|
+        clock = fixture.clock
+        id = open_bounded(task, fixture, echo_path)
+        raw_reset(fixture.client, id)
+        wait_until(task, "call finished") { fixture.log[:completions].any? }
+        expect(clock.now).to eq(45)
+        expect([fixture.outcome.code, fixture.outcome.error.class.name])
+          .to eq(["canceled", "Protocol::HTTP2::StreamError"])
+        expect_open(task, fixture, "after045")
       end
-      reactor do |task|
-        with_host(task, request_body_timeout: per_read) do |fixture|
-          clock = fixture.clock
-          id = open_bounded(task, fixture, echo_path)
-          await_due(task, clock, per_read) if per_read
-          raw_reset(fixture.client, id)
-          wait_until(task, "call finished") { fixture.log[:completions].any? }
-          expect(clock.now).to eq(45)
-          expect([fixture.outcome.code, fixture.outcome.error.class.name])
-            .to eq(["canceled", "Protocol::HTTP2::StreamError"])
-          expect_open(task, fixture, "after045")
+    end
+  end
+
+  it "leaves request_body_timeout to end a read while a listener holds up the peer's reset" do
+    entered = Async::Promise.new
+    release = Async::Promise.new
+    on_cancel do
+      entered.resolve(true)
+      release.wait
+    end
+    reactor do |task|
+      with_host(task) do |fixture|
+        id = open_bounded(task, fixture, echo_path)
+        await_due(task, fixture.clock, 20)
+        raw_reset(fixture.client, id)
+        entered.wait
+        fixture.clock.advance(20)
+        wait_until(task, "call finished") { fixture.log[:completions].any? }
+        expect(fixture.outcome.code).to eq("canceled")
+      ensure
+        release.resolve(true)
+      end
+    end
+  end
+
+  it "keeps the peer's reset when processing ends, and the deadline comes due, while a listener hears of it" do
+    reactor do |task|
+      with_host(task, request_body_timeout: nil) do |fixture|
+        id = open_bounded(task, fixture, "/ignore")
+        wait_until(task, "fallback entered") { fixture.log[:requests].any? }
+        request = fixture.log[:requests].first
+        request.stream.processing_cancellation.on_cancel do
+          # The fallback returns before the timer runs.
+          fixture.log[:release].resolve(true)
+          fixture.clock.advance(45)
+          Async::Task.current.yield
         end
+        raw_reset(fixture.client, id)
+        wait_until(task, "admission released") { fixture.admitted.empty? }
+        expect(fixture.clock.now).to eq(45)
+        expect_open(task, fixture, "after045")
+        expect(read_error(request)).not_to eq(error_name)
       end
     end
   end
@@ -489,7 +541,8 @@ RSpec.describe "Request body deadline" do
   end
 
   # Retirement signals the call before it ends any stream, so the listener
-  # makes both deadlines due in between.
+  # makes every deadline due in between. The processing of /open has ended, so
+  # nothing signals that one.
   it "leaves the streams of a retiring connection to its retirement" do
     listening = nil
     allow(ConnectRPC::Context).to receive(:new).and_wrap_original do |original, **options|
@@ -501,12 +554,15 @@ RSpec.describe "Request body deadline" do
       with_host(task, request_body_timeout: nil) do |fixture|
         @clock = fixture.clock
         open_bounded(task, fixture, "/late")
+        id = open_request(fixture, "/open")
+        wait_until(task, "response started") { fixture.client.wire.headers.key?(id) }
         open_request(fixture, echo_path)
-        wait_until(task, "both requests bounded and the call listening") { listening && fixture.due(45).size == 2 }
+        wait_until(task, "requests bounded and the call listening") { listening && fixture.due(45).size == 3 }
         served(fixture.session).abort(IOError.new("retired"))
         expect(fixture.clock.now).to eq(45)
         # Today's engine closes the body instead of failing it.
         expect(fixture.log[:read].map { |result| result.class.name }).to eq(["IOError"]).or eq(["NilClass"])
+        expect(read_error(fixture.log[:requests].last)).not_to eq(error_name)
       end
     end
   end
