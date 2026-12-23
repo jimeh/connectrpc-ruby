@@ -10,11 +10,11 @@ require_relative "keepalive_client"
 module StreamingBodyHelpers
   include KeepaliveClient
 
-  # `failure` is the message of the error that the body's close raises, if any.
-  Probe = Struct.new(:finished, :closes, :failure) do
+  # `on_close` runs in the body's close, if any.
+  Probe = Struct.new(:finished, :closes, :on_close) do
     def close!
       closes << :closed
-      raise failure if failure
+      on_close&.call
     end
   end
 
@@ -23,8 +23,8 @@ module StreamingBodyHelpers
   AHEAD = 2
 
   def streaming_client(task, body, settings: { KeepaliveClient::INITIAL_WINDOW_SIZE => 5 }, clock: nil,
-                       failure: nil, **)
-    probe = Probe.new([], [], failure)
+                       on_close: nil, **)
+    probe = Probe.new([], [], on_close)
     with_streaming_host(body, probe, **) do |host, port|
       host.instance_variable_get(:@session).instance_variable_set(:@clock, clock) if clock
       client = keepalive_client(task, port, settings: settings)
@@ -34,9 +34,9 @@ module StreamingBodyHelpers
     end
   end
 
-  def open_page(client, content = nil)
+  def open_page(client, content = nil, method: content ? "POST" : "GET")
     stream = client.connection.next_stream_id
-    raw_headers(client, stream, [[":method", content ? "POST" : "GET"], [":scheme", "http"],
+    raw_headers(client, stream, [[":method", method], [":scheme", "http"],
                                  [":authority", "127.0.0.1"], [":path", "/page"]], end_stream: !content)
     raw_data(client, stream, content, end_stream: true) if content
     stream
@@ -78,6 +78,12 @@ module StreamingBodyHelpers
     expect(written.size).to eq(AHEAD)
   end
 
+  def expect_a_free_slot(task, client)
+    ping_through(task, client, "released")
+    served = open_page(client)
+    wait_until(task, "a served request; resets #{client.wire.resets}") { client.wire.data_bytes[served] == 5 }
+  end
+
   # As `reactor`, but for a body that fails, which Async reports with a warning.
   def reporting_reactor(reported)
     allow(Console).to receive(:warn) { |*, exception: nil| reported << exception }
@@ -116,68 +122,81 @@ RSpec.shared_examples "a streaming fallback body" do
     end
   end
 
-  # The body's own cleanup is interrupted only once, and keeps the slot.
-  it "interrupts a waiting write when the client resets the stream, and holds its slot until the body ended" do
-    reactor do |task|
-      written = []
-      raised = []
-      cleaning = Async::Promise.new
-      release = Async::Promise.new
-      cleaned = []
-      body = lambda do |stream|
-        write_on(stream, written, raised)
-      ensure
-        cleaning.resolve(true)
-        cleaned << release.wait
-        begin
-          stream.write("late")
-        rescue StandardError => e
-          raised << e.class
-        end
+  # The writer's cleanup is interrupted only once, and keeps the slot.
+  {
+    "the body's own" => lambda(&:call),
+    "that of a task which the body left behind" => lambda { |writer|
+      Async::Task.current.async do
+        writer.call
+      rescue IOError
+        nil # the last page's, when the client leaves
       end
-      streaming_client(task, body, max_requests: 1) do |client, probe|
-        stream = open_page(client)
-        wait_for_stall(task, client, stream, written)
-        cancel_page(client, stream)
-        cleaning.wait
-        wait_until(task, "the completion callback") { !probe.closes.empty? }
-        refused = open_page(client)
-        wait_until(task, "a refusal") { client.wire.resets[refused] }
-        expect([raised, cleaned]).to eq([[Async::Cancel], []])
-        expect(client.wire.resets).to eq({ refused => KeepaliveClient::REFUSED_STREAM })
-        release.resolve(:cleaned)
-        wait_until(task, "the end of the body") { raised.size == 2 }
-        expect([cleaned, raised.last]).to eq([[:cleaned], Protocol::HTTP::Body::Writable::Closed])
-        expect(probe.finished).to match([be_a(Exception)])
-        expect(probe.closes.size).to eq(1)
-        ping_through(task, client, "released")
-        served = open_page(client)
-        wait_until(task, "a served request") { client.wire.data_bytes[served] == 5 }
+    }
+  }.each do |name, start|
+    it "interrupts a waiting write, #{name}, when the client resets the stream, and holds the slot until it ended" do
+      reactor do |task|
+        written = []
+        raised = []
+        cleaning = Async::Promise.new
+        release = Async::Promise.new
+        cleaned = []
+        writer = lambda do |stream|
+          write_on(stream, written, raised)
+        ensure
+          cleaning.resolve(true)
+          cleaned << release.wait
+          begin
+            stream.write("late")
+          rescue StandardError => e
+            raised << e.class
+          end
+        end
+        body = ->(stream) { start.call(-> { writer.call(stream) }) }
+        streaming_client(task, body, max_requests: 1) do |client, probe|
+          stream = open_page(client)
+          wait_for_stall(task, client, stream, written)
+          cancel_page(client, stream)
+          cleaning.wait
+          wait_until(task, "the completion callback") { !probe.closes.empty? }
+          refused = open_page(client)
+          wait_until(task, "a refusal") { client.wire.resets[refused] }
+          expect([raised, cleaned]).to eq([[Async::Cancel], []])
+          expect(client.wire.resets).to eq({ refused => KeepaliveClient::REFUSED_STREAM })
+          release.resolve(:cleaned)
+          wait_until(task, "the end of the body") { raised.size == 2 }
+          expect([cleaned, raised.last]).to eq([[:cleaned], Protocol::HTTP::Body::Writable::Closed])
+          expect(probe.finished).to match([be_a(Exception)])
+          expect(probe.closes.size).to eq(1)
+          expect_a_free_slot(task, client)
+        end
       end
     end
   end
 
-  # Neither body is reached by the cancellation of the task that writes the
-  # response, which otherwise ends the write.
+  # The close of the third runs before Async cancels the task that writes.
   {
-    "defers cancellation" => [->(write) { Async::Task.current.defer_cancel(&write) }, nil],
-    "has a close that fails" => [lambda(&:call), "failed close"]
-  }.each do |name, (around, failure)|
-    it "ends a waiting write on a reset when the body #{name}" do
+    "the body defers cancellation" => [->(write) { Async::Task.current.defer_cancel(&write) }, ->(_ended) {}],
+    "the body's close fails" => [lambda(&:call), ->(_ended) { raise "failed close" }],
+    "the body's close waits for its call to return" => [lambda(&:call), lambda(&:wait)]
+  }.each do |name, (around, on_close)|
+    it "interrupts a waiting write on a reset when #{name}" do
       reporting_reactor([]) do |task|
         written = []
         raised = []
-        body = ->(stream) { around.call(-> { write_on(stream, written, raised) }) }
-        streaming_client(task, body, failure: failure, max_requests: 1) do |client, probe|
+        ended = Async::Promise.new
+        body = lambda do |stream|
+          around.call(-> { write_on(stream, written, raised) })
+        ensure
+          ended.resolve(true)
+        end
+        streaming_client(task, body, on_close: -> { on_close.call(ended) }, max_requests: 1) do |client, probe|
           stream = open_page(client)
           wait_for_stall(task, client, stream, written)
           cancel_page(client, stream)
-          wait_until(task, "the end of the write") { !raised.empty? }
-          expect(raised).to eq([Protocol::HTTP::Body::Writable::Closed])
+          wait_until(task, "the end of the write") { !raised.empty? && !probe.finished.empty? }
+          expect(raised).to eq([Async::Cancel])
           expect(probe.closes.size).to eq(1)
-          ping_through(task, client, "released")
-          served = open_page(client)
-          wait_until(task, "a served request") { client.wire.data_bytes[served] == 5 }
+          expect_a_free_slot(task, client)
         end
       end
     end
@@ -257,6 +276,18 @@ RSpec.shared_examples "a streaming fallback body" do
         end
       end
       expect(reported.map(&:message)).to eq(["failed body"])
+    end
+  end
+
+  it "closes the body of a HEAD response without running it" do
+    reactor do |task|
+      ran = []
+      streaming_client(task, ->(_stream) { ran << true }) do |client, probe|
+        open_page(client, method: "HEAD")
+        wait_until(task, "the body's close") { !probe.closes.empty? && !probe.finished.empty? }
+        ping_through(task, client, "answered")
+        expect([ran, probe.closes, client.wire.resets]).to eq([[], [:closed], {}])
+      end
     end
   end
 

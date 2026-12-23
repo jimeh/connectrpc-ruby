@@ -80,6 +80,46 @@ RSpec.describe "Rack streaming body" do
       end
     end
 
+    # The body writes 10 MB, which those buffers do not hold.
+    {
+      "the client disconnects" => ->(_host, response) { response.connection.close },
+      "the host closes" => ->(host, _response) { host.close(grace: 0.05) }
+    }.each do |name, ending|
+      it "interrupts a waiting write when #{name}" do
+        reactor do |task|
+          written = []
+          raised = []
+          probe = StreamingBodyHelpers::Probe.new([], [], nil)
+          body = ->(stream) { write_on(stream, written, raised) }
+          falcon(rack_app: streaming_app(body, probe)) do |host, origin|
+            page(origin) do |response|
+              expect(response.body.read).to start_with("x")
+              ending.call(host, response)
+              wait_until(task, "the end of the body") { !raised.empty? && !probe.closes.empty? }
+            end
+          end
+          expect(raised).to match([be < Exception])
+          expect(probe.finished).to match([be_a(Exception)])
+          expect(probe.closes.size).to eq(1)
+        end
+      end
+    end
+
+    it "leaves the buffer of a write to the body, as IO.copy_stream needs" do
+      reactor do
+        body = lambda do |stream|
+          buffer = +"one "
+          stream.write(buffer)
+          stream.write(buffer.replace("two "))
+          buffer.replace("lost")
+          stream.close
+        end
+        falcon(rack_app: streaming_app(body, StreamingBodyHelpers::Probe.new([], [], nil))) do |_host, origin|
+          page(origin) { |response| expect(response.read).to eq("one two ") }
+        end
+      end
+    end
+
     it "cuts the response short when the body raises" do
       reported = []
       reporting_reactor(reported) do |task|

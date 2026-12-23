@@ -6,9 +6,11 @@ require_relative "support/streaming_body_examples"
 
 RSpec.describe "Host streaming fallback body" do
   # protocol-http's wrappers, such as Completable, hide that a body streams.
-  def with_streaming_host(body, probe, **)
+  # `input` replaces the request's body, and `middleware` gets the streaming body.
+  def with_streaming_host(body, probe, input: nil, middleware: nil, **)
     fallback = lambda do |request|
-      streaming = Protocol::HTTP::Body::Streamable.response(request, &body)
+      streaming = Protocol::HTTP::Body::Streamable::ResponseBody.new(body, input || request.body)
+      middleware&.call(streaming)
       streaming.define_singleton_method(:close) do |error = nil|
         probe.close!
         super(error)
@@ -23,4 +25,36 @@ RSpec.describe "Host streaming fallback body" do
   end
 
   include_examples "a streaming fallback body"
+
+  it "gives the body the input it was built with" do
+    reactor do |task|
+      body = lambda do |stream|
+        stream.write(stream.read)
+        stream.close
+      end
+      input = Protocol::HTTP::Body::Buffered.wrap("decoded")
+      streaming_client(task, body, settings: {}, input: input) do |client, probe|
+        stream = open_page(client, "y")
+        wait_until(task, "the response's end") { !probe.closes.empty? }
+        ping_through(task, client, "the end!")
+        expect([client.wire.data_bytes[stream], probe.finished]).to eq([7, [nil]])
+      end
+    end
+  end
+
+  it "serves the rest of a body that middleware has begun to read" do
+    reactor do |task|
+      body = lambda do |stream|
+        stream.write("first")
+        stream.write("the rest")
+        stream.close
+      end
+      streaming_client(task, body, settings: {}, middleware: :read.to_proc) do |client, probe|
+        stream = open_page(client)
+        wait_until(task, "the response's end") { !probe.closes.empty? }
+        ping_through(task, client, "the end!")
+        expect([client.wire.data_bytes[stream], client.wire.resets, probe.finished]).to eq([8, {}, [nil]])
+      end
+    end
+  end
 end

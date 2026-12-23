@@ -212,23 +212,27 @@ the client gave credit for, the Host holds at most two chunks and the one whose
 write waits. Before 0.5.9 such a body could write its whole response into
 memory. The other rules above hold for it too:
 
-- A waiting write ends with the response. When the client resets the stream or
-  the connection retires, the body's task is cancelled. A reset cancels it once,
-  after its `close` and the callbacks have run, so a `close` that waits for `call`
-  to return stalls until the connection retires.
-  `response_body_timeout` applies as for any fallback response, and the write
-  then raises its error, an `IOError`. A write from another task or a thread
-  raises the error that ended the response, or
-  `Protocol::HTTP::Body::Writable::Closed` after a cancellation.
+- A waiting write ends with the response, before the body's `close` and the
+  callbacks run. When the client resets the stream, the task of `call`, and any
+  that it started, is cancelled once, so its cleanup can finish. Retirement can
+  cancel it again. `response_body_timeout` applies as for any fallback response,
+  and the write then raises its error, an `IOError`. A write from a thread, or
+  from a task that `call` did not start, raises the error that ended the
+  response, or `Protocol::HTTP::Body::Writable::Closed` after a cancellation.
 - The admission slot is held until the body's `call` has returned, also when that
   is after its `close`.
 - A body that raises resets its stream with `INTERNAL_ERROR`, and its `close` gets
-  the error, also if it closed its stream while the error passed. Before 0.5.9
-  the client then got a response that looked complete, or waited for its end.
+  the error, once the client has taken what the body wrote before. If the client
+  gives no credit for that, `response_body_timeout` ends the response. Before
+  0.5.9 the client waited for its end. A body that closes its stream has ended its
+  response, so do not wait for anything between that and an error that is on its
+  way out: the client can then get a response that looks complete.
 - `call` may return with its stream open, and a task or a thread can go on
   writing. The Host cannot tell when such a writer gives up, so the response, and
   its slot, stay open until the writer closes the stream, the client resets it or
   the connection retires.
+- A body that middleware began to read before the Host got it keeps
+  protocol-http's queue, which has no limit.
 
 The fallback inherits the Host's HTTP/2-only listener, so it serves only
 HTTP/2 clients: h2c with prior knowledge, or TLS with ALPN `h2`. For example,

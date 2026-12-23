@@ -484,9 +484,11 @@ response, not in the request task. A waiting write ends when the client goes
 away, `response_body_timeout` expires (HTTP/2 only) or the connection retires. If
 the body raises, the client sees a failed response: a reset over HTTP/2, a
 closed connection over HTTP/1.1. The callbacks get the error, and may run before
-a body that was interrupted has finished its own cleanup. See the Async `Host`'s
+a body that was interrupted has finished its own cleanup. Over HTTP/1.1 the
+admission slot is free once the response has ended, even if `call` has not
+returned, and a client that disconnects can interrupt that cleanup. See the Async `Host`'s
 [fallback application](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#fallback-application)
-for the details, which hold here too.
+for the details, which hold here too over HTTP/2.
 
 Completion runs at most once, including for a cached response's shared copies.
 It does not run for a response lost inside the session's dispatch after the

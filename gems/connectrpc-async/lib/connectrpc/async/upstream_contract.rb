@@ -1,6 +1,7 @@
 # frozen_string_literal: true
 
 require "async/http/version"
+require "protocol/http/version"
 require "protocol/http2/version"
 require "io/stream"
 require "stringio"
@@ -22,7 +23,7 @@ module ConnectRPC
           "async" => "2.46.0", "async-http" => "0.105.0", "protocol-http2" => "0.29.2", "io-stream" => "0.14.0"
         }.freeze
         VERSIONS = {
-          "async" => "Async::VERSION", "async-http" => "Async::HTTP::VERSION",
+          "async" => "Async::VERSION", "async-http" => "Async::HTTP::VERSION", "protocol-http" => "Protocol::HTTP::VERSION",
           "protocol-http2" => "Protocol::HTTP2::VERSION", "protocol-http1" => "Protocol::HTTP1::VERSION",
           "protocol-hpack" => "Protocol::HPACK::VERSION", "io-stream" => "IO::Stream::VERSION"
         }.freeze
@@ -190,9 +191,9 @@ module ConnectRPC
         ].freeze
 
         def self.verify!(package: "connectrpc-async", version: VERSION, hooks: HOOKS, tested: TESTED,
-                         read_buffer: package == "connectrpc-async")
+                         internals: package == "connectrpc-async")
           failures = hook_failures(hooks)
-          failures.concat(read_buffer_failures) if read_buffer
+          failures.concat(read_buffer_failures, streamable_failures) if internals
           return if failures.empty?
 
           raise UpstreamContractError, report(package, version, failures, tested)
@@ -226,6 +227,18 @@ module ConnectRPC
 
           found = buffer.is_a?(String) ? "a frozen String" : buffer.class
           [failure("io-stream", "IO::Stream::Buffered @read_buffer expected a mutable String, found #{found}")]
+        end
+
+        # StreamingBody runs a streaming body's block, unless it ran before, with
+        # the input it was built with. Neither has a reader.
+        def self.streamable_failures
+          values = [proc {}, ::Protocol::HTTP::Body::Buffered.new]
+          body = ::Protocol::HTTP::Body::Streamable::Body.new(*values)
+          found = %i[@block @input].map { |name| body.instance_variable_get(name) }
+          return [] if found == values
+
+          [failure("protocol-http", "Protocol::HTTP::Body::Streamable::Body expected its block in @block and its " \
+                                    "input in @input, found #{found.map(&:class).join(' and ')}")]
         end
 
         def self.failure(gem, text) = "#{gem} #{installed(gem)}: #{text}"

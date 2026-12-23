@@ -343,6 +343,15 @@ RSpec.describe "connectrpc-async upstream contract" do
       [left, right].each { |socket| AsyncHelpers::INTERNAL.raw_close(socket) }
     end
 
+    it "reports a streaming body that keeps its block or input elsewhere as a protocol-http failure" do
+      expect(contract.streamable_failures).to eq([])
+      allow(Protocol::HTTP::Body::Streamable::Body).to receive(:new).and_return(Object.new)
+      expect(contract.streamable_failures).to eq(
+        ["protocol-http #{Protocol::HTTP::VERSION}: Protocol::HTTP::Body::Streamable::Body expected its block in " \
+         "@block and its input in @input, found NilClass and NilClass"]
+      )
+    end
+
     it "reports a frozen or non-String @read_buffer as an io-stream failure" do
       [[String.new.freeze, "a frozen String"], [Object.new, "Object"]].each do |buffer, found|
         allow(IO::Stream::Buffered).to receive(:new).and_wrap_original do |constructor, *args|
