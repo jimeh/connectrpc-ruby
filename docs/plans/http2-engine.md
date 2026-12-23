@@ -2688,12 +2688,14 @@ behind the seam.
     - Ruby (3.4.12 and 4.0.9) can crash when it wakes all that wait in a
       `Queue` or `SizedQueue`, as it does when the queue closes. It keeps a pointer to
       the next waiter while it calls the fiber scheduler, and does not notice if a
-      thread switch lets that waiter leave. Here that takes a response with a task
-      and a thread that both wait in a write, and the thread being interrupted within
-      those microseconds. A forced switch crashes every time, and about 6,700 rounds
-      without one did not. Jim accepted this (2026-12-23), because a task that is
-      cancelled while a condition variable takes its mutex back gets a `ThreadError`
-      in place of the cancellation.
+      thread switch lets that waiter leave. Here that takes a response with two or
+      more writes that wait, the first of them a task's, and an application that uses
+      a thread, too: one that closes the stream or is interrupted in its own write,
+      and so wakes the others, or one whose write waits and is interrupted just as the
+      queue closes. The switch has to come within those microseconds. A forced one
+      crashes, and about 34,000 rounds without one did not. Jim accepted this
+      (2026-12-23), because a task that is cancelled while a condition variable takes
+      its mutex back gets a `ThreadError` in place of the cancellation.
     - An output that ends early closes the queue, so that a write that waits raises,
       before it runs the body's close, which may wait for the writer. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's
