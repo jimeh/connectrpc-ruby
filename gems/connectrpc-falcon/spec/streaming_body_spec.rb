@@ -105,6 +105,27 @@ RSpec.describe "Rack streaming body" do
       end
     end
 
+    it "closes while a body's cleanup writes and a task of it is idle" do
+      reporting_reactor([]) do |task|
+        written = []
+        raised = []
+        probe = StreamingBodyHelpers::Probe.new([], [], nil)
+        body = lambda do |stream|
+          Async::Task.current.async { Async::Promise.new.wait }
+          write_on(stream, written, raised)
+        ensure
+          stream.write("farewell")
+        end
+        falcon(rack_app: streaming_app(body, probe)) do |host, origin|
+          page(origin) do |response|
+            expect(response.body.read).to start_with("x")
+            task.with_timeout(5) { host.close(grace: 0.05) }
+            expect([raised.size, probe.closes.size]).to eq([1, 1])
+          end
+        end
+      end
+    end
+
     it "leaves the buffer of a write to the body, as IO.copy_stream needs" do
       reactor do
         body = lambda do |stream|

@@ -78,6 +78,9 @@ module StreamingBodyHelpers
     raise
   end
 
+  # A write that waits raises, unless Async cancels its task first.
+  def be_an_interruption = eq(Protocol::HTTP::Body::Writable::Closed).or(eq(Async::Cancel))
+
   # Returns once the client has taken its 5 bytes and no more writes return.
   def wait_for_stall(task, client, stream, written)
     wait_until(task, "5 bytes and #{AHEAD} writes; #{written.size} writes") do
@@ -114,6 +117,33 @@ end
 RSpec.shared_examples "a streaming fallback body" do
   include StreamingBodyHelpers
 
+  # `start` runs the writers, and the block runs the cleanup of each.
+  def expect_cleanups_to_finish(writers, start)
+    reporting_reactor([]) do |task|
+      written = []
+      raised = []
+      cleaned = []
+      release = Async::Promise.new
+      writer = lambda do |stream|
+        write_on(stream, written, raised)
+      ensure
+        yield -> { cleaned << release.wait }
+      end
+      body = ->(stream) { start.call(-> { writer.call(stream) }) }
+      streaming_client(task, body, max_requests: 1) do |client, probe|
+        stream = open_page(client)
+        wait_for_stall(task, client, stream, written)
+        cancel_page(client, stream)
+        wait_until(task, "the end of the writes") { raised.size == writers && !probe.finished.empty? }
+        expect_a_refusal(task, client)
+        release.resolve(:cleaned)
+        wait_until(task, "the end of the cleanup") { cleaned.size == writers }
+        expect(raised).to all(be_an_interruption)
+        expect_a_free_slot(task, client)
+      end
+    end
+  end
+
   it "stops writing while the client gives no credit, and delivers the whole response once it does" do
     reactor do |task|
       written = []
@@ -147,7 +177,7 @@ RSpec.shared_examples "a streaming fallback body" do
     end
   end
 
-  # The writer's cleanup is interrupted only once, and keeps the slot.
+  # The cleanup starts before the output's end, which would interrupt it again.
   {
     "the body's own" => lambda(&:call),
     "that of a task which the body left behind" => in_a_task
@@ -162,16 +192,17 @@ RSpec.shared_examples "a streaming fallback body" do
         writer = lambda do |stream|
           write_on(stream, written, raised)
         ensure
-          cleaning.resolve(true)
-          cleaned << release.wait
-          begin
-            stream.write("late")
-          rescue StandardError => e
-            raised << e.class
+          Async::Task.current.defer_cancel do
+            cleaning.resolve(true)
+            cleaned << release.wait
+            begin
+              stream.write("late")
+            rescue Async::Cancel => e
+              raised << e.class
+            end
           end
         end
         body = ->(stream) { start.call(-> { writer.call(stream) }) }
-        # The cleanup starts before the output ends.
         streaming_client(task, body, on_close: -> { cleaning.wait }, max_requests: 1) do |client, probe|
           stream = open_page(client)
           wait_for_stall(task, client, stream, written)
@@ -179,10 +210,10 @@ RSpec.shared_examples "a streaming fallback body" do
           cleaning.wait
           wait_until(task, "the completion callback") { !probe.closes.empty? }
           expect_a_refusal(task, client)
-          expect([raised, cleaned]).to eq([[Async::Cancel], []])
+          expect([raised, cleaned]).to match([[be_an_interruption], []])
           release.resolve(:cleaned)
           wait_until(task, "the end of the body") { raised.size == 2 }
-          expect([cleaned, raised.last]).to eq([[:cleaned], Protocol::HTTP::Body::Writable::Closed])
+          expect([cleaned, raised.last]).to eq([[:cleaned], Async::Cancel])
           expect(probe.finished).to match([be_a(Exception)])
           expect(probe.closes.size).to eq(1)
           expect_a_free_slot(task, client)
@@ -191,53 +222,29 @@ RSpec.shared_examples "a streaming fallback body" do
     end
   end
 
-  it "cancels a task that writes once, although the body that started it is cancelled in a write, too" do
-    reactor do |task|
-      written = []
-      raised = []
-      stalled, unwinding, go_on, release = Array.new(4) { Async::Promise.new }
-      cleaned = []
-      body = lambda do |stream|
-        in_a_task.call(lambda do
-          write_on(stream, written, raised)
-        ensure
-          cleaned << release.wait
-        end)
-        stalled.wait
-        stream.write("the body's own")
-      ensure
-        unwinding.resolve(true)
-        go_on.wait
-      end
-      streaming_client(task, body, max_requests: 1) do |client, probe|
-        stream = open_page(client)
-        wait_for_stall(task, client, stream, written)
-        stalled.resolve(true)
-        ping_through(task, client, "bothwait")
-        cancel_page(client, stream)
-        unwinding.wait
-        wait_until(task, "the completion callback") { !probe.finished.empty? }
-        expect(raised).to eq([Async::Cancel])
-        # The body ends, and Async cancels what is below it.
-        go_on.resolve(true)
-        expect_a_refusal(task, client)
-        expect(cleaned).to eq([])
-        release.resolve(:cleaned)
-        wait_until(task, "the end of the cleanup") { !cleaned.empty? }
-        expect(cleaned).to eq([:cleaned])
-        expect_a_free_slot(task, client)
-      end
+  it "lets the cleanup of each task that writes finish after the client resets the stream, if it defers cancellation" do
+    each_writer = lambda do |write|
+      Array.new(3) { Async::Task.current.async { write.call } }.each(&:wait)
     end
+    expect_cleanups_to_finish(3, each_writer) { |cleanup| Async::Task.current.defer_cancel(&cleanup) }
   end
 
-  # The third's cleanup waits for a task that Async cancels only after the body.
-  # The last's close runs before the output's end.
+  # Leaves a task of the current one idle while its cleanup fails.
+  fail_beside_an_idle_task = lambda do |write, stream|
+    Async::Task.current.async { Async::Promise.new.wait }
+    write.call
+  ensure
+    stream.write("farewell")
+  end
+
+  # Async cancels a task that waits for nothing of the response only once its
+  # parent has ended. The last's close runs before the output's end.
   {
-    "the body defers cancellation" => [->(write) { Async::Task.current.defer_cancel(&write) }, ->(_ended) {}],
-    "a task of the body defers cancellation" => [lambda { |write|
+    "the body defers cancellation" => [->(write, _stream) { Async::Task.current.defer_cancel(&write) }, ->(_ended) {}],
+    "a task of the body defers cancellation" => [lambda { |write, _stream|
       Async::Task.current.async { |writer| writer.defer_cancel(&write) }.wait
     }, ->(_ended) {}],
-    "the body's cleanup waits for the task that writes" => [lambda { |write|
+    "the body's cleanup waits for the task that writes" => [lambda { |write, _stream|
       writer = Async::Task.current.async { write.call }
       begin
         writer.wait
@@ -245,11 +252,11 @@ RSpec.shared_examples "a streaming fallback body" do
         writer.wait
       end
     }, ->(_ended) {}],
-    "the body defers cancellation while it waits for the task that writes" => [lambda { |write|
+    "the body defers cancellation while it waits for the task that writes" => [lambda { |write, _stream|
       writer = Async::Task.current.async { write.call }
       Async::Task.current.defer_cancel { writer.wait }
     }, ->(_ended) {}],
-    "a task's cleanup waits for another task" => [lambda { |write|
+    "a task's cleanup waits for another task" => [lambda { |write, _stream|
       idle = Async::Task.current.async { Async::Promise.new.wait }
       writer = Async::Task.current.async do
         write.call
@@ -258,8 +265,28 @@ RSpec.shared_examples "a streaming fallback body" do
       end
       writer.wait
     }, ->(_ended) {}],
-    "the body's close fails" => [lambda(&:call), ->(_ended) { raise "failed close" }],
-    "the body's close waits for its call to return" => [lambda(&:call), lambda(&:wait)]
+    "the body's cleanup writes while a task of it is idle" => [fail_beside_an_idle_task, ->(_ended) {}],
+    "a task's cleanup writes while a task of that is idle" => [lambda { |write, stream|
+      Async::Task.current.async { fail_beside_an_idle_task.call(write, stream) }.wait
+    }, ->(_ended) {}],
+    "the body's cleanup fails while a task of it is idle" => [lambda { |write, _stream|
+      Async::Task.current.async { Async::Promise.new.wait }
+      begin
+        write.call
+      ensure
+        raise "failed cleanup"
+      end
+    }, ->(_ended) {}],
+    "the body's cleanup returns while a task of it is idle" => [lambda { |write, _stream|
+      Async::Task.current.async { Async::Promise.new.wait }
+      begin
+        write.call
+      rescue StandardError, Async::Cancel
+        nil
+      end
+    }, ->(_ended) {}],
+    "the body's close fails" => [->(write, _stream) { write.call }, ->(_ended) { raise "failed close" }],
+    "the body's close waits for its call to return" => [->(write, _stream) { write.call }, lambda(&:wait)]
   }.each do |name, (around, on_close)|
     it "interrupts a waiting write on a reset when #{name}" do
       reporting_reactor([]) do |task|
@@ -267,7 +294,7 @@ RSpec.shared_examples "a streaming fallback body" do
         raised = []
         ended = Async::Promise.new
         body = lambda do |stream|
-          around.call(-> { write_on(stream, written, raised) })
+          around.call(-> { write_on(stream, written, raised) }, stream)
         ensure
           ended.resolve(true)
         end
@@ -276,7 +303,7 @@ RSpec.shared_examples "a streaming fallback body" do
           wait_for_stall(task, client, stream, written)
           cancel_page(client, stream)
           wait_until(task, "the end of the write") { !raised.empty? && !probe.finished.empty? }
-          expect(raised).to eq([Async::Cancel])
+          expect(raised).to match([be_an_interruption])
           expect(probe.closes.size).to eq(1)
           expect_a_free_slot(task, client)
         end
@@ -313,7 +340,7 @@ RSpec.shared_examples "a streaming fallback body" do
           wait_for_stall(task, client, stream, written)
           cancel_page(client, stream)
           wait_until(task, "the end of both") { !raised.empty? && !after.empty? && !probe.finished.empty? }
-          expect([after, raised]).to eq([[Async::Cancel], [Async::Cancel]])
+          expect([after, raised]).to match([[be_an_interruption], [be_an_interruption]])
           expect_a_free_slot(task, client)
         end
       end
@@ -325,27 +352,36 @@ RSpec.shared_examples "a streaming fallback body" do
     "an abort" => ->(host, _client) { host.instance_variable_get(:@session).abort },
     "a lost connection" => ->(_host, client) { AsyncHelpers::INTERNAL.raw_close(client.raw) }
   }.each do |name, ending|
-    it "interrupts a waiting write on #{name}" do
-      reactor do |task|
-        written = []
-        raised = []
-        # The body's cleanup waits for the task that writes.
-        body = lambda do |stream|
-          writer = in_a_task.call(-> { write_on(stream, written, raised) })
+    {
+      "whose cleanup waits for the task that writes" => lambda { |write, _stream|
+        writer = in_a_task.call(write)
+        begin
           writer.wait
         ensure
           writer.wait
         end
-        streaming_client(task, body) do |client, probe, host|
-          stream = open_page(client)
-          wait_for_stall(task, client, stream, written)
-          ending.call(host, client)
-          wait_until(task, "the end of the body; raised #{raised}, probe #{probe}") do
-            raised.any? && !probe.finished.empty? && !probe.closes.empty?
+      },
+      "whose cleanup writes while a task of it is idle" => fail_beside_an_idle_task,
+      "with a task whose cleanup writes while a task of that is idle" => lambda { |write, stream|
+        Async::Task.current.async { fail_beside_an_idle_task.call(write, stream) }.wait
+      }
+    }.each do |kind, around|
+      it "interrupts the waiting write of a body #{kind} on #{name}" do
+        reporting_reactor([]) do |task|
+          written = []
+          raised = []
+          body = ->(stream) { around.call(-> { write_on(stream, written, raised) }, stream) }
+          streaming_client(task, body) do |client, probe, host|
+            stream = open_page(client)
+            wait_for_stall(task, client, stream, written)
+            task.with_timeout(5) { ending.call(host, client) }
+            wait_until(task, "the end of the body; raised #{raised}, probe #{probe}") do
+              raised.any? && !probe.finished.empty? && !probe.closes.empty?
+            end
+            expect(raised.size).to eq(1)
+            expect(probe.finished).to match([be_a(Exception)])
+            expect(probe.closes.size).to eq(1)
           end
-          expect(raised.size).to eq(1)
-          expect(probe.finished).to match([be_a(Exception)])
-          expect(probe.closes.size).to eq(1)
         end
       end
     end
@@ -372,7 +408,7 @@ RSpec.shared_examples "a streaming fallback body" do
   {
     "a write" => :write_on, "something else" => :write_and_idle
   }.each do |name, writer|
-    it "resets a response that waits 60 s for credit with CANCEL, and cancels its body, which waits for #{name}" do
+    it "resets a response that waits 60 s for credit with CANCEL, and ends its body, which waits for #{name}" do
       reactor do |task|
         written = []
         raised = []
@@ -422,6 +458,28 @@ RSpec.shared_examples "a streaming fallback body" do
         end
       end
       expect(reported.map(&:message)).to eq(["failed body"])
+    end
+  end
+
+  it "leaves the tasks of a body alone that closed its stream" do
+    reactor do |task|
+      closed, go_on = Array.new(2) { Async::Promise.new }
+      done = []
+      body = lambda do |stream|
+        stream.write("whole")
+        stream.close
+        closed.wait
+        Async::Task.current.async { done << go_on.wait }
+      end
+      streaming_client(task, body, on_close: -> { closed.resolve(true) }, settings: {}, max_requests: 1) do |client, _|
+        stream = open_page(client)
+        closed.wait
+        expect_a_refusal(task, client)
+        expect([client.wire.data_bytes[stream], client.wire.resets[stream], done]).to eq([5, nil, []])
+        go_on.resolve(:done)
+        wait_until(task, "the end of the task") { !done.empty? }
+        expect(done).to eq([:done])
+      end
     end
   end
 

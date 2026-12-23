@@ -2672,12 +2672,19 @@ behind the seam.
       It would also miss a body in an upstream wrapper that hides `stream?`, such
       as protocol-http's `Completable`, which protocol-rack uses for
       `rack.response_finished`, and would let an application's thread write frames.
-    - An output that ends early cancels the body's task, those below it that wait
-      in a write, and the tasks between, before it runs the body's close, which may
-      wait for them. They skip the cancellations that Async would deliver as the
-      output and their parents end, so their cleanup is interrupted once. Retirement
-      can do it again. None of them can wait for its parent to end first, since the
-      parent's cleanup may wait for it.
+    - An output that ends early closes the queue, so that a write that waits raises,
+      before it runs the body's close, which may wait for the writer. The rest is
+      Async's cancellation of a task's children, which can interrupt the writer's
+      cleanup. A write that starts later raises the cancellation itself, as
+      protocol-http has it, so that Async goes on to the tasks below. The Host adds
+      what Async leaves out: it cancels the body's task when the output fails instead
+      of being cancelled, and what is left below that task when it fails or returns
+      after its response was cut short.
+    - An earlier version cancelled the tasks itself, before the close, and only once
+      each, to let their cleanup finish. It took three rounds of corrections, and
+      its guard still kept a task from the cancellation that Async relies on, so
+      `close(grace:)` could hang. Jim chose the simpler rule (2026-12-23), for which
+      an application defers cancellation where its cleanup has to wait.
     - The body's fiber is a child of the output task, so `dispatch_finished?`
       waits for it, and the admission slot with it.
   - The host asks `open_streams?`, which stops at the first open stream, in place

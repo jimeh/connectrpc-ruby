@@ -216,46 +216,10 @@ module ConnectRPC
       # without a limit. Here a write waits until the output took the one before
       # it, so that the body writes as fast as its client reads.
       class StreamingBody < ::Protocol::HTTP::Body::Wrapper
-        # Extends the tasks of a body whose response ended early. The output cancels
-        # them, and so does each of their ancestors as its own cancellation ends it.
-        # Only the first of these counts, as the next would interrupt the task's
-        # cleanup. Any other cancellation, such as that of the connection's
-        # retirement, still does.
-        module CancelledOnce
-          attr_writer :response_output
-
-          def response_cancelled? = !!@response_cancelled
-
-          def cancel(...)
-            if ends_with?(::Async::Task.current?)
-              return if @response_cancelled
-
-              @response_cancelled = true
-            end
-            super
-          end
-
-          private
-
-          def ends_with?(task)
-            return true if task.equal?(@response_output)
-            return false unless task&.cancelled?
-
-            ancestor = parent
-            ancestor = ancestor.parent until ancestor.nil? || [task, @response_output].include?(ancestor)
-            task.equal?(ancestor)
-          end
-        end
-        private_constant :CancelledOnce
-
         # At most one chunk waits here. A thread can write, too.
         class Queue < ::Protocol::HTTP::Body::Writable
-          # The tasks that write.
-          attr_reader :writers
-
           def initialize
             super(queue: @slot = Thread::SizedQueue.new(1))
-            @writers = []
           end
 
           # What was written before an error is still read.
@@ -266,29 +230,19 @@ module ConnectRPC
             chunk
           end
 
-          # The writer may reuse its buffer, as IO.copy_stream does.
+          # The writer may reuse its buffer, as IO.copy_stream does. After a
+          # cancellation, a write that waited fails, so that whoever waits for its
+          # task does not go on as if it had succeeded. A later write raises the
+          # cancellation, as protocol-http has it: that write may be in a cleanup, and
+          # Async goes on to the tasks below one that ends cancelled.
           def write(chunk)
-            raise @error if @error
-
-            task = ::Async::Task.current?
-            @writers << task if task
             super(chunk.dup)
           rescue ClosedQueueError
-            # A task that defers its cancellation still waited.
-            raise ::Async::Cancel if task.is_a?(CancelledOnce) && task.response_cancelled?
-
-            raise @error || Closed
-          ensure
-            @writers.delete(task) if task
-          end
-
-          # Later writes raise the error. Those that wait go on until close_write.
-          def refuse(error)
-            @error ||= error # rubocop:disable Naming/MemoizedInstanceVariableName
+            raise @error.is_a?(StandardError) ? @error : Closed
           end
 
           def close_write(error = nil)
-            refuse(error)
+            @error ||= error
             super
           end
         end
@@ -318,44 +272,20 @@ module ConnectRPC
           super
         end
 
-        # If the response ends early, the body's tasks are cancelled. That, and the
-        # end of other writes that wait, comes before the application's own close and
-        # its callbacks, which may wait for whoever writes. Retirement can interrupt
-        # this, but not skip the close.
+        # A write that waits raises before the application's own close and its
+        # callbacks run, which may wait for the writer. Async cancels the body's
+        # tasks when it cancels the output, but not when the output fails. HTTP/1
+        # closes the body without the cancellation.
         def close(error = nil)
           @started = true
-          @ended = error.is_a?(StandardError) ? error : Queue::Closed.new("Response body has ended")
-          @queue.refuse(@ended)
-          cancel_tasks if @call && error
+          @cut = error || ::Async::Cancel.new("Response body was cut short") if error || !@queue.closed?
+          @queue.close_write(@cut)
+          @call&.cancel if error.is_a?(StandardError)
         ensure
-          @queue.close_write
           super
         end
 
         private
-
-        # Cancels the body's call, each task below it that waits in a write, and the
-        # tasks between, which may wait for that one. It cannot wait for its parent
-        # to end first, as Async would have it, since the parent's cleanup may wait
-        # for it. Async cancels the others, each when its parent has ended.
-        def cancel_tasks
-          tasks = [@call, *@queue.writers.flat_map { |task| path_to(task) }].uniq
-          tasks.each do |task|
-            task.extend(CancelledOnce)
-            task.response_output = ::Async::Task.current
-          end
-          tasks.each(&:cancel)
-        end
-
-        # The tasks from below the call to this one, or none if it is elsewhere.
-        def path_to(task)
-          path = []
-          until task.nil? || task.equal?(@call)
-            path.unshift(task)
-            task = task.parent
-          end
-          task ? path : []
-        end
 
         # The output task counts as running until the body's tasks have ended, and
         # so holds the admission slot. A body that returns can still leave its
@@ -364,14 +294,25 @@ module ConnectRPC
         def start
           @started = true
           stream = ::Protocol::HTTP::Body::Stream.new(@streaming.instance_variable_get(:@input), @queue)
-          @call = ::Async::Task.new(::Async::Task.current) do
+          @call = ::Async::Task.new(::Async::Task.current) do |call|
             @streaming.call(stream)
-          rescue Exception => e # rubocop:disable Lint/RescueException -- a body cut short never ends the response
-            @queue.close_write(e.is_a?(StandardError) ? e : Queue::Closed.new("Response body was cut short"))
-            # What ended the response is no failure of the body.
-            raise unless e.equal?(@ended)
+            cancel_children(call)
+          rescue StandardError => e
+            @queue.close_write(e)
+            cancel_children(call)
+            # What cut the response short is no failure of the body.
+            raise unless @cut && (e.equal?(@cut) || e.is_a?(Queue::Closed))
+          rescue Exception # rubocop:disable Lint/RescueException -- a body cut short never ends the response
+            @queue.close_write(Queue::Closed.new("Response body was cut short"))
+            raise
           end
           @call.run
+        end
+
+        # Async cancels the tasks below a call only if that ends cancelled. When the
+        # response was cut short, its cleanup can end the call in another way.
+        def cancel_children(call)
+          call.children&.each { |child| child.cancel unless child.transient? } if @cut
         end
       end
 

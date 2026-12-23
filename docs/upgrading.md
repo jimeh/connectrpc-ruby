@@ -29,9 +29,10 @@ The [changelog](../CHANGELOG.md) lists every change.
 - On the Async `Host` and Falcon, a Rack streaming body, one without `each`, now
   waits in `stream.write` while the client does not read, instead of queueing its
   whole response in memory. When the response ends first, because its client goes
-  away or `response_body_timeout` expires, the body's task is cancelled, also while
-  it waits in a write, and a write from a thread raises. Release what the body
-  holds in an `ensure`, and close the stream only after the last write. A body
+  away or `response_body_timeout` expires, a write that waits raises, and the
+  body's task is cancelled. Release what the body holds in an `ensure`, inside
+  `Async::Task.current.defer_cancel { ... }` if that has to wait, and close the
+  stream only after the last write. A body
   that raises now fails its response, with `RST_STREAM(INTERNAL_ERROR)` over
   HTTP/2 and a closed connection over HTTP/1.1. Previously the client waited for
   the rest, or got a response that looked complete if the body closed its stream

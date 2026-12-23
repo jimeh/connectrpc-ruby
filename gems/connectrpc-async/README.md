@@ -212,16 +212,24 @@ the client gave credit for, the Host holds at most two chunks and the one whose
 write waits. Before 0.5.9 such a body could write its whole response into
 memory. The other rules above hold for it too:
 
-- When the response ends before the body does, because the client resets the
-  stream or leaves, `response_body_timeout` expires or the connection retires, the
-  task of `call` is cancelled, and so are the tasks that it started. This comes
-  before the body's `close` and the callbacks, which may wait for them. The response
-  cancels each task once, so its cleanup can finish, but retirement can cancel it
-  again. A write that waits in a thread, or in a task that `call` did not start,
-  raises the error that ended the response, or
-  `Protocol::HTTP::Body::Writable::Closed` after a cancellation.
+- The response can end before the body does, because the client resets the stream
+  or leaves, `response_body_timeout` expires or the connection retires. A write
+  that waits, in a task or a thread, then raises the error that ended the response,
+  or `Protocol::HTTP::Body::Writable::Closed` after a cancellation. This comes
+  before the body's `close` and the callbacks, which may wait for the writer. A
+  later write raises that error, too, or `Async::Cancel`, which is no
+  `StandardError`, after a cancellation, as before 0.5.9. Async also cancels the
+  task of `call`, and then the tasks that it started, except transient ones, each
+  when its parent has ended.
+- That cancellation can reach a task whose write has raised, and interrupt a
+  cleanup that itself waits, such as one that unsubscribes over the network. Run
+  such a cleanup in `Async::Task.current.defer_cancel { ... }`.
 - The admission slot is held until `call`, and the tasks that it started, have
-  ended, also when that is after the body's `close`.
+  ended, also when that is after the body's `close`. Transient tasks and threads
+  do not hold it. Two cases hold it until the connection retires, as before 0.5.9:
+  `call` waits in its cleanup for a task whose own cleanup waits for another task
+  that is idle, or a task that `call` started leaves an idle task below it and
+  raises in its cleanup, as a write there does after `response_body_timeout`.
 - A body that raises resets its stream with `INTERNAL_ERROR`, and its `close` gets
   the error, once the client has taken what the body wrote before. If the client
   gives no credit for that, `response_body_timeout` ends the response. Before

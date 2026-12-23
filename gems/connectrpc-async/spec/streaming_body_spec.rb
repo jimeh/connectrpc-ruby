@@ -26,6 +26,17 @@ RSpec.describe "Host streaming fallback body" do
 
   include_examples "a streaming fallback body"
 
+  # Neither body's close nor callback waits, so Async's cancellation is the only
+  # interruption. On Falcon the close waits for the request's task.
+  {
+    "the body" => lambda(&:call),
+    "a task of the body" => ->(write) { Async::Task.current.async { write.call }.wait }
+  }.each do |name, start|
+    it "lets the cleanup of #{name} finish after the client resets the stream, if nothing else writes" do
+      expect_cleanups_to_finish(1, start, &:call)
+    end
+  end
+
   it "gives the body the input it was built with" do
     reactor do |task|
       body = lambda do |stream|
