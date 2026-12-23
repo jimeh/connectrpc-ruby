@@ -1051,10 +1051,10 @@ listener registered on the request's own thread starts the watcher: one
 registered from another thread still runs on a signal, such as a hard stop or
 a failed interim write, but starts no watcher, so the watcher's disconnect
 detection needs a same-thread listener, such as `ConnectRPC::Rack`'s. Reading
-the end of the body on another thread does not start it either. It then starts
-once the request's own thread registers its first listener or reads again.
-Before 0.5.9, such a read after a listener had registered blocked and stopped
-the worker's reactor.
+the end of the body on another thread does not start it either. To get the
+watcher then, register the first listener on the request's own thread after that
+read. Before 0.5.9, such a read after a listener had registered blocked and
+stopped the worker's reactor.
 
 ## Interceptors
 
