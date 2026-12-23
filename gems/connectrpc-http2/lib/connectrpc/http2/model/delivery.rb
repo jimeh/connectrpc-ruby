@@ -57,11 +57,7 @@ module ConnectRPC
         def copy(fields) = fields.map { |field| field.map { |text| plain(text) } }
 
         # Anything but a String is refused later, with the other invalid fields.
-        def plain(text)
-          return text if !text.is_a?(String) || (text.frozen? && text.instance_of?(String))
-
-          String.new(text).freeze
-        end
+        def plain(text) = text.is_a?(String) ? String.new(text).freeze : text
       end
     end
   end

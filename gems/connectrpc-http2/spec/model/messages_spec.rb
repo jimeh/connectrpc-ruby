@@ -322,14 +322,17 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
 
     # A header block that is encoded has to be written, so nothing of the caller's
     # may run, and raise, between two of them.
-    it "calls no method of a caller's own String while it encodes a delivery" do
-      peer = server
-      stream = peer.headers(1)
-      value = Class.new(String) { def bytesize = raise("called") }.new("1")
-      delivery = peer.model.deliver(stream, "ab", head: ok, trailers: [["x-own", value]])
-      expect(peer.write(peer.model.commit_delivery(stream, delivery)))
-        .to eq([[:headers, 1, ok, false], [:data, 1, "ab", false], [:headers, 1, [%w[x-own 1]], true]])
-    end
+    raising = Module.new { def bytesize = raise("called") }
+    { "class" => Class.new(String) { include raising }.new("1"), "singleton" => String.new("1").extend(raising) }
+      .each do |kind, value|
+        it "calls no method of a String's own #{kind} while it encodes a delivery" do
+          peer = server
+          stream = peer.headers(1)
+          delivery = peer.model.deliver(stream, "ab", head: ok, trailers: [["x-own", value.freeze]])
+          expect(peer.write(peer.model.commit_delivery(stream, delivery)))
+            .to eq([[:headers, 1, ok, false], [:data, 1, "ab", false], [:headers, 1, [%w[x-own 1]], true]])
+        end
+      end
 
     # Each call raises, and the stream then still takes the correct one.
     {
