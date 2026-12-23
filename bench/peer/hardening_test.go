@@ -834,6 +834,7 @@ func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
 			}
 			frames := uint64(0)
 			decoder := hpack.NewDecoder(4_096, nil)
+			decoder.SetMaxStringLength(limit) // as the servers, which end the connection
 			for index := range test.batch {
 				frame, err := conn.framer.ReadFrame()
 				headers, ok := frame.(*http2.HeadersFrame)
