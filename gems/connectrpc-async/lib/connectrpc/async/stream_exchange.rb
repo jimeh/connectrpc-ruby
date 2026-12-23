@@ -216,62 +216,46 @@ module ConnectRPC
       # without a limit. Here a write waits until the output took the one before
       # it, so that the body writes as fast as its client reads.
       class StreamingBody < ::Protocol::HTTP::Body::Wrapper
-        # The task that calls the body, below the output's. Async cancels it, and
-        # each task that it started once that one's parent has ended, when the
-        # output's cancellation has unwound the output, which is after the
-        # application's close. That may wait for them, so the output cancels this
-        # task before, and once: its own end does not interrupt their cleanup
-        # again, but the connection's retirement can.
-        class Call < ::Async::Task
-          def initialize(output)
-            super
-            @output = output
-          end
+        # Extends the tasks of a body whose response ended early. The output cancels
+        # them, and so does each of their ancestors as its own cancellation ends it.
+        # Only the first of these counts, as the next would interrupt the task's
+        # cleanup. Any other cancellation, such as that of the connection's
+        # retirement, still does.
+        module CancelledOnce
+          attr_writer :response_output
+
+          def response_cancelled? = !!@response_cancelled
 
           def cancel(...)
-            if ::Async::Task.current?.equal?(@output)
-              return if @cancelled_by_output
+            if ends_with?(::Async::Task.current?)
+              return if @response_cancelled
 
-              @cancelled_by_output = true
+              @response_cancelled = true
             end
             super
-          end
-
-          # Raises the cancellation of a task that waited in a write, if the output
-          # cancelled it. Async raises it once the task that started that one has
-          # ended, which interrupts this wait. It does not raise it in a task that
-          # defers its cancellation, or after a parent that ended in another way.
-          def await_cancellation(task)
-            return unless @cancelled_by_output && started?(task)
-
-            sleep(0.1) while below_live_task?(task)
-            raise ::Async::Cancel
           end
 
           private
 
-          def started?(task)
-            task = task.parent while task && !task.equal?(self)
-            !task.nil?
-          end
+          def ends_with?(task)
+            return true if task.equal?(@response_output)
+            return false unless task&.cancelled?
 
-          def below_live_task?(task)
-            until task.equal?(self)
-              task = task.parent
-              return true if task.alive?
-            end
-            false
+            ancestor = parent
+            ancestor = ancestor.parent until ancestor.nil? || [task, @response_output].include?(ancestor)
+            task.equal?(ancestor)
           end
         end
-        private_constant :Call
+        private_constant :CancelledOnce
 
         # At most one chunk waits here. A thread can write, too.
         class Queue < ::Protocol::HTTP::Body::Writable
-          # The body's call, once it runs.
-          attr_writer :call
+          # The tasks that write.
+          attr_reader :writers
 
           def initialize
             super(queue: @slot = Thread::SizedQueue.new(1))
+            @writers = []
           end
 
           # What was written before an error is still read.
@@ -286,10 +270,16 @@ module ConnectRPC
           def write(chunk)
             raise @error if @error
 
+            task = ::Async::Task.current?
+            @writers << task if task
             super(chunk.dup)
           rescue ClosedQueueError
-            @call&.await_cancellation(::Async::Task.current?)
+            # A task that defers its cancellation still waited.
+            raise ::Async::Cancel if task.is_a?(CancelledOnce) && task.response_cancelled?
+
             raise @error || Closed
+          ensure
+            @writers.delete(task) if task
           end
 
           # Later writes raise the error. Those that wait go on until close_write.
@@ -328,20 +318,44 @@ module ConnectRPC
           super
         end
 
-        # The body's call is cancelled, and other writes that wait end, before the
-        # application's own close and its callbacks, which may wait for whoever
-        # writes. Retirement can interrupt this, but not skip the close.
+        # If the response ends early, the body's tasks are cancelled. That, and the
+        # end of other writes that wait, comes before the application's own close and
+        # its callbacks, which may wait for whoever writes. Retirement can interrupt
+        # this, but not skip the close.
         def close(error = nil)
           @started = true
           @ended = error.is_a?(StandardError) ? error : Queue::Closed.new("Response body has ended")
           @queue.refuse(@ended)
-          @call&.cancel if error.is_a?(::Async::Cancel)
+          cancel_tasks if @call && error
         ensure
           @queue.close_write
           super
         end
 
         private
+
+        # Cancels the body's call, each task below it that waits in a write, and the
+        # tasks between, which may wait for that one. It cannot wait for its parent
+        # to end first, as Async would have it, since the parent's cleanup may wait
+        # for it. Async cancels the others, each when its parent has ended.
+        def cancel_tasks
+          tasks = [@call, *@queue.writers.flat_map { |task| path_to(task) }].uniq
+          tasks.each do |task|
+            task.extend(CancelledOnce)
+            task.response_output = ::Async::Task.current
+          end
+          tasks.each(&:cancel)
+        end
+
+        # The tasks from below the call to this one, or none if it is elsewhere.
+        def path_to(task)
+          path = []
+          until task.nil? || task.equal?(@call)
+            path.unshift(task)
+            task = task.parent
+          end
+          task ? path : []
+        end
 
         # The output task counts as running until the body's tasks have ended, and
         # so holds the admission slot. A body that returns can still leave its
@@ -350,7 +364,7 @@ module ConnectRPC
         def start
           @started = true
           stream = ::Protocol::HTTP::Body::Stream.new(@streaming.instance_variable_get(:@input), @queue)
-          @queue.call = @call = Call.new(::Async::Task.current) do
+          @call = ::Async::Task.new(::Async::Task.current) do
             @streaming.call(stream)
           rescue Exception => e # rubocop:disable Lint/RescueException -- a body cut short never ends the response
             @queue.close_write(e.is_a?(StandardError) ? e : Queue::Closed.new("Response body was cut short"))

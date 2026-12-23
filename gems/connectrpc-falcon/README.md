@@ -480,13 +480,13 @@ its own client identity.
 Since 0.5.9, a Rack streaming body, one without `each`, writes only as fast as
 the client reads, over HTTP/2 and HTTP/1.1. Before, it could write its whole
 response into memory. Its `call` runs in a child of the task that writes the
-response, not in the request task. A waiting write ends when the client goes
-away, `response_body_timeout` expires (HTTP/2 only) or the connection retires. If
+response, not in the request task, and is cancelled when the client goes away,
+`response_body_timeout` expires (HTTP/2 only) or the connection retires. If
 the body raises, the client sees a failed response: a reset over HTTP/2, a
 closed connection over HTTP/1.1. The callbacks get the error, and may run before
 a body that was interrupted has finished its own cleanup. Over HTTP/1.1 the
 admission slot is free once the response has ended, even if `call` has not
-returned, and a client that disconnects can interrupt that cleanup. See the Async `Host`'s
+returned. See the Async `Host`'s
 [fallback application](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#fallback-application)
 for the details, which hold here too over HTTP/2.
 

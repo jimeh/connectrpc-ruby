@@ -212,21 +212,22 @@ the client gave credit for, the Host holds at most two chunks and the one whose
 write waits. Before 0.5.9 such a body could write its whole response into
 memory. The other rules above hold for it too:
 
-- A waiting write ends with the response, before the body's `close` and the
-  callbacks run. When the client resets the stream, the task of `call`, and any
-  that it started, is cancelled once, so its cleanup can finish. Retirement can
-  cancel it again. `response_body_timeout` applies as for any fallback response,
-  and the write then raises its error, an `IOError`. A write from a thread, or
-  from a task that `call` did not start, raises the error that ended the
-  response, or `Protocol::HTTP::Body::Writable::Closed` after a cancellation.
-- The admission slot is held until the body's `call` has returned, also when that
-  is after its `close`.
+- When the response ends before the body does, because the client resets the
+  stream or leaves, `response_body_timeout` expires or the connection retires, the
+  task of `call` is cancelled, and so are the tasks that it started. This comes
+  before the body's `close` and the callbacks, which may wait for them. The response
+  cancels each task once, so its cleanup can finish, but retirement can cancel it
+  again. A write that waits in a thread, or in a task that `call` did not start,
+  raises the error that ended the response, or
+  `Protocol::HTTP::Body::Writable::Closed` after a cancellation.
+- The admission slot is held until `call`, and the tasks that it started, have
+  ended, also when that is after the body's `close`.
 - A body that raises resets its stream with `INTERNAL_ERROR`, and its `close` gets
   the error, once the client has taken what the body wrote before. If the client
   gives no credit for that, `response_body_timeout` ends the response. Before
   0.5.9 the client waited for its end. A body that closes its stream has ended its
-  response, so do not wait for anything between that and an error that is on its
-  way out: the client can then get a response that looks complete.
+  response: a write that still waits in another task raises, and an error that comes
+  later does not reach the client.
 - `call` may return with its stream open, and a task or a thread can go on
   writing. The Host cannot tell when such a writer gives up, so the response, and
   its slot, stay open until the writer closes the stream, the client resets it or
