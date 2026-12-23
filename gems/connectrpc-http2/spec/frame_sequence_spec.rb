@@ -12,6 +12,8 @@ RSpec.describe "Frame sequences" do
     budgets = "ConnectRPC::HTTP2::Model::Budgets"
     stub_const("#{budgets}::EARLY_RESETS_PER_STREAM", 1)
     stub_const("#{budgets}::LEAST_EARLY_RESETS", FrameSequence::BUDGETS[:early_resets])
+    # So that short blocks come in pieces as well.
+    stub_const("ConnectRPC::HTTP2::HeaderList::Decompressor::PROGRESS", 1)
   end
 
   %i[server client].each do |role|

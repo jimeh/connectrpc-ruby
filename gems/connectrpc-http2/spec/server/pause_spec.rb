@@ -14,6 +14,8 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "after a large field list" d
     # Applying a frame reads this before and after, so each takes `cost`.
     used = 0.0
     allow(ConnectRPC::HTTP2::Timing::ThreadCPU).to receive(:now) { used += cost }
+    # So no other task gets a turn within a list, which would read it again.
+    allow(ConnectRPC::HTTP2::Timing::Monotonic).to receive(:now).and_return(0)
   end
 
   # `fields` with one more, so that the list counts `size` bytes.
@@ -84,6 +86,31 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "after a large field list" d
       clock.advance(wait)
       expect(pair.peer.take_one).to eq([:ping_ack, "one more"])
       expect(clock.sleeps).to eq([wait])
+    end
+  end
+
+  it "does not count what other tasks did while the list was decoded" do
+    used = turns = pieces = 0
+    allow(ConnectRPC::HTTP2::Timing::ThreadCPU).to receive(:now) { used }
+    reactor do |task|
+      pair = quiet
+      # Each piece of the list costs the reader 1 s, and each turn another task 100 s.
+      allow(ConnectRPC::HTTP2::Timing::Monotonic).to receive(:now) do
+        used += 1 if pair.connection.reader == Async::Task.current?
+        pieces += 1
+      end
+      other = task.async do
+        until clock.pending.any?
+          used += 100
+          turns += 1
+          Async::Task.current.yield
+        end
+      end
+      before = pieces
+      pair.peer.headers(1, sized(20_000))
+      other.wait
+      expect([turns, pieces - before]).to all(be > 100)
+      expect(clock.sleeps).to match([be_between(300, 3 * (pieces - before))])
     end
   end
 

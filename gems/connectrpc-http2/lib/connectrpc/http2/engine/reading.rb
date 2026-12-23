@@ -4,7 +4,8 @@ module ConnectRPC
   module HTTP2
     class Engine
       # The reader. It applies whole frames, and never writes or waits for a
-      # writer: the replies it owes go to the control queue.
+      # writer: the replies it owes go to the control queue. A field block is
+      # decoded before the step that applies its frame, as that can take long.
       module Reading # rubocop:disable Metrics/ModuleLength -- the whole of one task
         # The reader lets other tasks run after this many reads, or once this
         # many seconds passed since it last did. Input that is already there
@@ -13,8 +14,9 @@ module ConnectRPC
         SECONDS = 0.001
         # A field list above this many bytes, or above our limit, costs the reactor
         # far more than it costs the client: 147 KB on the wire can take 58 ms to
-        # decode. The connection that sent one then reads nothing for PAUSE times
-        # as long, so that decoding takes at most a quarter of the reactor's time.
+        # decode, in turns of SECONDS. The connection that sent one then reads
+        # nothing for PAUSE times as long, so that decoding takes at most a quarter
+        # of the reactor's time.
         LARGE_LIST = 8_192
         PAUSE = 3
 
@@ -109,15 +111,35 @@ module ConnectRPC
           step { @model.abort(ErrorCode::INTERNAL_ERROR, message: "Could not apply a frame", cause: e) }
         end
 
-        # `@cost` is the CPU time that a large field list took.
+        # `@cost` is the CPU time that a large field list took, without that of the
+        # tasks that ran meanwhile.
         def apply(frame)
-          started = Timing::ThreadCPU.now if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+          fields = decode(frame) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
           step do
-            @model.receive(frame)
+            @model.receive(frame, fields)
             sample(frame)
             count_streams
           end
-          @cost = Timing::ThreadCPU.now - started if started && @model.large_list?(LARGE_LIST)
+          @cost = @used + Timing::ThreadCPU.now if fields && @model.large_list?(LARGE_LIST)
+        end
+
+        def decode(frame)
+          @decoding = nil
+          @used = -Timing::ThreadCPU.now
+          @model.decode(frame) { share_turn }
+        end
+
+        # Lets other tasks run within a field block, each time SECONDS passed. They
+        # see the connection as it was before the frame, and can end it. The time
+        # counts from the first call, as `@turn` has the wait for the frame in it.
+        def share_turn
+          now = Timing::Monotonic.now
+          return if now - (@decoding ||= now) < SECONDS
+
+          @used += Timing::ThreadCPU.now
+          ::Async::Task.current.yield
+          @used -= Timing::ThreadCPU.now
+          @decoding = start_turn
         end
 
         # The first callback can end the connection, and with it the observer.

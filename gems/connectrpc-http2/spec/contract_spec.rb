@@ -181,6 +181,22 @@ RSpec.describe "connectrpc-http2 upstream contract" do
       expect { hpack::Decompressor.new("\x20".b, context).decode }.to raise_error(hpack::CompressionError, /Trailing/)
     end
 
+    # Our Huffman module walks this table, and HeaderList::Decompressor leaves
+    # literals without a Huffman code, and so their encoding, to protocol-hpack.
+    it "has a Huffman table by state and four bits, and one encoding for every literal" do
+      huffman = hpack::Huffman
+      expect([huffman::MACHINE.size, huffman::MACHINE.map(&:size).uniq]).to eq([256, [16]])
+      expect([huffman::MACHINE[0][0b0001], huffman::MACHINE[huffman::MACHINE[0][0b0001].last][0b1000]])
+        .to match([[nil, Integer], [97, Integer]])
+      expect([huffman::EOS, huffman::MAX_FINAL_STATE]).to eq([256, 7])
+
+      plain, coded = ["\x01a", "\x81\x1f"].map do |literal|
+        ConnectRPC::HTTP2::HeaderList::Decompressor.new(literal.b, hpack::Context.new, string_limit: 9,
+                                                                                       table_size_limit: 0).read_string
+      end
+      expect([coded, coded.encoding]).to eq([plain, plain.encoding])
+    end
+
     # FieldEncoder writes "smallest, then final" itself.
     it "writes a table size update with write_header, and at most one from encode" do
       context = hpack::Context.new
