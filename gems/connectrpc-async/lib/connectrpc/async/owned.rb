@@ -970,7 +970,7 @@ module ConnectRPC
             # Whether nothing of the body is still to come, and no error either. Its
             # last chunk can then share a write with what ends the response. Any
             # other chunk is written at once, as the next one may take long.
-            def complete?(body) = body.respond_to?(:complete?) && body.complete?
+            def complete?(body) = body.respond_to?(:rpc_complete?) && body.rpc_complete?
 
             # Returns whether that ended the response, too.
             def write_body(body, trailer, head) # rubocop:disable Naming/PredicateMethod

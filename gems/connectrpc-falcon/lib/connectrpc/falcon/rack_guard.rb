@@ -567,7 +567,7 @@ module ConnectRPC
     # For a wrapper that only observes the close of its body: answers for that
     # body whether the rest of an RPC's response can be read without waiting.
     module Completeness
-      def complete? = body.respond_to?(:complete?) && body.complete?
+      def rpc_complete? = body.respond_to?(:rpc_complete?) && body.rpc_complete?
     end
     private_constant :Completeness
 

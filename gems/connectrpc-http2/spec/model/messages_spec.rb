@@ -320,6 +320,17 @@ RSpec.describe ConnectRPC::HTTP2::Model::Connection, "messages" do
       end
     end
 
+    # A header block that is encoded has to be written, so nothing of the caller's
+    # may run, and raise, between two of them.
+    it "calls no method of a caller's own String while it encodes a delivery" do
+      peer = server
+      stream = peer.headers(1)
+      value = Class.new(String) { def bytesize = raise("called") }.new("1")
+      delivery = peer.model.deliver(stream, "ab", head: ok, trailers: [["x-own", value]])
+      expect(peer.write(peer.model.commit_delivery(stream, delivery)))
+        .to eq([[:headers, 1, ok, false], [:data, 1, "ab", false], [:headers, 1, [%w[x-own 1]], true]])
+    end
+
     # Each call raises, and the stream then still takes the correct one.
     {
       "content before the head" => [state_error, nil, ->(model, stream) { model.commit_data(stream, "x") }],

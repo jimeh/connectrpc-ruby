@@ -12,6 +12,54 @@ RSpec.describe "Response writes on the owned HTTP/2 engine" do
 
   include_examples "HTTP/2 response writes"
 
+  # The handler has ended its content by then, but its RPC has not: what runs
+  # around it may still take long, or fail.
+  describe "while an application still works after its handler's end" do
+    let(:release) { Async::Queue.new }
+
+    def with_writes_host(server)
+      release = self.release
+      application = Class.new(ConnectRPC::Async::Application) do
+        define_method(:call_with_publication) do |*args, **options|
+          super(*args, **options)
+          raise "late failure" if release.dequeue == :fail
+        end
+      end.new(server: server)
+      host = Class.new(ConnectRPC::Async::Host) do
+        define_method(:build_session) do |**options|
+          ConnectRPC::Async::ServerSession.new(**options, application: application)
+        end
+      end.new(server: server).start
+      yield host.port
+    ensure
+      release.enqueue(:end)
+      host&.close(grace: 0)
+    end
+
+    %i[end fail].each do |outcome|
+      it "delivers the content first, and then its #{outcome}" do
+        reactor do |task|
+          with_writes(task) do |client, writes|
+            response = task.with_timeout(2) do
+              call(client, AsyncHelpers::ECHO::ECHO.path, enveloped("page"), "application/grpc")
+            end
+            expect(task.with_timeout(2) { response.body.read }).to eq(enveloped("page"))
+            expect(writes).to eq([[[:headers, false]], [[:data, false]]])
+            release.enqueue(outcome)
+            if outcome == :end
+              expect(read_all(response)).to eq("")
+              expect(response.headers.to_h["grpc-status"]).to eq(["0"])
+              expect(writes.drop(2)).to eq([[[:headers, true]]])
+            else
+              expect { read_all(response) }.to raise_error(Protocol::HTTP2::StreamError)
+              expect(writes.size).to eq(2)
+            end
+          end
+        end
+      end
+    end
+  end
+
   describe "the queued fragment" do
     let(:body) { AsyncHelpers::INTERNAL::OutputBody.new(join: true) }
 
@@ -35,6 +83,18 @@ RSpec.describe "Response writes on the owned HTTP/2 engine" do
           writer.wait
           expect(body.read).to eq(next_one)
         end
+      end
+    end
+
+    # The first has no payload to wait for, but looks like any other prefix.
+    it "can have two empty messages" do
+      reactor do |task|
+        2.times { body.write("\0" * 5) }
+        writer = task.async { body.write("\0" * 5) }
+        expect(writer).to be_running
+        expect(body.read).to eq("\0" * 10)
+        writer.wait
+        expect(body.read).to eq("\0" * 5)
       end
     end
 

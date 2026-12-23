@@ -4,7 +4,9 @@ module ConnectRPC
   module HTTP2
     module Model
       # What one ServerStream#write still has to send: a final head, content, and
-      # what ends the stream. Keeps its own copy of everything the caller gave.
+      # what ends the stream. Keeps its own copy of everything the caller gave, in
+      # plain Strings: a method of the caller's that raised between two header blocks
+      # would leave the encoder ahead of what the peer gets.
       class Delivery
         # `message` is the head's Message, nil once the head is sent or without
         # one. `trailers` is nil unless given.
@@ -52,7 +54,14 @@ module ConnectRPC
 
         private
 
-        def copy(fields) = fields.map { |field| field.map { |text| text.frozen? ? text : text.dup.freeze } }
+        def copy(fields) = fields.map { |field| field.map { |text| plain(text) } }
+
+        # Anything but a String is refused later, with the other invalid fields.
+        def plain(text)
+          return text if !text.is_a?(String) || (text.frozen? && text.instance_of?(String))
+
+          String.new(text).freeze
+        end
       end
     end
   end

@@ -1075,11 +1075,17 @@ task and the output's. Now a response that is ready is one write, as grpc-go's
 `loopyWriter` puts what is queued into one flush.
 
 **The rule:** content waits for nothing. It shares a write with what ends the
-response only if the RPC has already ended, without an error, by the time that the
-content is written. The head shares it too if that was so before the head was
-written. The adapter asks the response's body (`complete?`), and only the bodies of
-RPCs answer: a Rack fallback's content may come from anywhere, so its frames go out as
-before. A handler that sends a message and then waits has the message delivered first.
+response only if the RPC has already ended, without an error, when the output takes the
+content from the body. The head shares it too if that was so before the head was
+written. The adapter asks the response's body (`rpc_complete?`), and only the bodies of
+RPCs answer: a fallback application's content may come from anywhere, so its frames go
+out as before. A handler that sends a message and then waits has the message delivered
+first, and so does one whose application still works after it, or fails then.
+
+It is decided once for each chunk. If the RPC ends while its last content waits for
+credit or for its turn, the end is a write of its own, as before. Deciding again would
+need a callback from inside the guard, to save one write of a response that a slow peer
+holds up.
 A wrapper around such a body answers for it only if it does no more than observe the
 close, as Falcon's two do. Any other could take long over content that is ready.
 
@@ -2706,7 +2712,8 @@ behind the seam.
 - **After part 3 (built): [one write for a response](#one-write-for-a-response).**
   Client-visible or application-visible differences from today's engine, for RPCs only:
   - The frames of a response are fewer, and arrive together: an envelope's prefix and
-    a payload of up to 16,379 bytes are one DATA frame, and the last DATA frame of a
+    a payload of up to 16,379 bytes are one DATA frame (not in gRPC-Web's text form,
+    which encodes each), and so can two empty messages be. The last DATA frame of a
     response without trailers has END_STREAM, where today an empty one follows it.
   - The handler can go on sooner after its first message, before the response has
     started. Still at most one fragment of up to 16 KiB waits, now with a whole small

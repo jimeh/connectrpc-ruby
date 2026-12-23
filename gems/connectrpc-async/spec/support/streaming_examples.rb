@@ -48,6 +48,36 @@ RSpec.shared_examples "native streaming matrix" do
     end
   end
 
+  # Their envelopes are of 128 to 255 bytes, so the prefix has a byte over 0x7F, and
+  # the payload is a UTF-8 String: JSON always is, and so is any stream's terminal.
+  %i[proto json].each do |codec|
+    it "delivers a #{codec} message and an error that are not ASCII" do
+      reactor do
+        method, = stream_methods
+        text = "\u00e9" * 70
+        handler = lambda do |message, writer, _context|
+          writer.send_message(message)
+          raise ConnectRPC::Error.new(:aborted, text)
+        end
+        host, origin, listener = build_stream_host(streaming_server({ method.path => handler }), nil, "http")
+        transport = ConnectRPC::Async::Transport.new(origin: origin)
+        core = ConnectRPC::Client.new(base_url: origin, transport: transport, codec: codec,
+                                      binding: ConnectRPC::Bindings::GoogleProtobuf.new)
+        names = []
+        expect do
+          core.server_stream(method, AsyncHelpers::MESSAGE.new(name: text)) do |reader|
+            reader.each { |message| names << message.name }
+          end
+        end.to raise_error(ConnectRPC::Error) { |error| expect([error.code, error.message]).to eq(["aborted", text]) }
+        expect(names).to eq([text])
+      ensure
+        transport&.close(grace: 0)
+        host&.close(grace: 0)
+        listener&.close
+      end
+    end
+  end
+
   %i[proto json].product(%i[identity gzip], %i[h2c tls mtls]).each do |codec, encoding, security|
     it "runs incremental SS/CS/bidi #{codec}/#{encoding}/#{security} with early headers" do
       reactor do

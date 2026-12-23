@@ -12,7 +12,9 @@ module ConnectRPC
         attr_reader :queued_bytes, :maximum_queued_bytes
 
         # `join`: whether a payload is added to its envelope's prefix while that is
-        # still queued, so that they are one fragment.
+        # still queued, so that they are one fragment. Any fragment of the prefix's
+        # size counts as one, also an empty message, which has no payload: the next
+        # prefix then joins it.
         def initialize(join: false)
           super()
           @join = join
@@ -26,12 +28,12 @@ module ConnectRPC
         def write_closed? = @ended
 
         # Whether the rest can be read without waiting for the producer.
-        def complete? = @ended
+        def rpc_complete? = @ended
 
         def write(bytes, timeout: nil)
           raise ArgumentError, "Output fragments must fit one frame" if bytes.bytesize > 16_384
 
-          return queue(@fragment.b << bytes) if joins?(bytes)
+          return queue(@fragment.b.append_as_bytes(bytes)) if joins?(bytes)
 
           expires = Internal.now + timeout if timeout
           while @fragment && !@closed && !@retired
@@ -110,7 +112,7 @@ module ConnectRPC
 
       # The content of a unary Connect response, all of it there from the start.
       class UnaryBody < ::Protocol::HTTP::Body::Buffered
-        def complete? = true
+        def rpc_complete? = true
       end
 
       # Publication and processing completion are independent single-assignment
@@ -195,8 +197,11 @@ module ConnectRPC
         def length = nil
 
         # Whether the rest of an RPC's response can be read without waiting, and no
-        # error can follow it. Never for another body, such as a Rack fallback's.
-        def complete? = @publication.succeeded? && @body.respond_to?(:complete?) && @body.complete?
+        # error can follow it. Only the bodies of RPCs have this method. Another, such
+        # as a fallback application's, may wait between any two of its chunks.
+        def rpc_complete?
+          @publication.succeeded? && @body.respond_to?(:rpc_complete?) && @body.rpc_complete?
+        end
 
         def read
           bytes = super
