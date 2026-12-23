@@ -186,14 +186,16 @@ Connect tail policy does not apply.
 Since 0.3.1, Falcon native H1 reads rejected input as it reads unread Connect H1
 input: up to 256 KiB before the rejection head, with `request_body_timeout`
 bounding each read wait and the original valid grpc-timeout the whole read,
-subject to earlier cancellation, drain and owner abort. Each read is at most 64
-KiB and a following request is never consumed. A read that reaches EOF keeps the
-connection unless an earlier read of the body failed. That case, and a remainder
-above the limit or a stalled, expired or malformed one, still receives the
-rejection with `Connection: close`, and the connection closes after the reply.
-The read limit and close delay are provisional budgets in the [support
-contract](support.md#falcon-connect-h1-retirement). See the
-[Falcon guide](../gems/connectrpc-falcon/README.md#rejected-http1-web-input).
+subject to earlier cancellation, drain and owner abort. Since 0.5.9, Falcon's
+opt-in `request_body_deadline` bounds the whole body, including this read,
+except for client streams. Each read is at most 64 KiB and a following request
+is never consumed. A read that reaches EOF keeps the connection unless an
+earlier read of the body failed. That case, and a remainder above the limit or a
+stalled, expired or malformed one, still receives the rejection with
+`Connection: close`, and the connection closes after the reply. The read limit
+and close delay are provisional budgets in the [support
+contract](support.md#falcon-connect-h1-retirement). See the [Falcon
+guide](../gems/connectrpc-falcon/README.md#rejected-http1-web-input).
 
 `Server#cors_response(path:, http_method:, headers:, response: nil)` is a pure
 typed host SPI for early decisions and idempotent decoration, including admission

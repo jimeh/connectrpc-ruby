@@ -1119,6 +1119,7 @@ module ConnectRPC
 
         def initialize(...)
           @cancellation_source = CancellationSource.new
+          @signalled = @cancellation_source.token
           super
         end
 
@@ -1211,8 +1212,18 @@ module ConnectRPC
         # Bounds each handler wait for request body progress.
         def bound_input(clock, seconds) = @input&.bound_progress(clock, seconds)
 
-        # The handler waited too long for request body progress. The control
-        # writer sends CANCEL and the stream closes without yielding.
+        # Whether the request body has yet to end and is still wanted. A
+        # stream that is ending signals its processing first, whose listeners
+        # can yield, and the processing detach, before the stream closes.
+        def input_pending? = !closed? && !@signalled.cancelled? && !!@input&.pending?
+
+        # The whole request body took too long, whether or not anybody reads it.
+        def expire_input
+          @input.expire("HTTP/2 request body did not end within request_body_deadline") if input_pending?
+        end
+
+        # The request body took too long. The control writer sends CANCEL and
+        # the stream closes without yielding.
         def input_stalled
           connection.control_writer&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
         end

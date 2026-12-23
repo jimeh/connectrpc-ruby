@@ -96,7 +96,7 @@ servers and HTTP/1.1 and HTTP/2 clients, with mutual TLS.
 
 `Host.new(server:, host: "127.0.0.1", port: 0, tls: nil, tls_provider: nil,
 max_connections: 1024, max_requests: 128, max_concurrent_streams: 100,
-request_body_timeout: 60, response_body_timeout: 60,
+request_body_timeout: 60, request_body_deadline: nil, response_body_timeout: 60,
 frame_write_timeout: 60, handshake_timeout: 10, idle_timeout: 60,
 refresh_interval: 60, refresh_jitter: 0.1, refresh_timeout: 10,
 on_tls_error: nil, keepalive: ServerKeepalive.new, fallback: nil,
@@ -109,7 +109,8 @@ max_header_list_size: 65_536)` returns a host.
 `max_receive_window:` are available since 0.3.0. The receive windows size
 request uploads; see [Flow-control windows](#flow-control-windows).
 `max_header_list_size:` is available since 0.5.7; see
-[Header list limit](#header-list-limit).
+[Header list limit](#header-list-limit). `request_body_deadline:` is available
+since 0.5.9; see [Stream admission](#stream-admission).
 
 - `start` binds/listens before returning self; `port` and `addresses` expose the
   actual binding. Since 0.3.0, every address `host` resolves to listens on one
@@ -817,6 +818,21 @@ set `max_concurrent_streams` lower explicitly.
   finishes `canceled` and is not reported to `on_error`. Client-streaming and
   bidi RPCs are exempt, since they may idle between messages; keepalive and
   deadlines bound them. The value is finite positive seconds; nil turns the bound off.
+- Since 0.5.9, `request_body_deadline` bounds the whole request body, like Go's
+  `ReadTimeout`. It is off by default. `request_body_timeout` bounds each wait
+  for bytes, so a client that sends one byte within every wait can hold an
+  admission slot for as long as it likes; `request_body_deadline` ends that body
+  a fixed time after its request's headers arrived. Set it on a server that
+  untrusted clients reach directly, for example to 30 seconds, and allow for the
+  slowest legitimate upload. A body that is still incomplete then ends as with
+  `request_body_timeout`, which can still end it earlier: `RST_STREAM(CANCEL)`,
+  a cancelled Context, failed reads and a `canceled` call. It does so whether or
+  not the application is reading. A body that ended in time is left alone,
+  however long its handler runs, and so is one that the application closed.
+  Client-streaming and bidi RPCs are exempt, so clients of such RPCs can still
+  hold slots. A handler or fallback that ignores the cancellation also keeps its
+  slot until it returns. The value is finite positive seconds; nil turns the
+  bound off.
 - Since 0.3.0, `response_body_timeout` bounds each wait of a response body on an
   admitted HTTP/2 stream for flow-control credit, like nginx's `send_timeout`.
   A wait starts when the stream's or the connection's window is used up.
@@ -2170,17 +2186,19 @@ raw-first `abort` for listener/setup failure. Its `keepalive:` (default
 `ServerKeepalive.new`), graceful `idle_timeout`, `max_concurrent_streams:`,
 `request_body_timeout:`, `response_body_timeout:` and `frame_write_timeout:`
 (all since 0.3.0), the [receive windows](#flow-control-windows) and
-`max_header_list_size:` (since 0.5.7, see [Header list limit](#header-list-limit))
-apply to HTTP/2 resources only; see [Stream admission](#stream-admission). An application other
-than `Application` gets the request and response body bounds on every HTTP/2
-request. Falcon's HTTP/1 resource keeps
-closing idle connections, has no keepalive, and answers a request with a bare
-503 when admission is full or the session is closing. The optional
-`stop_accepting:` callback runs after affinity/grace validation, before refresh
-stops and connection drain begins. Its one HTTP/1 construction hook is for the
-optional Falcon-local resource; HTTP/2 resources do not pretend to implement
-HTTP/1. The standalone Host keeps its strict h2 listener and composes the shared
-session.
+`max_header_list_size:` (since 0.5.7, see [Header list
+limit](#header-list-limit)) apply to HTTP/2 resources only; see [Stream
+admission](#stream-admission). `request_body_deadline:` (since 0.5.9) also
+applies to Falcon's HTTP/1 resource, where it bounds the body's reads. An
+application other than `Application` gets the request and response body bounds
+on every HTTP/2 request, and `request_body_deadline` on every request. Falcon's
+HTTP/1 resource keeps closing idle connections, has no keepalive, and answers a
+request with a bare 503 when admission is full or the session is closing. The
+optional `stop_accepting:` callback runs after affinity/grace validation, before
+refresh stops and connection drain begins. Its one HTTP/1 construction hook is
+for the optional Falcon-local resource; HTTP/2 resources do not pretend to
+implement HTTP/1. The standalone Host keeps its strict h2 listener and composes
+the shared session.
 
 Since 0.3.0 the Host and Falcon take each peer through the session's private
 accept step, which accepts only while the session is under `max_connections`.

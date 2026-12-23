@@ -460,6 +460,12 @@ files:
       - { match: "grows the host's connection window and", role: server, peer: raw }
   refused_request_spec.rb: { role: server, peer: async-http, engine: any }
   refused_retry_spec.rb: { role: client, peer: raw, engine: any }
+  request_body_deadline_spec.rb:
+    role: server
+    peer: raw
+    engine: any
+    except:
+      - { match: "rejects anything but finite positive seconds", role: none, peer: none, engine: none }
   resource_retirement_consumers_spec.rb:
     role: both
     peer: own

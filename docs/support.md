@@ -499,15 +499,16 @@ server- and client-streaming input before it writes the response, as Go's
 `net/http` server does:
 
 1. Incomplete input disables connection reuse. Before writing the response
-   head, Falcon reads up to 256 KiB of the unread body
-   (`maxPostHandlerReadBytes`). A declared `Content-Length` remainder of
-   256 KiB or more is not read. A chunked read returns at most 64 KiB, so the
-   last one can pass the limit by less than that; `net/http` stops at 256 KiB
-   plus one byte. Each read wait is bounded by `request_body_timeout` and the
-   whole read by the Connect deadline, as `ReadTimeout` bounds it for
-   `net/http`. A stalled, expired or malformed remainder still receives the
-   response. While the read runs, Falcon holds the original processor's
-   remaining output in memory, so processing never waits on the read.
+   head, Falcon reads up to 256 KiB of the unread body (`maxPostHandlerReadBytes`).
+   A declared `Content-Length` remainder of 256 KiB or more is not read. A
+   chunked read returns at most 64 KiB, so the last one can pass the limit by
+   less than that; `net/http` stops at 256 KiB plus one byte. Each read wait is
+   bounded by `request_body_timeout` and the whole read by the Connect deadline
+   and, for server streams, by `request_body_deadline` (since 0.5.9, off by
+   default), as `ReadTimeout` bounds it for `net/http`. A stalled, expired or
+   malformed remainder still receives the response. While the read runs, Falcon
+   holds the original processor's remaining output in memory, so processing
+   never waits on the read.
 2. A head published before any response output, such as client-stream headers
    sent before the handler reads its input, is written first, and the
    remainder is read before the first output chunk. A bidi 505 and an
@@ -593,11 +594,13 @@ Since 0.3.0, the same hosts limit streams per HTTP/2 connection
 (`max_concurrent_streams`, default 100) below the host-wide `max_requests`
 (default 128), refuse a stream over either limit with `REFUSED_STREAM`, and
 reset a stalled request body (`request_body_timeout`, default 60 seconds) with
-`CANCEL`, except for client and bidi streams. `close(grace:)`, managed Falcon
-worker stop and `drain_tls` use the same two-phase GOAWAY drain, with debug data
-`graceful_stop` or `tls_rotation`, and keep serving streams opened before its
-cutoff. For Rails and Rack hosts the proxy owns these limits too, for example
-Envoy's HTTP/2 `max_concurrent_streams` or nginx's
+`CANCEL`, except for client and bidi streams. Since 0.5.9, an opt-in
+`request_body_deadline` also ends a body that keeps arriving but takes too long,
+with the same exception, on HTTP/2 and on Falcon's HTTP/1.1. `close(grace:)`,
+managed Falcon worker stop and `drain_tls` use the same two-phase GOAWAY drain,
+with debug data `graceful_stop` or `tls_rotation`, and keep serving streams
+opened before its cutoff. For Rails and Rack hosts the proxy owns these limits
+too, for example Envoy's HTTP/2 `max_concurrent_streams` or nginx's
 `http2_max_concurrent_streams` and `client_body_timeout`.
 
 Since 0.3.0, the same hosts stop accepting while a worker holds

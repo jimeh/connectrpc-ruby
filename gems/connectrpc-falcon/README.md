@@ -107,7 +107,8 @@ Include `ConnectRPC::Falcon::Environment` in each service:
   `stream_receive_window:`, `connection_receive_window:`,
   `dynamic_receive_windows:` and `max_receive_window:`. Since 0.5.7 it also
   accepts [`http1_max_request_head_bytes:`](#http1-request-head-limit) and
-  [`max_header_list_size:`](#http2-header-list-limit).
+  [`max_header_list_size:`](#http2-header-list-limit), and since 0.5.9
+  [`request_body_deadline:`](#request-body-deadline).
 - Since 0.3.0, `connectrpc_close_grace` sets the managed worker stop grace in
   seconds (default 5); see [Shutdown](#shutdown).
 - `url` describes the listener.
@@ -786,6 +787,32 @@ server_options do
 end
 ```
 
+### Request body deadline
+
+Since 0.5.9, `request_body_deadline:` (off by default) bounds the whole request
+body of every request except client-streaming and bidi RPCs, from the arrival of
+its headers. Set it, for example to 30 seconds, when untrusted clients reach
+Falcon directly: without it, a client that sends a byte at a time can hold an
+admission slot indefinitely. On HTTP/2 it works as on the Async
+[`Host`](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission).
+
+On HTTP/1.1 it bounds the reads of the body. No other option bounds a call's
+reads of its own input there. A read that is waiting at the deadline fails, and
+so does every later read of an incomplete body, even if more of it has arrived.
+The call finishes `canceled`, its Context is cancelled and it is not reported to
+`on_error`. The client still gets that error, or the response a Rack fallback
+returns after its failed read, and the connection closes after it. Three cases
+differ from HTTP/2:
+
+- While nothing reads the body, nothing happens at the deadline. The application
+  then holds the slot by its own work, and releases it with its response.
+- A read on an application thread, outside an Async task, cannot be interrupted.
+  The deadline fails the next one.
+- A fallback can return without reading its input. An entirely unread body is
+  then discarded until the deadline at most, and the connection ends if the body
+  has not ended by then. A partly read one that the application did not close
+  waits for `idle_timeout`. Neither holds an admission slot.
+
 ## Native streaming
 
 The core [streaming guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/streaming.md) documents all three scoped
@@ -815,8 +842,10 @@ neither deadlocks nor loses the response to a reset on its late write:
   so the last one can pass the limit by less than that. An input adapter's
   readahead remainder is released, not counted.
 - `request_body_timeout` (default 60 seconds) bounds each read wait, and the
-  Connect deadline bounds the whole read. With neither, a stalled client holds
-  the connection until owner shutdown, as `net/http` without `ReadTimeout` does.
+  Connect deadline bounds the whole read. For server streams,
+  [`request_body_deadline`](#request-body-deadline) bounds it too. With none of
+  them, a stalled client holds the connection until owner shutdown, as
+  `net/http` without `ReadTimeout` does.
 - A stalled, expired or malformed remainder still receives the response.
 - While the read runs, Falcon holds the original processor's remaining output
   (its response message and terminal) in memory, so processing never waits on
@@ -915,15 +944,18 @@ remainder can coexist with one read, each at most 64 KiB; this is not a total
 allocation or RSS bound. Successful calls already consume their input and do
 not enter this policy.
 
-Without a valid grpc-timeout, only each read wait and the 256 KiB limit bound
-the read. A client that sends a byte within every `request_body_timeout` keeps
-the processor, its admission slot and the connection until the limit, or until
-drain grace or owner shutdown, as `net/http` without `ReadTimeout` does. With
-`request_body_timeout: nil` as well, a stalled client holds them until drain
-grace or owner shutdown, as for [Connect input](#http11-input-retirement).
-Core's own HTTP/1 read before the rejection has no timeout either. The read is
-part of original processing, so processing completion, lifecycle observation
-and processing-duration metrics for a rejected Web call include it.
+Except for client streams,
+[`request_body_deadline`](#request-body-deadline) bounds the whole body,
+including this read. Without it and a valid grpc-timeout, only each read wait
+and the 256 KiB limit bound the read. A client that sends a byte within every
+`request_body_timeout` then keeps the processor, its admission slot and the
+connection until the limit, or until drain grace or owner shutdown, as
+`net/http` without `ReadTimeout` does. With `request_body_timeout: nil` as well,
+a stalled client holds them until drain grace or owner shutdown, as for
+[Connect input](#http11-input-retirement). Only `request_body_deadline` bounds
+core's own HTTP/1 read before the rejection. The read is part of original
+processing, so processing completion, lifecycle observation and
+processing-duration metrics for a rejected Web call include it.
 
 When the read reaches EOF, the connection stays open for the next request,
 unless an earlier read of the body failed. Then, or when the remainder is above
