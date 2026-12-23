@@ -476,6 +476,56 @@ RSpec.describe "gRPC-Web server" do
     end
   end
 
+  # Core's deadline and the stand-in host share this clock; only the host moves it.
+  def call_on_clock(representation, body:, input_waits: [], write_waits: [])
+    now = 0.0
+    allow(Process).to receive(:clock_gettime).and_call_original
+    allow(Process).to receive(:clock_gettime).with(Process::CLOCK_MONOTONIC) { now }
+    wait = lambda do |seconds, timeout|
+      now += [seconds, timeout].min
+      raise IOError, "Host wait expired" if seconds >= timeout
+    end
+    source = StringIO.new(body)
+    input = Object.new
+    input.define_singleton_method(:read) do |length, timeout:|
+      seconds = input_waits.shift
+      wait.call(seconds, timeout) if seconds
+      source.read(seconds ? 1 : length)
+    end
+    written = +"".b
+    output = Object.new
+    output.define_singleton_method(:write) do |bytes, timeout:|
+      wait.call(write_waits.shift || 0, timeout)
+      written << bytes
+      nil
+    end
+    output.define_singleton_method(:finish) { |terminal:| written << terminal }
+    server.call_grpc_web(path: method.path, http_method: "POST", input: input, output: output, publish: ->(*) {},
+                         headers: { "content-type" => ["application/grpc-web#{'-text' if representation == :text}"],
+                                    "grpc-timeout" => ["300m"] })
+    [now, written]
+  end
+
+  { "a binary read that stalls" => [:binary, [1.0]],
+    "text that arrives one character at a time" => [:text, [0.125] * 4] }.each do |label, (representation, waits)|
+    it "ends #{label} at the call's deadline" do
+      body = representation == :text ? text(frame("request")) : frame("request")
+      elapsed, written = call_on_clock(representation, body: body, input_waits: waits)
+      written = written.unpack1("m0") if representation == :text
+      expect(elapsed).to be_within(1e-6).of(0.3)
+      expect(written.byteslice(5..)).to start_with("grpc-status: 4\r\n")
+    end
+  end
+
+  it "ends a text response fragment that needs two writes at the call's deadline" do
+    message = "x" * 16_384
+    elapsed, written = call_on_clock(:text, body: text(frame(message)), write_waits: [0, 0.2, 0.2])
+    expect(elapsed).to be_within(1e-6).of(0.3)
+    sent = [frame(message).byteslice(0, 5), message.byteslice(0, 12_288)].map { |bytes| text(bytes) }.join
+    expect(written).to start_with(sent)
+    expect(written.byteslice(sent.bytesize..).unpack1("m0").byteslice(5..)).to start_with("grpc-status: 4\r\n")
+  end
+
   it "accepts the exact fourfold padded request cap and rejects declared excess before input" do
     target = server(request_wire_limit: 1, request_limit: 1)
     bytes = frame("x")
