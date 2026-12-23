@@ -1758,10 +1758,11 @@
   },
   "gems/connectrpc-http2/lib/connectrpc/http2/engine/reading.rb": {
     "ConnectRPC::HTTP2::Engine::Reading#abandon_handshake": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
-    "ConnectRPC::HTTP2::Engine::Reading#apply": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
+    "ConnectRPC::HTTP2::Engine::Reading#apply": {"kind":"method","visibility":"private","parameters":"frame, fields","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#busy?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#decode": {"kind":"method","visibility":"private","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#drop_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
+    "ConnectRPC::HTTP2::Engine::Reading#end_input": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#end_turn": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#exchange_prefaces": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::HTTP2::Engine::Reading#exchange_prefaces_by": {"kind":"method","visibility":"private","parameters":"deadline","classification":"internal"},
@@ -2039,7 +2040,6 @@
   "gems/connectrpc-http2/lib/connectrpc/http2/model/receiving.rb": {
     "ConnectRPC::HTTP2::Model::Receiving#admit": {"kind":"method","visibility":"private","parameters":"id, head, message, fields, ended","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#apply": {"kind":"method","visibility":"private","parameters":"frame, fields","classification":"internal"},
-    "ConnectRPC::HTTP2::Model::Receiving#arrive": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#decode": {"kind":"method","visibility":"public","parameters":"frame","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#end_incoming": {"kind":"method","visibility":"private","parameters":"stream","classification":"internal"},
     "ConnectRPC::HTTP2::Model::Receiving#enforce_budgets": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},

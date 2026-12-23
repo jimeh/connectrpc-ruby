@@ -162,7 +162,6 @@ module FrameSequence
 
     def decode_in_pieces(frame)
       pieces = 0
-      @model.arrive(frame)
       fields = @model.decode(frame) { interrupt_decode if (pieces += 1) == @interrupt_at }
       @interruption&.call
       fields

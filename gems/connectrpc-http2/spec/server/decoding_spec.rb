@@ -25,13 +25,11 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
             admit: ->(stream) { admitted << stream.id }, **)
   end
 
-  # Runs the block in another task while the HEADERS of `id` are decoded, which
-  # finds them not applied yet.
-  def meanwhile(id)
+  # Runs the block in another task while the next long block is decoded, which finds
+  # its frame not applied yet.
+  def meanwhile
     turn = Async::Condition.new
-    arrived = false
-    events.handlers[:frame_received] = ->(type, stream, _) { arrived = type == 1 && stream == id }
-    watch_decoding { turn.signal if arrived }
+    watch_decoding { turn.signal }
     Async::Task.current.async(finished: false) do
       turn.wait
       expect(decoding[:running]).to be(true)
@@ -54,14 +52,15 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
   end
 
   describe "lets another task run" do
-    # The turns that another task has from the arrival of a request to its admission.
+    # The turns that another task has while the block of a request is decoded.
     def turns_within(block)
       reactor do |task|
         pair = begin_connection
+        watch_decoding { nil }
         turns = 0
         other = task.async do
           until admitted.any?
-            turns += 1 if events.named(:frame_received).any? { |_, type, *| type == 1 }
+            turns += 1 if decoding[:running]
             Async::Task.current.yield
           end
         end
@@ -93,7 +92,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
     turns_end(true)
     reactor do
       pair = begin_connection
-      other = meanwhile(1) do
+      other = meanwhile do
         5.times { Async::Task.current.yield }
         expect([admitted, events.named(:ping_received)]).to eq([[], []])
       end
@@ -114,7 +113,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
     reactor do
       pair = begin_connection
       stream = open_stream(pair)
-      drained = meanwhile(3) { pair.connection.goaway }
+      drained = meanwhile { pair.connection.goaway }
       pair.peer.headers(3, [*request, *list])
       expect(drained.wait).to eq(1)
       expect(Array.new(2) { pair.peer.take_one }).to eq([[:goaway, 1, codes::NO_ERROR, ""],
@@ -131,7 +130,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
       pair = begin_connection
       stream = open_stream(pair)
       stream.on_end { raise "The trailers were applied" }
-      reset = meanwhile(1) { stream.reset }
+      reset = meanwhile { stream.reset }
       pair.peer.headers(1, list, end_stream: true)
       expect(pair.peer.take_one).to eq([:rst_stream, 1, codes::CANCEL])
       reset.wait
@@ -142,12 +141,16 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
     end
   end
 
-  it "tells the peer what is wrong with the block, also if the observer raised for its frame" do
+  # What an observer raises ends the connection at the next step of any task.
+  it "tells the peer what is wrong with the block, also if the observer raises for its frame" do
+    turns_end(true)
     reactor do
       pair = begin_connection
       events.handlers[:frame_received] = ->(type, *) { raise "observer" if type == 1 }
-      pair.peer.raw(0x1, 0x5, 1, "\x80".b)
+      pinged = meanwhile { pair.connection.ping("12345678") }
+      pair.peer.raw(0x1, 0x5, 1, pair.peer.block([*request, *list]) + "\x80".b)
       expect(pair.peer.take(:goaway).last.first(3)).to eq([:goaway, 0, codes::COMPRESSION_ERROR])
+      pinged.wait
     end
   end
 
@@ -157,28 +160,32 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
       # Its GOAWAY says that the server did nothing with the stream.
       "an error" => [0, ->(pair) { pair.connection.abort(codes::INTERNAL_ERROR) }],
       "a cancel of the reader" => [1, ->(pair) { pair.connection.reader.cancel }],
-      "a cancel of the reader, and one that the observer raises" => [1, lambda { |pair|
-        events.handlers[:ended] = ->(*) { raise Async::Cancel }
-        pair.connection.reader.cancel
-      }]
+      "a cancel of the reader, and one that the observer raises" =>
+        [1, ->(pair) { pair.connection.reader.cancel }, Async::Cancel]
     }
-    endings.each do |name, (last_id, ending)|
+    endings.each do |name, (last_id, ending, raised)|
       it "with #{name}, and admits nothing" do
         turns_end(true)
         reactor do
           pair = begin_connection
           reader = pair.connection.reader
-          before = nil
-          ended = meanwhile(1) do
+          before = reported = nil
+          events.handlers[:ended] = lambda do |*|
+            reported = pair.connection.goaway
+            raise raised if raised
+          end
+          ended = meanwhile do
             before = decoding[:pieces]
-            instance_exec(pair, &ending)
+            ending.call(pair)
           end
           pair.peer.headers(1, [*request, *list])
           ended.wait
           pair.peer.leave
           eventually("the reader's end") { reader.finished? }
           expect(decoding[:pieces] - before).to be <= 2
-          expect([admitted, pair.connection.open?, pair.connection.goaway]).to eq([[], false, last_id])
+          expect([admitted, pair.connection.open?]).to eq([[], false])
+          # A host sees by the difference that a stream was lost.
+          expect([reported, pair.connection.goaway]).to eq([0, last_id])
         end
       end
     end
@@ -187,7 +194,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "while it decodes a field bl
       turns_end(true)
       reactor do
         pair = begin_connection
-        closed = meanwhile(1) { pair.connection.close }
+        closed = meanwhile { pair.connection.close }
         pair.peer.headers(1, [*request, *list])
         expect(pair.peer.take(:goaway).last).to eq([:goaway, 0, codes::NO_ERROR, ""])
         pair.peer.leave

@@ -72,9 +72,18 @@ module ConnectRPC
           read_on
           drop_input
         ensure
-          # Also when this task was cancelled, as nothing is read from now on.
+          end_input
+        end
+
+        # Also when this task was cancelled, as nothing is read from now on. A cancel
+        # within a decode leaves a frame that the model has not received. That comes
+        # last, whatever a callback raises: a host tells by an id that `goaway` returns
+        # only after the end was reported that a stream was lost.
+        def end_input
           @input_ended = true
           ended? ? @changes.wake : lose(IOError.new("The connection's reader stopped"))
+        ensure
+          step { @model.receive(@undecoded) } if @undecoded
         end
 
         # A write can find that the peer left before this task does. What the peer
@@ -105,18 +114,18 @@ module ConnectRPC
         def receive_frame
           @cost = nil
           frame = read { @transport.read_frame(@model.receive_frame_size) } or return
-          # Before the observer, as a step raises what an observer raised before it.
-          step { @model.arrive(frame) } if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+          fields = decode(frame) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+          # No other task runs from here on, so what the observer raises waits until
+          # the frame is applied.
           report(frame) if @observer
-          apply(frame)
+          apply(frame, fields)
         rescue StandardError, ScriptError => e
           step { @model.abort(ErrorCode::INTERNAL_ERROR, message: "Could not apply a frame", cause: e) }
         end
 
         # `@cost` is the CPU time that a large field list took, without that of the
         # tasks that ran meanwhile.
-        def apply(frame)
-          fields = decode(frame) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+        def apply(frame, fields)
           step do
             @model.receive(frame, fields)
             sample(frame)
@@ -128,7 +137,10 @@ module ConnectRPC
         def decode(frame)
           @decoding = nil
           @used = -Timing::ThreadCPU.now
-          @model.decode(frame) { share_turn }
+          @undecoded = frame
+          fields = @model.decode(frame) { share_turn }
+          @undecoded = nil
+          fields
         end
 
         # Lets other tasks run within a field block, each time SECONDS passed. They
