@@ -142,6 +142,7 @@ files:
     engine: none
     except:
       - { match: "bounds HTTP/2 bodies too", role: server, peer: raw, engine: any }
+  request_body_timeout_spec.rb: { role: none, peer: none, engine: none }
   resource_retirement_spec.rb:
     role: none
     peer: none

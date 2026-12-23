@@ -818,6 +818,9 @@ set `max_concurrent_streams` lower explicitly.
   finishes `canceled` and is not reported to `on_error`. Client-streaming and
   bidi RPCs are exempt, since they may idle between messages; keepalive and
   deadlines bound them. The value is finite positive seconds; nil turns the bound off.
+  Raise it if clients pause for longer than 60 seconds during an upload. Since
+  0.5.9 it also bounds these waits on [Falcon's
+  HTTP/1.1](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#request-body-timeout-on-http11).
 - Since 0.5.9, `request_body_deadline` bounds the whole request body, like Go's
   `ReadTimeout`. It is off by default. `request_body_timeout` bounds each wait
   for bytes, so a client that sends one byte within every wait can hold an
@@ -2184,12 +2187,12 @@ wakes waiting calls before joining its connection close.
 The session forwards TLS lifecycle/identity operations, bounded `close` and
 raw-first `abort` for listener/setup failure. Its `keepalive:` (default
 `ServerKeepalive.new`), graceful `idle_timeout`, `max_concurrent_streams:`,
-`request_body_timeout:`, `response_body_timeout:` and `frame_write_timeout:`
-(all since 0.3.0), the [receive windows](#flow-control-windows) and
-`max_header_list_size:` (since 0.5.7, see [Header list
-limit](#header-list-limit)) apply to HTTP/2 resources only; see [Stream
-admission](#stream-admission). `request_body_deadline:` (since 0.5.9) also
-applies to Falcon's HTTP/1 resource, where it bounds the body's reads. An
+`response_body_timeout:` and `frame_write_timeout:` (all since 0.3.0), the
+[receive windows](#flow-control-windows) and `max_header_list_size:` (since
+0.5.7, see [Header list limit](#header-list-limit)) apply to HTTP/2 resources
+only; see [Stream admission](#stream-admission). Since 0.5.9,
+`request_body_timeout:` and `request_body_deadline:` apply to HTTP/2 resources
+and to Falcon's HTTP/1 resource, where they bound the body's reads. An
 application other than `Application` gets the request and response body bounds
 on every HTTP/2 request, and `request_body_deadline` on every request. Falcon's
 HTTP/1 resource keeps closing idle connections, has no keepalive, and answers a

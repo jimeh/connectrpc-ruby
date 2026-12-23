@@ -171,6 +171,23 @@ RSpec.describe "Falcon Rack fallback cancellation over HTTP/1.1" do
     end
   end
 
+  it "returns from a read that ends the body on another thread, which starts no watcher" do
+    reactor do |task|
+      watchers = observe_watchers
+      app = lambda do |env|
+        env["connectrpc.cancellation"].on_cancel { nil }
+        body = Thread.new { env["rack.input"].read }.value
+        [200, { "content-length" => body.bytesize.to_s }, [body]]
+      end
+      with_cancellation_host(fallback_probe, rack_app: app) do |_host, peer|
+        peer.write("POST /thread HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\nok")
+        expect(task.with_timeout(3) { peer.head }.first).to eq(200)
+        expect(peer.socket.read(2)).to eq("ok")
+        expect(watchers).to eq([])
+      end
+    end
+  end
+
   it "runs a listener from another thread on a hard stop, which starts no watcher" do
     reactor do |task|
       probe = fallback_probe

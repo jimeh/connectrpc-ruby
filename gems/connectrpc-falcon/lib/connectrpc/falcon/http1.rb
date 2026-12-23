@@ -60,6 +60,42 @@ module ConnectRPC
     end
     private_constant :HTTP1ResponseBody
 
+    # The connection's stream. One request body read can refill it many times,
+    # such as for a chunk's size line and trailers, so the body bounds each
+    # refill's wait rather than the whole read. Every other refill, such as for
+    # a request head, is io-stream's own.
+    class HTTP1Stream < ::IO::Stream::Buffered
+      # The request body whose read is in progress, if any.
+      attr_writer :reader
+
+      # Takes over `stream`'s socket and the bytes protocol detection read.
+      def initialize(stream)
+        super(stream.io)
+        @read_buffer = stream.peek { true }
+      end
+
+      protected
+
+      # As io-stream's, errors included, except for who waits. Bytes that have
+      # arrived are read without a wait.
+      def sysread(size, buffer)
+        return super unless (reader = @reader)
+
+        while (result = sysread_nonblock(size, buffer)).is_a?(Symbol)
+          reader.wait_ready(@io, result)
+        end
+        result
+      rescue ::OpenSSL::SSL::SSLError => e
+        raise ::IO::Stream::ConnectionResetError, "Connection reset by peer!" if
+          e.message.include?("unexpected eof while reading")
+      rescue Errno::ECONNRESET
+        raise ::IO::Stream::ConnectionResetError, "Connection reset by peer!"
+      rescue Errno::EBADF
+        raise ::IOError, "stream closed"
+      end
+    end
+    private_constant :HTTP1Stream
+
     # Framed request input. Whichever task reads it reports each read to the
     # connection's resource: framing completion starts disconnect detection,
     # and a failed read can signal processing (HTTP1Resource#read_failed). A
@@ -70,10 +106,13 @@ module ConnectRPC
     # one stopped.
     module HTTP1RequestBody
       FINAL_ERRORS = [::Protocol::HTTP::Error, RequestBodyTimeout].freeze
+      NO_PROGRESS = "HTTP/1.1 request body made no progress within request_body_timeout"
+      LATE = "HTTP/1.1 request body did not end within request_body_deadline"
 
       def initialize(connection, ...)
         super
         @resource = connection.resource
+        @stream = connection.stream if @resource
         @read_error = nil
         @expires = nil
       end
@@ -91,6 +130,7 @@ module ConnectRPC
         ambient = $ERROR_INFO
         raise @read_error if FINAL_ERRORS.any? { |type| @read_error.is_a?(type) }
 
+        @stream&.reader = self
         chunk = @expires ? read_bounded { super() } : super
       rescue StandardError => e
         # The read that first raised a framing error has reported it.
@@ -103,23 +143,43 @@ module ConnectRPC
       else
         @resource&.body_read(self)
         chunk
+      ensure
+        @stream&.reader = nil
+      end
+
+      # Waits for `event` on the socket during a read of this body, and raises
+      # at the earliest limit: the socket's own timeout, request_body_timeout
+      # for this one wait or, without an Async task, request_body_deadline.
+      def wait_ready(io, event)
+        seconds, error, message = [
+          [io.timeout, ::IO::TimeoutError, event == :wait_writable ? "write timeout" : "read timeout"],
+          [@resource.input_timeout, RequestBodyTimeout, NO_PROGRESS],
+          [(@expires - now if @expires && !::Async::Task.current?), RequestBodyTimeout, LATE]
+        ].min_by { |limit, *| limit || Float::INFINITY }
+        raise error, message if seconds&.negative?
+        return if io.public_send(event, seconds)
+
+        # A reactor that was blocked can fire its timers before it polls again,
+        # so bytes that arrived within request_body_timeout may still be unseen.
+        # This look must not yield, or another expired limit could decide first.
+        raise error, message unless message.equal?(NO_PROGRESS) && ::Fiber.blocking { io.public_send(event, 0) }
       end
 
       def read_failed? = !!@read_error
 
       private
 
-      # An application thread's read has no Async task to interrupt, so it is
-      # bounded only between reads.
+      # An Async task's timer covers the whole read, including the flush of
+      # response output before each refill. An application thread has no such
+      # timer, so wait_ready bounds its waits.
       def read_bounded(&)
         return yield if HTTP1StreamInput.complete?(self)
 
-        message = "HTTP/1.1 request body did not end within request_body_deadline"
         remaining = @expires - now
-        raise RequestBodyTimeout, message if remaining <= 0
+        raise RequestBodyTimeout, LATE if remaining <= 0
 
         task = ::Async::Task.current?
-        task ? task.with_timeout(remaining, RequestBodyTimeout, message, &) : yield
+        task ? task.with_timeout(remaining, RequestBodyTimeout, LATE, &) : yield
       end
 
       def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
@@ -933,11 +993,14 @@ module ConnectRPC
       def self.transport_error?(error) = TRANSPORT_ERRORS.any? { |type| error.is_a?(type) }
 
       def initialize(stream, progress:, generation:, request_body_timeout: nil, unary_route: nil,
-                     max_request_head_bytes: DEFAULT_MAX_REQUEST_HEAD_BYTES)
+                     input_stream_route: nil, max_request_head_bytes: DEFAULT_MAX_REQUEST_HEAD_BYTES)
         @max_request_head_bytes = max_request_head_bytes
+        @thread = Thread.current
         @request_body_timeout = request_body_timeout
         @unary_route = unary_route
-        @connection = HTTP1Connection.new(stream, "HTTP/1.1", **HTTP1Connection.head_limits(max_request_head_bytes))
+        @input_stream_route = input_stream_route
+        @connection = HTTP1Connection.new(HTTP1Stream.new(stream), "HTTP/1.1",
+                                          **HTTP1Connection.head_limits(max_request_head_bytes))
         @connection.resource = self
         @shared_progress = progress
         @progress = ::Async::Condition.new
@@ -974,6 +1037,8 @@ module ConnectRPC
 
       def request_started(request)
         @framed = request.body
+        # Client-streaming and bidi routes may idle between messages.
+        @input_timeout = (@request_body_timeout if @framed && !@input_stream_route&.call(request))
         @source = CancellationSource.new
         # Go's connection context: a peer known gone cancels every later
         # request before core builds its Context.
@@ -1018,6 +1083,11 @@ module ConnectRPC
         watch if HTTP1StreamInput.complete?(@framed)
       end
 
+      # How long a handler's read may wait for request body bytes, nil for no
+      # limit. Input hygiene times its own reads, and async-http's discard of an
+      # unread body after the response keeps idle_timeout.
+      def input_timeout = (@input_timeout if @active && !@hygiene)
+
       # Bounds the current request's whole body, if it has one.
       def bound_input(seconds) = @framed&.bound(seconds)
 
@@ -1050,8 +1120,10 @@ module ConnectRPC
 
       # Input hygiene reads only after processing stopped reading, so a read
       # it completes starts no watcher. A fallback starts one only once it
-      # has a listener.
+      # has a listener. A read completed on an application thread starts none,
+      # since the watcher would wait on that thread instead of the reactor.
       def body_read(body)
+        return unless Thread.current.equal?(@thread)
         return if @hygiene || @watcher || !(@armed || @listening) || @source.nil? || !body.equal?(@framed)
 
         watch if HTTP1StreamInput.complete?(body)
@@ -1066,8 +1138,9 @@ module ConnectRPC
       # stop owns the signal, and input hygiene never signals. A cause that
       # is the exception the reader was already handling when the read began
       # (`ambient`) is not this read's. A Rack fallback's failed rack.input
-      # read keeps its outcome too. An expired request_body_deadline cancels
-      # the call as on HTTP/2, but the peer is still there.
+      # read keeps its outcome too. An expired request_body_timeout or
+      # request_body_deadline cancels the call as on HTTP/2, but the peer is
+      # still there.
       def read_failed(error, ambient = nil)
         return if raw_failed? || !@armed || @source.nil? || @hygiene
         return @source.cancel if error.is_a?(RequestBodyTimeout)

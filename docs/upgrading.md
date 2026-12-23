@@ -5,6 +5,35 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.9
+
+### Behavior changes
+
+- Falcon's `request_body_timeout:` (default 60 seconds) now also applies to a
+  handler's own reads on HTTP/1.1, as it already did on HTTP/2. A unary or
+  server-streaming RPC that waits that long for request body bytes finishes
+  `canceled`, and a Rack fallback's `rack.input` read raises an `IOError`. The
+  connection closes after the response. Previously such a read waited without
+  limit, and a client that stopped sending kept its admission slot and
+  connection. Each received byte starts the wait again, and client-streaming
+  RPCs are exempt. If legitimate clients pause for longer than 60 seconds during
+  an upload, raise `request_body_timeout:` on `ConnectRPC::Falcon::Server.new` or
+  in `server_options`, for example
+  `server_options { { request_body_timeout: 300 } }`, or turn it off with nil.
+  The option also bounds HTTP/2 request bodies. See [Request body timeout on
+  HTTP/1.1](../gems/connectrpc-falcon/README.md#request-body-timeout-on-http11).
+- `connectrpc-falcon` now requires protocol-rack 0.23.1 or later. On 0.23.0, an
+  HTTP/1.1 connection stayed open until `idle_timeout`, or without limit if that
+  is nil, after a Rack fallback's `rack.input` read failed, unless the
+  application closed the input.
+
+### Fixes
+
+- On Falcon's HTTP/1.1, a Rack fallback can now read the end of `rack.input` on
+  another thread after it registered a listener on
+  `env["connectrpc.cancellation"]`. Previously that read blocked and stopped the
+  worker's reactor.
+
 ## 0.5.7
 
 ### Behavior changes

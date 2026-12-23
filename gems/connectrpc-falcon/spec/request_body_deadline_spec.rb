@@ -1,22 +1,16 @@
 # frozen_string_literal: true
 
 require_relative "../../connectrpc-async/spec/support/keepalive_client"
-require_relative "support/http1_helpers"
+require_relative "support/request_body_helpers"
 
 # `request_body_deadline` on HTTP/1.1, where it bounds the reads of a body.
 # These run on real time: the deadline cuts off a real socket read. A trickle
 # sends a byte every 10 ms, so no `request_body_timeout` ends it.
 RSpec.describe "Falcon request body deadline" do
-  include ConnectH1Helpers
+  include RequestBodyHelpers
   include KeepaliveClient
 
   let(:deadline) { 0.2 }
-  let(:error_name) { "ConnectRPC::Async::Internal::RequestBodyTimeout" }
-
-  def encoded(name) = AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: name))
-  def echo = AsyncHelpers::ECHO::ECHO
-  def unary_head(framing, **) = request_head(echo, framing, media: "application/proto", **)
-  def admitted(host) = host.instance_variable_get(:@session).instance_variable_get(:@admitted)
 
   # Yields with a task that keeps the upload going, one byte at a time.
   def trickling(task, peer, framing)
@@ -39,20 +33,6 @@ RSpec.describe "Falcon request body deadline" do
     yield.tap { expect(AsyncHelpers::INTERNAL.now - started).to be_between(deadline - 0.05, 1.5) }
   end
 
-  def whole_call(peer, name = "whole")
-    peer.write(unary_head(:fixed, length: encoded(name).bytesize) + encoded(name))
-    status, headers = peer.head
-    [status, peer.socket.read(Integer(headers["content-length"].first))]
-  end
-
-  def instrumentation(completions)
-    observer = Object.new
-    observer.define_singleton_method(:finished) { |completion| completions << completion }
-    subscriber = Object.new
-    subscriber.define_singleton_method(:start) { |_call| observer }
-    ConnectRPC::Instrumentation.new(subscribers: [subscriber])
-  end
-
   [false, true].product(%i[fixed chunked]).each do |secure, framing|
     it "answers a trickling unary call with canceled and frees its slot on #{secure ? 'TLS' : 'TCP'}/#{framing}" do
       reactor do |task|
@@ -63,8 +43,7 @@ RSpec.describe "Falcon request body deadline" do
           status, headers, body = expect_at_deadline do
             peer.write(unary_head(framing))
             trickling(task, peer, framing) do
-              status, headers = task.with_timeout(5) { peer.head }
-              [status, headers, peer.socket.read(Integer(headers["content-length"].first))]
+              task.with_timeout(5) { unary_response(peer) }
             end
           end
           expect([status, headers["connection"]]).to eq([499, ["close"]])
@@ -232,8 +211,7 @@ RSpec.describe "Falcon request body deadline" do
     end
   end
 
-  # No Async task runs there, so nothing can interrupt a read in progress.
-  it "bounds an application thread's reads between them" do
+  it "bounds an application thread's reads, the one in progress included" do
     reactor do |task|
       seen = []
       rack = lambda do |env|
@@ -241,17 +219,17 @@ RSpec.describe "Falcon request body deadline" do
         read = lambda do
           input.read(2)
         rescue IOError => e
-          e.class.name
+          [e.class.name, e.message]
         end
-        seen << Thread.new(&read).value
-        task.sleep(deadline + 0.05)
-        seen << Thread.new(&read).value
+        2.times { seen << Thread.new(&read).value }
         [200, {}, []]
       end
       with_host(server, false, rack_app: rack, request_body_deadline: deadline) do |_host, peer|
-        peer.write("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nab")
-        expect(task.with_timeout(5) { peer.head }.first).to eq(200)
-        expect(seen).to eq(["ab", error_name])
+        expect_at_deadline do
+          peer.write("POST /upload HTTP/1.1\r\nHost: localhost\r\nContent-Length: 1000\r\n\r\nab")
+          expect(task.with_timeout(5) { peer.head }.first).to eq(200)
+        end
+        expect(seen).to eq(["ab", [error_name, "HTTP/1.1 request body did not end within request_body_deadline"]])
       end
     end
   end
