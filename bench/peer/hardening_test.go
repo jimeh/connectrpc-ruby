@@ -814,7 +814,7 @@ func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
 		return wire < 2_100 && list > limit*9/10 && list <= limit && te == ""
 	}
 	oversized := func(wire, list int, _ string) bool { return wire == maxFrameSize && list > limit }
-	split := func(wire, list int, _ string) bool { return wire == 5*maxFrameSize && list > limit }
+	split := func(wire, list int, _ string) bool { return wire == 9*maxFrameSize && list > limit }
 	malformed := func(wire, _ int, te string) bool { return wire < 100 && te == "gzip" }
 	for _, test := range []struct {
 		name  string
@@ -840,29 +840,38 @@ func TestHardeningHeaderFloodsSendTheListsTheyClaim(t *testing.T) {
 					t.Fatalf("request %d starts with %v, %v", index, frame, err)
 				}
 				frames++
-				block := bytes.Clone(headers.HeaderBlockFragment())
+				wire, list, before, te := 0, 0, 0, ""
+				decoder.SetEmitFunc(func(field hpack.HeaderField) {
+					list += int(field.Size())
+					if field.Name == "te" {
+						te = field.Value
+					}
+				})
+				decode := func(fragment []byte) {
+					wire, before = wire+len(fragment), list
+					if _, err := decoder.Write(fragment); err != nil {
+						t.Fatal(err)
+					}
+				}
+				decode(headers.HeaderBlockFragment())
 				for ended := headers.HeadersEnded(); !ended; frames++ {
 					frame, err := conn.framer.ReadFrame()
 					more, ok := frame.(*http2.ContinuationFrame)
 					if !ok {
 						t.Fatalf("request %d goes on with %v, %v", index, frame, err)
 					}
-					block = append(block, more.HeaderBlockFragment()...)
+					decode(more.HeaderBlockFragment())
 					ended = more.HeadersEnded()
 				}
-				fields, err := decoder.DecodeFull(block)
-				if err != nil {
+				if err := decoder.Close(); err != nil {
 					t.Fatal(err)
 				}
-				list, te := 0, ""
-				for _, field := range fields {
-					list += int(field.Size())
-					if field.Name == "te" {
-						te = field.Value
-					}
+				// The servers end the connection for a fragment that follows one.
+				if before > limit {
+					t.Fatalf("request %d passes the limit before its last fragment", index)
 				}
-				if !test.turns[index%len(test.turns)](len(block), list, te) {
-					t.Fatalf("request %d has %d bytes for a list of %d, and te %q", index, len(block), list, te)
+				if !test.turns[index%len(test.turns)](wire, list, te) {
+					t.Fatalf("request %d has %d bytes for a list of %d, and te %q", index, wire, list, te)
 				}
 			}
 			if streams := *facts["streams"].(*uint64); streams != floodBatch || conn.frames != frames {
