@@ -252,12 +252,12 @@ func rapidReset(a *attack, facts map[string]any) floodStep {
 	})
 }
 
-// headerFlood sends complete requests with the blocks in turn.
-func headerFlood(facts map[string]any, blocks ...[]byte) floodStep {
+// headerFlood sends complete requests with the blocks in turn, batch at a time.
+func headerFlood(facts map[string]any, batch int, blocks ...[]byte) floodStep {
 	streams := uint64(0)
 	facts["streams"] = &streams
 	return func(c *rawH2) error {
-		for range floodBatch {
+		for range batch {
 			id := c.nextID
 			c.nextID += 2
 			block := blocks[streams%uint64(len(blocks))]
@@ -271,7 +271,7 @@ func headerFlood(facts map[string]any, blocks ...[]byte) floodStep {
 }
 
 func malformedFlood(_ *attack, facts map[string]any) floodStep {
-	return headerFlood(facts, malformedBlock())
+	return headerFlood(facts, floodBatch, malformedBlock())
 }
 
 // malformedBlock is a request with a field that RFC 9113 §8.2.2 forbids.
@@ -286,10 +286,11 @@ func malformedBlock() []byte {
 
 // largeListFlood takes turns between a list just under the limit, one over it,
 // and one over it in several frames. Each costs a server far more to decode than
-// its bytes suggest.
+// its bytes suggest, so a batch is one of each: a server that waits after each
+// may not read floodBatch of them within the attack window.
 func largeListFlood(a *attack, facts map[string]any) floodStep {
 	address := a.run.attacked().address
-	return headerFlood(facts, largeListBlock(address), repeatBomb(maxFrameSize)(address, kindUnary), splitListBlock(address))
+	return headerFlood(facts, 3, largeListBlock(address), repeatBomb(maxFrameSize)(address, kindUnary), splitListBlock(address))
 }
 
 // splitListBlock costs a server the most to decode of the lists that we know keep
