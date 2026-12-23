@@ -8,6 +8,12 @@ require_relative "support/frame_sequence"
 RSpec.describe "Frame sequences" do
   runs = Integer(ENV.fetch("CONNECTRPC_HTTP2_RUNS", "2000"))
 
+  before do
+    budgets = "ConnectRPC::HTTP2::Model::Budgets"
+    stub_const("#{budgets}::EARLY_RESETS_PER_STREAM", 1)
+    stub_const("#{budgets}::LEAST_EARLY_RESETS", FrameSequence::BUDGETS[:early_resets])
+  end
+
   %i[server client].each do |role|
     it "agrees with the reference model as a #{role}" do
       base = Integer(ENV.fetch("CONNECTRPC_HTTP2_SEED", Random.new_seed % (2**32)))

@@ -80,6 +80,8 @@ module ConnectRPC
 
         # What a callback raises in here passes through, and skips no step.
         def shut_down(deadline, first)
+          # The reader may be pausing, and after a GOAWAY nothing below wakes it.
+          @changes.wake
           despite_cancels(&first) if first
           say_goodbye(deadline) unless @model.state == :closed || (@handshake && !@shaken)
         ensure

@@ -69,6 +69,13 @@ RSpec.describe ConnectRPC::HTTP2::HeaderList do
     expect([kept.content_type, kept.pseudo_header?]).to eq([nil, false])
   end
 
+  it "counts the size of every field, kept or dropped" do
+    fields = [field("a", 40), field("b", 90), field("c", 33)]
+    expect(decode(encode(fields), 200)).to have_attributes(list_size: 163, exceeded?: false)
+    expect(decode(encode(fields), 100)).to have_attributes(list_size: 163, exceeded?: true)
+    expect(decode(encode([]), 100).list_size).to eq(0)
+  end
+
   # x/net/http2 fails a fragment larger than twice the header and trailer
   # budgets left, the trailer budget being the whole limit here.
   it "fails before decoding a first fragment over twice the limit plus the trailer budget" do

@@ -14,8 +14,9 @@ module Bench
       end
       HOSTS = %w[async falcon].freeze
       PROBES = [
-        ["rapid-reset", :reset_flood], ["ping-flood", :frame_flood], ["settings-flood", :frame_flood],
-        ["priority-flood", :frame_flood], ["window-update-flood", :frame_flood], ["empty-data-flood", :frame_flood],
+        ["rapid-reset", :reset_flood], ["malformed-flood", :reset_flood], ["ping-flood", :frame_flood],
+        ["settings-flood", :frame_flood], ["priority-flood", :frame_flood], ["window-update-flood", :frame_flood],
+        ["empty-data-flood", :frame_flood], ["large-list-flood", :frame_flood],
         ["hpack-bomb", :fatal_bomb], ["hpack-bomb-frame", :bomb], ["hpack-integer", :fatal_bomb],
         ["stalled-bodies", :stall, { "default" => 20, "recommended-tls" => 40, "recommended-mtls" => 40 }],
         ["idle-sockets", :idle, { "default" => 70 }], ["http1-head-flood", :http1, { "default" => 10 }, %w[falcon]]

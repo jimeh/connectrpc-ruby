@@ -64,8 +64,10 @@ module BenchHardeningSpec
   # What each probe reports about its attack when every condition holds.
   ATTACKS = {
     "rapid-reset" => { "connections" => [connection("goaway", goaway: "ENHANCE_YOUR_CALM")], "streams" => 400 },
+    "malformed-flood" => { "connections" => [connection("goaway", goaway: "ENHANCE_YOUR_CALM")], "streams" => 400 },
     "ping-flood" => { "connections" => [calm] },
     "settings-flood" => { "connections" => [connection("open")] },
+    "large-list-flood" => { "connections" => [connection("open")], "streams" => 400 },
     "hpack-bomb" => bombs(fatal_bomb("PROTOCOL_ERROR"), size: 140_000),
     "hpack-bomb-frame" => bombs(*refused_bombs, size: 16_384),
     "hpack-integer" => bombs(fatal_bomb("COMPRESSION_ERROR"), size: 140_000),
@@ -535,7 +537,7 @@ RSpec.describe "bench hardening probes" do
       end
       prepend Bench::Hardening::ControlQueue
     end
-    allow(Bench::Hardening::ControlQueue).to receive(:installed).and_return(true)
+    allow(Bench::Hardening::ControlQueue).to receive(:installed).and_return(:writer)
     Dir.mktmpdir do |dir|
       stats = Bench::Hardening::Stats.new(dir)
       full = writer.new(40_001)
@@ -549,6 +551,69 @@ RSpec.describe "bench hardening probes" do
     end
   ensure
     Bench::Hardening::Stats.current = nil
+  end
+
+  describe "the owned engine's control queue" do
+    let(:stats) { Bench::Hardening::Stats }
+    let(:installed) { Bench::Hardening::ControlQueue.tap(&:install).installed }
+
+    # As ConnectRPC::HTTP2::Model::ControlQueue, which this bundle does not have.
+    def queue_class(*without)
+      Class.new do
+        def initialize(limit)
+          @limit = limit
+          @entries = []
+        end
+
+        def over_limit? = @entries.size > @limit
+        def push(settled = nil, &build) = @entries << [build, settled]
+        def take = @entries.shift
+        without.each { |name| undef_method(name) }
+      end
+    end
+
+    before do
+      allow(Bench::Engine).to receive(:observed).and_return("client" => "upstream", "server" => "owned")
+      Bench::Hardening::ControlQueue.instance_variable_set(:@installed, nil)
+    end
+
+    after do
+      stats.current = nil
+      Bench::Hardening::ControlQueue.instance_variable_set(:@installed, nil)
+    end
+
+    def written
+      Dir.mktmpdir do |dir|
+        stats.new(dir)
+        yield
+        stats.current.write
+        JSON.parse(File.read(File.join(dir, "#{Process.pid}.json")))
+      end
+    end
+
+    it "gives the most frames that waited at once, without the one that ends the connection" do
+      queue = stub_const("ConnectRPC::HTTP2::Model::ControlQueue", queue_class)
+      expect(installed).to eq(:owned)
+      push = ->(one, count) { count.times { one.push { :frame } } }
+      first = queue.new(3)
+      seen = written do
+        push[first, 2]
+        first.take
+        push[first, 1]
+        push[queue.new(3), 1]
+      end
+      expect(seen).to include("control_queue_max" => 2, "control_queue_full_ports" => nil)
+      expect(written { push[queue.new(3), 4] }).to include("control_queue_max" => 3)
+      expect(written { push[queue.new(3), 5] }).to include("control_queue_max" => 4)
+    end
+
+    it "is not measured when the queue cannot be observed" do
+      stub_const("ConnectRPC::HTTP2::Model::ControlQueue", queue_class(:over_limit?))
+      expect(installed).to be_nil
+      unobserved = record("settings-flood").tap { |one| one["stats"]["11"] = written { nil } }
+      condition = Bench::Hardening::Verdict.conditions(unobserved).last
+      expect(condition).to include("observed" => "not observed", "result" => "not measured")
+    end
   end
 
   it "renders a run that stopped early, with its errors and unmet conditions" do
@@ -572,7 +637,7 @@ RSpec.describe "bench hardening probes" do
 
   it "runs every probe on its hosts in every configuration, and measures each within 120 s" do
     runs = Bench::Hardening::Matrix.runs
-    expect(runs.map(&:id).uniq.size).to eq(69)
+    expect(runs.map(&:id).uniq.size).to eq(81)
     expect(runs.map { |run| run.deadline_s + Bench::Hardening::Matrix::SUPERVISOR_SLACK_S }.max).to be <= 120
     expect(runs.select { |run| run.probe.id == "http1-head-flood" }.map(&:host).uniq).to eq(%w[falcon])
   end

@@ -6,6 +6,7 @@ require_relative "stream"
 require_relative "closed_streams"
 require_relative "field_coding"
 require_relative "local_settings"
+require_relative "budgets"
 require_relative "control_queue"
 require_relative "frame_rules"
 require_relative "receiving"
@@ -71,6 +72,7 @@ module ConnectRPC
           @failed = nil
           initialize_streams
           initialize_windows(limits.connection_window)
+          @budgets = Budgets.new(limits.stream_errors)
           # The sink may not be ready yet, so it is not told about these.
           @control = ControlQueue.new(limits.control_frames)
           changes = queue_settings(settings)
@@ -95,6 +97,10 @@ module ConnectRPC
 
         # The largest frame payload the peer may send now, for Framer#read_frame.
         def receive_frame_size = @local.enforced(:max_frame_size)
+
+        # Whether the field list of the HEADERS frame received last was larger than
+        # `bytes`, or than our limit.
+        def large_list?(bytes) = @list_exceeded || @list_size > bytes
 
         def queued = @control.queued
         def settled = @control.settled
@@ -135,7 +141,10 @@ module ConnectRPC
         end
 
         # The application has the stream, so it can no longer be refused.
-        def accept(stream) = stream.accept
+        def accept(stream)
+          @budgets.accepted
+          stream.accept
+        end
 
         # Closes `stream` now and queues RST_STREAM. Returns whether this call
         # closed it.
@@ -318,6 +327,8 @@ module ConnectRPC
           @granted_credit = 0
           @encoder = FieldEncoder.new
           @decoder = FieldDecoder.new
+          @list_size = 0
+          @list_exceeded = false
         end
 
         # Remembers which stream `frame` is for until it is written.

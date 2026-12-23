@@ -44,6 +44,9 @@ module ConnectRPC
     #   be below the initial 65,535.
     # - `control_frames`: how many frames the engine may owe the peer (SETTINGS
     #   and PING replies, resets, window updates) before the connection fails.
+    # - `stream_errors`: how many streams a client may break the protocol on over
+    #   the whole connection before a server ends it. A proxy that puts many
+    #   users on one long connection can need more.
     # - `frame_write_timeout`: how many seconds one write of a stream may take to
     #   reach the socket before the connection fails, or nil. A write is one
     #   frame, or one DATA frame with the response's head or trailers. On Linux a
@@ -58,17 +61,15 @@ module ConnectRPC
     #
     # The two control timeouts are `frame_write_timeout` unless given. That is
     # decided in `new`, so `with(frame_write_timeout:)` leaves them as they were.
-    Limits = Data.define(:connection_window, :control_frames, :frame_write_timeout, :control_timeout,
+    Limits = Data.define(:connection_window, :control_frames, :stream_errors, :frame_write_timeout, :control_timeout,
                          :control_write_timeout, :receive_window_limit) do
-      def initialize(connection_window: 65_535, control_frames: 1_024, frame_write_timeout: 60,
+      def initialize(connection_window: 65_535, control_frames: 1_024, stream_errors: 1_024, frame_write_timeout: 60,
                      control_timeout: frame_write_timeout, control_write_timeout: frame_write_timeout,
                      receive_window_limit: nil)
         check_window(connection_window, :connection_window, 65_535)
         check_window(receive_window_limit, :receive_window_limit, 1) unless receive_window_limit.nil?
-        unless control_frames.is_a?(Integer) && control_frames.positive?
-          raise ArgumentError, "control_frames must be a positive integer"
-        end
-
+        check_count(control_frames, :control_frames)
+        check_count(stream_errors, :stream_errors)
         Timing.check(frame_write_timeout, :frame_write_timeout)
         Timing.check(control_timeout, :control_timeout)
         Timing.check(control_write_timeout, :control_write_timeout)
@@ -81,6 +82,10 @@ module ConnectRPC
         return if value.is_a?(Integer) && value.between?(least, 0x7fff_ffff)
 
         raise ArgumentError, "#{name} must be an integer from #{least} to 2147483647"
+      end
+
+      def check_count(value, name)
+        raise ArgumentError, "#{name} must be a positive integer" unless value.is_a?(Integer) && value.positive?
       end
     end
   end

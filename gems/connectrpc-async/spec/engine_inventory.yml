@@ -57,6 +57,10 @@ changes:
     the stream with INTERNAL_ERROR, as net/http does for ErrAbortHandler. Today
     that stream stays unanswered until its connection retires. Falcon's
     rack_completion_spec.rb has the examples.
+  header-list-pause: >-
+    After a field list above 8,192 bytes, or above the header list limit, the
+    owned engine reads nothing from that connection for three times the CPU time
+    the list took. Today its reader only yields.
 files:
   application_spec.rb: { role: none, peer: none, engine: none }
   backend_headers_spec.rb:
@@ -448,6 +452,8 @@ files:
     engine: any
     except:
       - { match: "when the server reader yields after every frame", peer: own }
+      - { match: "one connection floods large header blocks", change: header-list-pause }
+      - { match: "one connection floods one large header block per TLS record", change: header-list-pause }
   receive_window_spec.rb:
     role: both
     peer: own
@@ -546,7 +552,12 @@ files:
       - { match: "validates the per-connection stream limit, body", role: none, peer: none, engine: none }
       - { match: "refuses a stream at HEADERS, before reading its DATA", change: connection-credit }
   server_request_fields_spec.rb: { role: server, peer: raw, engine: any }
-  server_stream_end_spec.rb: { role: server, peer: raw, engine: any }
+  server_stream_end_spec.rb:
+    role: server
+    peer: raw
+    engine: any
+    except:
+      - { match: "retires only the connection whose client resets", engine: owned }
   soak_harness_spec.rb:
     role: both
     peer: own

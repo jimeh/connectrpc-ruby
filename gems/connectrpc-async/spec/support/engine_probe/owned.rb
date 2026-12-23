@@ -40,7 +40,7 @@ module EngineProbe
     ANSWERS_GOAWAY = true
     # The approved changes of engine_inventory.yml that this engine makes.
     CHANGES = %w[content-length peer-reset-discard peer-reset-code connection-credit credit-coalescing
-                 abandoned-request].freeze
+                 abandoned-request header-list-pause].freeze
     # The request whose HEADERS `server_stream` writes for its peer.
     REQUEST = [[":method", "POST"], [":scheme", "http"], [":authority", "localhost"], [":path", "/"]].freeze
 
@@ -68,6 +68,8 @@ module EngineProbe
           make.call(**values, owner => value)
         end
       end
+
+      def without_header_list_pause(example) = example.stub_const("ConnectRPC::HTTP2::Engine::Reading::PAUSE", 0)
 
       # The connection Host would make on `io` with `settings`, without a
       # resource or admission, its reader started. Its connection window is

@@ -11,6 +11,11 @@ module ConnectRPC
         def self.sleep(seconds) = ::Kernel.sleep(seconds)
       end
 
+      # Seconds of CPU time that the current thread used.
+      module ThreadCPU
+        def self.now = ::Process.clock_gettime(::Process::CLOCK_THREAD_CPUTIME_ID)
+      end
+
       def self.check(seconds, name)
         return seconds if seconds.nil?
         return seconds if seconds.is_a?(Numeric) && seconds.real? && seconds.finite? && !seconds.negative?

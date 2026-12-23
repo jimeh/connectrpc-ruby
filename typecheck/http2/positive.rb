@@ -4,8 +4,8 @@ settings = ConnectRPC::HTTP2::Settings::DEFAULT.with(max_concurrent_streams: 10)
 streams = settings.max_concurrent_streams
 puts streams + 1 if streams
 limits = ConnectRPC::HTTP2::Limits.new(connection_window: 1_048_576, control_timeout: 20, control_write_timeout: nil,
-                                       receive_window_limit: 4_194_304)
-puts limits.connection_window + limits.control_frames
+                                       receive_window_limit: 4_194_304, stream_errors: 100)
+puts limits.connection_window + limits.control_frames + limits.stream_errors
 window = limits.receive_window_limit
 puts window + 1 if window
 puts "bounded" if limits.control_timeout && !limits.control_write_timeout

@@ -2043,7 +2043,7 @@ task still exits 0 unless a probe could not be measured.
 ```sh
 mise run async:hardening -- --list
 mise run async:hardening -- --probe rapid-reset --host async --configuration default
-mise run async:hardening -- --cpus "server=0-1,driver=2-3" --label baseline   # about 40 minutes
+mise run async:hardening -- --cpus "server=0-1,driver=2-3" --label baseline   # about 45 minutes
 mise run async:hardening -- --ruby 3.4.12,4.0.9 --strict                       # fail on a failed condition
 mise run async:hardening -- --render vendor/bench/<dir>                        # rerender summary.md
 ```
@@ -2094,7 +2094,7 @@ default), and `--items` selects some of them:
 [compares](plans/http2-engine.md#compared-groups), 12 of each. `--full` adds the
 rest of the matrix, 26 of each, and the report names the set. A `gate.json` without
 a `full` setting is from before the smaller set and measured the whole matrix. A
-baseline takes about 6 hours and a comparison of both roles about 12.5, or 9 and
+baseline takes about 6.5 hours and a comparison of both roles about 13, or 9.5 and
 19 with `--full`, so a run can be interrupted and
 continued by repeating the command. The passes of a group count only together: if
 one fails or is interrupted, the next run measures all of them again. Every

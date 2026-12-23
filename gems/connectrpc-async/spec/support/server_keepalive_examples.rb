@@ -80,6 +80,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
   end
 
   def with_keepalive_host(task, keepalive:, idle_timeout: nil, tls: false, client_options: {}, **)
+    without_header_list_pause
     log = keepalive_log
     host = keepalive_host(server: keepalive_server(log), idle_timeout: idle_timeout, keepalive: keepalive,
                           tls: tls ? host_tls : nil, **)
