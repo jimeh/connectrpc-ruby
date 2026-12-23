@@ -40,8 +40,14 @@ module ConnectRPC
       # has, and `interim_response`. Of that stream, a ServerStream:
       # `connection`, `closed?`, `declared_length`, `exchange=`, `bound_input`,
       # `bound_output`, `processing_cancellation`, `detach_cancellation`,
-      # `dispatch_finished?`, `reclaim_input`, `finish_input` and
-      # `input_stalled`.
+      # `dispatch_finished?`, `reclaim_input`, `finish_input`,
+      # `input_stalled`, and for the whole body's deadline:
+      #
+      # - `input_pending?`: whether the open stream has a request body whose
+      #   END_STREAM has not arrived and that the application has not closed.
+      # - `expire_input`: does nothing unless `input_pending?`. Otherwise it
+      #   fails the body with RequestBodyTimeout, for a blocked read and every
+      #   later one, and then resets the stream with CANCEL.
       #
       # What an engine calls back:
       #

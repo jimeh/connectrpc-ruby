@@ -1462,13 +1462,13 @@ same-connection siblings and cancellation. `otel:test` includes actual SDK
 processor-task identity, mTLS peer identity, codec/handler cleanup and separate
 processing/HTTP completion evidence. Falcon H1 focused specs distinguish the
 read of up to 256 KiB of unread input before the response head, bounded by
-`request_body_timeout` and the Connect deadline, from the cooperative 500 ms
-total final-close expiry anchored at actual final HTTP flush. They check the
-read before the head, delayed callbacks spending the same budget, no reads or
-pipeline parsing during remaining grace, admission joins before host cleanup,
-owner interruption and real worker shutdown. Timings may overshoot under reactor
-delay; they are not hard real-time bounds. SDK specs preserve completed delivery
-after later hygiene/grace failure.
+`request_body_timeout`, `request_body_deadline` and the Connect deadline, from
+the cooperative 500 ms total final-close expiry anchored at actual final HTTP
+flush. They check the read before the head, delayed callbacks spending the same
+budget, no reads or pipeline parsing during remaining grace, admission joins
+before host cleanup, owner interruption and real worker shutdown. Timings may
+overshoot under reactor delay; they are not hard real-time bounds. SDK specs
+preserve completed delivery after later hygiene/grace failure.
 
 `async:interop:streaming` uses the unchanged pinned connect-go graph in both
 directions for all three streaming shapes, both codecs and codings over

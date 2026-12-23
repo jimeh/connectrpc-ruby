@@ -64,14 +64,24 @@ module ConnectRPC
     # connection's resource: framing completion starts disconnect detection,
     # and a failed read can signal processing (HTTP1Resource#read_failed). A
     # failed read also ends persistence, as on net/http. Nothing says where the
-    # body goes on after malformed framing and the parser keeps no error, so
-    # every later read, such as the unread remainder's, raises the same error
-    # here instead of parsing from wherever the failed one stopped.
+    # body goes on after malformed framing or an expired read, and the parser
+    # keeps no error, so every later read, such as the unread remainder's,
+    # raises the same error here instead of parsing from wherever the failed
+    # one stopped.
     module HTTP1RequestBody
+      FINAL_ERRORS = [::Protocol::HTTP::Error, RequestBodyTimeout].freeze
+
       def initialize(connection, ...)
         super
         @resource = connection.resource
         @read_error = nil
+        @expires = nil
+      end
+
+      # Fails every read of this body that has not completed it `seconds` from
+      # now, however steadily its bytes arrive. No timer runs between reads.
+      def bound(seconds)
+        @expires = now + seconds
       end
 
       def read
@@ -79,9 +89,9 @@ module ConnectRPC
         # handled as its cause. One already being handled when this read
         # began says nothing about this read's transport.
         ambient = $ERROR_INFO
-        raise @read_error if @read_error.is_a?(::Protocol::HTTP::Error)
+        raise @read_error if FINAL_ERRORS.any? { |type| @read_error.is_a?(type) }
 
-        chunk = super
+        chunk = @expires ? read_bounded { super() } : super
       rescue StandardError => e
         # The read that first raised a framing error has reported it.
         unless e.equal?(@read_error)
@@ -96,6 +106,23 @@ module ConnectRPC
       end
 
       def read_failed? = !!@read_error
+
+      private
+
+      # An application thread's read has no Async task to interrupt, so it is
+      # bounded only between reads.
+      def read_bounded(&)
+        return yield if HTTP1StreamInput.complete?(self)
+
+        message = "HTTP/1.1 request body did not end within request_body_deadline"
+        remaining = @expires - now
+        raise RequestBodyTimeout, message if remaining <= 0
+
+        task = ::Async::Task.current?
+        task ? task.with_timeout(remaining, RequestBodyTimeout, message, &) : yield
+      end
+
+      def now = Process.clock_gettime(Process::CLOCK_MONOTONIC)
     end
     private_constant :HTTP1RequestBody
 
@@ -991,6 +1018,9 @@ module ConnectRPC
         watch if HTTP1StreamInput.complete?(@framed)
       end
 
+      # Bounds the current request's whole body, if it has one.
+      def bound_input(seconds) = @framed&.bound(seconds)
+
       # A stale token from an earlier request never detaches a later one.
       def detach_fallback(token)
         return if token.nil? || !token.equal?(@fallback)
@@ -1036,9 +1066,11 @@ module ConnectRPC
       # stop owns the signal, and input hygiene never signals. A cause that
       # is the exception the reader was already handling when the read began
       # (`ambient`) is not this read's. A Rack fallback's failed rack.input
-      # read keeps its outcome too.
+      # read keeps its outcome too. An expired request_body_deadline cancels
+      # the call as on HTTP/2, but the peer is still there.
       def read_failed(error, ambient = nil)
         return if raw_failed? || !@armed || @source.nil? || @hygiene
+        return @source.cancel if error.is_a?(RequestBodyTimeout)
 
         cause = error.cause unless error.cause.equal?(ambient)
         return unless HTTP1Resource.transport_error?(error) ||

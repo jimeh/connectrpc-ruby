@@ -21,7 +21,7 @@ module ConnectRPC
                      handshake_timeout: 10, idle_timeout: 60, refresh_interval: 60, refresh_jitter: 0.1,
                      refresh_timeout: 10, on_tls_error: nil, alpn_protocols: ["h2"], http1: nil, stop_accepting: nil,
                      on_request_rejected: nil, lifecycle_factory: nil, keepalive: ServerKeepalive.new,
-                     max_concurrent_streams: 100, request_body_timeout: 60,
+                     max_concurrent_streams: 100, request_body_timeout: 60, request_body_deadline: nil,
                      response_body_timeout: 60, frame_write_timeout: 60,
                      stream_receive_window: 65_536,
                      connection_receive_window: 16_777_216, dynamic_receive_windows: true,
@@ -58,6 +58,9 @@ module ConnectRPC
         unless request_body_timeout.nil?
           @request_body_timeout = Internal.seconds(request_body_timeout, "request_body_timeout")
         end
+        unless request_body_deadline.nil?
+          @request_body_deadline = Internal.seconds(request_body_deadline, "request_body_deadline")
+        end
         unless response_body_timeout.nil?
           @response_body_timeout = Internal.seconds(response_body_timeout, "response_body_timeout")
         end
@@ -79,6 +82,8 @@ module ConnectRPC
         # false once admitted, and true once its processor completed.
         @admitted = {}
         @h1_wire = {}
+        # The sleeping request_body_deadline task of each HTTP/2 stream.
+        @input_deadlines = {}
         @identities = {}
         install_owner_guard
       end
@@ -407,6 +412,9 @@ module ConnectRPC
       end
 
       def dispatch(resource, request)
+        # First, as the lifecycle factory can yield while the stream holds a
+        # reserved slot.
+        bound_whole_input(resource, request) if @request_body_deadline
         if resource.respond_to?(:prepare_stream_input) && @application.respond_to?(:http1_streaming_route?, true) &&
            @application.send(:http1_streaming_route?, request)
           retirement = resource.prepare_stream_input(request.body)
@@ -540,10 +548,45 @@ module ConnectRPC
       # admitted HTTP/2 request body must make progress while its handler waits.
       def bound_input(request)
         return unless @request_body_timeout
-        return if @application.respond_to?(:input_stream_route?, true) &&
-                  @application.send(:input_stream_route?, request)
+        return if input_stream?(request)
 
         request.stream.bound_input(@clock, @request_body_timeout)
+      end
+
+      def input_stream?(request)
+        @application.respond_to?(:input_stream_route?, true) && @application.send(:input_stream_route?, request)
+      end
+
+      # Ends the request body of any other route once it has taken
+      # `request_body_deadline`, however steadily its bytes arrive. An HTTP/1
+      # body is bounded in its reads, since nothing arrives between them.
+      def bound_whole_input(resource, request)
+        stream = request.stream if request.respond_to?(:stream)
+        return if stream && !stream.input_pending?
+        return if input_stream?(request)
+
+        if stream
+          start_input_deadline(resource, stream)
+        elsif resource.respond_to?(:bound_input)
+          resource.bound_input(@request_body_deadline)
+        end
+      end
+
+      # A child of the dispatch worker, so retirement ends it with the worker
+      # and a listener it runs can close the host. Once it fires, the ending
+      # request leaves it to finish, and a drain that waits for it is woken.
+      def start_input_deadline(resource, stream)
+        timer = @input_deadlines[stream] = ::Async::Task.new(::Async::Task.current, finished: false) do
+          @clock.sleep(@request_body_deadline)
+          @input_deadlines.delete(stream)
+          begin
+            # Retirement has already decided how the stream ends.
+            stream.expire_input unless stream.connection.retiring?
+          ensure
+            resource.changed
+          end
+        end
+        timer.run
       end
 
       # Server-streaming and bidi responses may wait for credit while their
@@ -620,7 +663,9 @@ module ConnectRPC
 
       def stream_finished?(stream) = stream.closed? && stream.dispatch_finished?
 
+      # Without either, the dispatch worker of an HTTP/2 stream is ending.
       def complete_admission(key, processor: false, wire: false)
+        Internal.cancel(@input_deadlines.delete(key)) unless processor || wire
         # An absent admission is terminal. Late or duplicate events cannot
         # recreate either side of the processor/wire join.
         return unless @admitted.key?(key)

@@ -67,7 +67,9 @@ These are fixed inputs to this plan.
    done.
 2. **Hardening split.** #354 (header list size) and #356 (header validation)
    ship now on the current stack, in units an owned engine can reuse. #359
-   (reset budget) and #357 (body deadline) wait for the owned engine. #353
+   (reset budget) and #357 (body deadline) wait for the owned engine. #357 has
+   since been built for both engines: `ServerSession` owns its timer, and
+   today's engine needed no change of its connection or stream state. #353
    (reader fairness) and #352 (client consolidation) finish on the current
    stack. All four have merged: #352 (`e97c34c`), #356's fix (PR #366,
    `1f5eaee`), #354's fix (PR #369, `2f09b26`) and #353's fix (PR #368,
@@ -1178,7 +1180,7 @@ supplies it.
 | PRIORITY, PRIORITY_UPDATE, SETTINGS and unknown-frame floods | Scheduling checkpoint only; measured in the probe lane | No count limit found in the references read for this plan | Reader | report F1 |
 | WINDOW_UPDATE | Zero increment is `PROTOCOL_ERROR`; overflow past 2^31-1 is `FLOW_CONTROL_ERROR` | RFC 9113 §6.9, §6.9.1 | Reader | existing in protocol-http2, rebuilt. The report's zero-increment finding (F10) came from a probe that ignored x/net's refusal to write a zero increment |
 | Request body progress | `request_body_timeout: 60` per wait (unchanged) | No per-read bound in Go | Stream input timer | existing |
-| Request body total | Opt-in `request_body_deadline:`, default nil, from HEADERS to END_STREAM, for unary input (unary, server-streaming and fallback requests); releases the slot | net/http `ReadTimeout`, off by default; grpc-go none | Stream input timer on the session clock | #357 (owned engine) |
+| Request body total | Opt-in `request_body_deadline:`, default nil, from HEADERS to END_STREAM, for unary input (unary, server-streaming and fallback requests); releases the slot | net/http `ReadTimeout`, off by default; grpc-go none | `ServerSession`, a timer on the session clock, for both engines | #357 (built, both engines) |
 | Response credit | `response_body_timeout: 60` per wait for unary and client-streaming responses; streaming responses exempt | Go: no credit bound | Egress credit wait | existing (#156, #350) |
 | Frame write | `frame_write_timeout: 60`, renewed by TCP_INFO progress | Go `WriteByteTimeout` off | `WriteWatchdog` (unchanged) | existing |
 | Idle and handshake | `idle_timeout: 60`, `handshake_timeout: 10` | grpc-go: idle infinite, handshake 120 s | `ServerSession`, `ServerUpkeep` (unchanged) | existing |
@@ -1221,10 +1223,11 @@ them:
 | Message size | `request_limit` and `request_wire_limit`, 4 MiB by default (`Protocol::DEFAULT_LIMIT`) | `ConnectRPC::Server` (`lib/connectrpc/server.rb:11-12`) |
 | Rack fallback | Owns its own body handling; the engine only delivers it | The application's Rack stack |
 
-Until the owned engine is the default, #359 and #357 are not on the current
-stack, so the rapid-reset CPU cost after #353 and the slow-body slot exhaustion
-(hardening report F2 residue and F4) stay open. That is decision 2's
-trade-off, recorded under [risks](#risks).
+Until the owned engine is the default, #359 is not on the current stack, so the
+rapid-reset CPU cost after #353 (hardening report F2 residue) stays open. That
+is decision 2's trade-off, recorded under [risks](#risks). On both engines, an
+operator can end the slow-body slot exhaustion (F4) with
+`request_body_deadline`, except on client-streaming and bidi routes.
 
 ### D6. What is reused, and what it needs
 
@@ -2867,7 +2870,8 @@ behind the seam.
 ### Phase 3: hardening on the owned engine
 
 - **Scope:** #359's budgets, with the early-reset counter's definition and
-  limit settled from its burst and delayed-dispatch specs; #357's deadline;
+  limit settled from its burst and delayed-dispatch specs; #357's deadline,
+  which is built in `ServerSession` and so runs on both engines;
   the decision on empty and small DATA budgets, from measurements; the
   `async:hardening` lane (#360) run on both engines.
 - **Evidence:** the probe matrix under both gate configurations, on both
@@ -3001,11 +3005,12 @@ or to notify. The deleted adapter stays recoverable from the phase 5 and phase
   phase 4 on. Upstream protocol-http2 fixes stop reaching the engine; the
   project watches protocol-http2's changelog, h2 and nghttp2 advisories and
   new HTTP/2 CVEs instead.
-- **Exposure window.** #357 and #359 wait for the owned engine (decision 2),
-  so the current stack keeps the slow-body slot exhaustion and the post-#353
-  rapid-reset CPU cost until the server flip. The interim mitigation is the
-  deployment advice #360 documents (TLS or mTLS in the server, lower
-  `max_concurrent_streams`, several processes).
+- **Exposure window.** #359 waits for the owned engine (decision 2), so the
+  current stack keeps the post-#353 rapid-reset CPU cost until the server flip.
+  The interim mitigation is the deployment advice #360 documents (TLS or mTLS in
+  the server, lower `max_concurrent_streams`, several processes). The slow-body
+  slot exhaustion no longer waits: #357's `request_body_deadline` works on both
+  engines, but only where an operator sets it.
 - **Parity drift.** Behaviour the specs do not pin can change silently. The
   phase 0b spec move and running every suite on both engines limit that, and
   the gate needs every suite to pass on the owned engine.

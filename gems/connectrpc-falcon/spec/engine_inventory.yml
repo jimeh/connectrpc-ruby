@@ -136,6 +136,12 @@ files:
       - { match: "/over h2\\z/", role: server, peer: async-http, engine: any }
   rejected_input_owner_spec.rb: { role: none, peer: none, engine: none }
   rejected_input_spec.rb: { role: none, peer: none, engine: none }
+  request_body_deadline_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "bounds HTTP/2 bodies too", role: server, peer: raw, engine: any }
   resource_retirement_spec.rb:
     role: none
     peer: none

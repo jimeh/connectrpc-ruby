@@ -584,6 +584,8 @@ module ConnectRPC
 
             def bound_progress(_clock, seconds) = @timeout = seconds
             def empty? = @stream.nil? && !@error
+            # Until its end was read, it failed or it was closed.
+            def pending? = !@stream.nil?
 
             def read
               raise @error if @error
@@ -688,6 +690,11 @@ module ConnectRPC
             def bound_output(_clock, seconds) = @output_timeout = seconds
             def reclaim_input(_amount) = nil
             def input_stalled = @engine.reset(CODES::CANCEL)
+            def input_pending? = !@closed && !@request_ended && !!@input&.pending?
+
+            def expire_input
+              stall_input("HTTP/2 request body did not end within request_body_deadline") if input_pending?
+            end
 
             def finish_input(_input, error)
               @input_closed = error.nil?
@@ -737,11 +744,7 @@ module ConnectRPC
               trailers unless chunk
               chunk
             rescue HTTP2::TimeoutError
-              # First, as the reset runs listeners, which can read the body.
-              error = @input.failed(RequestBodyTimeout.new("HTTP/2 request body made no progress within " \
-                                                           "request_body_timeout"))
-              input_stalled
-              raise error
+              raise stall_input("HTTP/2 request body made no progress within request_body_timeout")
             rescue HTTP2::Error => e
               raise @input.failed(engine_error(e))
             end
@@ -861,6 +864,14 @@ module ConnectRPC
             end
 
             private
+
+            # Fails the body before the reset, which runs listeners that can
+            # read it. Returns the error that its reads raise.
+            def stall_input(message)
+              error = @input.failed(RequestBodyTimeout.new(message))
+              input_stalled
+              error
+            end
 
             # Splits the request's head into pseudo-header fields and the
             # headers that the application gets.

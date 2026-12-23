@@ -46,7 +46,8 @@ module ConnectRPC
         end
       end
 
-      # A server request body made no progress within request_body_timeout.
+      # A server request body made no progress within request_body_timeout, or
+      # did not end within request_body_deadline.
       class RequestBodyTimeout < IOError; end
 
       class Ingress < ::Protocol::HTTP::Body::Writable
@@ -106,26 +107,30 @@ module ConnectRPC
         def progress_timer
           timer = ::Async::Task.new(::Async::Task.current, finished: false) do
             @progress_clock.sleep(@progress_seconds)
-            stalled
+            expire("HTTP/2 request body made no progress within request_body_timeout")
           end
           timer.run
           timer
         end
 
-        # Records the timeout before resetting the stream, so the read raises
-        # RequestBodyTimeout whatever the reset's close does.
-        def stalled
-          stream = @stream
-          return unless stream
+        private :progress_timer
 
-          @error ||= RequestBodyTimeout.new("HTTP/2 request body made no progress within request_body_timeout")
-          stream.input_stalled
+        # Whether the body can still grow: it has not ended or failed, and the
+        # application has not closed it.
+        def pending? = !@stream.nil? && !@error && !@queue.closed?
+
+        # Ends a pending body with RequestBodyTimeout and its stream with
+        # CANCEL. Records the error before resetting the stream, so every read
+        # raises it whatever the reset's close does.
+        def expire(message)
+          return unless pending?
+
+          @error = RequestBodyTimeout.new(message)
+          @stream.input_stalled
           @retained = 0
           @queue.clear
           @queue.close
         end
-
-        private :progress_timer, :stalled
 
         # A normal producer EOF preserves preceding data. A failed producer
         # releases it immediately, and both paths detach the retired stream.

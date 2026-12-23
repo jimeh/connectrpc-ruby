@@ -428,13 +428,14 @@ RSpec.describe "bench hardening probes" do
     end
 
     it "records a measured probe, what ran it and its conditions, and leaves no TERM-ignoring worker" do
-      runner, (environment, probe, supervisor) = run(host: { "plant" => "worker" })
+      host = { "plant" => "worker", "options" => { "future_limit" => 1 } }
+      runner, (environment, probe, supervisor) = run(host: host)
       expect(environment).to include("type" => "run_environment", "revision" => be_a(String))
       expect(probe).to include("type" => "probe", "verdict" => "pass", "engine" => "upstream",
                                "h2_engine" => { probe["stats"].keys.first => {
                                  "client" => "upstream", "server" => "upstream"
                                } },
-                               "unsupported_options" => include("request_body_deadline" => 30),
+                               "unsupported_options" => { "future_limit" => 1 },
                                "load_average" => be_an(Array))
       pid, stats = probe.fetch("stats").first
       expect(stats).to include("control_queue_max" => 1)
@@ -442,7 +443,7 @@ RSpec.describe "bench hardening probes" do
       expect(supervisor).to include("type" => "supervisor", "status" => "complete")
       expect(runner).to be_measured
       summary = Bench::Hardening::Summary.render(runner.results_path)
-      expect(summary).to include("| idle-sockets | pass |", "`request_body_deadline`", "observed: upstream")
+      expect(summary).to include("| idle-sockets | pass |", "`future_limit`", "observed: upstream")
     end
 
     it "stops a hung side, names it, and goes on" do
