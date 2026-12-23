@@ -118,6 +118,9 @@ module EngineProbe
 
       def intercept(object, &) = object.extend(Module.new(&))
 
+      # The frames of one write.
+      def frames(written) = written.is_a?(Array) ? written : [written]
+
       private
 
       def request(socket)
@@ -244,16 +247,18 @@ module EngineProbe
       end
 
       # Control frames as well as DATA, inside the write guard. A header block
-      # passes unseen, as on upstream. The block runs where the engine writes
+      # passes unseen, as on upstream, also one that shares the write of a DATA
+      # frame. The block runs where the engine writes
       # to the transport, so what it raises fails the frame as a socket's
       # error would. Unlike upstream's, a write it holds counts against the
       # write timeout, and the stream's observer has already seen the frame.
       def around_frame(&block)
         Owned.intercept(transport) do
           define_method(:write) do |frame|
-            next super(frame) if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
+            seen = Owned.frames(frame).find { |one| !one.is_a?(::Protocol::HTTP2::HeadersFrame) }
+            next super(frame) unless seen
 
-            block.call(frame, -> { super(frame) })
+            block.call(seen, -> { super(frame) })
           end
         end
       end
@@ -263,7 +268,18 @@ module EngineProbe
       def around_keepalive_ping(&) = around(:send_ping, &)
 
       def after_flush(&block)
-        Owned.intercept(transport) { define_method(:write) { |frame| super(frame).tap { block.call(frame) } } }
+        Owned.intercept(transport) do
+          define_method(:write) do |frame|
+            super(frame).tap { Owned.frames(frame).each { |one| block.call(one) } }
+          end
+        end
+      end
+
+      # The frames of each write, before it.
+      def on_write(&block)
+        Owned.intercept(transport) do
+          define_method(:write) { |frame| block.call(Owned.frames(frame)).then { super(frame) } }
+        end
       end
 
       def around_read(&block)
@@ -480,9 +496,15 @@ module EngineProbe
       end
 
       # The response body's end: END_STREAM, trailers, or the reset of a body
-      # that failed, which follows its close as on upstream.
+      # that failed, which follows its close as on upstream. The last content is
+      # part of the end when they share a write.
       def around_finish(&block)
         hook_engine do
+          define_method(:write) do |bytes, trailers: nil, **options|
+            next super(bytes, **options) unless trailers
+
+            block.call(-> { super(bytes, trailers: trailers, **options) })
+          end
           define_method(:close_write) { block.call(-> { super() }) }
           define_method(:write_trailers) { |fields| block.call(-> { super(fields) }) }
         end
@@ -511,6 +533,10 @@ module EngineProbe
             blocks << fields
             nil
           end
+          define_method(:write) do |_bytes, head: nil, trailers: nil, **|
+            blocks.push(*[head, trailers].compact)
+            nil
+          end
         end
         blocks
       end
@@ -519,9 +545,9 @@ module EngineProbe
       # with. A write that loses the credit to a sibling waits unseen.
       def on_credit_wait(&block)
         hook_engine do
-          define_method(:write_data) do |*arguments|
-            block.call unless model.send_credit?(@state) || !@state.sending?
-            super(*arguments)
+          define_method(:write_next) do |delivery, timeout|
+            block.call unless delivery.free? || model.send_credit?(@state) || !@state.sending?
+            super(delivery, timeout)
           end
         end
       end
@@ -555,7 +581,9 @@ module EngineProbe
         target = @stream.engine
         Owned.intercept(engine) do
           define_method(:write_frame) do |frame, stream|
-            super(frame, stream).tap { block.call(frame) if stream.equal?(target) && frame.is_a?(type) }
+            super(frame, stream).tap do
+              Owned.frames(frame).each { |one| block.call(one) if one.is_a?(type) } if stream.equal?(target)
+            end
           end
         end
       end

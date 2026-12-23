@@ -62,6 +62,8 @@ RSpec.describe "Output finishing inside the retirement window" do
   def server_output(host, failure)
     resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
     stream = engine_probe(resource.connection).streams.first
+    # The handler can go on before the response starts.
+    wait_until(Async::Task.current, "the output task") { stream_probe(stream).output_task }
     output = stream_probe(stream).output_task
     expect(output).not_to be_finished
     # Wake the output task with a body failure; it runs once the caller yields.

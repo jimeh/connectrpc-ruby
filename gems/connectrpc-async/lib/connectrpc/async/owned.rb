@@ -766,7 +766,10 @@ module ConnectRPC
               end
 
               trailer = response.headers.trailer!
-              start_response(fields + Owned.fields(header), false)
+              fields += Owned.fields(header)
+              return respond_whole(fields, body, trailer) if complete?(body)
+
+              start_response(fields, false)
               return close_on_worker { body.close(unsent_error) } if @closed
 
               run_output(body, trailer)
@@ -904,13 +907,23 @@ module ConnectRPC
             def start_response(fields, ended)
               write_head(fields, ended)
             rescue StandardError
-              raise unless @closed && %i[peer_reset local_reset].include?(@engine.outcome.result)
+              raise unless reset?
             end
+
+            def reset? = @closed && %i[peer_reset local_reset].include?(@engine.outcome.result)
 
             # Once END_STREAM is written and the application has closed the
             # request, the client need not send the rest of it.
             def reset_if_finished
               @engine.reset(CODES::NO_ERROR) if @input_closed && @engine.outcome.end_written?
+            end
+
+            # Writes a response of which nothing is still to come, its head with the
+            # content, without an output task.
+            def respond_whole(fields, body, trailer)
+              check_writable
+              check_grpc(fields)
+              close_on_worker { output(body, trailer, fields) }
             end
 
             def close_on_worker(&)
@@ -929,12 +942,15 @@ module ConnectRPC
 
             # A body that fails closes with its failure before the stream is reset.
             # One that ends closes after END_STREAM, and learns whether that was
-            # written.
-            def output(body, trailer)
-              while (chunk = body.read)
-                write(chunk)
-              end
+            # written. `head` is a response head that is still to be written, for a
+            # complete body.
+            def output(body, trailer, head = nil)
+              ended = write_body(body, trailer, head)
             rescue Exception => e # rubocop:disable Lint/RescueException -- a body cut short never ends the response
+              # The write of the last content can fail as the one of END_STREAM, too.
+              return finish_body(body) { raise e } if @engine.outcome.result == :complete
+              return finish_body(body) if head && unstarted?(e)
+
               begin
                 # A reset that came before, the output's own included, has ended the
                 # output already, so its stop, which may still be queued, must not
@@ -947,13 +963,49 @@ module ConnectRPC
               end
               raise
             else
-              finish_body(body, trailer)
+              finish_body(body) { write_end(Owned.fields(trailer)) unless ended }
               nil
             end
 
-            # An escape of the END_STREAM write wins over one of the close.
-            def finish_body(body, trailer)
-              write_end(Owned.fields(trailer))
+            # Whether nothing of the body is still to come, and no error either. Its
+            # last chunk can then share a write with what ends the response. Any
+            # other chunk is written at once, as the next one may take long.
+            def complete?(body) = body.respond_to?(:rpc_complete?) && body.rpc_complete?
+
+            # Returns whether that ended the response, too.
+            def write_body(body, trailer, head) # rubocop:disable Naming/PredicateMethod
+              chunk = body.read
+              while chunk && !complete?(body)
+                write(chunk)
+                chunk = body.read
+              end
+              return false unless chunk || head
+
+              while (following = body.read)
+                write(chunk, head: head)
+                head = nil
+                chunk = following
+              end
+              write_last(chunk || "", Owned.fields(trailer), head)
+              true
+            end
+
+            def write_last(chunk, trailers, head)
+              check_grpc(trailers)
+              write(chunk, head: head, trailers: trailers)
+              reset_if_finished
+            end
+
+            # Whether `error` came from a stream that closed before its response
+            # started, which is no failure of the response.
+            def unstarted?(error)
+              error.is_a?(StandardError) && !@engine.head_sent? && reset?
+            end
+
+            # Closes the body after the block, which ends the response. An escape of
+            # the block wins over one of the close.
+            def finish_body(body)
+              yield if block_given?
             rescue Exception => e # rubocop:disable Lint/RescueException -- the body still closes before it propagates
               failure = e
               raise
@@ -968,18 +1020,21 @@ module ConnectRPC
             end
 
             def close_body(body, error)
-              @closing.resolve(true)
+              @closing&.resolve(true)
               body.close(error)
             end
 
-            def write(chunk)
+            def write(chunk, **)
               check_writable
-              @engine.write(chunk, timeout: @output_timeout)
+              @engine.write(chunk, timeout: @output_timeout, **)
             rescue HTTP2::TimeoutError
               @engine.reset(CODES::CANCEL)
               raise ResponseBodyTimeout, "HTTP/2 response body received no flow-control credit within " \
                                          "response_body_timeout"
             rescue HTTP2::Error => e
+              # As in `write_end`, for the write that ends the response.
+              return if @engine.outcome.result == :complete && @connection.ended_by_retirement?
+
               raise engine_error(e)
             end
 

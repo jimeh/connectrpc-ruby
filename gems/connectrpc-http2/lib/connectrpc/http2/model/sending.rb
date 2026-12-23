@@ -29,12 +29,7 @@ module ConnectRPC
 
           size = data_size(stream, rest) or return
           end_stream &&= size == rest
-          bytes = bytes.byteslice(offset, size)
-          @send_window -= size
-          stream.send_data(size)
-          frame = ::Protocol::HTTP2::DataFrame.new(stream.id, end_stream ? ::Protocol::HTTP2::END_STREAM : 0,
-                                                   ::Protocol::HTTP2::DataFrame::TYPE, size, bytes)
-          committed(stream, frame)
+          frame = committed(stream, data_frame(stream, bytes.byteslice(offset, size), end_stream))
           end_outgoing(stream) if end_stream
           frame
         end
@@ -44,7 +39,7 @@ module ConnectRPC
         # size update, which peers built on protocol-hpack reject.
         def commit_trailers(stream, fields)
           check_sending(stream, 0, true)
-          raise StateError, "A CONNECT tunnel has no trailers" if stream.outgoing.phase == :tunnel
+          check_untunnelled(stream.outgoing)
           return commit_data(stream, "", end_stream: true) if fields.empty?
           raise ArgumentError, "Invalid trailers" unless Fields.trailers?(fields, strict: true)
 
@@ -53,13 +48,40 @@ module ConnectRPC
           frame
         end
 
+        # The Delivery of a response's final head, if given, then `bytes`, and then
+        # what ends the stream, if it ends. Raises for what the stream does not
+        # take now, all of it, and sends nothing.
+        def deliver(stream, bytes, head: nil, trailers: nil, end_stream: false)
+          message = response_message(stream, head) if head
+          delivery = Delivery.new(head, message, bytes, trailers, end_stream)
+          check_delivery(stream, delivery)
+          if trailers&.any? && !Fields.trailers?(delivery.trailers, strict: true)
+            raise ArgumentError, "Invalid trailers"
+          end
+
+          delivery
+        end
+
+        # The delivery's next frames, for one write: its head, one DATA frame of
+        # the size that `commit_data` would give it, and its trailers once that has
+        # the last byte. nil when the windows allow none.
+        def commit_delivery(stream, delivery)
+          check_delivery(stream, delivery)
+          size = data_size(stream, delivery.rest)
+          return unless size || delivery.message
+
+          ended = delivery.ended? && size == delivery.rest
+          frames = committed(stream, delivery_frames(stream, delivery, size || 0, ended))
+          end_outgoing(stream) if ended
+          frames
+        end
+
         # Raises StateError unless the stream takes `size` bytes of content now,
         # the last of it if `ended`.
         def check_sending(stream, size, ended)
           raise StateError, "The stream does not accept content now" unless stream.sending?
-          return if stream.outgoing.accepts?(size, ended)
 
-          raise StateError, "Content does not match its content-length"
+          check_length(stream.outgoing, size, ended)
         end
 
         # Whether `commit_data` with content could return a frame now.
@@ -68,6 +90,74 @@ module ConnectRPC
         end
 
         private
+
+        def check_delivery(stream, delivery)
+          message = delivery.message
+          if message
+            check_head_unsent(stream)
+            check_length(message, delivery.rest, delivery.ended?)
+          else
+            check_sending(stream, delivery.rest, delivery.ended?)
+          end
+          check_untunnelled(message || stream.outgoing) if delivery.trailers
+        end
+
+        def delivery_frames(stream, delivery, size, ended)
+          parts = delivery.parts(size, ended)
+          frames = parts.map { |part| delivery_frame(stream, delivery, part, size, ended && part == parts.last) }
+          delivery.finish if ended
+          frames
+        end
+
+        def delivery_frame(stream, delivery, part, size, last)
+          case part
+          when :head
+            apply_response(stream, delivery.message)
+            delivery.head_sent
+            headers_frame(stream.id, delivery.head, last)
+          when :content then data_frame(stream, delivery.take(size), last)
+          when :trailers then headers_frame(stream.id, delivery.trailers, last)
+          end
+        end
+
+        def data_frame(stream, bytes, ended)
+          size = bytes.bytesize
+          @send_window -= size
+          stream.send_data(size)
+          ::Protocol::HTTP2::DataFrame.new(stream.id, ended ? ::Protocol::HTTP2::END_STREAM : 0,
+                                           ::Protocol::HTTP2::DataFrame::TYPE, size, bytes)
+        end
+
+        def check_untunnelled(message)
+          raise StateError, "A CONNECT tunnel has no trailers" if message.phase == :tunnel
+        end
+
+        def check_length(message, size, ended)
+          raise StateError, "Content does not match its content-length" unless message.accepts?(size, ended)
+        end
+
+        def check_head_unsent(stream)
+          return if !stream.closed? && stream.outgoing.phase == :head
+
+          raise StateError, "The final response head was already sent, or the stream is closed"
+        end
+
+        # The message that a final response head starts.
+        def response_message(stream, fields)
+          head = response_head(fields)
+          raise ArgumentError, "An interim response has no content" if head.interim?
+
+          Message.start(head, stream.request_method)
+        end
+
+        def response_head(fields)
+          Fields.response(fields, strict: true) or raise ArgumentError, "Invalid response fields"
+        end
+
+        def apply_response(stream, message)
+          stream.tunnel! if message.phase == :tunnel
+          stream.send_head(message)
+        end
 
         # How much of `rest` bytes can go in one frame, or nil if none can yet.
         # Read when the frame is committed, so the peer's last SETTINGS count.
@@ -92,17 +182,13 @@ module ConnectRPC
           @reserved.delete(stream)
           open_stream(stream, @next_id, head)
           @next_id += 2
-          send_head(stream, message, fields, ended)
+          stream.send_head(message)
+          send_head(stream, fields, ended)
         end
 
         def commit_response(stream, fields, ended)
-          unless !stream.closed? && stream.outgoing.phase == :head
-            raise StateError, "The final response head was already sent, or the stream is closed"
-          end
-
-          head = Fields.response(fields, strict: true)
-          raise ArgumentError, "Invalid response fields" unless head
-
+          check_head_unsent(stream)
+          head = response_head(fields)
           if head.interim?
             raise ArgumentError, "An interim response cannot end the stream" if ended
 
@@ -110,8 +196,8 @@ module ConnectRPC
           end
 
           message = start_message(head, stream.request_method, ended)
-          stream.tunnel! if message.phase == :tunnel
-          send_head(stream, message, fields, ended)
+          apply_response(stream, message)
+          send_head(stream, fields, ended)
         end
 
         # A reserved stream already holds a slot, but the peer may have lowered
@@ -128,8 +214,7 @@ module ConnectRPC
 
         def start_message(head, method, ended)
           message = Message.start(head, method)
-          raise StateError, "Content does not match its content-length" unless !ended || message.accepts?(0, true)
-
+          check_length(message, 0, true) if ended
           message
         end
 
@@ -140,8 +225,7 @@ module ConnectRPC
           @records[id] = stream
         end
 
-        def send_head(stream, message, fields, ended)
-          stream.send_head(message)
+        def send_head(stream, fields, ended)
           frame = committed(stream, headers_frame(stream.id, fields, ended))
           end_outgoing(stream) if ended
           frame

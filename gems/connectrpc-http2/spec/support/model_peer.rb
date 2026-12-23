@@ -103,9 +103,10 @@ class ModelPeer
     @streams[stream.id] = stream
   end
 
-  # Hands a frame of the model to its peer: described, then completed.
+  # Hands a frame of the model, or the frames of one write, to its peer:
+  # described, then completed.
   def write(frame)
-    described = frame && describe(frame)
+    described = frame.is_a?(Array) ? frame.map { |one| describe(one) } : frame && describe(frame)
     @model.complete(frame) if frame
     described
   end

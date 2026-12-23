@@ -595,6 +595,10 @@ Each frame passes five points, and each effect belongs to one of them:
 | Handoff | `Framer#write_frame`, then `flush` | Wire-visible once flushed. A raise fails the connection and records `write_failed` |
 | Complete | The flush returns; the control writer resolves the frame's promise | Delivery facts (END_STREAM written) and drain progress |
 
+Frames of one stream that are ready together, a head, a DATA frame and trailers,
+pass commit, handoff and completion as one: see
+[D4](#d4-flow-control-and-write-scheduling).
+
 The control queue and the stream writers are two lines into one guard, so
 queueing a control frame does not fix its place on the wire. Each family
 therefore says what is decided when queued and what waits for publication, as
@@ -920,9 +924,10 @@ the reader applies them, and writers only read windows under the guard.
 
 **Write scheduling stays the single FIFO frame guard.** One `Async::Semaphore`
 serializes frame writes, as `Connection#synchronize` does
-(`connection.rb:304-331`); a writer holds it for one frame (at most 256 KiB of
-DATA, or less if the peer's frame size is smaller, or one header block), so
-control frames interleave at frame boundaries. The control writer keeps its
+(`connection.rb:304-331`); a writer holds it for one write: one header block, or
+one DATA frame (at most 256 KiB, or less if the peer's frame size is smaller) with
+the head and the trailers of its own stream that go with it. So control frames and
+siblings interleave between writes. The control writer keeps its
 queue bound and deadlines (`ControlWriter`, `server_upkeep.rb:33-140`) and
 gains a client instance in phase 6, replacing
 `ClientConnection#write_receive_windows`. A dedicated writer task per
@@ -996,7 +1001,7 @@ What the cap costs is memory and time while a peer does not read:
 
 - A connection whose write is blocked holds the frame's slice and the output buffer,
   whose capacity Ruby doubles as it grows: about 770 KiB, and about 1.3 MiB with
-  TLS, where OpenSSL's Ruby code has a copy. It is one frame for each connection.
+  TLS, where OpenSSL's Ruby code has a copy. It is one write for each connection.
   Today's engine holds the peer's whole frame size in the same way.
 - A cancel that comes after a frame is committed waits for up to 256 KiB to reach
   the socket.
@@ -1048,20 +1053,91 @@ no waiter misses its wake-up.
 
 What is left to try, by what it could give:
 
-- Write a response's last DATA with its trailers, as grpc-go's buffered writer can:
-  one write and one turn of the guard less of about four per call, so probably the
-  most, but only for gRPC. It changes when a peer sees the content, and today's
-  engine does not do it.
+- Write a response's last DATA with its trailers. Built since, with its head as
+  well: see [below](#one-write-for-a-response).
 - Write the control frames that are queued together in one turn of the guard: 1.5 to
-  2 points. It gives up the rule that one turn is one frame, which the watchdog and
-  the handling of a failed write rely on.
+  2 points. Each of them has a deadline and a settlement of its own, which the
+  watchdog and the handling of a failed write rely on.
 - Probe less often once the windows no longer grow: 1 to 2 points, but it departs
   from grpc-go's rule.
 - Let the adapter stop counting at the first open stream: about 1 point. Built
   since, in part 2 of [phase 2b](#phases-2a-and-2b-server-parity).
 
-These would probably not close the gap for Connect, so the margin itself may need a
-decision before [phase 4](#phase-4-gono-go-and-the-server-flip).
+The margin stays (Jim, 2026-12-22). What closed the gap is the next section.
+
+#### One write for a response
+
+A gRPC response of one small message was four writes: HEADERS, a DATA frame with
+the envelope's 5-byte prefix, one with its payload, and the trailers. A unary Connect
+response was three: HEADERS, DATA, and an empty DATA frame with END_STREAM. Each was a
+turn of the guard, a write to the socket, and mostly a switch between the handler's
+task and the output's. Now a response that is ready is one write, as grpc-go's
+`loopyWriter` puts what is queued into one flush.
+
+**The rule:** content waits for nothing. It shares a write with what ends the
+response only if the RPC has already ended, without an error, when the output takes the
+content from the body. The head shares it too if that was so before the head was
+written. The adapter asks the response's body (`rpc_complete?`), and only the bodies of
+RPCs answer: a fallback application's content may come from anywhere, so its frames go
+out as before. A handler that sends a message and then waits has the message delivered
+first, and so does one whose application still works after it, or fails then.
+
+It is decided once for each chunk. If the RPC ends while its last content waits for
+credit or for its turn, the end is a write of its own, as before. Deciding again would
+need a callback from inside the guard, to save one write of a response that a slow peer
+holds up.
+A wrapper around such a body answers for it only if it does no more than observe the
+close, as Falcon's two do. Any other could take long over content that is ready.
+
+- `ServerStream#write` takes `head:` and `trailers:`
+  ([D9](#api-streams-both-roles); Jim, 2026-12-22). With `trailers:` alone a gRPC
+  response would still be two writes.
+- A payload joins its envelope's prefix while that is still queued (`OutputBody`).
+  Core writes them apart, for every transport. It happens on the owned engine only,
+  so today's frames do not change.
+- A response that is ready before its head goes out needs no output task. The
+  dispatch worker writes it.
+
+What this changes of the guarantees, and what it does not:
+
+- **One turn was one frame, and is now one write.** It has at most one DATA frame,
+  with the cap above, and the header blocks of that stream. Siblings and control
+  frames wait for no more content than before, plus those blocks.
+- The write bounds count for the whole write. It ends the connection if it fails, as
+  one frame did, and the stream's outcome then has `end_written?` false.
+- A cancel that comes during the write takes effect once all of it is written. It can
+  no longer come between the last content and the end. Nor can a reset, once the write
+  has begun. Until then either stops the whole of it.
+- **Flow control is the same.** The head needs no credit and does not wait for it.
+  With too little for all of the content, what fits goes out at once, and the end goes
+  with the last part. The time without credit counts as before.
+- What cannot be sent raises before any of it is sent, also trailers that are over
+  gRPC's field limit. Before, the content was sent first.
+- A body still closes after END_STREAM is written, and learns whether it was.
+
+Measured on 2026-12-22 and 23 with 1 KiB messages against the bench's Go driver,
+before and after this change, each against today's engine: CPU time per call and
+calls per second, medians of 20 half-second windows for each engine, taken in turns
+with the host on one CPU. The last column is the interquartile range of CPU time.
+
+| Host, Ruby | Load | Before | After | CPU per call, today's engine and after |
+| --- | --- | --- | --- | --- |
+| Async, 3.4.12 | gRPC, 1 call | +6.7% / -5.6% | -12.8% / +12.3% | 1,095-1,120 and 956-998 us |
+| Async, 3.4.12 | gRPC, 1 call, TLS | +5.9% / -4.4% | -12.1% / +11.0% | 1,163-1,191 and 1,005-1,053 us |
+| Async, 3.4.12 | gRPC, 64 calls | +5.6% / -4.8% | -15.7% / +18.3% | 897-919 and 758-787 us |
+| Async, 3.4.12 | gRPC, 64 calls, TLS | +6.3% / -6.3% | -16.7% / +19.9% | 972-1,014 and 816-848 us |
+| Async, 4.0.9 | gRPC, 1 call | +6.6% / -4.2% | -10.8% / +10.8% | 1,062-1,099 and 937-966 us |
+| Async, 4.0.9 | gRPC, 64 calls | +8.0% / -7.3% | -17.6% / +20.9% | 884-913 and 728-759 us |
+| Falcon, 3.4.12 | gRPC, 64 calls | +8.0% / -7.9% | -14.5% / +16.4% | 949-971 and 807-850 us |
+| Async, 3.4.12 | Connect, 1 call | +7.1% / -4.6% | 0.0% / -1.2% | 737-768 and 741-772 us |
+| Async, 3.4.12 | Connect, 64 calls | +6.0% / -5.7% | -6.8% / +6.9% | 628-650 and 579-607 us |
+
+These are not the gate's settings, whose comparison is still to be run. gRPC-Web,
+streams of many messages and memory were not measured. With 64 KiB messages and 16
+calls the machine was busy: gRPC was within 3% of today's engine, and Connect 5% to
+10% ahead. What a gRPC call at 64 calls costs on the Async host went from 4.06
+socket writes to 1.06, from 8.6 fiber switches to 4.2, and from 9,540 objects to
+8,300.
 
 ### D5. The hardening policy set
 
@@ -1643,7 +1719,8 @@ Connection and stream classes are specified only, without stubs.
 | `read(timeout: nil)` | yes | Up to 16 KiB, nil at the end of content. Returns stream credit for what it hands out |
 | `trailers` | no | nil when there were none. `StateError` until the peer's END_STREAM has arrived |
 | `write_headers(fields, end_stream: false)` | yes | Server: interim heads (not 101), then one final head |
-| `write(bytes, end_stream: false, timeout: nil)` | yes | Returns once every byte is handed to the socket. The timer runs from the first wait without credit until a frame is admitted |
+| `write(bytes, head: nil, trailers: nil, end_stream: false, timeout: nil)` | yes | Returns once every byte is handed to the socket. The timer runs from the first wait without credit until a frame is admitted. Server: `head` is the final head, sent before `bytes`, and `trailers` end the response after them, each in one write with the DATA frame next to it (Jim, 2026-12-22) |
+| `head_sent?` | no | Server: the final head was committed |
 | `write_trailers(fields)`, `close_write` | yes | End our side. No trailers in a CONNECT tunnel |
 | `close_read` | no | Discards unread and future content and returns its stream credit while the peer can still send |
 | `reset(code = CANCEL)` | no | Closes now and queues RST_STREAM. Returns whether this call decided it. Sends nothing without an id. `REFUSED_STREAM` raises `ArgumentError` once `accept` returned the stream (section 8.7) |
@@ -1808,7 +1885,7 @@ the others still run, then the connection fails once with `INTERNAL_ERROR`.
 
 #### API: cancellation and errors
 
-- `Task#cancel` on a writing task stops before the next frame or finishes the
+- `Task#cancel` on a writing task stops before the next write or finishes the
   current one. `Async::Task#with_timeout` raises into the fiber and is not
   deferred, so around a write it can cut a frame and fail the connection. Use
   `timeout:`, or cancel a child task.
@@ -2588,7 +2665,7 @@ behind the seam.
       DATA and then the reset. Today sends the content as it is, with END_STREAM.
       Such a response is malformed (RFC 9113 section 8.1.1). Go's HTTP/2 server
       refuses content past the length in `Write`, and does not check a short end.
-      Kept until Jim decides.
+      The owned engine keeps this (Jim, 2026-12-22).
 - **2b, part 3 (built): rejected and malformed requests, gRPC-Web, Falcon and CI.**
   - Falcon needed no change in its own code: its HTTP/2 connections run on the
     `ServerSession` it shares with Async, and so on the owned adapter. Its HTTP/1
@@ -2632,6 +2709,18 @@ behind the seam.
       dropped if the client resets its stream. What bounds them is the engine's limit
       on control frames that wait (`Limits#control_frames`, 1,024), which ends the
       connection. Today each one holds a stream and a worker until it is written.
+- **After part 3 (built): [one write for a response](#one-write-for-a-response).**
+  Client-visible or application-visible differences from today's engine, for RPCs only:
+  - The frames of a response are fewer, and arrive together: an envelope's prefix and
+    a payload of up to 16,379 bytes are one DATA frame (not in gRPC-Web's text form,
+    which encodes each), and so can two empty messages be. The last DATA frame of a
+    response without trailers has END_STREAM, where today an empty one follows it.
+  - The handler can go on sooner after its first message, before the response has
+    started. Still at most one fragment of up to 16 KiB waits, now with a whole small
+    message where it was only the prefix.
+  - A response whose trailers cannot be sent, because an application's are over
+    gRPC's field limit, is reset without its last content, and without its head if
+    all of it was ready. Today the content goes out before the reset.
 - **Evidence** (2026-12-22, Ruby 3.4.12 and 4.0.9): the full Async and Falcon
   suites on both engines, including the #350 timer cases
   (`server_data_credit_spec.rb`) and its retirement example. On owned, h2spec,

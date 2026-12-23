@@ -10,6 +10,7 @@ require_relative "control_queue"
 require_relative "frame_rules"
 require_relative "receiving"
 require_relative "connection_frames"
+require_relative "delivery"
 require_relative "sending"
 
 module ConnectRPC
@@ -253,13 +254,15 @@ module ConnectRPC
         # have to reach the wire before this one.
         def publish = @control.take
 
-        # `frame` was written and flushed.
+        # `frame` was written and flushed. It is what `publish` or a `commit_`
+        # method returned: a frame, or the frames of one write.
         def complete(frame)
-          return if !frame.is_a?(::Protocol::HTTP2::DataFrame) && @control.complete(frame)
+          stream = take_committed(frame)
+          return @control.complete(frame) unless stream
 
-          stream = take_committed(frame) or return
-          stream.record.head_written = true if frame.is_a?(::Protocol::HTTP2::HeadersFrame)
-          stream.record.end_written = true if frame.flag_set?(::Protocol::HTTP2::END_STREAM)
+          frames = frame.is_a?(Array) ? frame : [frame]
+          stream.record.head_written = true if frames.first.is_a?(::Protocol::HTTP2::HeadersFrame)
+          stream.record.end_written = true if frames.last.flag_set?(::Protocol::HTTP2::END_STREAM)
           settle_frame(stream)
         end
 

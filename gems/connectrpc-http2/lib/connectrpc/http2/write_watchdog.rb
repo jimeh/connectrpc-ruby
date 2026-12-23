@@ -4,8 +4,8 @@ module ConnectRPC
   module HTTP2
     # Bounds how long a frame may take to reach the socket. Internal.
     #
-    # There are up to three bounds: for writing one frame of a stream, for writing
-    # one control frame, and for a control frame from when it was queued. Starting
+    # There are up to three bounds: for one write of a stream, for writing one
+    # control frame, and for a control frame from when it was queued. Starting
     # or finishing a write, or queueing a frame, only sets a deadline. The tasks
     # that run `watches` serve the connection for its lifetime. Bounds of the same
     # length share one, because a task that sleeps can miss only a deadline that

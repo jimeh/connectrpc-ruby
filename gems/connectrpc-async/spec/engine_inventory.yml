@@ -485,6 +485,12 @@ files:
       - { match: "native preflight rejections on the host's", role: server, peer: async-http }
       - { match: "starts a Connect unary 415 rejection once", role: server, peer: async-http }
       - { match: "starts a Connect unary 405 rejection once", role: server, peer: async-http }
+  response_writes_spec.rb:
+    role: server
+    peer: raw
+    engine: owned
+    except:
+      - { match: "the queued fragment", role: none, peer: none, engine: none }
   retirement_corrections_spec.rb:
     role: both
     peer: own

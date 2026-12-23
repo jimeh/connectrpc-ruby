@@ -71,6 +71,18 @@ first. `headers` is the request's. `write_headers` takes any number of interim
 responses and then the final one. `write_trailers` or `close_write` end the
 response, and so does `end_stream: true` on `write_headers` or `write`.
 
+`write` also takes the final head and the trailers, for a response of which more is
+known than its next bytes. The head goes out with the first DATA frame and the
+trailers with the last, so a small response is one write to the socket, and one call:
+
+```ruby
+stream.write(bytes, head: [[":status", "200"]], trailers: [["x-checksum", "1"]])
+```
+
+The head does not wait for flow-control credit, and the trailers follow the last of
+`bytes`. If the trailers may take a while, send the content first, with a `write` of its
+own. `head_sent?` says whether the final head has gone out, or is being written.
+
 `read` returns up to 16 KiB, or nil at the end of the content. What it returns is
 what the client may send more of, so a block that does not read holds the client
 back. `close_read` drops the rest. `trailers` are known once the request ended.
@@ -128,9 +140,10 @@ raises, the others still run, and then the connection fails with
 ### Cancellation
 
 Cancelling a task that waits in `read`, `write` or `wait` ends the wait and changes
-nothing else. A task that is writing a frame finishes that frame first. Do not put
-`Async::Task#with_timeout` around a `write`: it raises into the middle of a frame,
-and then the whole connection is lost. Use `timeout:`.
+nothing else. A task that is writing a frame finishes that write first, with the head
+or trailers that share it. Do not put `Async::Task#with_timeout` around a `write`: it
+raises into the middle of a frame, and then the whole connection is lost. Use
+`timeout:`.
 
 ### Limits
 
@@ -143,9 +156,9 @@ header list and 64 KiB stream windows by default. `Limits` are local:
   window.
 - `control_frames`, 1,024: how many replies a connection may owe the peer, such as
   PING answers. One more ends it.
-- `frame_write_timeout`, 60 seconds: how long a frame may take to reach the
-  socket. On Linux, a TCP peer that still takes bytes gets the same time again. nil
-  turns it off.
+- `frame_write_timeout`, 60 seconds: how long a frame, with the head or trailers that
+  share its write, may take to reach the socket. On Linux, a TCP peer that still takes
+  bytes gets the same time again. nil turns it off.
 - `control_write_timeout`: the same for one control frame, such as a PING answer or
   a GOAWAY.
 - `control_timeout`: how long a control frame may take from when it was queued,

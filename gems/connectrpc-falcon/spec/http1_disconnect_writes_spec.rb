@@ -24,8 +24,8 @@ RSpec.describe "Falcon HTTP/1.1 response write failures" do
 
   # Records when the native Connect response body closes.
   def observe_output_bodies(probe)
-    allow(AsyncHelpers::INTERNAL::OutputBody).to receive(:new).and_wrap_original do |constructor, *args|
-      constructor.call(*args).tap do |body|
+    allow(AsyncHelpers::INTERNAL::OutputBody).to receive(:new).and_wrap_original do |constructor, **options|
+      constructor.call(**options).tap do |body|
         allow(body).to receive(:close).and_wrap_original do |close, *values|
           probe[:events] << [:body_closed]
           close.call(*values)

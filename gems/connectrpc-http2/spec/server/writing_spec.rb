@@ -239,6 +239,157 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
     end
   end
 
+  describe "a write with a head or trailers" do
+    ok = PeerFrames::OK
+    trailers = [%w[x-sum 1]]
+
+    # Records what each write gives the socket, as the names of its frames.
+    def socket_writes(pair)
+      writes = []
+      pair.io.define_singleton_method(:write) do |bytes|
+        offset = 0
+        types = []
+        while offset < bytes.bytesize
+          types << bytes.getbyte(offset + 3)
+          offset += 9 + "\0#{bytes.byteslice(offset, 3)}".unpack1("N")
+        end
+        writes << types.map { |type| %i[data headers].fetch(type, :other) }
+        super(bytes)
+      end
+      writes
+    end
+
+    def request(pair, id = 1, **)
+      pair.peer.headers(id, **)
+      pair.connection.accept
+    end
+
+    %i[tcp tls].each do |transport|
+      it "sends a whole response in one write to the socket (#{transport})" do
+        reactor do
+          events = RuntimeHelpers::Events.new
+          pair = connect(transport, observer: events)
+          stream = request(pair, end_stream: true)
+          writes = socket_writes(pair)
+          expect(stream.head_sent?).to be(false)
+          stream.write("hello", head: ok, trailers: trailers)
+          expect(stream.head_sent?).to be(true)
+          expect(Array.new(3) { pair.peer.take_one })
+            .to eq([[:headers, 1, ok, false], [:data, 1, "hello", false], [:headers, 1, trailers, true]])
+          expect(writes).to eq([%i[headers data headers]])
+          expect(events.named(:stream_writing).map { |event| event[2] }).to eq([1, 0, 1])
+          expect(stream.wait(timeout: 1)).to have_attributes(result: :complete, end_written?: true, error: nil)
+        end
+      end
+    end
+
+    # The head must not wait for the peer to allow content, and the end is only
+    # known to follow the content once that is all sent.
+    it "sends the head without credit, and the trailers with the last of the content" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 0 })
+        stream = request(pair)
+        writes = socket_writes(pair)
+        writer = task.async { stream.write("0123456789", head: ok, trailers: trailers) }
+        expect(pair.peer.take_one).to eq([:headers, 1, ok, false])
+        expect(pair.connection.writers).to eq([])
+        pair.peer.window_update(1, 4)
+        expect(pair.peer.take_one).to eq([:data, 1, "0123", false])
+        expect([writer.running?, stream.outcome.result]).to eq([true, nil])
+        pair.peer.window_update(1, 6)
+        expect(Array.new(2) { pair.peer.take_one }).to eq([[:data, 1, "456789", false], [:headers, 1, trailers, true]])
+        writer.wait
+        expect(writes).to eq([[:headers], [:data], %i[data headers]])
+      end
+    end
+
+    it "sends what it was given, whatever the caller does with its fields meanwhile" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 1 })
+        stream = request(pair)
+        given = [["x-sum", +"1"]]
+        writer = task.async { stream.write("ab", head: ok, trailers: given) }
+        expect(Array.new(2) { pair.peer.take_one }.last).to eq([:data, 1, "a", false])
+        given.first.last << "2"
+        given << %w[x-late 1]
+        pair.peer.window_update(1, 1)
+        expect(Array.new(2) { pair.peer.take_one }.last).to eq([:headers, 1, trailers, true])
+        writer.wait
+      end
+    end
+
+    it "gives other frames a turn after each 256 KiB of content, and ends with the last of it" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 0x7fff_ffff, 5 => 1_000_000 }, buffer: 16_384)
+        open_windows(pair)
+        stream = request(pair)
+        writer = task.async { stream.write("x" * 400_000, head: ok, trailers: trailers) }
+        await_blocked_write(pair)
+        pair.peer.headers(3)
+        other = pair.connection.accept
+        waiting = task.async { other.write_headers(ok, end_stream: true) }
+        frames = Array.new(5) { pair.peer.take_one }
+        expect(frames.map { |name, id, content, _| [name, id, name == :data ? content.bytesize : content] })
+          .to eq([[:headers, 1, ok], [:data, 1, 262_144], [:headers, 3, ok], [:data, 1, 137_856],
+                  [:headers, 1, trailers]])
+        [writer, waiting].each(&:wait)
+      end
+    end
+
+    it "counts the time without credit, as for other content" do
+      reactor do
+        pair = connect(peer_settings: { 4 => 1 })
+        stream = request(pair)
+        expect { stream.write("ab", head: ok, trailers: trailers, timeout: 0) }.to raise_error(http2::TimeoutError)
+        expect(Array.new(2) { pair.peer.take_one }).to eq([[:headers, 1, ok, false], [:data, 1, "a", false]])
+        # The stream goes on as it was.
+        pair.peer.window_update(1, 1)
+        stream.write("b", trailers: trailers, timeout: 5)
+        expect(Array.new(2) { pair.peer.take_one }).to eq([[:data, 1, "b", false], [:headers, 1, trailers, true]])
+      end
+    end
+
+    it "sends nothing for what the stream does not take" do
+      reactor do
+        pair = connect
+        stream = request(pair)
+        expect { stream.write("x", head: ok, trailers: [%w[:path /]]) }.to raise_error(ArgumentError)
+        expect { stream.write("x", head: [%w[:status 103]]) }.to raise_error(ArgumentError)
+        expect { stream.write("x", trailers: trailers) }.to raise_error(http2::StateError)
+        expect(stream.head_sent?).to be(false)
+        stream.write("x", head: ok, end_stream: true)
+        expect(Array.new(2) { pair.peer.take_one }).to eq([[:headers, 1, ok, false], [:data, 1, "x", true]])
+      end
+    end
+
+    it "takes a tunnel's head and content, but no trailers" do
+      reactor do
+        pair = connect
+        pair.peer.headers(1, PeerFrames::CONNECT)
+        stream = pair.connection.accept
+        expect { stream.write("up", head: ok, trailers: trailers) }.to raise_error(http2::StateError)
+        stream.write("up", head: ok)
+        stream.write("on")
+        expect(Array.new(3) { pair.peer.take_one })
+          .to eq([[:headers, 1, ok, false], [:data, 1, "up", false], [:data, 1, "on", false]])
+      end
+    end
+
+    it "sends no more once the peer resets the stream between two frames of it" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 1 })
+        stream = request(pair)
+        writer = task.async(finished: false) { stream.write("ab", head: ok, trailers: trailers) }
+        expect(Array.new(2) { pair.peer.take_one }.last).to eq([:data, 1, "a", false])
+        pair.peer.rst_stream(1, 8)
+        expect { writer.wait }.to raise_error(http2::StreamError)
+        pair.peer.ping("12345678")
+        expect(pair.peer.take_one).to eq([:ping_ack, "12345678"])
+        expect(stream.outcome).to have_attributes(result: :peer_reset, end_written?: false)
+      end
+    end
+  end
+
   describe "cancelling a writer" do
     it "that waits for credit leaves the stream, its credit and the connection as they were" do
       reactor do |task|
@@ -293,6 +444,24 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
       end
     end
 
+    it "that writes a whole response takes effect once all of it is written" do
+      reactor do |task|
+        pair = connect(peer_settings: { 4 => 0x7fff_ffff, 5 => 1_000_000 }, buffer: 16_384)
+        open_windows(pair)
+        pair.peer.headers(1, end_stream: true)
+        stream = pair.connection.accept
+        writer = task.async(finished: false) do
+          stream.write("x" * 200_000, head: PeerFrames::OK, trailers: [%w[x-sum 1]])
+        end
+        await_blocked_write(pair)
+        writer.cancel
+        expect(writer).to be_running
+        expect(Array.new(3) { pair.peer.take_one }.map(&:first)).to eq(%i[headers data headers])
+        eventually("the cancel") { writer.finished? }
+        expect(stream.wait(timeout: 1)).to have_attributes(result: :complete, end_written?: true, error: nil)
+      end
+    end
+
     it "that is writing cuts the frame when cancelled twice, or when an exception is raised into it" do
       cuts = [
         ->(writer) { 2.times { writer.cancel } },
@@ -317,7 +486,8 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
       "a head" => ->(stream) { stream.write_headers(PeerFrames::OK, end_stream: true) },
       "content" => ->(stream) { stream.write("x", end_stream: true) },
       "trailers" => ->(stream) { stream.write_trailers([%w[x-sum 1]]) },
-      "the end" => :close_write.to_proc
+      "the end" => :close_write.to_proc,
+      "a whole response" => ->(stream) { stream.write("x", head: PeerFrames::OK, trailers: [%w[x-sum 1]]) }
     }
     frames.each do |name, write|
       it "ends the connection, whose HPACK state already has #{name}" do
@@ -326,7 +496,7 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
           pair = connect(observer: events)
           [1, 3].each { |id| pair.peer.headers(id, end_stream: true) }
           stream, other = Array.new(2) { pair.connection.accept }
-          stream.write_headers(PeerFrames::OK) unless name == "a head"
+          stream.write_headers(PeerFrames::OK) unless ["a head", "a whole response"].include?(name)
           events.handlers[:stream_writing] = ->(*) { throw :halt, :caught }
           expect(catch(:halt) { write.call(stream) }).to eq(:caught)
           expect(pair.connection.error&.cause).to be_an(IOError)
@@ -338,15 +508,19 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
   end
 
   describe "the stream's last frame" do
-    # One header block that does not fit into the socket.
-    def blocked_last_frame(task)
+    large = [["x-large", "x" * 400_000]]
+    writes = {
+      "a head" => ->(stream) { stream.write_headers(PeerFrames::OK + large, end_stream: true) },
+      "a whole response" => ->(stream) { stream.write("x", head: PeerFrames::OK, trailers: large) }
+    }
+
+    # One write that does not fit into the socket.
+    def blocked_last_frame(task, write)
       pair = connect(buffer: 16_384)
       pair.peer.headers(1, end_stream: true)
       stream = pair.connection.accept
       stream.on_close { @released = stream.close.nil? }
-      last = task.async(finished: false) do
-        stream.write_headers([*PeerFrames::OK, ["x-large", "x" * 400_000]], end_stream: true)
-      end
+      last = task.async(finished: false) { write.call(stream) }
       await_blocked_write(pair)
       waiting = task.async(finished: false) { stream.wait }
       # The reader's fiber runs on_close, as the writer's is blocked.
@@ -356,21 +530,23 @@ RSpec.describe ConnectRPC::HTTP2::ServerConnection, "writing" do
       [pair, last, waiting]
     end
 
-    it "counts as written although on_close closed the stream while it was blocked" do
-      reactor do |task|
-        pair, last, waiting = blocked_last_frame(task)
-        pair.peer.io.readpartial(65_536) while last.running?
-        expect(waiting.wait).to have_attributes(result: :complete, error: nil, end_written?: true)
+    writes.each do |name, write|
+      it "counts as written although on_close closed the stream while #{name} was blocked" do
+        reactor do |task|
+          pair, last, waiting = blocked_last_frame(task, write)
+          pair.peer.io.readpartial(65_536) while last.running?
+          expect(waiting.wait).to have_attributes(result: :complete, error: nil, end_written?: true)
+        end
       end
-    end
 
-    it "counts as lost when that write fails" do
-      reactor do |task|
-        pair, last, waiting = blocked_last_frame(task)
-        pair.peer.abort
-        expect { last.wait }.to raise_error(http2::ConnectionError)
-        expect(waiting.wait).to have_attributes(result: :complete, end_written?: false,
-                                                error: an_instance_of(http2::ConnectionError))
+      it "counts as lost when the write of #{name} fails" do
+        reactor do |task|
+          pair, last, waiting = blocked_last_frame(task, write)
+          pair.peer.abort
+          expect { last.wait }.to raise_error(http2::ConnectionError)
+          expect(waiting.wait).to have_attributes(result: :complete, end_written?: false,
+                                                  error: an_instance_of(http2::ConnectionError))
+        end
       end
     end
   end

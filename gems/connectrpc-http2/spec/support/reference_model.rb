@@ -302,6 +302,41 @@ class ReferenceModel # rubocop:disable Metrics/ClassLength
     :ok
   end
 
+  # Section 8.1: a final head, content and trailers, of which one write has what
+  # flow control allows. Only DATA needs credit (section 5.2.1), so the head goes
+  # out in any case, and the trailers once the content did. Only the last frame
+  # may end the stream. A tunnel has no trailers (section 8.5).
+  def deliver(id, status, size, ending)
+    stream = @streams[id]
+    return unless stream&.handed
+    return :raised unless deliverable?(stream, status, size, ending)
+
+    count = [size, stream.send_window, @connection_send, @peer_frame, DATA].min
+    count = 0 if count.negative?
+    return :blocked if !status && size.positive? && count.zero?
+
+    ended = !ending.nil? && count == size
+    written = status ? [[[":status", status.to_s]]] : []
+    written << count if count.positive? || (ended && ending == :end && !status)
+    written << [["x-sum", id.to_s]] if ended && ending == :trailers
+    respond(id, status, false) if status
+    stream.send_window -= count
+    @connection_send -= count
+    local_end(stream) if ended
+    [written, written.each_index.map { |index| ended && index == written.size - 1 }]
+  end
+
+  def deliverable?(stream, status, size, ending)
+    return false unless stream.live?
+    return false if status ? stream.sent != :head || status < 200 : !%i[content tunnel].include?(stream.sent)
+
+    tunnel = status ? stream.verb == :connect && status < 300 : stream.sent == :tunnel
+    return ending != :trailers if tunnel
+
+    silent = status ? stream.verb == :head || [204, 304].include?(status) : stream.silent
+    !(silent && size.positive?)
+  end
+
   def reset(id, code)
     stream = @streams[id]
     return unless stream&.handed
