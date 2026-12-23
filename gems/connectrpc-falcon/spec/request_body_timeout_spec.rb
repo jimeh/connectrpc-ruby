@@ -258,23 +258,43 @@ RSpec.describe "Falcon request body timeout" do
   end
 
   # A fiber that an IO event resumes blocks the reactor between its poll and its
-  # timers, which then fire before the next poll.
+  # timers, which then fire before the next poll. Yields once it holds the
+  # reactor, which then stays blocked for longer than every configured limit.
+  def block_reactor(seconds)
+    reader, writer = IO.pipe
+    writer.write("x")
+    reader.wait_readable
+    yield if block_given?
+    Fiber.blocking { sleep(seconds) }
+  ensure
+    [reader, writer].compact.each(&:close)
+  end
+
   it "counts bytes that arrived in time while the reactor was blocked" do
     reactor do |task|
       waits = observe_waits
       message = encoded("late")
-      with_host(server, false, request_body_timeout: timeout) do |_host, peer|
+      with_host(server, false, request_body_timeout: 1) do |_host, peer|
         peer.write(unary_head(:fixed, length: message.bytesize) + message.byteslice(0, 1))
-        wait_until(task, "the read waits") { waits == [timeout] }
-        reader, writer = IO.pipe
-        writer.write("x")
-        reader.wait_readable
-        peer.raw.write_nonblock(message.byteslice(1..))
-        # The stimulus: blocks the whole reactor for longer than the timeout.
-        Fiber.blocking { sleep(timeout + 0.1) }
+        wait_until(task, "the read waits") { waits == [1] }
+        block_reactor(1.1) { peer.raw.write_nonblock(message.byteslice(1..)) }
         expect(task.with_timeout(3) { unary_response(peer) }.values_at(0, 2)).to eq([200, message])
-      ensure
-        [reader, writer].compact.each(&:close)
+      end
+    end
+  end
+
+  it "decides before a later deadline that also passed while the reactor was blocked" do
+    reactor do |task|
+      waits = observe_waits
+      completions = []
+      core = server(instrumentation: instrumentation(completions))
+      with_host(core, false, request_body_timeout: timeout, request_body_deadline: timeout * 2) do |_host, peer|
+        peer.write(stalled(:fixed))
+        wait_until(task, "the read waits") { waits == [timeout] }
+        block_reactor(timeout * 3)
+        expect(task.with_timeout(3) { unary_response(peer) }.first).to eq(499)
+        wait_until(task, "completion") { completions.any? }
+        expect(completions.first.outcome.error.message).to eq(no_progress)
       end
     end
   end

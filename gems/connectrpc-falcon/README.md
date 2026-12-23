@@ -805,8 +805,8 @@ must raise it.
   the connection closes after the response. A fallback's read raises an
   `IOError`, and the client gets the response the fallback then returns.
 - Any received byte starts the wait again, chunk framing, trailers and parts of
-  a TLS record included, so a client that keeps sending single bytes is bounded
-  only by `request_body_deadline`.
+  a TLS record included, so this option never ends an upload that keeps sending
+  single bytes. `request_body_deadline` does.
 - Only a waiting read is bounded. While nothing reads the body, the application
   holds the slot by its own work. After a fallback's response, a body it left
   unread or unclosed keeps `idle_timeout` and holds no slot.
@@ -1050,9 +1050,11 @@ app sees its error. A failed `rack.input` read keeps its outcome. Only a
 listener registered on the request's own thread starts the watcher: one
 registered from another thread still runs on a signal, such as a hard stop or
 a failed interim write, but starts no watcher, so the watcher's disconnect
-detection needs a same-thread listener, such as `ConnectRPC::Rack`'s. Since
-0.5.9, a fallback that reads the end of the body on another thread starts no
-watcher either. Before, that read blocked until the peer sent more or left.
+detection needs a same-thread listener, such as `ConnectRPC::Rack`'s. Reading
+the end of the body on another thread does not start it either. It then starts
+once the request's own thread registers its first listener or reads again.
+Before 0.5.9, such a read after a listener had registered blocked and stopped
+the worker's reactor.
 
 ## Interceptors
 

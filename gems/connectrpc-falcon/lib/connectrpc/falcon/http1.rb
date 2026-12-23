@@ -161,7 +161,8 @@ module ConnectRPC
 
         # A reactor that was blocked can fire its timers before it polls again,
         # so bytes that arrived within request_body_timeout may still be unseen.
-        raise error, message unless message.equal?(NO_PROGRESS) && io.public_send(event, 0)
+        # This look must not yield, or another expired limit could decide first.
+        raise error, message unless message.equal?(NO_PROGRESS) && ::Fiber.blocking { io.public_send(event, 0) }
       end
 
       def read_failed? = !!@read_error

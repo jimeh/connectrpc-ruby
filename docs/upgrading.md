@@ -23,6 +23,13 @@ The [changelog](../CHANGELOG.md) lists every change.
   The option also bounds HTTP/2 request bodies. See [Request body timeout on
   HTTP/1.1](../gems/connectrpc-falcon/README.md#request-body-timeout-on-http11).
 
+### Fixes
+
+- On Falcon's HTTP/1.1, a Rack fallback can now read the end of `rack.input` on
+  another thread after it registered a listener on
+  `env["connectrpc.cancellation"]`. Previously that read blocked and stopped the
+  worker's reactor.
+
 ## 0.5.7
 
 ### Behavior changes
