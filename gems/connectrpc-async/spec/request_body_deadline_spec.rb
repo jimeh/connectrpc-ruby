@@ -253,7 +253,7 @@ RSpec.describe "Request body deadline" do
         fixture.clock.advance(45)
         expect_open(task, fixture, "after045")
         fixture.log[:release].resolve(true)
-        wait_until(task, "body read") { fixture.log[:read].any? }
+        wait_until(task, "body read and answered") { fixture.log[:read].any? && fixture.admitted.empty? }
         expect(fixture.log[:read]).to eq(["whole"])
       end
     end
@@ -586,7 +586,7 @@ RSpec.describe "Request body deadline" do
           data.pack(encoded("whole"))
           framer.write_frame(data)
         end
-        wait_until(task, "unary call served") { fixture.log[:invoked].include?("whole") }
+        wait_until(task, "unary call served") { fixture.log[:invoked].include?("whole") && fixture.admitted.empty? }
         expect(fixture.clock.delays).not_to include(deadline)
       end
     end
