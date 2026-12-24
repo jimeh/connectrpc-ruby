@@ -21,18 +21,24 @@ RSpec.describe "HTTP/2 responses that fail inside a message" do
   let(:reported) { [] }
   let(:window) { 1_000 }
   let(:outcomes) { [] }
+  # A promise that the observer waits for before it records a completion.
+  let(:cleanup) { nil }
 
   def media = { connect: "application/connect+proto", grpc: "application/grpc", grpc_web: "application/grpc-web" }
   def enveloped(message) = AsyncHelpers::MESSAGE.encode(message).then { |bytes| [0, bytes.bytesize].pack("CN") + bytes }
 
   # Serves Watch with the handler on a host that has room for one request, to a
   # client that grants each stream `window` bytes.
-  def with_parts_host(task, handler, max_requests: 1, **)
+  def with_parts_host(task, handler, max_requests: 1, client_tls: nil, **)
     observer = Object.new
     log = completions
     processed = outcomes
     observer.define_singleton_method(:processing_finished) { |outcome| processed << outcome }
-    observer.define_singleton_method(:finished) { |completion| log << completion }
+    clean_up = cleanup
+    observer.define_singleton_method(:finished) do |completion|
+      clean_up&.wait
+      log << completion
+    end
     subscriber = Object.new
     subscriber.define_singleton_method(:start) { |_| observer }
     core = ConnectRPC::Server.new(
@@ -43,7 +49,8 @@ RSpec.describe "HTTP/2 responses that fail inside a message" do
       on_error: ->(error) { reported << error }
     )
     host = ConnectRPC::Async::Host.new(server: core, max_requests: max_requests, idle_timeout: nil, **).start
-    client = keepalive_client(task, host.port, settings: { KeepaliveClient::INITIAL_WINDOW_SIZE => window })
+    client = keepalive_client(task, host.port, tls: client_tls,
+                                               settings: { KeepaliveClient::INITIAL_WINDOW_SIZE => window })
     yield client, host_session(host), host
   ensure
     close_keepalive_client(client)
@@ -322,6 +329,60 @@ RSpec.describe "HTTP/2 responses that fail inside a message" do
           ensure
             closing&.cancel
           end
+        end
+      end
+    end
+  end
+
+  describe "when a TLS client is lost during a drain" do
+    let(:cleanup) { Async::Promise.new }
+
+    it "leaves the end to the drain, whose local work finishes, and drops the queued reset" do
+      reactor do |task|
+        release = Async::Promise.new
+        trust = OpenSSL::SSL::SSLContext.new.tap do |context|
+          context.verify_mode = OpenSSL::SSL::VERIFY_NONE
+          context.alpn_protocols = ["h2"]
+        end
+        handler = ->(_, writer, _) { writer.send_message(large) }
+        with_parts_host(task, handler, tls: host_tls, client_tls: trust) do |client, session, host|
+          connection = session.instance_variable_get(:@resources).first
+          probe = engine_probe(connection.connection)
+          ended = nil
+          probe.around_read do |read|
+            read.call
+          rescue StandardError => e
+            ended = e
+            raise
+          end
+          ping_through(task, client, "observed")
+          id = call(client, :grpc, timeout(:grpc, 600))
+          wait_until(task, "the window to fill") { client.wire.data_bytes[id] == window }
+          closing = task.async { host.close(grace: 5) }
+          wait_until(task, "the drain's cutoff") { client.wire.goaways.any? { |last, *| last == id } }
+          held = false
+          holder = task.async do
+            probe.hold_writes do
+              held = true
+              release.wait
+            end
+          end
+          wait_until(task, "the held writer") { held }
+          wait_until(task, "the closed stream") { outcomes.any? && !connection.connection.open_streams? }
+          # Resolves once the writer has stopped.
+          last = probe.queue_refusal(id + 2)
+          # Without a close_notify, as when the client's process dies.
+          AsyncHelpers::INTERNAL.raw_close(client.raw)
+          wait_until(task, "the lost client") { ended }
+          release.resolve(true)
+          expect(last.wait).to be(false)
+          cleanup.resolve(true)
+          expect(closing.wait).to be(true)
+          expect(completions.map(&:delivery)).to eq([:aborted])
+          holder.wait
+        ensure
+          [release, cleanup].each { |promise| promise.resolve(true) unless promise.resolved? }
+          closing&.cancel
         end
       end
     end

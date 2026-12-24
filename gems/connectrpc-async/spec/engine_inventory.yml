@@ -706,6 +706,8 @@ files:
     except:
       # The owned engine writes nothing more to a peer that has ended its side.
       - { match: "to a peer that has stopped sending", engine: upstream }
+      # The owned engine counts a stream as open until its reset is written.
+      - { match: "when a TLS client is lost during a drain", engine: upstream }
   upstream_contract_spec.rb:
     role: none
     peer: none
