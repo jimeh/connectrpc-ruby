@@ -140,6 +140,18 @@ RSpec.describe "A client call caught by its connection's retirement" do
     end
   end
 
+  # The stream has left the connection by then, so finish_close cannot end the
+  # call, which keeps the peer's reset as its result.
+  it "ends when retirement cancels the reader that is closing the call's stream" do
+    fail_closing_reader
+    reset = ->(incoming) { incoming.stream.send_reset_stream(Protocol::HTTP2::Error::INTERNAL_ERROR) }
+    with_peer(reset) do |task, transport, origin|
+      # More than the peer's window, so the upload still runs at the reset.
+      call = start(task, transport, "#{origin}/caught", body: "x" * 100_000)
+      expect(settle(task, call)).to eq("internal")
+    end
+  end
+
   # Unlike a call, a drain still uses the socket after its last frame.
   it "closes the socket only after a drain that was writing its GOAWAY has ended" do
     with_peer do |task, transport, origin|

@@ -43,6 +43,17 @@ module CaughtWriter
     failures
   end
 
+  # Fails the connection of each request for PATH as its reader closes the
+  # request's stream with an error. Retirement then cancels the reader while it
+  # stops the request's output.
+  def fail_closing_reader
+    observer = Object.new.extend(AsyncHelpers::INTERNAL::EngineObserver)
+    observer.define_singleton_method(:stream_closed) do |stream, error|
+      CaughtWriter.abort(stream.connection.resource) if error && stream.output_task&.alive?
+    end
+    allow(AsyncHelpers::INTERNAL).to receive(:engine_observer).and_return(observer)
+  end
+
   # How many streams a request for PATH has started.
   def caught_requests = @caught_requests.size
 

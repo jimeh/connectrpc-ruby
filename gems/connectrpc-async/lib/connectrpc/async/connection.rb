@@ -1683,6 +1683,11 @@ module ConnectRPC
           # the output and closes the same body with its own cancellation.
           @output&.stream_closed(error) if error && !response_ended?
           super
+        ensure
+          # Stopping the output switches to its task. A retirement that cancels
+          # the reader there keeps upstream from ending the call, and no later
+          # step can: the stream has left the connection.
+          @ready.reject(error || EOFError.new("Stream closed before its response")) unless @ready.resolved?
         end
 
         private
