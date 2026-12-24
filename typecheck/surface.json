@@ -242,6 +242,7 @@
     "ConnectRPC::Async::Internal::Resource#raw": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#raw=": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#raw_failed?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::Resource#reader_ended!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#ready": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#ready=": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#record_close": {"kind":"method","visibility":"public","parameters":"reason","classification":"internal"},

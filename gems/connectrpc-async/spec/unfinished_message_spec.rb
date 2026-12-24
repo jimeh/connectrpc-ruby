@@ -337,52 +337,63 @@ RSpec.describe "HTTP/2 responses that fail inside a message" do
   describe "when a TLS client is lost during a drain" do
     let(:cleanup) { Async::Promise.new }
 
-    it "leaves the end to the drain, whose local work finishes, and drops the queued reset" do
-      reactor do |task|
-        release = Async::Promise.new
-        trust = OpenSSL::SSL::SSLContext.new.tap do |context|
-          context.verify_mode = OpenSSL::SSL::VERIFY_NONE
-          context.alpn_protocols = ["h2"]
-        end
-        handler = ->(_, writer, _) { writer.send_message(large) }
-        with_parts_host(task, handler, tls: host_tls, client_tls: trust) do |client, session, host|
-          connection = session.instance_variable_get(:@resources).first
-          probe = engine_probe(connection.connection)
-          ended = nil
-          probe.around_read do |read|
-            read.call
-          rescue StandardError => e
-            ended = e
-            raise
+    def lose(client, clean)
+      # Without a close_notify, as when the client's process dies.
+      return AsyncHelpers::INTERNAL.raw_close(client.raw) unless clean
+
+      client.connection.stream.io.close
+    end
+
+    { "without a close_notify" => false, "after a clean TLS close" => true }.each do |how, clean|
+      it "leaves the end to the drain, whose local work finishes, #{how}" do
+        reactor do |task|
+          release = Async::Promise.new
+          trust = OpenSSL::SSL::SSLContext.new.tap do |context|
+            context.verify_mode = OpenSSL::SSL::VERIFY_NONE
+            context.alpn_protocols = ["h2"]
           end
-          ping_through(task, client, "observed")
-          id = call(client, :grpc, timeout(:grpc, 600))
-          wait_until(task, "the window to fill") { client.wire.data_bytes[id] == window }
-          closing = task.async { host.close(grace: 5) }
-          wait_until(task, "the drain's cutoff") { client.wire.goaways.any? { |last, *| last == id } }
-          held = false
-          holder = task.async do
-            probe.hold_writes do
-              held = true
-              release.wait
+          handler = ->(_, writer, _) { writer.send_message(large) }
+          options = { max_requests: 3, tls: host_tls, client_tls: trust }
+          with_parts_host(task, handler, **options) do |client, session, host|
+            connection = session.instance_variable_get(:@resources).first
+            probe = engine_probe(connection.connection)
+            ended = nil
+            probe.around_read do |read|
+              read.call
+            rescue StandardError => e
+              ended = e
+              raise
             end
+            ping_through(task, client, "observed")
+            # The first write to a closed peer can still succeed.
+            ids = Array.new(3) { call(client, :grpc, timeout(:grpc, 600)) }
+            wait_until(task, "the windows to fill") { ids.all? { |id| client.wire.data_bytes[id] == window } }
+            closing = task.async { host.close(grace: 5) }
+            wait_until(task, "the drain's cutoff") { client.wire.goaways.any? { |last, *| last == ids.last } }
+            held = false
+            holder = task.async do
+              probe.hold_writes do
+                held = true
+                release.wait
+              end
+            end
+            wait_until(task, "the held writer") { held }
+            wait_until(task, "the closed streams") { outcomes.size == 3 && !connection.connection.open_streams? }
+            # Resolves once the writer has come to it or stopped.
+            last = probe.queue_refusal(ids.last + 2)
+            lose(client, clean)
+            wait_until(task, "the lost client") { ended }
+            expect(ended).to be_a(clean ? EOFError : Errno::ECONNRESET)
+            release.resolve(true)
+            last.wait
+            cleanup.resolve(true)
+            expect(closing.wait).to be(true)
+            expect(completions.map(&:delivery)).to eq(%i[aborted] * 3)
+            holder.wait
+          ensure
+            [release, cleanup].each { |promise| promise.resolve(true) unless promise.resolved? }
+            closing&.cancel
           end
-          wait_until(task, "the held writer") { held }
-          wait_until(task, "the closed stream") { outcomes.any? && !connection.connection.open_streams? }
-          # Resolves once the writer has stopped.
-          last = probe.queue_refusal(id + 2)
-          # Without a close_notify, as when the client's process dies.
-          AsyncHelpers::INTERNAL.raw_close(client.raw)
-          wait_until(task, "the lost client") { ended }
-          release.resolve(true)
-          expect(last.wait).to be(false)
-          cleanup.resolve(true)
-          expect(closing.wait).to be(true)
-          expect(completions.map(&:delivery)).to eq([:aborted])
-          holder.wait
-        ensure
-          [release, cleanup].each { |promise| promise.resolve(true) unless promise.resolved? }
-          closing&.cancel
         end
       end
     end

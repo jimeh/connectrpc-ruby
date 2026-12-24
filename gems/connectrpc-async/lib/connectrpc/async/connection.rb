@@ -442,6 +442,7 @@ module ConnectRPC
               if @reader
                 @reader = nil
                 begin
+                  @resource&.reader_ended!
                   # A peer that ends its side once no stream is open, by its
                   # GOAWAY or in a drain, can still wait for a queued reset.
                   # After a reset or a truncated TLS stream, it waits for
@@ -2491,8 +2492,9 @@ module ConnectRPC
         # frame or keepalive PING write that fails this way leaves the decision
         # to the reader, which may still read frames the peer sent before it
         # left. On TLS such a write raises the socket's own errno; OpenSSL
-        # raises SSLError from a write only after a read has already failed,
-        # which the reader decides before anything else runs.
+        # raises SSLError from a write only after a read has already met the
+        # peer's end. The reader can then still wait for a queued reset, and
+        # a write that fails meanwhile does not change the decision.
         def outlives_peer?(error)
           return false if @raw_failed
           return false unless @drain_running && !@finishing && !@aborted && !@connection.open_streams?
@@ -2501,9 +2503,13 @@ module ConnectRPC
           case error
           when nil then @connection.goaway_received?
           when EOFError, *PEER_LEFT then true
+          when OpenSSL::SSL::SSLError then !!@reader_ended
           else false
           end
         end
+
+        # The reader has read all that the peer sent, and reads no more.
+        def reader_ended! = @reader_ended = true
 
         # Nothing more reaches the peer, so upkeep and control writers stop,
         # and the drain ends the connection once the remaining work finishes
