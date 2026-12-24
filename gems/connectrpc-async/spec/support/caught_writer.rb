@@ -18,14 +18,17 @@ module CaughtWriter
 
   # Fails the connection of each request for PATH once `frame` accepts a frame
   # that it flushed, and after `before`, if any, has returned. Returns a queue
-  # of the Failures. Connections must be built after this.
+  # of the Failures, and counts the requests for PATH in `caught_requests`.
+  # Connections must be built after this.
   def fail_caught_writer(frame: BODY, before: nil)
     failures = Thread::Queue.new
+    started = @caught_requests = Thread::Queue.new
     spec = self
     observer = Object.new.extend(AsyncHelpers::INTERNAL::EngineObserver)
     observer.define_singleton_method(:request_started) do |stream, request|
       next unless request.path == PATH
 
+      started << true
       call = Async::Task.current
       connection = stream.connection
       spec.engine_probe(connection).after_flush do |flushed|
@@ -39,6 +42,9 @@ module CaughtWriter
     allow(AsyncHelpers::INTERNAL).to receive(:engine_observer).and_return(observer)
     failures
   end
+
+  # How many streams a request for PATH has started.
+  def caught_requests = @caught_requests.size
 
   # From a task that the connection does not own, as an expired keepalive or a
   # sibling's failed write would. It runs until retirement has failed the

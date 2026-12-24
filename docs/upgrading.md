@@ -53,9 +53,11 @@ The [changelog](../CHANGELOG.md) lists every change.
 
 - On the Async client transports, a unary call no longer hangs when its HTTP/2
   connection fails just after the call wrote a frame. It now ends with
-  `unavailable`, as do the other calls on that connection. Previously it waited
-  for its deadline, or without limit if it had none, and until then held up
-  those calls, its places in `max_requests` and `connection_limit`, and
+  `unavailable`, as do the other calls on that connection. A call whose response
+  was already complete still returns it, and a call's own deadline or
+  cancellation still decides its result if it comes first. Previously the call
+  waited for its deadline, or without limit if it had none, and until then held
+  up the other calls, its places in `max_requests` and `connection_limit`, and
   `close(grace:)`.
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an

@@ -75,8 +75,7 @@ RSpec.describe "A client call caught by its connection's retirement" do
     end
   end
 
-  # The descriptor closes only once every task has left it, and the call's
-  # request is not sent again: the server may have it.
+  # The request is not sent again: the server may have it.
   it "leaves a closed connection behind and is not sent again" do
     failures = fail_caught_writer
     with_peer do |task, transport, origin|
@@ -85,7 +84,7 @@ RSpec.describe "A client call caught by its connection's retirement" do
       expect(resource.send(:retirement_completed?)).to be(true)
       expect(resource.raw).to be_closed
       expect(settle(task, start(task, transport, "#{origin}/later"))).to eq("ok")
-      expect(failures).to be_empty
+      expect(caught_requests).to eq(1)
     end
   end
 
@@ -141,6 +140,30 @@ RSpec.describe "A client call caught by its connection's retirement" do
     end
   end
 
+  # Unlike a call, a drain still uses the socket after its last frame.
+  it "closes the socket only after a drain that was writing its GOAWAY has ended" do
+    with_peer do |task, transport, origin|
+      expect(settle(task, start(task, transport, "#{origin}/later"))).to eq("ok")
+      resource = transport.instance_variable_get(:@resources).first
+      drain = -> { resource.instance_variable_get(:@drain_task) }
+      writer = drain_ended = nil
+      engine_probe(resource.connection).after_flush do |flushed|
+        next unless flushed.is_a?(Protocol::HTTP2::GoawayFrame) && !resource.finished?
+
+        writer = resource.connection.writer_tasks.include?(drain.call)
+        CaughtWriter.abort(resource)
+      end
+      close = resource.raw.method(:close)
+      resource.raw.define_singleton_method(:close) do
+        drain_ended = drain.call.completed? unless closed?
+        close.call
+      end
+      expect(settle(task, task.async(finished: false) { transport.close(grace: 1) })).to be(true)
+      expect(writer).to be(true)
+      expect(drain_ended).to be(true)
+    end
+  end
+
   it "ends without a deadline on a ThreadedTransport, which then closes" do
     failures = fail_caught_writer
     peer = threaded_recording_peer { |incoming| respond(incoming) }
@@ -149,12 +172,13 @@ RSpec.describe "A client call caught by its connection's retirement" do
     call = Thread.new { outcome { transport.call(request("#{origin}/caught")) } }
     expect(call.join(CaughtWriter::WITHIN)&.value).to eq("unavailable")
     expect(failures.pop(timeout: 0)).to have_attributes(writer: true)
-    expect(outcome { transport.call(request("#{origin}/later")) }).to eq("ok")
+    later = Thread.new { outcome { transport.call(request("#{origin}/later")) } }
+    expect(later.join(CaughtWriter::WITHIN)&.value).to eq("ok")
     closing = Thread.new { transport.close(grace: 0.1) }
     expect(closing.join(CaughtWriter::WITHIN)&.value).to be(true)
   ensure
     transport&.close(grace: 0)
-    call&.join(CaughtWriter::WITHIN)
+    [call, later].compact.each { |thread| thread.join(CaughtWriter::WITHIN) }
     peer&.stop
   end
 

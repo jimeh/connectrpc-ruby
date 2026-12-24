@@ -1843,6 +1843,7 @@ module ConnectRPC
         end
 
         def writer_left(task)
+          @resource&.client_writer_left(task)
           return unless task.equal?(@drained_writer)
 
           @drained_writer = nil
@@ -2472,6 +2473,18 @@ module ConnectRPC
           !@connection&.open_streams? && @tasks.all?(&:finished?)
         end
 
+        # A client's writer has left the frame guard. If retirement captured a
+        # call there and has not cancelled it, the call can now wait for a
+        # response that only finish_close, after the joins, ends, so retirement
+        # must not join it. The call uses raw no more: a retiring connection
+        # admits no new writer. A drain does use raw after its GOAWAY, and ends
+        # without finish_close, so it stays a member.
+        def client_writer_left(task)
+          return if @retirement_members.empty? || task.equal?(@drain_task)
+
+          forget_member(task)
+        end
+
         def finished? = @aborted
         def finishing? = @finishing
         # Whether retirement has failed the raw socket, or it is closed.
@@ -2766,6 +2779,13 @@ module ConnectRPC
           false
         end
 
+        def forget_member(task)
+          return if @cancelled_roots.key?(task)
+
+          @retirement_members.delete(task)
+          task.children&.to_a&.each { |child| forget_member(child) }
+        end
+
         def cancel_root(task)
           return if !task || @cancelled_roots.key?(task) || task.finished?
 
@@ -2787,14 +2807,6 @@ module ConnectRPC
         def mark_cancelled(task)
           @cancelled_roots[task] = true
           task.children&.to_a&.each { |child| mark_cancelled(child) unless child.transient? }
-        end
-
-        # The members to join: those that a cancel reached. A captured writer can
-        # have left the frame guard before the cancels, and wait for a response
-        # that only finish_close, after the joins, ends. It is forgotten: it uses
-        # raw no more, because a retiring connection admits no new writer.
-        def cancelled_members
-          @retirement_members.keep_if { |task, _| @cancelled_roots.key?(task) }.keys
         end
 
         def retire(error)
@@ -2839,7 +2851,7 @@ module ConnectRPC
             # A join retains an interruption until its member has settled. A
             # join's own failure, such as joining the current task, still
             # escapes: retrying that member would never end.
-            cancelled_members.reverse_each do |task|
+            @retirement_members.keys.reverse_each do |task|
               Internal.join_complete(task)
             rescue StandardError
               raise
