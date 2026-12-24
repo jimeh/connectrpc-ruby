@@ -1183,7 +1183,7 @@ The independent bundle resolves the newest allowed dependencies into
 `coverage/falcon/<Ruby version>`. `floors:falcon` repeats specs and package
 checks with every runtime dependency at its gemspec floor. `canary:falcon` is the
 non-gating pins-lifted lane: it runs the upstream contract spec and the suite with
-connectrpc-async's async-http and protocol-http2 patch pins lifted:
+connectrpc-async's patch pins lifted:
 
 ```sh
 mise run falcon:setup
