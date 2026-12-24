@@ -280,6 +280,37 @@ RSpec.describe "Host streaming fallback body" do
       end
     end
 
+    # A thread raises just as the cancelled write goes in line behind its wake-up.
+    it "end cancelled when another thread interrupts their end" do
+      reactor do |task|
+        fibers = []
+        body = full_body(task, slots + 1, :alive?) do |stream, chunk|
+          Async::Task.current.async do
+            fibers << Fiber.current
+            stream.write(chunk)
+          end
+        end
+        body.read
+        interrupted = false
+        trace = TracePoint.new(:call) do |event|
+          next unless event.method_id == :push && event.self == Fiber.scheduler && Fiber.current == fibers.last
+
+          trace.disable
+          reactor = Thread.current
+          interrupter = Thread.new { reactor.raise(IOError, "interrupted") }
+          Thread.pass while interrupter.alive?
+          interrupted = true
+        end
+        trace.enable(target_thread: Thread.current)
+        writers.last.stop
+        writers.last.wait
+        expect([interrupted, writers.last.cancelled?]).to eq([true, true])
+      ensure
+        trace&.disable
+        body&.close
+      end
+    end
+
     # The end wakes the write first. An application can raise this error, too.
     it "end with the application's own ClosedQueueError when that comes right after the end" do
       reactor do |task|
@@ -310,13 +341,14 @@ RSpec.describe "Host streaming fallback body" do
     it "end cancelled, and leave their cleanup's waits alone, beside a thread that is about to wake them" do
       reactor do |task|
         slept = {}
+        closed = []
         fibers = []
         body = full_body(task, slots + 3, :alive?) do |stream, chunk|
           Async::Task.current.async do
             fibers << Fiber.current
             stream.write(chunk)
           rescue Protocol::HTTP::Body::Writable::Closed
-            nil
+            closed << chunk
           ensure
             start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             Async::Task.current.defer_cancel { sleep(0.05) }
@@ -346,8 +378,8 @@ RSpec.describe "Host streaming fallback body" do
         first.wait
         closer.join
         last.wait
-        expect([first.cancelled?, second.cancelled?, *slept.values_at(slots.to_s, (slots + 1).to_s)])
-          .to match([true, true, be >= 0.05, be >= 0.05])
+        expect([first.cancelled?, second.cancelled?, closed, *slept.values_at(slots.to_s, (slots + 1).to_s)])
+          .to match([true, true, [(slots + 2).to_s], be >= 0.05, be >= 0.05])
       ensure
         release&.close
         body&.close

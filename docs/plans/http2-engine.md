@@ -2707,9 +2707,13 @@ behind the seam.
       pass before it goes on, also if another thread has yet to send it.
       This holds for writes. An output that is cancelled just after a chunk came
       can still be due its own wake-up, as with any body that protocol-http reads
-      from a queue.
-    - An output that ends early closes the queue, so that a write that waits raises,
-      before it runs the body's close, which may wait for the writer. The rest is
+      from a queue. Nor is a thread covered that is interrupted twice within
+      microseconds, before its write has begun to let the wake-up pass: Ruby shares
+      its interrupt mask between the fibers of a thread, so a write cannot hold one
+      while it waits.
+    - An output that ends early closes the queue, so that the writes that wait raise,
+      before it runs the body's close, which may wait for the writer. If another
+      thread is just giving turns, that thread ends them. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's
       cleanup. A write that starts later raises the cancellation itself, as
       protocol-http has it, so that Async goes on to the tasks below. The Host adds

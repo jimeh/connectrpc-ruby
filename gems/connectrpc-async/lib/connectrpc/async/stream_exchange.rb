@@ -218,11 +218,18 @@ module ConnectRPC
       # without a limit. Here a write waits while eight chunks are queued, so that
       # the body writes as fast as its client reads.
       class StreamingBody < ::Protocol::HTTP::Body::Wrapper
+        # Only for steps that do not wait: all fibers of a thread share this.
+        UNINTERRUPTED = { Object => :never }.freeze
+        private_constant :UNINTERRUPTED
+
         # Lets the wake-up that a write is still due pass, by coming after it. Whoever
         # interrupts a wait that has just been woken leaves one behind, which would end
         # the fiber's next wait: a sleep returns, and a wait for a process never does.
         class Wakeups
-          def self.flush(turn) = ::Fiber.current_scheduler && new(turn).flush
+          # Another scheduler than Async's need not have the queue that this takes.
+          def self.flush(turn)
+            new(turn).flush if ::Fiber.current_scheduler.is_a?(::Async::Scheduler)
+          end
 
           def initialize(turn)
             @turn = turn
@@ -260,8 +267,10 @@ module ConnectRPC
             unless @queued
               @sent = @turn.closed?
               ::Thread.pass unless @sent
-              @queued = true
-              ::Fiber.scheduler.push(self)
+              Thread.handle_interrupt(UNINTERRUPTED) do
+                ::Fiber.scheduler.push(self)
+                @queued = true
+              end
             end
             ::Fiber.scheduler.transfer
           end
@@ -278,8 +287,6 @@ module ConnectRPC
         # leave the others waiting. Whoever has it does the work of all.
         class Queue < ::Protocol::HTTP::Body::Writable
           CHUNKS = 8
-          UNINTERRUPTED = { Object => :never }.freeze
-          private_constant :UNINTERRUPTED
 
           def initialize
             super(queue: @chunks = Thread::Queue.new)
@@ -310,7 +317,7 @@ module ConnectRPC
               advance { @writes[turn = Thread::Queue.new] = chunk }
               written = turn.pop
             ensure
-              @writes.delete(turn) { Wakeups.flush(turn) } if turn && written.nil?
+              Wakeups.flush(turn) if turn && written.nil? && !withdraw(turn)
             end
             raise failed unless written
           end
@@ -328,6 +335,14 @@ module ConnectRPC
           end
 
           private
+
+          # Takes back the chunk of a write, unless that has had its turn.
+          def withdraw(turn)
+            Thread.handle_interrupt(UNINTERRUPTED) do
+              @writes.delete(turn) { return false }
+              true
+            end
+          end
 
           # What a write raises that waited for the end. After a cancellation it
           # fails, so that whoever waits for its task does not go on as if it had
@@ -404,7 +419,7 @@ module ConnectRPC
           super
         end
 
-        # A write that waits raises before the application's own close and its
+        # Ends the writes that wait before the application's own close and its
         # callbacks run, which may wait for the writer. Async cancels the body's
         # tasks when it cancels the output, but not when the output fails. HTTP/1
         # closes the body without the cancellation.
