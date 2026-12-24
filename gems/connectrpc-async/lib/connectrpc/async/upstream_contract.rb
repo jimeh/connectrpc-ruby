@@ -200,6 +200,11 @@ module ConnectRPC
             STREAM_HOOKS.map { |gem, *hook| [gem, "#{H2}::#{side}::Stream", *hook] }
           end,
           ["async-http", "#{H2}::Response::Stream", :close_if_finished, :private, "(...)", "#{H2}::Stream"],
+          # ResponseStream ends a call that a cancelled reader left waiting, and
+          # ClientConnection closes the streams that a GOAWAY refused, which
+          # upstream takes off the connection before it closes the first.
+          ["async-http", "#{H2}::Response::Stream", :closed, :public, "(_)", "#{H2}::Response::Stream"],
+          ["protocol-http2", "#{H2}::Client", :receive_goaway, :public, "(_)", "Protocol::HTTP2::Connection"],
           # ReadAhead reads the wrapped socket.
           ["io-stream", "IO::Stream::Buffered", :io, :public, "(...)", "IO::Stream::Buffered"],
           # UnflushedRefill skips the flush a refill starts with.
