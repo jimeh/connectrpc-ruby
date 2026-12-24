@@ -58,9 +58,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   client's memory with headers. See [Response header
   lists](../gems/connectrpc-async/README.md#response-header-lists).
 - The same transport now rejects a response with a malformed header block, such
-  as a missing or repeated `:status`, status 101, a pseudo-header field in
-  trailers or a second final header block. Only that call fails, and the
-  connection stays open. A Connect call gets `unavailable`, a gRPC or gRPC-Web
+  as a missing or repeated `:status`, status 101, an invalid `content-length`, a
+  pseudo-header field in trailers or a second final header block. Only that call
+  fails, and the connection stays open. A Connect call gets `unavailable`, a gRPC or gRPC-Web
   call `internal`, and neither is retried. A call whose trailers are malformed
   fails even if its message arrived.
 - A TLS failure on an open connection is now reported as such: a client call

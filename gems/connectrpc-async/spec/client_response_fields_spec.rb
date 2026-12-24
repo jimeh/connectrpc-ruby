@@ -103,6 +103,7 @@ RSpec.describe "HTTP/2 client response fields" do
 
     malformed = { "no status" => ->(stream, head, _) { stream.send_headers(head.drop(1), Protocol::HTTP2::END_STREAM) },
                   "status 101" => ->(stream, _, _) { stream.send_headers([[":status", "101"]]) },
+                  "an invalid length" => ->(stream, head, _) { stream.send_headers(head + [%w[content-length abc]]) },
                   "a second head" => lambda { |stream, head, message|
                     stream.send_headers(head)
                     stream.send_data(message)
