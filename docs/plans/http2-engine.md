@@ -435,8 +435,8 @@ The seam keeps three properties:
   phase 0a lists, and reads `Protocol::HTTP::Response` bodies the way
   `ResponseOutput` does today (`connection.rb:597-603, 646-678`): a
   passthrough body that ends normally gets END_STREAM before it closes; a
-  body that fails closes before the stream is reset. No host passes a
-  streaming body on ([2b, part 2](#phases-2a-and-2b-server-parity)).
+  body that fails closes before the stream is reset. A Rack streaming body is
+  read like any other ([2b, part 2](#phases-2a-and-2b-server-parity)).
 - **Specs talk to the seam.** A spec that needs engine internals asserts on
   seam state (stream state, outcome, window, queue depth) through a small
   spec-only probe, not on instance variables.
@@ -1316,7 +1316,7 @@ operator can end the slow-body slot exhaustion (F4) with
 | `ControlWriter`, `WriteWatchdog` | Control path, write deadlines | Generic versions in the engine gem: today both call `Resource` directly (`server_upkeep.rb:33-140, 234-340`). Built in phase 1b as one `WriteWatchdog` that times frame writes and the control queue, and ends the connection when its `wait` returns |
 | `ServerUpkeep`, `KeepaliveMonitor` | Idle, age, drain and PING policy | Stay in connectrpc-async, through the seam |
 | `Resource` | Retirement | Unchanged, through the seam |
-| `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset. Streaming bodies would keep async-http's order, but no host passes one on (2b, part 2) |
+| `ResponseOutput` delivery order | Response bodies | Rebuilt on the owned stream with today's three cases: a successful passthrough body gets END_STREAM before it closes, so `rack.response_finished` sees a reset (#282, #336); a failed body closes before the reset. Streaming bodies are read as passthrough ones, so they have the same order (2b, part 2) |
 | protocol-http `Request`, `Response`, bodies | Rack fallback, Falcon middleware, `Application` | Unchanged types, built by the adapter; the engine API does not use them |
 
 Units that move into the engine gem are copied there in the phase that needs
@@ -2707,12 +2707,73 @@ behind the seam.
     `Timing::Bound` ([D4](#d4-flow-control-and-write-scheduling)).
     `request_body_timeout` already did. The adapter now records that timeout
     before it resets the stream, whose listeners can read the body.
-  - Streaming bodies (`stream?`) have no path of their own: **no host would reach
-    it, on either engine**. `ServerSession` wraps every HTTP/2 response's body in
-    a `CompletionBody`, whose `stream?` is false. So a Rack streaming body is read
-    through `read`, where protocol-http queues what the body writes without a
-    limit: on both engines, one whose client took 5 bytes wrote 1,000,000. If the
-    host starts to pass `stream?` on, the adapter needs that path.
+  - Streaming bodies (`stream?`) have no path of their own on either engine. The
+    session's `StreamingBody` runs one with a queue of eight chunks, and the output
+    reads it through `read` like any other body (#393, 2026-12-23). Until then
+    protocol-http ran the body from its `read` and queued what it wrote without a
+    limit: one whose client took 5 bytes wrote 1,000,000.
+    - Passing `stream?` and `call` on would have needed a path in the owned
+      adapter, and changes to today's, whose streaming path never closes the body.
+      It would also miss a body in an upstream wrapper that hides `stream?`, such
+      as protocol-http's `Completable`, which protocol-rack uses for
+      `rack.response_finished`, and would let an application's thread write frames.
+    - The queue is a `Thread::Queue`, since threads write, too. It was one
+      chunk long at first. Beside a thread that keeps the CPU busy, each change
+      between a writing thread and the output takes 100 to 200 ms, so 40 chunks took
+      8.1 s with one slot and 1.0 s with eight. Jim chose eight (2026-12-23).
+    - A write does not wait in that queue. It registers its chunk and waits for its
+      turn in a queue of its own. When there is room, the chunk that was registered
+      first goes in line and its write is woken. So an interrupted write keeps no
+      room from the others, and takes its chunk back. If its turn has come by then,
+      it raises although its chunk is sent.
+    - Ruby (3.3 to 4.0, and master on 2026-12-23) can crash when it wakes all that
+      wait in a `Queue` or `SizedQueue`, as closing or resizing one does. It keeps a
+      pointer to the next waiter while it calls the fiber scheduler, and does not
+      notice if a thread switch lets that waiter leave. Waking one waiter is safe,
+      and here no queue has a second one, unless an application reads its own output
+      with `stream.output.read`, which nothing in Rack asks for. The first version
+      let the writes wait in a `SizedQueue`, and crashed without a forced switch when
+      1,000 tasks waited in a write and a thread closed the stream. With few waiters
+      about 34,000 rounds did not crash, and Jim first accepted the risk. He then
+      chose to avoid it (2026-12-23), since on a busy server even a rare crash could
+      come daily.
+    - Nothing waits for the lock either. Reads, writes and the end only note what
+      they want, and whoever gets the lock without waiting does the work of all.
+      Ruby loses the wake-up of a mutex, too, when the task that it was for is
+      cancelled ([Bug #22719](https://bugs.ruby-lang.org/issues/22719), fixed on
+      master on 2026-12-23). With a lock to wait for, a cancelled write could leave
+      the output and another write waiting. A shared queue of signals could leave a
+      write beside free room, and a condition variable can turn a task's
+      cancellation into a `ThreadError`.
+    - The end of a response wakes all writes at once. Passed on from one to the
+      next, 60 threads that waited beside a busy one took 6.1 s to end, not 0.2 s.
+    - A write that is interrupted when its turn has just come is still due that
+      wake-up, which would end the fiber's next wait at once. So it lets the wake-up
+      pass before it goes on, also if another thread has yet to send it.
+      This holds for writes. An output that is cancelled just after a chunk came
+      can still be due its own wake-up, as with any body that protocol-http reads
+      from a queue. A write under a scheduler that is not Async's own, also one that
+      wraps it, does not wait for its wake-up. Nor is a thread covered that is
+      interrupted twice within microseconds, before its write has begun to clean up:
+      the wake-up can then end its next wait, and a chunk that was still waiting can
+      be sent although its write raised. Ruby shares its interrupt mask between the
+      fibers of a thread, so a write cannot hold one while it waits.
+    - An output that ends early closes the queue, so that the writes that wait raise,
+      before it runs the body's close, which may wait for the writer. If another
+      thread is just giving turns, that thread ends them. The rest is
+      Async's cancellation of a task's children, which can interrupt the writer's
+      cleanup. A write that starts later raises the cancellation itself, as
+      protocol-http has it, so that Async goes on to the tasks below. The Host adds
+      what Async leaves out: it cancels the body's task when the output fails instead
+      of being cancelled, and what is left below that task when it fails or returns
+      after its response was cut short.
+    - An earlier version cancelled the tasks itself, before the close, and only once
+      each, to let their cleanup finish. It took three rounds of corrections, and
+      its guard still kept a task from the cancellation that Async relies on, so
+      `close(grace:)` could hang. Jim chose the simpler rule (2026-12-23), for which
+      an application defers cancellation where its cleanup has to wait.
+    - The body's fiber is a child of the output task, so `dispatch_finished?`
+      waits for it, and the admission slot with it.
   - The host asks `open_streams?`, which stops at the first open stream, in place
     of `open_stream_count.zero?`. With 100 open streams the check takes 0.7 µs
     instead of 7.1 µs, and with one 0.7 µs instead of 0.5 µs (Ruby 3.4.12).
@@ -2884,8 +2945,8 @@ behind the seam.
 
   Two bounds were left to judge. [Phase 3](#phase-3-hardening-on-the-owned-engine)
   kept the first and did not take up the second. Unwritten 431s are bounded only by
-  `Limits#control_frames`, and a Rack streaming body has no limit on what it
-  queues, on either engine.
+  `Limits#control_frames`. A Rack streaming body had no limit on what it queues, on
+  either engine, which #393 fixed.
 
   The examples that failed at a missing probe or a gate that never fired
   now fail, where they still do, at the behaviour they test. The outgoing gRPC

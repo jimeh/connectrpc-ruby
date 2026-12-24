@@ -35,6 +35,16 @@ RSpec.describe "Lifecycle campaign harness" do
 
   def measured?(campaign) = campaign.round_phase == :round
 
+  # The count of the planted leak must have grown. Others may differ, too, since a
+  # thread or descriptor of an earlier example may go away after the baseline.
+  def raise_growth_of(count)
+    raise_error(Soak::Failure) do |error|
+      pattern = /global counts differ from the warmup baseline: \{.*\b#{count}: \{baseline: (\d+), observed: (\d+)\}/
+      baseline, observed = error.message.match(pattern)&.captures&.map(&:to_i)
+      expect(observed.to_i).to be > baseline.to_i, error.message
+    end
+  end
+
   it "passes a clean campaign whose rounds create and retire real clients" do
     control("clean") do |c|
       server = c.server(c.peer_thread("host"))
@@ -49,18 +59,20 @@ RSpec.describe "Lifecycle campaign harness" do
   it "detects a descriptor leaked in a measured round" do
     pipes = []
     expect { control("leaked fd", global: short) { |c| c.run { pipes << IO.pipe if measured?(c) } } }
-      .to raise_error(Soak::Failure, /global counts differ from the warmup baseline: \{fds: /)
+      .to raise_growth_of(:fds)
   ensure
     pipes.flatten.each(&:close)
   end
 
-  it "detects a thread leaked in a measured round" do
+  # Two threads, so that the count grows even if one of an earlier example ends.
+  it "detects threads leaked in a measured round" do
     gate = Thread::Queue.new
     threads = []
     expect do
-      control("leaked thread", global: short) { |c| c.run { threads << Thread.new { gate.pop } if measured?(c) } }
-    end
-      .to raise_error(Soak::Failure, /global counts differ from the warmup baseline: \{threads: /)
+      control("leaked threads", global: short) do |c|
+        c.run { 2.times { threads << Thread.new { gate.pop } } if measured?(c) }
+      end
+    end.to raise_growth_of(:threads)
   ensure
     gate.close
     threads.each(&:join)
@@ -73,7 +85,7 @@ RSpec.describe "Lifecycle campaign harness" do
       control("leaked task", global: short, release: -> { tasks.each(&:stop) }) do |c|
         c.run { tasks << c.task.async { condition.wait } if measured?(c) }
       end
-    end.to raise_error(Soak::Failure, /global counts differ from the warmup baseline: \{harness_tasks: /)
+    end.to raise_growth_of(:harness_tasks)
   end
 
   it "detects a cancellation listener left registered on a shared source" do
