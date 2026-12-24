@@ -17,7 +17,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
     %i[finished? raw_failed? finishing? outlives_peer? peer_departed? draining].each do |name|
       resource.define_singleton_method(name) { |*| false }
     end
-    %i[retirement_error upkeep frame_read stream_opened ping_acknowledged].each do |name|
+    %i[retirement_error upkeep frame_read reader_ended! stream_opened ping_acknowledged].each do |name|
       resource.define_singleton_method(name) { |*| nil }
     end
     resource
@@ -793,8 +793,6 @@ RSpec.describe "Owned HTTP/2 adapter" do
     end
   end
 
-  # protocol-http joins the two and raises Encoding::CompatibilityError, which
-  # ends the connection on today's engine.
   it "answers 400 for header fields that protocol-http cannot parse, and keeps the connection" do
     reactor do |task|
       bound, socket, raw = socket_pair
@@ -806,7 +804,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
           Protocol::HTTP::Response[200, {}, nil]
         end
       end
-      unparsable = [["authorization", "\u00e9"], ["authorization", "\xff"]]
+      unparsable = [%w[range invalid]]
       statuses = { "/unparsable" => unparsable, "/after" => [] }.map do |path, fields|
         response = client.call(Protocol::HTTP::Request["GET", path, Protocol::HTTP::Headers.new(fields), nil,
                                                        scheme: "http", authority: "127.0.0.1"])

@@ -164,7 +164,7 @@ module ConnectRPC
         end
         raise if e.is_a?(ConnectRPC::Error)
 
-        raise (reset_error(operation, :internal) unless operation[:grpc]) || unavailable(e), cause: e
+        raise operation[:grpc] ? transport_error(e) : call_error(operation, e, :internal), cause: e
       ensure
         registration&.unregister
         # The call's one cleanup budget owns stopping a still-blocked task.
@@ -294,7 +294,7 @@ module ConnectRPC
           # the worker's delivered failure is.
           raise if e.is_a?(ConnectRPC::Error) || Internal.foreign_timeout?(e, (result if tag == :error))
 
-          raise reset_error(operation, :unknown) || unavailable(e), cause: e
+          raise call_error(operation, e, :unknown), cause: e
         ensure
           registration&.unregister
           begin
@@ -307,7 +307,21 @@ module ConnectRPC
         end
       end
 
-      def unavailable(error) = Error.new(:unavailable, Internal::ClientFailure.message("HTTP/2", error))
+      # Why a Connect call failed with `error`. A response that the client
+      # refused decides it, whichever side of the stream was in use: an upload
+      # only sees its stream close.
+      def call_error(operation, error, absent)
+        rejection = operation[:response]&.stream&.rejection
+        return transport_error(rejection) if rejection
+
+        reset_error(operation, absent) || transport_error(error)
+      end
+
+      def transport_error(error)
+        return Error.new(:resource_exhausted, error.message) if error.is_a?(Internal::HeaderListError)
+
+        Error.new(:unavailable, Internal::ClientFailure.message("HTTP/2", error))
+      end
 
       # The error for a peer reset that cut the Connect response short, or nil;
       # see Internal::ConnectReset for `absent`.
@@ -401,7 +415,10 @@ module ConnectRPC
         connection.resource = resource
         connection.receive_windows(stream: @stream_receive_window, connection: @connection_receive_window,
                                    limit: @receive_window_limit)
-        connection.send_connection_preface(Internal.settings(@max_requests, stream_window: @stream_receive_window)) do
+        connection.max_header_list_size = Internal::HeaderList::CLIENT_LIMIT
+        settings = Internal.settings(@max_requests, stream_window: @stream_receive_window,
+                                                    max_header_list_size: connection.max_header_list_size)
+        connection.send_connection_preface(settings) do
           connection.grow_connection_window
         end
         resource.ready = true

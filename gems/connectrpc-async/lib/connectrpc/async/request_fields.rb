@@ -14,6 +14,9 @@ module ConnectRPC
         PSEUDOS = %w[:method :scheme :path :authority :protocol].freeze
         FORBIDDEN = %w[connection transfer-encoding keep-alive proxy-connection upgrade].freeze
 
+        # Holds every 64-bit value.
+        MAX_LENGTH_BYTES = 20
+
         def self.validate(fields, trailers: false)
           pseudo = {}
           regular = te = false
@@ -38,14 +41,22 @@ module ConnectRPC
 
               te = true
             when "content-length"
-              # Match async-http's Integer(value) normalization.
               return :invalid if trailers || length
 
-              length = Integer(value, exception: false)
-              return :invalid unless length && !length.negative?
+              length = self.length(value) or return :invalid
             end
           end
           trailers ? :valid : request(pseudo)
+        end
+
+        # A content-length as Ruby's Integer reads it, or nil when it is no
+        # length. Plain digits are decimal, which Integer alone reads as octal
+        # after a leading zero. The size bounds the cost of the conversion.
+        def self.length(value)
+          return if value.bytesize > MAX_LENGTH_BYTES
+
+          length = Integer(value, /\A\d+\z/.match?(value.b) ? 10 : 0, exception: false)
+          length unless length&.negative?
         end
 
         def self.request(pseudo)

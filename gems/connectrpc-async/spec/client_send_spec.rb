@@ -241,7 +241,24 @@ RSpec.describe "HTTP/2 client stream sends" do
     end
   end
 
-  it "closes once when async-http resets invalid trailers on a locally finished stream" do
+  it "decodes a header block that comes after the response ended, before it resets the stream" do
+    reactor do
+      stream.send_headers(fields)
+      headers([[":status", "204"]], ending)
+      expect(stream.state).to eq(:half_closed_remote)
+      headers([%w[x-late entry]], 0)
+      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::STREAM_CLOSED)
+      # The block's entry is in the table that later blocks refer to.
+      sibling = connection.create_response.stream
+      sibling.send_headers(fields)
+      frame = Protocol::HTTP2::HeadersFrame.new(sibling.id, 0)
+      frame.pack(connection.encode_headers([[":status", "201"], %w[x-late entry]]))
+      connection.receive_headers(frame)
+      expect(sibling.headers.to_h).to eq("x-late" => ["entry"])
+    end
+  end
+
+  it "closes once when invalid trailers reset on a locally finished stream" do
     reactor do
       open_request
       observed = closes
@@ -249,7 +266,7 @@ RSpec.describe "HTTP/2 client stream sends" do
       headers([[":status", "201"]], ending)
       expect(stream).to be_closed
       expect(observed).to eq([[nil, false]])
-      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::STREAM_CLOSED)
+      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
       expect { stream.check_complete! }.to raise_error(Protocol::HTTP2::ProtocolError)
     end
   end
@@ -273,6 +290,31 @@ RSpec.describe "HTTP/2 client stream sends" do
       expect(observed).to eq([[nil, false]])
     ensure
       gate.release.enqueue(true)
+    end
+  end
+
+  # The caller learns of the refusal before the reset is written, so it can
+  # close the upload while the reset still waits for another writer.
+  it "sends nothing after the reset of a refused response when the upload closes during it" do
+    reactor do |task|
+      stream.send_headers(fields)
+      body = AsyncHelpers::INTERNAL::OutputBody.new
+      stream.send_body(body)
+      refused = Protocol::HTTP2::HeadersFrame.new(stream.id, 0)
+      refused.pack(connection.encode_headers([[":status", "101"]]))
+      reader = nil
+      connection.synchronize do
+        reader = task.async(finished: false) { connection.receive_headers(refused) }
+        expect(guard_waiters(connection)).to eq(1)
+        expect { response.wait }.to raise_error(Protocol::HTTP2::ProtocolError)
+        body.close_write
+        wait_until(task, "the final DATA to wait") { guard_waiters(connection) == 2 }
+      end
+      reader.wait
+      expect { stream.output_task.wait }.not_to raise_error
+      expect(frames.map(&:class)).to eq([Protocol::HTTP2::HeadersFrame, Protocol::HTTP2::ResetStreamFrame])
+      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+      expect(connection.streams).to be_empty
     end
   end
 

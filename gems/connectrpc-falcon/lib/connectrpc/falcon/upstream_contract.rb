@@ -19,7 +19,7 @@ module ConnectRPC
         ["io-stream", "IO::Stream::Buffered", :sysread_nonblock, :protected, "(_, _, ...)", "IO::Stream::Buffered"],
         ["io-stream", "IO::Stream::Buffered", :syswrite, :protected, "(_)", "IO::Stream::Buffered"]
       ].freeze
-      TESTED = { "async-http" => "0.105.0", "io-stream" => "0.14.0" }.freeze
+      TESTED = { "async-http" => "0.107.0", "io-stream" => "0.15.0" }.freeze
 
       def self.verify!
         ConnectRPC::Async.const_get(:Internal).const_get(:UpstreamContract)

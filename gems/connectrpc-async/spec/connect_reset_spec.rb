@@ -746,7 +746,9 @@ RSpec.describe "Connect calls reset by the peer" do
 
           stream.send_reset_stream(reset)
         end
-        with_reset_peer(steps, wait_data: false) do |origin, peer|
+        # async-http's own limit is 32 KiB, less than the large head.
+        settings = { Protocol::HTTP2::Settings::MAXIMUM_HEADER_LIST_SIZE => 65_536 }
+        with_reset_peer(steps, settings: settings, wait_data: false) do |origin, peer|
           on_reactor(origin) do |transport, task|
             close_sibling = Async::Queue.new
             sibling = task.async(finished: false) do

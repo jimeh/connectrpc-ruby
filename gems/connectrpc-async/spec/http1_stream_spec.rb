@@ -80,11 +80,14 @@ RSpec.describe AsyncHelpers::INTERNAL::HTTP1Stream, "buffering semantics" do
     end
   end
 
-  it "compares the separator start, not the line end, with the line limit" do
-    peer.write("abc\r\nabcd\r\n")
+  it "counts the separator in the line limit, as IO::Stream does" do
+    input = "ab\r\nabc\r\nabcde"
+    peer.write(input)
     peer.close
-    expect(stream.gets("\r\n", 4)).to eq("abc\r\n")
-    expect(stream.gets("\r\n", 4)).to eq("abcd")
+    lines = Array.new(4) { stream.gets("\r\n", 4) }
+    expect(lines).to eq(["ab\r\n", "abc\r", "\nabc", "de"])
+    upstream = IO::Stream::Buffered.new(StringIO.new(input))
+    expect(lines).to eq(Array.new(4) { upstream.gets("\r\n", 4) })
   end
 
   it "returns an unterminated line tail at EOF, then nil" do

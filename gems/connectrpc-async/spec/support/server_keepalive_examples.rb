@@ -63,7 +63,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
                 ConnectRPC::Service.new(name: "test.Keepalive", rpcs: [watch_method, collect_method])]
     ConnectRPC::Server.new(services: services, binding: ConnectRPC::Bindings::GoogleProtobuf.new,
                            handlers: handlers.merge(watch_method.path => watch, collect_method.path => collect),
-                           protocol: %i[connect grpc], instrumentation: completion_log(log[:completions]))
+                           protocol: %i[connect grpc], instrumentation: completion_log(log[:completions]),
+                           on_error: ->(error) { log[:errors] << error })
   end
 
   def completion_log(completions)
@@ -76,7 +77,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
 
   def keepalive_log
     queues = -> { Hash.new { |hash, key| hash[key] = Async::Queue.new } }
-    { invoked: [], finished: [], completions: [], contexts: {}, holds: queues.call, feeds: queues.call }
+    { invoked: [], finished: [], completions: [], errors: [], contexts: {}, holds: queues.call, feeds: queues.call }
   end
 
   def with_keepalive_host(task, keepalive:, idle_timeout: nil, tls: false, client_options: {}, **)
@@ -1240,6 +1241,30 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
             resume&.resolve(true)
             release&.enqueue(true)
           end
+        end
+      end
+    end
+
+    # After its last stream closed, a peer whose TLS input fails, as with a
+    # fatal alert, lost nothing either.
+    it "lets a drain finish when the peer's TLS input fails after its last stream closed" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil), tls: true) do |fixture|
+          fixture.client.wire.ack_pings = false
+          resource = fixture.resource
+          release = hold_post_delivery(fixture)
+          closing = task.async { fixture.host.close(grace: 5) }
+          await_due(task, fixture.clock, 5)
+          # A record that cannot authenticate.
+          fixture.client.raw.write("\x17\x03\x03\x00\x20".b + ("\x00".b * 32))
+          wait_until(task, "server reader ended") { resource.connection.reader_task.finished? }
+          expect([resource.finished?, resource.peer_departed?]).to eq([false, true])
+          release.enqueue(true)
+          expect(closing.wait).to be(true)
+          expect(fixture.log[:completions].map(&:delivery)).to eq([:completed])
+          expect(fixture.log[:errors]).to be_empty
+        ensure
+          release&.enqueue(true)
         end
       end
     end
