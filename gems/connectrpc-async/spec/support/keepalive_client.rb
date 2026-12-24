@@ -35,6 +35,7 @@ module KeepaliveClient
       @resets = {}
       @reset_counts = Hash.new(0)
       @headers = Hash.new(0)
+      @header_blocks = []
       @data = Hash.new(0)
       @data_bytes = Hash.new(0)
       @credit = Hash.new(0)
@@ -61,11 +62,21 @@ module KeepaliveClient
         @resets[frame.stream_id] = frame.unpack
         @reset_counts[frame.stream_id] += 1
       when Protocol::HTTP2::WindowUpdateFrame then @credit[frame.stream_id] += frame.unpack
-      when Protocol::HTTP2::HeadersFrame then @headers[frame.stream_id] += 1
+      when Protocol::HTTP2::HeadersFrame
+        @headers[frame.stream_id] += 1
+        @header_blocks << [frame.stream_id, frame.unpack]
       when Protocol::HTTP2::DataFrame
         @data[frame.stream_id] += 1
         @data_bytes[frame.stream_id] += frame.length
       end
+    end
+
+    # The fields of each header block on the stream. Blocks share one HPACK
+    # state, so all are decoded, in order.
+    def decoded_headers(stream_id)
+      decoder = Protocol::HPACK::Context.new
+      blocks = @header_blocks.map { |id, block| [id, Protocol::HPACK::Decompressor.new(block, decoder).decode] }
+      blocks.filter_map { |id, fields| fields if id == stream_id }
     end
 
     def record_ping(frame)

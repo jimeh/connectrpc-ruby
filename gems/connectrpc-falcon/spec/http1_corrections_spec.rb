@@ -19,8 +19,10 @@ RSpec.describe "Connect H1 review corrections" do
           constructor.call(*args, **options).tap do |owner|
             allow(owner).to receive(:on_close).and_wrap_original do |register, &completion|
               register.call do
+                admitted = session.instance_variable_get(:@admitted)
+                before = admitted.values
                 completion.call
-                retired_admission << session.instance_variable_get(:@admitted).values.dup
+                retired_admission << [before, admitted.values]
               end
             end
           end
@@ -48,8 +50,9 @@ RSpec.describe "Connect H1 review corrections" do
             session.instance_variable_get(:@resources).all?(&:finished?)
           end
           # The slot goes once both have finished, and either can be first: the
-          # disconnect cancels the handler inside a message or in between two.
-          expect([[false], []]).to include(retired_admission.first)
+          # disconnect cancels the handler inside a message or in between two. The
+          # slot is true, and goes with the connection, only once the processor has.
+          expect([[[false], [false]], [[true], []]]).to include(retired_admission.first)
           expect(session.instance_variable_get(:@admitted)).to be_empty
           expect(session.instance_variable_get(:@h1_wire)).to be_empty
           other = ConnectH1Wire.new(origin, context: secure ? tls_context : nil)

@@ -28,11 +28,13 @@ module ConnectRPC
         offset = 0
         while offset < bytes.bytesize
           @state&.check!
-          fragment = bytes.byteslice(offset, FRAGMENT_SIZE) #: String
+          fragment = bytes.byteslice(offset, fragment_size) #: String
           output.write(fragment)
           offset += fragment.bytesize
         end
       end
+
+      def fragment_size = FRAGMENT_SIZE
 
       def exact(length, eof: false, timeout: nil)
         bytes = +"".b

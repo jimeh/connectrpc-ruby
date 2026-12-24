@@ -685,7 +685,8 @@ module ConnectRPC
     def abort: () -> nil
   end
   # Since 0.5.10, optional for the output of every native entry point: true when
-  # a write of a message's five-byte prefix that raises has taken none of its bytes.
+  # the write that carries a message's prefix, if it raises, has taken none of its
+  # bytes. The output receives five bytes there, or eight for gRPC-Web text.
   interface _AtomicOutput
     def atomic_writes?: () -> bool
   end

@@ -137,7 +137,7 @@ module ConnectRPC
         request_encoding: :identity, response_encoding: :identity,
         terminal_wire_limit: @grpc_status_wire_limit, terminal_limit: @grpc_status_limit,
         server: true, context: context, lifecycle: state.lifecycle,
-        publish: -> { publish_web_head(state) }, strategy: GRPCWeb::Strategy.new
+        publish: -> { publish_web_head(state) }, strategy: GRPCWeb::Strategy.new(state.representation)
       )
       message = session.receive
       if message.nil? || incoming.read(1, timeout: context.deadline&.remaining)
@@ -228,7 +228,7 @@ module ConnectRPC
       publish_web_fallback(state) if state.rejection
       # A send after a rejected head keeps raising the call's error.
       close_stream_session(state) unless state.rejection
-      output.finish(terminal: bytes)
+      deliver_terminal(state) { output.finish(terminal: bytes) }
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless failed
     end

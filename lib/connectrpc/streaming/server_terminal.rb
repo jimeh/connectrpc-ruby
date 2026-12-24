@@ -1,7 +1,7 @@
 # frozen_string_literal: true
 
 module ConnectRPC
-  class Server
+  class Server # rubocop:disable Metrics/ClassLength
     private
 
     def render_stream_terminal(state, output) # rubocop:disable Metrics/MethodLength
@@ -15,7 +15,7 @@ module ConnectRPC
       observe_stream_result(state, effective, trailers) if handler_error
       publish_stream_head(context, handler_error)
       close_stream_session(state)
-      emit_stream_terminal(bytes, output)
+      deliver_terminal(state) { emit_stream_terminal(bytes, output) }
       context.commit! unless handler_error
       observe_stream_result(state, effective, trailers) unless handler_error
     end
@@ -37,6 +37,26 @@ module ConnectRPC
 
       observe_stream_result(state, error)
       raise error
+    end
+
+    # A successful call whose terminal the output does not take fails with that. The
+    # outcome of a call that had failed was observed before.
+    def deliver_terminal(state)
+      yield
+    rescue StandardError => e
+      unless state.error
+        state.lifecycle&.record_failure(e)
+        observe_stream_result(state, terminal_error(delivery_error(e), state.context, state.cancellation))
+      end
+      raise
+    end
+
+    def delivery_error(error)
+      case error
+      when Error then error
+      when IOError, SystemCallError then Error.new(:unavailable, "Streaming write failed")
+      else Error.new(:internal, "Internal error")
+      end
     end
 
     # Closes the session once: before the terminal goes to the output, or at

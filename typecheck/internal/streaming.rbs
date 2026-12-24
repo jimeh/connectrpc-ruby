@@ -58,6 +58,8 @@ module ConnectRPC
     def stream_terminal_bytes: (Streaming::ServerState, StreamingContext) -> [String, Error?, Metadata]
     def emitted_trailers: (Metadata, Error?, Error?) -> Metadata
     def emitted_fields: (Metadata, Error?, Error?) -> headers
+    def deliver_terminal: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState) { () -> void } -> void
+    def delivery_error: (StandardError) -> Error
     def fail_unfinished_message: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState) -> void
     def fail_unpublished_head: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState, String) -> bot
     def close_stream_session: ((Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState)?) -> nil
@@ -201,6 +203,7 @@ module ConnectRPC
       def prepare_payload: (String, bool) -> [Integer, String]
       def check_output_size: (String, Integer) -> void
       def emit_fragments: (String, _StreamingWriter) -> void
+      def fragment_size: () -> Integer
       def read_chunk: (Integer, Numeric?) -> String?
       def exact: (Integer, ?eof: bool, ?timeout: Numeric?) -> String?
       def protocol_error: (String) -> bot
@@ -292,6 +295,7 @@ module ConnectRPC
       def validate_response_count: () -> void
       def validate_send: (untyped) -> void
       def encode_message: (untyped) -> nil
+      def publish_head: () -> void
       def emit_message: (String) -> Integer
       def write_chunk: (String) -> void
       def write_response: (String) -> void
@@ -315,6 +319,7 @@ module ConnectRPC
       def now: () -> Float
       def check_open!: () -> nil
       def check_sending!: () -> nil
+      def check_late_send!: () -> nil
       def unfinished_error: () -> StandardError
       def operation: [T] (:reading | :writing) { () -> T } -> T
       def leading: () -> Metadata

@@ -41,6 +41,7 @@ module ConnectRPC
           @queue = ::Async::Queue.new
           # The queued frames' deadlines, oldest first.
           @queued = []
+          @last_reset = nil
           @resumed = nil
           @stall = WriteWatchdog.new(resource, clock: clock, timeout: CONTROL_WRITE_SECONDS,
                                                message: "HTTP/2 control frame write stalled")
@@ -97,10 +98,14 @@ module ConnectRPC
         # Resets an open stream without yielding: the stream closes at once
         # and its reset is queued. The promise resolves once it is written.
         def reset(stream, code)
-          written = write_reset(stream.id, code)
+          @last_reset = written = write_reset(stream.id, code)
           stream.close!(code)
           written
         end
+
+        # Waits until the resets of open streams queued so far are written, or
+        # dropped by a writer that stopped.
+        def await_reset = @last_reset&.wait
 
         private
 

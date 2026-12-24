@@ -441,7 +441,11 @@ module ConnectRPC
             ensure
               if @reader
                 @reader = nil
-                close(e)
+                begin
+                  await_reset unless e
+                ensure
+                  close(e)
+                end
               end
             end
           end
@@ -548,6 +552,9 @@ module ConnectRPC
         # ClientConnection#refused_head.
         def writer_left(_task) = nil
         def await_refused_head = nil
+
+        # Only server connections queue their resets.
+        def await_reset = nil
 
         # Run inside the frame guard, just before a frame or a header block
         # is encoded.
@@ -2275,6 +2282,12 @@ module ConnectRPC
         end
 
         def close_requests = requests&.close
+
+        # The last stream after the peer's GOAWAY ends the reader at once, while that
+        # stream's reset can still be queued.
+        def await_reset
+          control_writer&.await_reset unless @defer_close || retirement_started?
+        end
 
         # Reserves a host admission slot for a newly enqueued request, or
         # closes its stream at once with REFUSED_STREAM, before the reader

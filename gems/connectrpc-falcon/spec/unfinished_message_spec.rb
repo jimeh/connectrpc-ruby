@@ -39,10 +39,14 @@ RSpec.describe "Falcon responses that fail inside a message" do
       .to eq([["deadline_exceeded", :aborted]])
   end
 
-  # Everything the peer can still read, and the error that ends it.
+  # The content of every whole chunk the peer can still read, and the error that
+  # ends the body, or nil after its last chunk.
   def drain(task, peer)
     bytes = +"".b
-    loop { bytes << task.with_timeout(3) { peer.socket.readpartial(16_384) } }
+    while (chunk = task.with_timeout(3) { peer.chunk })
+      bytes << chunk
+    end
+    [bytes, nil]
   rescue EOFError, SystemCallError, OpenSSL::SSL::SSLError => e
     [bytes, e.class]
   end
@@ -64,8 +68,9 @@ RSpec.describe "Falcon responses that fail inside a message" do
           wait_until(task, "the deadline") { failures.any? }
           bytes, ending = drain(task, peer)
           expect(ending).to eq(secure ? OpenSSL::SSL::SSLError : EOFError)
-          expect(bytes.byteslice(-200..)).not_to match(/deadline|status|\r\n0\r\n\r\n\z/)
-          expect(bytes.bytesize).to be < 1_000_000
+          message = frame("x" * 1_000_000)
+          expect(bytes.bytesize).to be_between(16_384, message.bytesize - 1)
+          expect(message.start_with?(bytes)).to be(true)
           expect_aborted(task)
           wait_until(task, "the close") { resource.raw.closed? }
         end

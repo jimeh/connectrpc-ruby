@@ -51,7 +51,8 @@ module ConnectRPC
               @changed.wait
             end
           end
-          raise(@error || IOError.new("Output is closed")) if @closed || @ended
+          # A cancellation that closed the output is not one of the writing task.
+          raise(@error.is_a?(StandardError) ? @error : IOError.new("Output is closed")) if @closed || @ended
           raise IOError, "HTTP/2 response ended before the request" if @retired
 
           queue(bytes.dup)

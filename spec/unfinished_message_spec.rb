@@ -8,8 +8,12 @@ require "connectrpc/bindings/google_protobuf"
 # written: a client would take a status there for the rest of the message.
 RSpec.describe "Unfinished response messages" do
   let(:binding) do
+    messages = encoded
     Object.new.tap do |codec|
-      codec.define_singleton_method(:encode) { |message, **| message.b }
+      codec.define_singleton_method(:encode) do |message, **|
+        messages << message
+        message.b
+      end
       codec.define_singleton_method(:decode) { |bytes, **| bytes }
     end
   end
@@ -19,10 +23,15 @@ RSpec.describe "Unfinished response messages" do
       grpc_web_text: "application/grpc-web-text" }
   end
   let(:reported) { [] }
+  let(:encoded) { [] }
+  let(:heads) { [] }
   let(:log) { [] }
   let(:hooks) { {} }
-  # Two whole fragments, for Web text in two writes each.
+  # Two whole fragments, or for Web text three.
   let(:message) { "x" * 32_768 }
+
+  # What core gives an output in one write.
+  def fragment(protocol) = protocol == :grpc_web_text ? 12_288 : 16_384
 
   def declaration(kind)
     kind.new(service: "parts.Streams", name: "Run", request_type: :request, response_type: :response)
@@ -85,7 +94,8 @@ RSpec.describe "Unfinished response messages" do
   def dispatch(target, protocol, sink, headers: {})
     input = StringIO.new(protocol == :grpc_web_text ? [frame("request")].pack("m0") : frame("request"))
     input.define_singleton_method(:read) { |length, **| super(length) }
-    arguments = { path: rpc.path, http_method: "POST", input: input, output: sink, publish: ->(_) {},
+    arguments = { path: rpc.path, http_method: "POST", input: input, output: sink,
+                  publish: ->(head) { heads << head },
                   headers: { "content-type" => [media.fetch(protocol)] }.merge(headers) }
     case protocol
     when :connect then target.call_stream(**arguments, http2: true)
@@ -103,6 +113,25 @@ RSpec.describe "Unfinished response messages" do
 
   def statuses(written) = written.grep(Hash)
 
+  # The code of the status after `message`, in the terms of the protocol.
+  def status_after(written, message, protocol)
+    terminal = body(written, protocol).delete_prefix(frame(message))
+    case protocol
+    when :connect
+      flags, length = terminal.unpack("CN")
+      expect([flags, length]).to eq([2, terminal.bytesize - 5])
+      JSON.parse(terminal.byteslice(5..)).dig("error", "code")
+    when :grpc
+      expect(terminal).to be_empty
+      statuses(written).first.fetch(:headers).fetch("grpc-status")
+    else
+      expect(terminal).to be_empty
+      bytes = statuses(written).first.fetch(:terminal)
+      bytes = bytes.unpack1("m0") if protocol == :grpc_web_text
+      bytes[/grpc-status: (\d+)\r$/, 1]
+    end
+  end
+
   # Core's deadline shares this clock, which only the spec moves.
   def stub_clock
     now = 0.0
@@ -119,24 +148,30 @@ RSpec.describe "Unfinished response messages" do
     it "writes nothing after the part of a #{protocol} message that the deadline cuts off" do
       clock = stub_clock
       # The deadline passes while the output takes the first fragment.
-      last = protocol == :grpc_web_text ? 2 : 1
       written = []
-      sink = output(written, after: ->(index) { clock.call(1) if index == last })
+      sink = output(written, after: ->(index) { clock.call(1) if index == 1 })
       target = server(protocol) do |_, writer, context|
         context.response_trailers["x-trailer"] = ["dropped"]
         writer.send_message(message)
       end
       expect { dispatch(target, protocol, sink, headers: timeout(protocol)) }.to code("deadline_exceeded")
-      expect(body(written, protocol)).to eq(frame(message).byteslice(0, 5 + 16_384))
+      expect(body(written, protocol)).to eq(frame(message).byteslice(0, 5 + fragment(protocol)))
       expect(statuses(written)).to be_empty
       expect(log.map(&:first)).to eq(%i[response_started processing_finished finished])
       expect(outcomes.map { |outcome| [outcome.code, outcome.normalized_error.code, outcome.response_trailers] })
         .to eq([["deadline_exceeded", "deadline_exceeded", {}]])
       expect(reported).to be_empty
     end
-  end
 
-  %i[connect grpc grpc_web].each do |protocol|
+    # A host must not have to split what it is given.
+    it "gives the output a #{protocol} message in writes of up to 16 KiB" do
+      written = []
+      target = server(protocol) { |_, writer, _| writer.send_message(message) }
+      expect(dispatch(target, protocol, output(written))).to be_nil
+      expect(body(written, protocol)).to start_with(frame(message))
+      expect(written.grep(String).map(&:bytesize).max).to eq(16_384)
+    end
+
     # A prefix counts as begun, as the output may have taken bytes of it.
     { "prefix" => 0, "last fragment" => 2 }.each do |part, failing|
       it "writes nothing after the write of a #{protocol} message's #{part} fails" do
@@ -165,6 +200,8 @@ RSpec.describe "Unfinished response messages" do
       target = server(protocol) { |_, writer, _| 2.times { writer.send_message("whole") } }
       expect(dispatch(target, protocol, sink)).to be_nil
       expect(body(written, protocol)).to start_with(frame("whole"))
+      expect(status_after(written, "whole", protocol))
+        .to eq({ connect: "unavailable", grpc: ["14"] }.fetch(protocol, "14"))
       expect(outcomes.map(&:code)).to eq(["unavailable"])
       expect(written.size).to eq(protocol == :connect ? 4 : 3)
     end
@@ -173,10 +210,13 @@ RSpec.describe "Unfinished response messages" do
       it "writes no #{protocol} message that #{hook} sends after the handler #{fails ? 'failed' : 'returned'}" do
         kept = nil
         rejected = []
+        published = nil
         hooks[hook] = lambda do
+          published = heads.size
           kept.send_message("late")
         rescue StandardError => e
           rejected << e.class
+          published = heads.size - published
         end
         written = []
         target = server(protocol) do |_, writer, _|
@@ -186,7 +226,41 @@ RSpec.describe "Unfinished response messages" do
         expect(dispatch(target, protocol, output(written))).to be_nil
         expect(rejected).to eq([ConnectRPC::StreamStateError])
         expect(body(written, protocol)).not_to include("late")
+        expect([encoded, published, heads.size]).to eq([[], 0, 1])
       end
+    end
+  end
+
+  # Connect alone writes its terminal into the body, in an envelope of its own.
+  describe "whose Connect terminal cannot be written" do
+    { "prefix" => 0, "content" => 1 }.each do |part, failing|
+      [false, true].each do |fails|
+        it "writes nothing after its #{part}, once the handler has #{fails ? 'failed' : 'returned'}" do
+          written = []
+          failure = ConnectRPC::Error.new(:unavailable, "peer is gone")
+          sink = output(written) { |index| raise failure if index == failing }
+          target = server(:connect) { raise ConnectRPC::Error.new(:data_loss, "handler's own") if fails }
+          expect { dispatch(target, :connect, sink) }.to(raise_error { |error| expect(error).to equal(failure) })
+          expect(written.size).to eq(failing)
+          expect(completions.size).to eq(1)
+          expect(outcomes.map(&:code)).to eq([fails ? "data_loss" : "unavailable"])
+          expect(outcomes.first.error).to equal(failure) unless fails
+        end
+      end
+    end
+  end
+
+  %i[grpc grpc_web].each do |protocol|
+    it "records why a #{protocol} status could not be finished" do
+      failure = IOError.new("peer is gone")
+      written = []
+      sink = output(written)
+      sink.define_singleton_method(:finish) { |**| raise failure }
+      target = server(protocol) { |_, writer, _| writer.send_message("whole") }
+      expect { dispatch(target, protocol, sink) }.to(raise_error { |error| expect(error).to equal(failure) })
+      expect(body(written, protocol)).to eq(frame("whole"))
+      expect(outcomes.map { |outcome| [outcome.code, outcome.error] }).to eq([["unavailable", failure]])
+      expect(completions.size).to eq(1)
     end
   end
 
@@ -225,13 +299,13 @@ RSpec.describe "Unfinished response messages" do
       expect(outcomes.map(&:code)).to eq(["data_loss"])
     end
 
-    { "prefix" => 0, "content" => 1 }.each do |part, waiting|
-      it "fails a call that returns while another fiber still writes a message's #{part}" do
+    %i[grpc grpc_web_text].product([["prefix", 0], ["content", 1]]).each do |protocol, (part, waiting)|
+      it "fails a call that returns while another fiber still writes a #{protocol} message's #{part}" do
         written = []
         sink = output(written, atomic: true) { |index| Fiber.yield if index == waiting }
         late = nil
         sender = nil
-        target = server(:grpc) do |_, writer, _|
+        target = server(protocol) do |_, writer, _|
           sender = Fiber.new do
             writer.send_message(message)
           rescue StandardError => e
@@ -239,13 +313,13 @@ RSpec.describe "Unfinished response messages" do
           end
           sender.resume
         end
-        expect { dispatch(target, :grpc, sink) }.to code("internal")
+        expect { dispatch(target, protocol, sink) }.to code("internal")
         expect(statuses(written)).to be_empty
         expect(reported.map(&:class)).to eq([ConnectRPC::StreamStateError])
         # The output takes the write it had begun, and gets no other.
         sender.resume
         expect(late).to be_a(ConnectRPC::StreamStateError)
-        expect(written.size).to eq(waiting + 1)
+        expect(written.grep(String).size).to eq(waiting + 1)
       end
     end
   end

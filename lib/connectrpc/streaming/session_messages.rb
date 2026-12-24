@@ -36,6 +36,7 @@ module ConnectRPC
 
       def send_message(message)
         operation(:writing) do
+          check_late_send!
           validate_send(message)
           encode_message(message)
         end
@@ -181,8 +182,7 @@ module ConnectRPC
         bytes = @binding.encode(message, type: @write_type, codec: @codec)
         @state.check!
         Protocol.check_size!(bytes, @write_limit)
-        publisher = @publish
-        publisher ? publisher.call : @context&.send(:publish_headers)
+        publish_head
         written = emit_message(bytes)
         @sent += 1
         @lifecycle&.message_sent(written)
@@ -190,6 +190,11 @@ module ConnectRPC
       rescue CodecError => e
         @lifecycle&.record_failure(e)
         raise Error.new(@server ? :internal : :invalid_argument, "Cannot encode streaming message"), cause: nil
+      end
+
+      def publish_head
+        publisher = @publish
+        publisher ? publisher.call : @context&.send(:publish_headers)
       end
 
       def emit_message(bytes)

@@ -41,8 +41,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   `send_message` and returns, the call fails with that error, and every later
   `send_message` raises it again. A handler that returns while another task is
   still inside `send_message` fails the call. A send through an endpoint that was
-  kept past the end of the handler, such as one from an `on_error` callback,
-  raises `StreamStateError` and writes nothing.
+  kept past the end of the handler and its interceptors, such as one from an
+  `on_error` callback, raises `StreamStateError`. It writes nothing, and no longer
+  encodes its message or publishes the head.
 - A custom host that calls `Server#call_stream`, `Server#call_grpc` or
   `Server#call_grpc_web` must abort the response when that call raises after the
   head was published, and must not end the body normally. Its output can define

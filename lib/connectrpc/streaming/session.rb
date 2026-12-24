@@ -58,7 +58,8 @@ module ConnectRPC
       # Whether the output may hold a part of a message, which nothing may follow.
       def unfinished? = @unfinished
 
-      # The handler is done: from now on a send through a kept endpoint writes nothing.
+      # The handler and its interceptors are done: from now on a send through a
+      # kept endpoint writes nothing.
       def seal
         @sealed = true
         nil
@@ -138,6 +139,16 @@ module ConnectRPC
       def check_sending!
         check_open!
         raise StreamStateError, "Stream scope is closed" if @sealed
+      end
+
+      # A late send neither encodes its message nor publishes the head. Once the head
+      # failed, publishing does not try it again, and raises why.
+      def check_late_send!
+        return unless @sealed
+
+        context = @context #: StreamingContext
+        publish_head if context.send(:head_failed?)
+        check_sending!
       end
 
       def unfinished_error

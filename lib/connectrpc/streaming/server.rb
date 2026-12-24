@@ -114,8 +114,9 @@ module ConnectRPC
       raise Error.new(:unimplemented, "Unsupported streaming method"), cause: nil
     end
 
-    # Sends end before anything here can call application code, such as a reporter,
-    # that kept an endpoint.
+    # The block runs the handler inside its interceptors, which may still use the
+    # endpoints. Sends end once it is done, before anything here can call application
+    # code, such as a reporter, that kept one.
     def capture_stream_error(state) # rubocop:disable Metrics/AbcSize
       yield
       state.session&.seal_sent!
