@@ -2707,10 +2707,12 @@ behind the seam.
       pass before it goes on, also if another thread has yet to send it.
       This holds for writes. An output that is cancelled just after a chunk came
       can still be due its own wake-up, as with any body that protocol-http reads
-      from a queue. Nor is a thread covered that is interrupted twice within
-      microseconds, before its write has begun to let the wake-up pass: Ruby shares
-      its interrupt mask between the fibers of a thread, so a write cannot hold one
-      while it waits.
+      from a queue. A write under a scheduler that is not Async's own, also one that
+      wraps it, does not wait for its wake-up. Nor is a thread covered that is
+      interrupted twice within microseconds, before its write has begun to clean up:
+      the wake-up can then end its next wait, and a chunk that was still waiting can
+      be sent although its write raised. Ruby shares its interrupt mask between the
+      fibers of a thread, so a write cannot hold one while it waits.
     - An output that ends early closes the queue, so that the writes that wait raise,
       before it runs the body's close, which may wait for the writer. If another
       thread is just giving turns, that thread ends them. The rest is
