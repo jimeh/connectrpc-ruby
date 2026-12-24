@@ -261,40 +261,68 @@ RSpec.describe "HTTP/2 responses that fail inside a message" do
     end
   end
 
-  # The writer is busy with another frame, so the connection is empty before the
+  # The writer is busy with another frame, so the streams have failed before their
   # resets are written.
-  it "resets each stream before the last GOAWAY of a drain when the resets have to queue" do
-    reactor do |task|
+  describe "when the resets have to queue" do
+    # Runs the block once the resets are queued, and then lets them go.
+    def with_queued_resets(task, client, connection)
+      probe = engine_probe(connection.connection)
       release = Async::Promise.new
-      with_parts_host(task, ->(_, writer, _) { writer.send_message(large) }, max_requests: 3) do |client, session, host|
-        ids = Array.new(3) { call(client, :grpc, timeout(:grpc, 600)) }
-        wait_until(task, "the windows to fill") { ids.all? { |id| client.wire.data_bytes[id] == window } }
-        closing = task.async { host.close(grace: 5) }
-        wait_until(task, "the drain's cutoff") { client.wire.goaways.any? { |last, *| last == ids.last } }
-        connection = session.instance_variable_get(:@resources).first
-        probe = engine_probe(connection.connection)
-        held = false
-        holder = task.async do
-          probe.hold_writes do
-            held = true
-            release.wait
+      held = false
+      holder = task.async do
+        probe.hold_writes do
+          held = true
+          release.wait
+        end
+      end
+      wait_until(task, "the held writer") { held }
+      send_ping(client, "inqueue!")
+      # The writer holds the ACK, and three resets wait behind it.
+      wait_until(task, "the queued resets") { probe.queued_control_frames == 3 && outcomes.size == 3 }
+      # A drain goes on from here, except on the owned engine, which counts a
+      # stream as open until its reset is written.
+      wait_until(task, "the empty connection") { connection.empty? } unless connection.connection.engine == :owned
+      yield
+      release.resolve(true)
+      holder.wait
+      wait_until(task, "the end", within: 4) { client.eof? }
+    ensure
+      release.resolve(true) unless release.resolved?
+    end
+
+    { "a peer that listens" => false, "a peer that has stopped sending" => true }.each do |peer, leaves|
+      it "writes them before the end of a drain to #{peer}" do
+        reactor do |task|
+          handler = ->(_, writer, _) { writer.send_message(large) }
+          with_parts_host(task, handler, max_requests: 3) do |client, session, host|
+            connection = session.instance_variable_get(:@resources).first
+            eof = false
+            engine_probe(connection.connection).around_read do |read|
+              read.call
+            rescue EOFError
+              eof = true
+              raise
+            end
+            ping_through(task, client, "observed")
+            ids = Array.new(3) { call(client, :grpc, timeout(:grpc, 600)) }
+            wait_until(task, "the windows to fill") { ids.all? { |id| client.wire.data_bytes[id] == window } }
+            closing = task.async { host.close(grace: 5) }
+            wait_until(task, "the drain's cutoff") { client.wire.goaways.any? { |last, *| last == ids.last } }
+            with_queued_resets(task, client, connection) do
+              next unless leaves
+
+              client.raw.shutdown(Socket::SHUT_WR)
+              wait_until(task, "the end of its frames") { eof }
+            end
+            frames = client.wire.sequence.drop_while { |frame| frame != [:ack, "inqueue!"] }
+            expect(frames[1, 3]).to match_array(ids.map { |id| [:reset, id, codes::CANCEL] })
+            # Nothing but the last GOAWAY follows.
+            expect(frames.drop(4).map { |frame| frame.first(2) }).to eq([[:goaway, ids.last]])
+            expect(closing.wait).to be(true)
+          ensure
+            closing&.cancel
           end
         end
-        wait_until(task, "the held writer") { held }
-        send_ping(client, "inqueue!")
-        wait_until(task, "the deadlines") { outcomes.size == 3 }
-        wait_until(task, "the empty connection") { connection.empty? }
-        release.resolve(true)
-        holder.wait
-        wait_until(task, "the end", within: 4) { client.eof? }
-        frames = client.wire.sequence.last(5)
-        expect(frames.first).to eq([:ack, "inqueue!"])
-        expect(frames[1, 3]).to match_array(ids.map { |id| [:reset, id, codes::CANCEL] })
-        expect(frames.last.first(2)).to eq([:goaway, ids.last])
-        expect(closing.wait).to be(true)
-      ensure
-        release.resolve(true) unless release.resolved?
-        closing&.cancel
       end
     end
   end

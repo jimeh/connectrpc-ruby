@@ -442,7 +442,9 @@ module ConnectRPC
               if @reader
                 @reader = nil
                 begin
-                  await_reset unless e
+                  # A peer that ends its side once no stream is open, by its
+                  # GOAWAY or in a drain, can still wait for a queued reset.
+                  await_reset if e.nil? || @resource&.outlives_peer?(e)
                 ensure
                   close(e)
                 end
@@ -1951,12 +1953,6 @@ module ConnectRPC
         attr_reader :control_writer
 
         # Makes this a host's connection, before it reads or writes; see H2.
-        # Waits for the queued resets of streams that have ended. A connection can end
-        # as soon as its last stream has, which would drop them.
-        def await_reset
-          control_writer&.await_reset unless @defer_close || retirement_started?
-        end
-
         def configure(resource:, admission:, stream_limit:, max_header_list_size:, windows:, clock:,
                       control_timeout:, write_timeout:)
           self.resource = resource
@@ -1970,6 +1966,12 @@ module ConnectRPC
           @control_writer = ControlWriter.new(resource, clock: clock, timeout: control_timeout,
                                                         writes: @write_watchdog)
           self
+        end
+
+        # Waits for the queued resets of streams that have ended. A connection can end
+        # as soon as its last stream has, which would drop them.
+        def await_reset
+          control_writer&.await_reset unless @defer_close || retirement_started?
         end
 
         def setup

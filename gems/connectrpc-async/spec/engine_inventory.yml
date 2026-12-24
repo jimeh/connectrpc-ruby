@@ -699,7 +699,13 @@ files:
     engine: any
     except:
       - { match: "HTTP/2 unary product integration reads exact", role: none, peer: none, engine: none }
-  unfinished_message_spec.rb: { role: server, peer: raw, engine: any }
+  unfinished_message_spec.rb:
+    role: server
+    peer: raw
+    engine: any
+    except:
+      # The owned engine writes nothing more to a peer that has ended its side.
+      - { match: "to a peer that has stopped sending", engine: upstream }
   upstream_contract_spec.rb:
     role: none
     peer: none
