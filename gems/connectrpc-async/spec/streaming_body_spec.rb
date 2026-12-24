@@ -199,6 +199,53 @@ RSpec.describe "Host streaming fallback body" do
         expect([raised, slept]).to match([[ClosedQueueError], [be >= 0.05]])
       end
     end
+
+    # A thread that ends the response is held, and killed, while it wakes the first
+    # write. That wake-up, once sent, would end the sleep. The second interruption
+    # comes while the write waits for it.
+    it "end cancelled, and leave their cleanup's waits alone, beside a thread that is about to wake them" do
+      reactor do |task|
+        slept = {}
+        fibers = []
+        body = full_body(task, slots + 2, :alive?) do |stream, chunk|
+          Async::Task.current.async do
+            fibers << Fiber.current
+            stream.write(chunk)
+          ensure
+            start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            Async::Task.current.defer_cancel { sleep(0.05) }
+            slept[chunk] = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+          end
+        end
+        release = Thread::Queue.new
+        held = false
+        Fiber.scheduler.define_singleton_method(:unblock) do |*args|
+          if Thread.current[:held]
+            held = true
+            release.pop
+          end
+          super(*args)
+        end
+        closer = Thread.new do
+          Thread.current[:held] = true
+          body.close
+        end
+        wait_until(task, "the thread") { held }
+        first, second = writers.last(2)
+        [first, second].each(&:stop)
+        Fiber.scheduler.raise(fibers[-2], IOError, "interrupted")
+        second.wait
+        closer.kill
+        release.close
+        first.wait
+        closer.join
+        expect([first.cancelled?, second.cancelled?, *slept.values_at(slots.to_s, (slots + 1).to_s)])
+          .to match([true, true, be >= 0.05, be >= 0.05])
+      ensure
+        release&.close
+        body&.close
+      end
+    end
   end
 
   # Ruby can crash when it wakes several waiters of one queue and the next of them

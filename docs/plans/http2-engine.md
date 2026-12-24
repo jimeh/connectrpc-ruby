@@ -2676,33 +2676,35 @@ behind the seam.
       chunk long at first. Beside a thread that keeps the CPU busy, each change
       between a writing thread and the output takes 100 to 200 ms, so 40 chunks took
       8.1 s with one slot and 1.0 s with eight. Jim chose eight (2026-12-23).
-    - A write that finds no room does not wait in that queue. It leaves its chunk
-      with the queue and waits for its turn in a queue of its own. The output puts
-      the chunk in line itself when it has read another, and then wakes the write.
-      So a write that is interrupted keeps no room from the others. One that has
-      had its turn by then raises, too, although its chunk is sent.
+    - A write does not wait in that queue. It registers its chunk and waits for its
+      turn in a queue of its own. When there is room, the chunk that was registered
+      first goes in line and its write is woken. So an interrupted write keeps no
+      room from the others, and takes its chunk back. If its turn has come by then,
+      it raises although its chunk is sent.
     - Ruby (3.3 to 4.0, and master on 2026-12-23) can crash when it wakes all that
       wait in a `Queue` or `SizedQueue`, as closing or resizing one does. It keeps a
       pointer to the next waiter while it calls the fiber scheduler, and does not
       notice if a thread switch lets that waiter leave. Waking one waiter is safe,
       and here no queue has a second one, unless an application reads its own output
-      with `stream.output.read`, which nothing in Rack asks for. The first version let the writes wait in
-      a `SizedQueue`, and crashed without a forced switch when 1,000 tasks waited in
-      a write and a thread closed the stream. With few waiters about 34,000 rounds
-      did not crash, and Jim first accepted the risk. He then chose to avoid it
-      (2026-12-23), since on a busy server even a rare crash could come daily.
-    - Two other ways were tried. Writes that waited for signals in one shared queue
-      and then tried again could wait beside free room, and could leave signals
-      behind without a limit. A mutex and a condition variable can turn a task's
-      cancellation into a `ThreadError`, when it comes while the condition variable
-      takes the mutex back.
+      with `stream.output.read`, which nothing in Rack asks for. The first version
+      let the writes wait in a `SizedQueue`, and crashed without a forced switch when
+      1,000 tasks waited in a write and a thread closed the stream. With few waiters
+      about 34,000 rounds did not crash, and Jim first accepted the risk. He then
+      chose to avoid it (2026-12-23), since on a busy server even a rare crash could
+      come daily.
+    - Nothing waits for the lock either. Reads, writes and the end only note what
+      they want, and whoever gets the lock without waiting does the work of all.
+      Ruby loses the wake-up of a mutex, too, when the task that it was for is
+      cancelled ([Bug #22719](https://bugs.ruby-lang.org/issues/22719), fixed on
+      master on 2026-12-23). With a lock to wait for, a cancelled write could leave
+      the output and another write waiting. A shared queue of signals could leave a
+      write beside free room, and a condition variable can turn a task's
+      cancellation into a `ThreadError`.
     - The end of a response wakes all writes at once. Passed on from one to the
       next, 60 threads that waited beside a busy one took 6.1 s to end, not 0.2 s.
     - A write that is interrupted when its turn has just come is still due that
       wake-up, which would end the fiber's next wait at once. So it lets the wake-up
-      pass before it goes on. The lock that both hold makes sure that it was sent.
-      Ruby's master still leaves it due, although it passes a lost turn on itself
-      since 2026-12-23 ([Bug #22719](https://bugs.ruby-lang.org/issues/22719)).
+      pass before it goes on, also if another thread has yet to send it.
     - An output that ends early closes the queue, so that a write that waits raises,
       before it runs the body's close, which may wait for the writer. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's

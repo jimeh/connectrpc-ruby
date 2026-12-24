@@ -218,22 +218,23 @@ module ConnectRPC
       # without a limit. Here a write waits while eight chunks are queued, so that
       # the body writes as fast as its client reads.
       class StreamingBody < ::Protocol::HTTP::Body::Wrapper
-        # Lets the wake-ups that a fiber is still due pass, by coming after them.
-        # Whoever interrupts a wait that has just been woken leaves one behind, which
-        # would end the fiber's next wait: a sleep returns, and a wait for a process
-        # never does.
+        # Lets the wake-up that a write is still due pass, by coming after it. Whoever
+        # interrupts a wait that has just been woken leaves one behind, which would end
+        # the fiber's next wait: a sleep returns, and a wait for a process never does.
         class Wakeups
-          def self.flush = ::Fiber.current_scheduler && new.flush
+          def self.flush(turn) = ::Fiber.current_scheduler && new(turn).flush
 
-          def initialize = @fiber = ::Fiber.current
+          def initialize(turn)
+            @turn = turn
+            @fiber = ::Fiber.current
+          end
 
           # Another interruption that comes meanwhile takes the place of the first,
           # unless that is a cancellation.
           def flush
             interruption = $ERROR_INFO
-            ::Fiber.scheduler.push(self)
             begin
-              ::Fiber.scheduler.transfer until @passed
+              pass until @sent && !@queued
             rescue ::Async::Cancel, StandardError => e
               interruption = e unless interruption.is_a?(::Async::Cancel)
               retry
@@ -245,8 +246,23 @@ module ConnectRPC
           def alive? = @fiber.alive?
 
           def transfer
-            @passed = true
+            @queued = false
             @fiber.transfer
+          end
+
+          private
+
+          # Another thread may still be about to send the wake-up. The turn is closed
+          # once it has, and only a place in the scheduler's queue taken after that
+          # comes after the wake-up.
+          def pass
+            unless @queued
+              @sent = @turn.closed?
+              ::Thread.pass unless @sent
+              @queued = true
+              ::Fiber.scheduler.push(self)
+            end
+            ::Fiber.scheduler.transfer
           end
         end
         private_constant :Wakeups
@@ -256,55 +272,59 @@ module ConnectRPC
         #
         # Ruby can crash when it wakes several waiters of one queue in one call, as
         # closing or resizing it does, if one of them leaves meanwhile. So only the
-        # reader waits for `@chunks`, and each write that finds no room waits in a
-        # queue of its own, its turn. The reader puts such a chunk into `@chunks`
-        # itself, so that no room is lost when the write is interrupted.
+        # output waits for `@chunks`, and each write waits in a queue of its own, its
+        # turn. Nothing waits for `@lock`: a task that is cancelled while it does can
+        # leave the others waiting. Whoever has it does the work of all.
         class Queue < ::Protocol::HTTP::Body::Writable
           CHUNKS = 8
+          UNINTERRUPTED = { Object => :never }.freeze
+          private_constant :UNINTERRUPTED
 
           def initialize
             super(queue: @chunks = Thread::Queue.new)
-            @waiting = {}.compare_by_identity
+            @writes = {}.compare_by_identity
             @lock = Thread::Mutex.new
+            @closed = false
           end
+
+          def closed? = @closed
 
           # What was written before an error is still read.
           def read
             chunk = @chunks.pop
-            @lock.synchronize { give_turns }
+            advance
             raise @error if chunk.nil? && @error
 
             chunk
           end
 
-          # The writer may reuse its buffer, as IO.copy_stream does.
+          # The writer may reuse its buffer, as IO.copy_stream does. A write that is
+          # interrupted takes its chunk back, unless its turn has come.
           def write(chunk)
-            chunk = chunk.dup
-            turn = nil
-            @lock.synchronize do
-              raise ended if closed?
+            raise ended if closed?
 
-              if @chunks.size < CHUNKS
-                @chunks.push(chunk)
-              else
-                @waiting[turn = Thread::Queue.new] = chunk
-              end
+            chunk = chunk.dup
+            turn = Thread::Queue.new
+            begin
+              @writes[turn] = chunk
+              advance
+              written = turn.pop
+            ensure
+              Wakeups.flush(turn) if written.nil? && !@writes.delete(turn)
             end
-            wait_for(turn) if turn
+            raise failed unless written
           end
 
           def close_write(error = nil)
-            @lock.synchronize do
-              super
-              give_turns
+            advance do
+              @error ||= error
+              @closed = true
             end
           end
 
           def close(error = nil)
-            @lock.synchronize do
-              super
-              give_turns
-            end
+            close_write(error)
+            @chunks.clear
           end
 
           private
@@ -319,33 +339,43 @@ module ConnectRPC
           # the tasks below one that ends cancelled.
           def ended = @error && ::Async::Task.current? ? @error : failed
 
-          # Under the lock. A thread that closes the queue can be killed in here, so
-          # after the end each call tells all that are left, some of them twice.
-          def give_turns
-            if closed?
-              @waiting.each_key { |turn| turn.push(false) }
-              @waiting.clear
-            else
-              while @chunks.size < CHUNKS && (turn, chunk = @waiting.shift)
-                @chunks.push(chunk)
-                turn.push(true)
+          # Gives writes their turns. If another thread is at it, that one looks again
+          # after it has released the lock, and so sees what was left to it. No fiber
+          # switch happens in here, and a thread is not interrupted before the end.
+          def advance
+            Thread.handle_interrupt(UNINTERRUPTED) do
+              yield if block_given?
+              while behind? && @lock.try_lock
+                begin
+                  step while behind?
+                ensure
+                  @lock.unlock
+                end
               end
             end
           end
 
-          def wait_for(turn)
-            written = turn.pop
-            raise failed unless written
-          ensure
-            leave(turn) if written.nil?
+          def behind?
+            return true if @closed && !@chunks.closed?
+
+            !@writes.empty? && (@closed || @chunks.size < CHUNKS)
           end
 
-          # The lock is also held by whoever gives the turn, so the wake-up that this
-          # lets pass has been sent by then.
-          def leave(turn)
-            @lock.synchronize { @waiting.delete(turn) }
+          def step
+            if @closed
+              @chunks.close
+              turn, = @writes.shift
+              give(turn, false) if turn
+            elsif (turn, chunk = @writes.shift)
+              @chunks.push(chunk)
+              give(turn, true)
+            end
+          end
+
+          def give(turn, written)
+            turn.push(written)
           ensure
-            Wakeups.flush
+            turn.close
           end
         end
         private_constant :Queue
