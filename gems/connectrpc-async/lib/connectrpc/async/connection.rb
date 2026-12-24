@@ -1362,8 +1362,9 @@ module ConnectRPC
           pseudo
         end
 
-        # HPACK labels literals UTF-8. Preserve opaque bytes for the gRPC
-        # content-type check and HTTP parsers without mutating table entries.
+        # protocol-hpack labels literals UTF-8 before 1.6 and BINARY since.
+        # Preserve opaque bytes for the gRPC content-type check and HTTP
+        # parsers without mutating table entries.
         def request_values(headers)
           headers.map! { |field| field.last.valid_encoding? ? field : [field.first, field.last.b] }
         end

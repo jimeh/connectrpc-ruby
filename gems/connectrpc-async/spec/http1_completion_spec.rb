@@ -44,34 +44,39 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "writer and completion arbitra
     end
   end
 
+  # protocol-http1 marks the request as sent even when its writer is stopped, so
+  # neither that nor the complete response can stand for a sent request.
   it "requires writer success for HTTP 200 even when the whole response is available" do
-    release = Async::Promise.new
-    peer = lambda { |native, socket, *_|
-      native.read_request
+    cut = Async::Promise.new
+    peer = lambda do |native, socket, _raw, index|
+      *, body = native.read_request
       socket.write(http1_wire)
-      release.wait
-    }
-    with_raw_http1(peer: peer) do |transport, origin|
+      body.join
+    rescue EOFError => e
+      cut.resolve([index, e.class])
+    end
+    with_raw_http1(peer: peer) do |transport, origin, accepted, task|
+      native_end = nil
       expect do
         transport.open_stream(stream_request(origin)) do |exchange|
-          operation = exchange.instance_variable_get(:@operation)
-          native_idle = false
-          allow(operation.fetch(:connection)).to receive(:send_end_stream!).and_wrap_original do |original|
-            original.call
-            native_idle = operation.fetch(:connection).idle?
+          connection = exchange.instance_variable_get(:@operation).fetch(:connection)
+          allow(connection).to receive(:send_end_stream!).and_wrap_original do |original|
+            original.call.tap { native_end = connection.state }
           end
           expect(exchange.read(2)).to eq("ok")
           expect(exchange.read(1)).to be_nil
           expect { exchange.finish(timeout: 0.02) }.to raise_error(ConnectRPC::Error) { |e| expect(e.code).to eq("unavailable") }
-          operation = exchange.instance_variable_get(:@operation)
-          expect(operation.fetch(:writer)).to be_finished
-          expect(native_idle).to be(true) # Native ensure is insufficient for success.
-          expect(operation[:writer_state]).to eq(:failed)
-          expect(operation.fetch(:resource).raw).to be_closed
         end
-      end.to raise_error(ConnectRPC::Error)
-    ensure
-      release.resolve(nil)
+      end.to raise_error(ConnectRPC::Error) { |e| expect(e.code).to eq("unavailable") }
+      # Idle up to protocol-http1 0.43.0; 0.43.1 closes it, as the body was cut off.
+      expect(native_end).to eq(:idle).or eq(:closed)
+      expect(task.with_timeout(5) { cut.wait }).to eq([1, EOFError])
+
+      transport.open_stream(stream_request(origin)) do |exchange|
+        exchange.close_send
+        expect([exchange.read(2), exchange.read(1), exchange.finish(timeout: 5)]).to eq(["ok", nil, nil])
+      end
+      expect(accepted.size).to eq(2)
     end
   end
 

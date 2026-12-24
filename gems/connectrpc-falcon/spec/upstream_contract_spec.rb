@@ -105,8 +105,8 @@ RSpec.describe "connectrpc-falcon upstream contract" do
       output = require_perturbed("connectrpc/falcon", "Async::HTTP::Endpoint.send(:public, :tcp_endpoint)")
       expect_contract_error(output, "connectrpc-falcon", ConnectRPC::Falcon::VERSION,
                             "async-http #{Async::HTTP::VERSION}: Async::HTTP::Endpoint#tcp_endpoint expected " \
-                            "protected tcp_endpoint() from Async::HTTP::Endpoint, found public tcp_endpoint() from " \
-                            "Async::HTTP::Endpoint",
+                            "protected tcp_endpoint(...) from Async::HTTP::Endpoint, found public " \
+                            "tcp_endpoint() from Async::HTTP::Endpoint",
                             "Verified with async-http #{contract::TESTED.fetch('async-http')}, " \
                             "io-stream #{contract::TESTED.fetch('io-stream')}.")
     end

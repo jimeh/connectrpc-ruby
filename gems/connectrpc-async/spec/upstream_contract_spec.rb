@@ -114,6 +114,59 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(failures[2]).to end_with("found nothing")
     end
 
+    # One row per kind over the same upstream method, with one change each.
+    describe "added arguments" do
+      let(:upstream) { stub_const("ChangedUpstream", Class.new) }
+      let(:replaced) { "(_, _ = ?, limit: ?)" }
+      let(:called) { "(_, _ = ?, limit: ?, ...)" }
+
+      def found_failures(shape)
+        contract.hook_failures([["async-http", upstream.name, :call, :public, shape, upstream.name]])
+      end
+
+      {
+        "an optional keyword" => "def call(a, b = 1, limit: 1, added: 1) = nil",
+        "an optional keyword before a known one" => "def call(a, b = 1, added: 1, limit: 1) = nil",
+        "an optional positional argument" => "def call(a, b = 1, added = 1, limit: 1) = nil",
+        "a keyword splat" => "def call(a, b = 1, limit: 1, **added) = nil"
+      }.each do |change, definition|
+        it "accepts #{change} only on a method this package calls but does not replace" do
+          upstream.class_eval(definition)
+          expect(found_failures(called)).to eq([])
+          expect(found_failures(replaced)).to contain_exactly(start_with("async-http"))
+        end
+      end
+
+      {
+        "a new required argument" => "def call(a, added, b = 1, limit: 1) = nil",
+        "a new required keyword" => "def call(a, b = 1, added:, limit: 1) = nil",
+        "a removed optional argument" => "def call(a, limit: 1) = nil",
+        "a renamed keyword" => "def call(a, b = 1, renamed: 1) = nil",
+        "a changed visibility" => "private def call(a, b = 1, limit: 1) = nil",
+        "a changed owner" => "include(Module.new { def call(a, b = 1, limit: 1) = nil })"
+      }.each do |change, definition|
+        it "rejects #{change} on every method" do
+          upstream.class_eval(definition)
+          [called, replaced].each do |shape|
+            expect(found_failures(shape))
+              .to contain_exactly(include("expected public call#{shape} from ChangedUpstream, found "))
+          end
+        end
+      end
+
+      # A replacement would raise on, or drop, an argument that upstream starts to pass.
+      it "are accepted for no method that a class of this package replaces" do
+        classes = ObjectSpace.each_object(Class).select { |type| type.name&.start_with?("ConnectRPC::") }
+        found = contract::HOOKS.select { |hook| hook[4].end_with?("...)") }.flat_map do |hook|
+          _, receiver, name, *, owner = hook
+          classes.select { |type| type < Object.const_get(receiver) && type.instance_method(name).owner.to_s != owner }
+                 .map { |type| [type.name, name] }
+        end
+        # Only HeaderList constructs it, and it passes its own arguments to super.
+        expect(found).to eq([["ConnectRPC::Async::Internal::HeaderList::Decompressor", :initialize]])
+      end
+    end
+
     it "reports a hook for a gem without a known version constant as an unknown version" do
       failures = contract.hook_failures([["unlisted-gem", "Async::HTTP::Protocol::HTTP2::Missing", :start, :public,
                                           "()", "Object"]])
@@ -428,9 +481,30 @@ RSpec.describe "connectrpc-async upstream contract" do
         "#{output_class}, found public stream(_) from #{output_class}",
         "async-http #{Async::HTTP::VERSION}: #{output_class}#start expected public start(parent: ?) from " \
         "#{output_class}, found public start(_) from #{output_class}",
-        "Async::HTTP::Protocol::HTTP2::Response::Stream#close_if_finished expected private close_if_finished()",
+        "Async::HTTP::Protocol::HTTP2::Response::Stream#close_if_finished expected private close_if_finished(...)",
         "Verified with async #{contract::TESTED.fetch('async')}",
         "See https://github.com/jimeh/connectrpc-ruby/issues/68."
+      )
+    end
+
+    # As protocol-hpack 1.7.0 did to initialize. HeaderList replaces read_header.
+    it "loads when a called method gains an optional keyword, and fails by name when a replaced one does" do
+      perturbation = lambda do |name, parameters, arguments|
+        <<~RUBY
+          Protocol::HPACK::Decompressor.class_eval do
+            alias_method :original, :#{name}
+            def #{name}(#{parameters}added: nil) = original(#{arguments})
+          end
+        RUBY
+      end
+      called = perturbation.call(:initialize, "buffer, context = nil, table_size_limit: nil, ",
+                                 "buffer, context, table_size_limit: table_size_limit")
+      expect(require_async(called)).to start_with("loaded")
+      expect_async_error(
+        require_async(called + perturbation.call(:read_header, "", "")),
+        "protocol-hpack #{Protocol::HPACK::VERSION}: Protocol::HPACK::Decompressor#read_header expected public " \
+        "read_header() from Protocol::HPACK::Decompressor, found public read_header(added: ?) from " \
+        "Protocol::HPACK::Decompressor"
       )
     end
 

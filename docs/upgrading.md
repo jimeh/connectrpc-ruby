@@ -37,9 +37,20 @@ The [changelog](../CHANGELOG.md) lists every change.
   connection over HTTP/1.1. Previously the client waited for the rest, or got a
   response that looked complete if the body closed its stream in an `ensure`. See
   [Fallback application](../gems/connectrpc-async/README.md#fallback-application).
+- With protocol-hpack 1.6 or later, which `bundle update` can install, header
+  names and values received over HTTP/2 are BINARY strings, as they always were
+  over HTTP/1.1 and as Rack requires for non-ASCII values. With 1.5.1 they were
+  UTF-8 strings when valid as UTF-8. RPC metadata holds only ASCII values, so
+  only `String#encoding` differs there. A fallback application that expects
+  UTF-8 in a non-ASCII path, query, cookie or other header value must label it,
+  for example `value.dup.force_encoding(Encoding::UTF_8)`.
 
 ### Fixes
 
+- `require "connectrpc/async"` and `require "connectrpc/falcon"` load with
+  protocol-hpack 1.7.0. The 0.5.8 gems raise
+  `ConnectRPC::Async::UpstreamContractError` with it, because it added an
+  optional keyword to a method that they only call.
 - On Falcon's HTTP/1.1, a Rack fallback can now read the end of `rack.input` on
   another thread after it registered a listener on
   `env["connectrpc.cancellation"]`. Previously that read blocked and stopped the
