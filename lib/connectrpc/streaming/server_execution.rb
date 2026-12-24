@@ -77,7 +77,10 @@ module ConnectRPC
                  endpoint = server_stream_endpoint(declaration, session, context)
                  call_stream_handler(handler, declaration, endpoint, context, request)
                end
-      session.send_message(result) if declaration.is_a?(ClientStreamMethod)
+      return session.send_message(result) if declaration.is_a?(ClientStreamMethod)
+
+      # Now, as the caller's next check may run application code.
+      session.seal
     end
 
     def intercept_stream_handler(chain, handler, declaration, session, context, request, protocol) # rubocop:disable Metrics/ParameterLists, Metrics/MethodLength

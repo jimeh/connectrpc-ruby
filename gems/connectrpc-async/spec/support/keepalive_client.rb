@@ -20,7 +20,7 @@ module KeepaliveClient
   MAXIMUM_WINDOW = Protocol::HTTP2::MAXIMUM_ALLOWED_WINDOW_SIZE
 
   class Wire
-    # `sequence` orders the ACKs and GOAWAYs as they arrived.
+    # `sequence` orders the ACKs, GOAWAYs and resets as they arrived.
     # `reset_counts` counts every RST_STREAM per stream; `credit` sums the
     # WINDOW_UPDATE increments per stream, 0 for the connection.
     attr_reader :settings, :pings, :acks, :goaways, :resets, :reset_counts, :headers, :data, :data_bytes, :credit,
@@ -61,6 +61,7 @@ module KeepaliveClient
       when Protocol::HTTP2::ResetStreamFrame
         @resets[frame.stream_id] = frame.unpack
         @reset_counts[frame.stream_id] += 1
+        @sequence << [:reset, frame.stream_id, frame.unpack]
       when Protocol::HTTP2::WindowUpdateFrame then @credit[frame.stream_id] += frame.unpack
       when Protocol::HTTP2::HeadersFrame
         @headers[frame.stream_id] += 1

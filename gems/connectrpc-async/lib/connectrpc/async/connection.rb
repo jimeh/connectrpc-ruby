@@ -495,6 +495,9 @@ module ConnectRPC
         # Writes the GOAWAY that ends a drain, and closes the connection state.
         def final_goaway = send_goaway
 
+        # Only server connections queue their resets.
+        def await_reset = nil
+
         def receive_reset_stream(frame)
           if @observer
             stream = streams[frame.stream_id]
@@ -552,9 +555,6 @@ module ConnectRPC
         # ClientConnection#refused_head.
         def writer_left(_task) = nil
         def await_refused_head = nil
-
-        # Only server connections queue their resets.
-        def await_reset = nil
 
         # Run inside the frame guard, just before a frame or a header block
         # is encoded.
@@ -1951,6 +1951,12 @@ module ConnectRPC
         attr_reader :control_writer
 
         # Makes this a host's connection, before it reads or writes; see H2.
+        # Waits for the queued resets of streams that have ended. A connection can end
+        # as soon as its last stream has, which would drop them.
+        def await_reset
+          control_writer&.await_reset unless @defer_close || retirement_started?
+        end
+
         def configure(resource:, admission:, stream_limit:, max_header_list_size:, windows:, clock:,
                       control_timeout:, write_timeout:)
           self.resource = resource
@@ -2282,12 +2288,6 @@ module ConnectRPC
         end
 
         def close_requests = requests&.close
-
-        # The last stream after the peer's GOAWAY ends the reader at once, while that
-        # stream's reset can still be queued.
-        def await_reset
-          control_writer&.await_reset unless @defer_close || retirement_started?
-        end
 
         # Reserves a host admission slot for a newly enqueued request, or
         # closes its stream at once with REFUSED_STREAM, before the reader
@@ -2654,6 +2654,9 @@ module ConnectRPC
         def streams_finished_by?(expires) = !!@streams_finished_at && @streams_finished_at <= expires
 
         def finish_drain
+          # Stopping the control writer would drop the reset of a stream that
+          # has just failed.
+          @connection.await_reset
           @finishing = true
           @connection.defer_close = true
           yield if block_given?

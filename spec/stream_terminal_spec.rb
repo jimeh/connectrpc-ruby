@@ -290,6 +290,23 @@ RSpec.describe "Server stream terminal head and error metadata" do
       expect(outcomes.map { |outcome| [outcome.code, outcome.http_status] }).to eq([[nil, nil]])
     end
 
+    it "observes the rejection when the terminal after the fallback head cannot be written" do
+      target = server(:grpc_web, **web_cors) do |_, _, context|
+        context.response_metadata["access-control-allow-origin"] = ["*"]
+      end
+      events = []
+      failure = IOError.new("peer is gone")
+      publish = lambda do |head|
+        events << [:head, head.headers]
+        # The output takes no terminal from here on.
+        allow_any_instance_of(ConnectRPC.const_get(:GRPCWeb)::Output).to receive(:finish).and_raise(failure)
+      end
+      expect { dispatch(target, :grpc_web, events, headers: { "origin" => [origin] }, publish: publish) }
+        .to(raise_error { |error| expect(error).to equal(failure) })
+      expect(events.map(&:first)).to eq(%i[head abort])
+      expect(outcomes.map(&:code)).to eq([conflict.first])
+    end
+
     it "aborts with the gRPC-Web head rejection when the host publisher rejects the fallback head" do
       target = server(:grpc_web, **web_cors) do |_, writer, context|
         context.response_metadata["access-control-allow-origin"] = ["*"]

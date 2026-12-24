@@ -228,7 +228,7 @@ module ConnectRPC
       publish_web_fallback(state) if state.rejection
       # A send after a rejected head keeps raising the call's error.
       close_stream_session(state) unless state.rejection
-      deliver_terminal(state) { output.finish(terminal: bytes) }
+      deliver_terminal(state, observed: failed) { output.finish(terminal: bytes) }
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless failed
     end

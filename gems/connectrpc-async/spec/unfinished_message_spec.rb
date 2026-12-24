@@ -261,6 +261,44 @@ RSpec.describe "HTTP/2 responses that fail inside a message" do
     end
   end
 
+  # The writer is busy with another frame, so the connection is empty before the
+  # resets are written.
+  it "resets each stream before the last GOAWAY of a drain when the resets have to queue" do
+    reactor do |task|
+      release = Async::Promise.new
+      with_parts_host(task, ->(_, writer, _) { writer.send_message(large) }, max_requests: 3) do |client, session, host|
+        ids = Array.new(3) { call(client, :grpc, timeout(:grpc, 600)) }
+        wait_until(task, "the windows to fill") { ids.all? { |id| client.wire.data_bytes[id] == window } }
+        closing = task.async { host.close(grace: 5) }
+        wait_until(task, "the drain's cutoff") { client.wire.goaways.any? { |last, *| last == ids.last } }
+        connection = session.instance_variable_get(:@resources).first
+        probe = engine_probe(connection.connection)
+        held = false
+        holder = task.async do
+          probe.hold_writes do
+            held = true
+            release.wait
+          end
+        end
+        wait_until(task, "the held writer") { held }
+        send_ping(client, "inqueue!")
+        wait_until(task, "the deadlines") { outcomes.size == 3 }
+        wait_until(task, "the empty connection") { connection.empty? }
+        release.resolve(true)
+        holder.wait
+        wait_until(task, "the end", within: 4) { client.eof? }
+        frames = client.wire.sequence.last(5)
+        expect(frames.first).to eq([:ack, "inqueue!"])
+        expect(frames[1, 3]).to match_array(ids.map { |id| [:reset, id, codes::CANCEL] })
+        expect(frames.last.first(2)).to eq([:goaway, ids.last])
+        expect(closing.wait).to be(true)
+      ensure
+        release.resolve(true) unless release.resolved?
+        closing&.cancel
+      end
+    end
+  end
+
   it "does not wait for a queued reset once the host closes without grace" do
     reactor do |task|
       release = Async::Promise.new

@@ -39,14 +39,15 @@ module ConnectRPC
       raise error
     end
 
-    # A successful call whose terminal the output does not take fails with that. The
-    # outcome of a call that had failed was observed before.
-    def deliver_terminal(state)
+    # The output did not take the terminal. A call that had no error until then fails
+    # with that.
+    def deliver_terminal(state, observed: state.error)
       yield
     rescue StandardError => e
-      unless state.error
+      unless observed
         state.lifecycle&.record_failure(e)
-        observe_stream_result(state, terminal_error(delivery_error(e), state.context, state.cancellation))
+        error = state.error || terminal_error(delivery_error(e), state.context, state.cancellation)
+        observe_stream_result(state, error)
       end
       raise
     end

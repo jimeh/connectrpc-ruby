@@ -58,7 +58,7 @@ module ConnectRPC
     def stream_terminal_bytes: (Streaming::ServerState, StreamingContext) -> [String, Error?, Metadata]
     def emitted_trailers: (Metadata, Error?, Error?) -> Metadata
     def emitted_fields: (Metadata, Error?, Error?) -> headers
-    def deliver_terminal: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState) { () -> void } -> void
+    def deliver_terminal: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState, ?observed: Error?) { () -> void } -> void
     def delivery_error: (StandardError) -> Error
     def fail_unfinished_message: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState) -> void
     def fail_unpublished_head: (Streaming::ServerState | GRPCProtocol::ServerState | GRPCWeb::ServerState, String) -> bot

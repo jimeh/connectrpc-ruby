@@ -226,6 +226,9 @@ module ConnectRPC
               @h2.flush
             end
 
+            # The GOAWAY and its flush follow every reset queued before.
+            def await_reset = nil
+
             # Raw-first retirement already shut the socket down.
             def close!(*)
               @decided = true

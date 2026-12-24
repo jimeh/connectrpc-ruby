@@ -91,12 +91,12 @@ RSpec.describe "Unfinished response messages" do
     sink
   end
 
-  def dispatch(target, protocol, sink, headers: {})
+  def dispatch(target, protocol, sink, headers: {}, **)
     input = StringIO.new(protocol == :grpc_web_text ? [frame("request")].pack("m0") : frame("request"))
     input.define_singleton_method(:read) { |length, **| super(length) }
     arguments = { path: rpc.path, http_method: "POST", input: input, output: sink,
                   publish: ->(head) { heads << head },
-                  headers: { "content-type" => [media.fetch(protocol)] }.merge(headers) }
+                  headers: { "content-type" => [media.fetch(protocol)] }.merge(headers), ** }
     case protocol
     when :connect then target.call_stream(**arguments, http2: true)
     when :grpc then target.call_grpc(**arguments, http2: true)
@@ -173,7 +173,7 @@ RSpec.describe "Unfinished response messages" do
     end
 
     # A prefix counts as begun, as the output may have taken bytes of it.
-    { "prefix" => 0, "last fragment" => 2 }.each do |part, failing|
+    { "prefix" => 0, "last fragment" => protocol == :grpc_web_text ? 3 : 2 }.each do |part, failing|
       it "writes nothing after the write of a #{protocol} message's #{part} fails" do
         written = []
         sink = output(written) { |index| raise IOError, "peer is gone" if index == failing }
@@ -228,6 +228,35 @@ RSpec.describe "Unfinished response messages" do
         expect(body(written, protocol)).not_to include("late")
         expect([encoded, published, heads.size]).to eq([[], 0, 1])
       end
+    end
+  end
+
+  # A host's cancellation may yield when core asks it, first once the handler is done.
+  %i[connect grpc grpc_web].each do |protocol|
+    it "writes no #{protocol} message that another fiber sends before the call ends" do
+      done = false
+      source = ConnectRPC::CancellationSource.new.token
+      allow(source).to receive(:reason).and_wrap_original do |reason|
+        if done
+          done = false
+          Fiber.yield
+        end
+        reason.call
+      end
+      kept = nil
+      target = server(protocol) do |_, writer, _|
+        kept = writer
+        done = true
+      end
+      written = []
+      call = Fiber.new { dispatch(target, protocol, output(written), cancellation: source) }
+      call.resume
+      expect(call).to be_alive
+      expect { kept.send_message("late") }.to raise_error(ConnectRPC::StreamStateError)
+      call.resume
+      expect(call).not_to be_alive
+      expect([encoded, heads.size]).to eq([[], 1])
+      expect(body(written, protocol)).not_to include("late")
     end
   end
 
