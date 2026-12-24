@@ -80,6 +80,63 @@ RSpec.describe "HTTP/2 client response fields" do
     end
   end
 
+  # `head` with fields that bring its list to `size` bytes.
+  def padded(head, size)
+    left = size - head.sum { |name, value| name.bytesize + value.bytesize + 32 }
+    repeats = (left / 4_039) - 1
+    [*head, *[["x-large", "x" * 4_000]] * repeats, ["x-large", "x" * (left - (repeats * 4_039) - 39)]]
+  end
+
+  it "takes a response head of exactly the header list limit" do
+    steps = ->(stream, head, message, kind) { valid_answer(stream, padded(head, limit), message, kind) }
+    with_answers(:unary, steps) { |client, _| expect(invoke(client, :unary)).to eq(["reply"]) }
+  end
+
+  it "fails a call whose response head is one byte over the header list limit" do
+    steps = ->(stream, head, message, kind) { valid_answer(stream, padded(head, limit + 1), message, kind) }
+    expect_refused(:unary, steps, ["resource_exhausted", "Response header list exceeds #{limit} bytes"],
+                   Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
+  end
+
+  # async-http alone would read 8 bytes, as octal.
+  it "reads a repeated content-length with a leading zero as one decimal length" do
+    ten = AsyncHelpers::MESSAGE.encode(AsyncHelpers::MESSAGE.new(name: "ten-byte"))
+    steps = ->(stream, head, _, kind) { valid_answer(stream, head + ([%w[content-length 010]] * 2), ten, kind) }
+    with_answers(:unary, steps) { |client, _| expect(invoke(client, :unary)).to eq(["ten-byte"]) }
+  end
+
+  # The peer answers while the request is still open. The upload sees only its
+  # stream close, so either side has to report the refused response.
+  { "exceeds the header list limit" => [->(head, large) { head + large }, "resource_exhausted", /exceeds/],
+    "is malformed" => [->(head, _) { head.drop(1) }, "unavailable", %r{HTTP/2 protocol error}] }
+    .each do |name, (fields, code, message)|
+    { "send" => ->(stream) { stream.send_message(AsyncHelpers::MESSAGE.new(name: "more")) },
+      "receive" => :receive.to_proc }.each do |step, act|
+      it "tells an open upload's #{step} that its response head #{name}" do
+        steps = ->(stream, head, _, _) { stream.send_headers(fields.call(head, oversized)) }
+        with_answers(:connect, steps) do |client, peer, task|
+          method = ConnectRPC::BidiStreamMethod.new(service: "wire.Fields", name: "Chat",
+                                                    request_type: AsyncHelpers::MESSAGE,
+                                                    response_type: AsyncHelpers::MESSAGE)
+          raised = nil
+          client.bidi_stream(method, timeout: 5) do |stream|
+            stream.send_message(AsyncHelpers::MESSAGE.new(name: "first"))
+            wait_until(task, "the client's reset") { peer.wire.fetch(:resets).any? }
+            act.call(stream)
+          rescue ConnectRPC::Error => e
+            raised = e
+            raise
+          end
+        rescue ConnectRPC::Error => e
+          expect([raised, e].map(&:code)).to eq([code, code])
+          expect(e.message).to match(message)
+          expect(invoke(client, :connect)).to eq(["reply"])
+          expect(peer.accepted).to eq(1)
+        end
+      end
+    end
+  end
+
   %i[unary connect grpc].each do |kind|
     { "head" => ->(stream, head, _, fields) { stream.send_headers(head + fields) },
       "trailers" => lambda { |stream, head, message, fields|
@@ -126,6 +183,12 @@ RSpec.describe "HTTP/2 client response fields" do
     malformed = { "no status" => ->(stream, head, _) { stream.send_headers(head.drop(1), Protocol::HTTP2::END_STREAM) },
                   "status 101" => ->(stream, _, _) { stream.send_headers([[":status", "101"]]) },
                   "an invalid length" => ->(stream, head, _) { stream.send_headers(head + [%w[content-length abc]]) },
+                  "two different lengths" => lambda { |stream, head, _|
+                    stream.send_headers(head + [%w[content-length 7], %w[content-length 8]])
+                  },
+                  "an interim head with two statuses" => lambda { |stream, _, _|
+                    stream.send_headers([[":status", "103"], [":status", "200"]])
+                  },
                   "a second head" => lambda { |stream, head, message|
                     stream.send_headers(head)
                     stream.send_data(message)

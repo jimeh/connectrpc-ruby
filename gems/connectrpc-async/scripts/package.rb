@@ -78,7 +78,7 @@ abort "Backend manifest changed" unless backend.contents.sort == expected
 expected_dependencies = {
   "connectrpc" => local_requirement, "async-http" => "~> 0.107.0", "async" => ">= 2.46.0, < 3",
   "protocol-http2" => "~> 0.30.0", "protocol-http1" => ">= 0.43.1, < 1", "protocol-http" => ">= 0.72.1, < 1",
-  "io-endpoint" => ">= 0.19.0, < 1", "protocol-hpack" => ">= 1.7.0, < 2", "io-stream" => "~> 0.15.0",
+  "io-endpoint" => ">= 0.19.0, < 1", "protocol-hpack" => "~> 1.7.0", "io-stream" => "~> 0.15.0",
   "openssl" => ">= 3.3"
 }
 actual = backend.spec.runtime_dependencies.to_h { |dependency| [dependency.name, dependency.requirement.to_s] }

@@ -953,6 +953,14 @@ module ConnectRPC
 
         def header_list_exceeds?(headers) = headers.is_a?(HeaderList::Fields) && headers.exceeded?
 
+        # protocol-http2 resets HEADERS on a half-closed (remote) stream with
+        # STREAM_CLOSED without decoding them; the block is decoded and dropped
+        # first to keep HPACK in sync.
+        def receive_headers(frame)
+          connection.decode_headers(frame.unpack) if state == :half_closed_remote
+          super
+        end
+
         def prepare_input(length)
           raise ArgumentError, "Input body already prepared!" if @input
 
@@ -1168,11 +1176,8 @@ module ConnectRPC
 
         # The control writer closes a rejected block's stream with the error's
         # code, so a blocked read fails too, and the reader never waits to
-        # write that reset. protocol-http2 resets HEADERS on a half-closed
-        # (remote) stream with STREAM_CLOSED without decoding them; the block is
-        # decoded and dropped first to keep HPACK in sync.
+        # write that reset.
         def receive_headers(frame)
-          connection.decode_headers(frame.unpack) if state == :half_closed_remote
           super
         rescue RejectedFields => e
           connection.control_writer.reset(self, e.code)
@@ -1370,6 +1375,11 @@ module ConnectRPC
 
         private
 
+        # async-http resets the stream of a block it rejects itself, such as a
+        # second one without END_STREAM, on the reader. The control writer does
+        # it instead, as in receive_headers.
+        def reset_stream(error) = connection.control_writer.reset(self, error.code)
+
         def header_list_exceeded!
           raise RejectedFields.new("Header list exceeds SETTINGS_MAX_HEADER_LIST_SIZE",
                                    ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
@@ -1394,9 +1404,15 @@ module ConnectRPC
         end
 
         # Preserve opaque bytes for the gRPC content-type check and HTTP
-        # parsers without mutating table entries.
+        # parsers without mutating table entries. async-http reads a length
+        # with a leading zero as octal, so it gets the plain decimal.
         def request_values(headers)
-          headers.map! { |field| field.last.valid_encoding? ? field : [field.first, field.last.b] }
+          headers.map! do |field|
+            name, value = field
+            next [name, RequestFields.length(value).to_s] if name == "content-length"
+
+            value.valid_encoding? ? field : [name, value.b]
+          end
         end
 
         def output_class = ResponseOutput
@@ -1590,7 +1606,9 @@ module ConnectRPC
         include ClientSend
         include Stream
 
-        attr_reader :output_task, :outcome
+        # `rejection` is why the client refused the response and reset the
+        # stream, or nil.
+        attr_reader :output_task, :outcome, :rejection
 
         def initialize(...)
           super
@@ -1663,7 +1681,8 @@ module ConnectRPC
         def receive_initial_headers(headers, end_stream)
           connection.observer&.response_head_received(self, connection.writing_head?(self))
           check_header_list!(headers)
-          check_content_length!(headers)
+          check_pseudo_headers!(headers)
+          normalize_content_length!(headers)
           status = replace_invalid_status(headers)
           super
           @response.status = status if status
@@ -1722,12 +1741,30 @@ module ConnectRPC
           raise error
         end
 
-        # async-http converts the length with Integer, whose ArgumentError would
-        # end the connection.
-        def check_content_length!(headers)
-          return if headers.all? { |name, value| name != "content-length" || Integer(value, exception: false) }
+        # async-http rejects a second pseudo-header field in a final head, but
+        # takes any in an interim one.
+        def check_pseudo_headers!(headers)
+          return if headers.one? { |name, _value| name.start_with?(":") }
 
-          raise HeaderBlockError.new("Invalid content-length", ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
+          malformed!("Invalid pseudo-header fields")
+        end
+
+        # Leaves one plain decimal content-length. async-http converts each with
+        # Integer, whose ArgumentError would end the connection, reads a leading
+        # zero as octal and keeps the last of several.
+        def normalize_content_length!(headers)
+          lengths = headers.filter_map { |name, value| [RequestFields.length(value)] if name == "content-length" }.uniq
+          return if lengths.empty?
+
+          length = lengths.first.first
+          malformed!("Invalid content-length") unless length && lengths.one?
+
+          headers.reject! { |name, _value| name == "content-length" }
+          headers << ["content-length", length.to_s]
+        end
+
+        def malformed!(message)
+          raise HeaderBlockError.new(message, ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
         end
 
         # RFC 9110 section 15: a client treats a status above 599 as a 5xx one,
@@ -1744,6 +1781,7 @@ module ConnectRPC
         # As grpc-go does, a gRPC call whose response HEADERS or trailers
         # async-http rejects ends with `internal`.
         def reset_stream(error)
+          @rejection = error
           @grpc_error ||= Error.new(:internal, "Malformed gRPC response HEADERS")
           super
         end

@@ -241,6 +241,23 @@ RSpec.describe "HTTP/2 client stream sends" do
     end
   end
 
+  it "decodes a header block that comes after the response ended, before it resets the stream" do
+    reactor do
+      stream.send_headers(fields)
+      headers([[":status", "204"]], ending)
+      expect(stream.state).to eq(:half_closed_remote)
+      headers([%w[x-late entry]], 0)
+      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::STREAM_CLOSED)
+      # The block's entry is in the table that later blocks refer to.
+      sibling = connection.create_response.stream
+      sibling.send_headers(fields)
+      frame = Protocol::HTTP2::HeadersFrame.new(sibling.id, 0)
+      frame.pack(connection.encode_headers([[":status", "201"], %w[x-late entry]]))
+      connection.receive_headers(frame)
+      expect(sibling.headers.to_h).to eq("x-late" => ["entry"])
+    end
+  end
+
   it "closes once when async-http resets invalid trailers on a locally finished stream" do
     reactor do
       open_request

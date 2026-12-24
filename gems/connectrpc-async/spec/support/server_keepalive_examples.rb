@@ -63,7 +63,8 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
                 ConnectRPC::Service.new(name: "test.Keepalive", rpcs: [watch_method, collect_method])]
     ConnectRPC::Server.new(services: services, binding: ConnectRPC::Bindings::GoogleProtobuf.new,
                            handlers: handlers.merge(watch_method.path => watch, collect_method.path => collect),
-                           protocol: %i[connect grpc], instrumentation: completion_log(log[:completions]))
+                           protocol: %i[connect grpc], instrumentation: completion_log(log[:completions]),
+                           on_error: ->(error) { log[:errors] << error })
   end
 
   def completion_log(completions)
@@ -76,7 +77,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
 
   def keepalive_log
     queues = -> { Hash.new { |hash, key| hash[key] = Async::Queue.new } }
-    { invoked: [], finished: [], completions: [], contexts: {}, holds: queues.call, feeds: queues.call }
+    { invoked: [], finished: [], completions: [], errors: [], contexts: {}, holds: queues.call, feeds: queues.call }
   end
 
   def with_keepalive_host(task, keepalive:, idle_timeout: nil, tls: false, client_options: {}, **)
@@ -1261,6 +1262,7 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
           release.enqueue(true)
           expect(closing.wait).to be(true)
           expect(fixture.log[:completions].map(&:delivery)).to eq([:completed])
+          expect(fixture.log[:errors]).to be_empty
         ensure
           release&.enqueue(true)
         end

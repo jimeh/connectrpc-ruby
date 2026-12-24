@@ -369,8 +369,13 @@ plus 32. There is no option for it.
 - A list over the limit fails its call with `resource_exhausted` and the message
   `Response header list exceeds 10485760 bytes`. The transport resets the stream
   with `ENHANCE_YOUR_CALM` and keeps the connection for other calls.
-- gRPC and gRPC-Web calls stay bound by core's 64 KiB gRPC field limit, which
-  also fails with `resource_exhausted`.
+- gRPC calls stay bound by core's 64 KiB gRPC field limit, which also fails with
+  `resource_exhausted`.
+- The limit counts decoded fields. Encoded, a header block can take at most one
+  HEADERS frame and 8 CONTINUATION frames, about 144 KiB, which is
+  protocol-http2's own limit. A longer one fails the connection, so its other
+  calls end with `unavailable` too. Only a list that compresses well, such as one
+  with repeated fields, reaches 10 MiB.
 - A header block so large that decoding its next fragment could cost far more
   than the limit fails the connection, by the rules the server's
   [header list limit](#header-list-limit) describes.
@@ -378,7 +383,7 @@ plus 32. There is no option for it.
 A response whose header fields break HTTP/2's rules, such as one without a valid
 `:status`, with status 101, or with a second final header block, also fails only
 its own call. A Connect call gets `unavailable` with the message
-`HTTP/2 transport failed: HTTP/2 protocol error`, a gRPC or gRPC-Web call
+`HTTP/2 transport failed: HTTP/2 protocol error`, a gRPC call
 `internal`. The transport retries neither, because the server may have handled
 the request. A trailer field that is not defined as a trailer, such as `server`,
 is ignored, except as gRPC metadata, which may use any name.
@@ -2311,12 +2316,13 @@ HTTP/2 trailing HEADERS for core metadata. The stack normalizes lengths using
 Ruby Integer: `+10`, hexadecimal and underscores can normalize before core;
 malformed/duplicate lengths may reset/close connections, and singleton header
 policies can produce bare errors before core. These outcomes are tested and
-are not a full protocol conformance claim. Settings use 16KiB frames, the
-configured stream window, bounded stream admission and, on servers, the
-[header list limit](#header-list-limit), which bounds decoded header lists.
-They do not bound total process memory. A server buffers at most one HEADERS
-frame and 8 CONTINUATION frames per header block, the protocol-http2 limit,
-before decoding it.
+are not a full protocol conformance claim. A length of digits is decimal, with
+or without leading zeros. Settings use 16KiB frames, the configured stream
+window, bounded stream admission and a limit on decoded header lists, which is
+the [header list limit](#header-list-limit) on servers and
+[10 MiB](#response-header-lists) on clients. They do not bound total process
+memory. Either side buffers at most one HEADERS frame and 8 CONTINUATION frames
+per header block, the protocol-http2 limit, before decoding it.
 
 ### Flow-control windows
 
@@ -2598,8 +2604,8 @@ added to a method that already has one, because the check ignores positional
 names and cannot tell which of them receives our argument.
 
 `connectrpc/falcon` checks its async-http `Endpoint` hooks the same way. The
-guards cover the patch-pinned async-http and protocol-http2 hooks. Async itself
-is not patch-pinned. The retirement joins use only its public task API
+guards cover the patch-pinned async-http, protocol-http2, protocol-hpack and
+io-stream hooks. Async itself is not patch-pinned. The retirement joins use only its public task API
 (`Task#wait`, the task state predicates, `children` and `transient?`), but the
 [finished task retention](#finished-task-retention) fix wraps its private
 `List#remove!`, so async is guarded coupling in the
@@ -2612,8 +2618,8 @@ task's removal reaches, and fails unless the child ends detached with a nil
 fails unless every child is visited once and the list stays linked. The
 checks run with the fix active on their own fiber only; it becomes active for
 the process once they pass.
-async-http and protocol-http2 stay patch-pinned because the semantics their
-replaced hooks depend on cannot be proven at boot; the daily
+Those four gems stay patch-pinned because the semantics their replaced hooks
+depend on cannot be proven at boot; the daily
 [pins-lifted canary](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/development.md#pins-lifted-canary) runs these
 contracts against their newest releases. Falcon's overrides of the `falcon` gem
 are not checked, because its `>= 0.57.0, < 1` range allows harmless changes a

@@ -38,14 +38,20 @@ module ConnectRPC
 
               te = true
             when "content-length"
-              # Match async-http's Integer(value) normalization.
               return :invalid if trailers || length
 
-              length = Integer(value, exception: false)
-              return :invalid unless length && !length.negative?
+              length = self.length(value) or return :invalid
             end
           end
           trailers ? :valid : request(pseudo)
+        end
+
+        # A content-length as Ruby's Integer reads it, or nil when it is no
+        # length. Plain digits are decimal, which Integer alone reads as octal
+        # after a leading zero.
+        def self.length(value)
+          length = Integer(value, /\A\d+\z/.match?(value.b) ? 10 : 0, exception: false)
+          length unless length&.negative?
         end
 
         def self.request(pseudo)
