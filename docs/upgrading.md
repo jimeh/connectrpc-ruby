@@ -15,10 +15,13 @@ The [changelog](../CHANGELOG.md) lists every change.
   reset. Previously such a write waited without limit, and a client that stopped
   reading kept its admission slot, its connection and the response's memory. On
   Linux, a client that keeps reading slowly renews the wait, unless it reads less
-  than about 6 KB/s with the default buffers and timeouts. A server stream or
-  a fallback's streamed response now ends if its client pauses for longer than
-  that while the socket buffers are full. If legitimate clients do, raise the
-  options on `ConnectRPC::Falcon::Server.new` or in `server_options`, for example
+  than about 6 KB/s with the default buffers and timeouts. On macOS, other
+  platforms and Linux before 4.6 nothing renews it, so a client also has to read
+  a large part of the server's send buffer within each limit. A server stream,
+  server-sent events or a large download now ends if its client reads nothing
+  for 60 to 120 seconds while the socket buffers are full. If legitimate clients
+  read that slowly or pause that long, raise the options on
+  `ConnectRPC::Falcon::Server.new` or in `server_options`, for example
   `server_options { { frame_write_timeout: 300, response_body_timeout: 300 } }`,
   or turn them off with nil. `response_body_timeout:` does not cover
   server-streaming RPCs, and elsewhere the smaller option counts. Both options

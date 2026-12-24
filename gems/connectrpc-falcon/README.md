@@ -859,15 +859,17 @@ hold an admission slot, a connection and the response's memory without limit.
   of that buffer. With Linux's default maximum of 6 MB that is about 370 KB, so
   at 60 seconds the client has to read about 6 KB/s, or less with a smaller
   buffer. Raise the options for clients that read more slowly on purpose.
-- On other platforms and older kernels the limit is fixed, and a faster reader
-  can miss it too, because the server's kernel accepts more only after the
-  client has read a large part of the send buffer, over 1 MB with Linux's
-  defaults. Raise both options there.
-- A server stream, or a fallback's streamed response, now ends if its client
-  pauses for longer than that while the buffers between them are full. If
-  clients pause on purpose, for example to apply backpressure, raise the options
-  or set them to nil. A fallback response needs both changed, and a server
-  stream only `frame_write_timeout`. Both options also bound HTTP/2 responses.
+- On macOS, other platforms and Linux before 4.6 the limit is fixed, and a
+  faster reader can miss it too, because the server's kernel accepts more only
+  after the client has read a large part of the send buffer, over 1 MB with
+  Linux's defaults. Raise both options there.
+- A server stream, or a fallback's streamed response such as server-sent events
+  or a large download, now ends if its client reads nothing for that long while
+  the buffers between them are full. With the defaults that is after 60 to 120
+  seconds. If clients pause on purpose, for example to apply backpressure, raise
+  the options or set them to nil. A fallback response needs both changed, and a
+  server stream only `frame_write_timeout`. Both options also bound HTTP/2
+  responses.
 - The client sees an incomplete response and a connection reset, never a clean
   end, so an HTTP/1.0 client can also tell that bytes are missing. The kernel
   discards the response bytes that it still held for the client.
