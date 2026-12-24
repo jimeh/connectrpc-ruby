@@ -204,10 +204,9 @@ Falcon counts the request line and header fields as sent, including whitespace
 and every CRLF through the final blank line. Each pipelined request starts a
 fresh count. Body bytes, chunk framing and trailers do not count. The upstream
 8,192-byte line guard still applies first. A line that the guard rejects gets
-an HTTP 400 before the connection closes with protocol-http1 0.42 or later;
-earlier versions close it without a response. This setting replaces the 32 KiB
-head and 1,024-field limits that 0.42 added. From that version, each trailer
-section is limited to `http1_max_request_head_bytes` plus 32 KiB.
+an HTTP 400 before the connection closes. This setting replaces protocol-http1's
+own limits of 32 KiB and 1,024 fields for each head. Each trailer section is
+limited to `http1_max_request_head_bytes` plus 32 KiB.
 
 On the first complete line that takes the total over the limit, Falcon stops
 parsing before routing, writes an empty HTTP 431 response with

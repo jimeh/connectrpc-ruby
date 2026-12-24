@@ -1244,6 +1244,29 @@ RSpec.shared_examples "HTTP/2 server keepalive" do
       end
     end
 
+    # After its last stream closed, a peer whose TLS input fails, as with a
+    # fatal alert, lost nothing either.
+    it "lets a drain finish when the peer's TLS input fails after its last stream closed" do
+      reactor do |task|
+        with_keepalive_host(task, keepalive: server_keepalive(time: nil), tls: true) do |fixture|
+          fixture.client.wire.ack_pings = false
+          resource = fixture.resource
+          release = hold_post_delivery(fixture)
+          closing = task.async { fixture.host.close(grace: 5) }
+          await_due(task, fixture.clock, 5)
+          # A record that cannot authenticate.
+          fixture.client.raw.write("\x17\x03\x03\x00\x20".b + ("\x00".b * 32))
+          wait_until(task, "server reader ended") { resource.connection.reader_task.finished? }
+          expect([resource.finished?, resource.peer_departed?]).to eq([false, true])
+          release.enqueue(true)
+          expect(closing.wait).to be(true)
+          expect(fixture.log[:completions].map(&:delivery)).to eq([:completed])
+        ensure
+          release&.enqueue(true)
+        end
+      end
+    end
+
     # A control frame write that sees the peer leave while a stream is still
     # open fails the connection at once, as the reader would.
     it "fails a drain at once when a control frame write sees the peer leave with a stream still open" do

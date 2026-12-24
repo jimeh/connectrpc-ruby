@@ -43,8 +43,7 @@ module ConnectRPC
       def read_preface = @input.eof? ? nil : @reader.read_connection_preface
 
       # The next frame, or nil at the end of the input. The Framer does not say
-      # whether it ended between two frames or within one. io-stream also
-      # reports some failed TLS reads as the end.
+      # whether it ended between two frames or within one.
       def read_frame(maximum) = @input.eof? ? nil : @reader.read_frame(maximum)
 
       # Reads bytes and drops them. Returns nil at the end.

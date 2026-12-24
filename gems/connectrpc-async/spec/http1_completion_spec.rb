@@ -72,8 +72,8 @@ RSpec.describe ConnectRPC::Async::HTTP1Transport, "writer and completion arbitra
     end
 
     def expect_cut_request(native)
-      # Idle up to protocol-http1 0.43.0; 0.43.1 closes it, as the body was cut off.
-      expect(native[:end]).to eq(:idle).or eq(:closed)
+      # protocol-http1 ends persistence, as the request body was cut off.
+      expect(native[:end]).to eq(:closed)
       expect(cut.wait).to eq([1, EOFError])
     end
 

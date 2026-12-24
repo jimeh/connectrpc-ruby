@@ -132,6 +132,13 @@ module ConnectRPC
           @queue.close
         end
 
+        # async-http ends a rejected message's body this way before it resets
+        # the stream, and detaches the body from the stream's close.
+        def close_write(error = nil)
+          retire(error) if error
+          super
+        end
+
         # A normal producer EOF preserves preceding data. A failed producer
         # releases it immediately, and both paths detach the retired stream.
         def retire(error = nil, discard: false)

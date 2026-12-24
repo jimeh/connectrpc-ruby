@@ -29,17 +29,18 @@ module ConnectRPC
         def closed? = @io.closed?
         def failed? = closed? || !!@resource&.aborted?
 
-        # Like IO::Stream 0.14, the limit is compared with the separator's
-        # start, so a returned line may exceed it by the separator.
+        # As IO::Stream's, a returned line is at most `limit` bytes long, the
+        # separator included.
         def gets(separator, limit = nil)
           offset = 0
           until (index = @read_buffer.index(separator, offset))
+            return consume(limit) if limit && @read_buffer.bytesize >= limit
+
             # Resume just before the tail so a separator split across reads matches.
             offset = [@read_buffer.bytesize - separator.bytesize + 1, 0].max
-            return consume(limit) if limit && offset >= limit
             return consume unless fill_read_buffer
           end
-          return consume(limit) if limit && index >= limit
+          return consume(limit) if limit && index + separator.bytesize > limit
 
           consume(index + separator.bytesize)
         end
@@ -141,10 +142,8 @@ module ConnectRPC
           @write_buffer.clear
         end
 
-        # Raise every native read failure except a TLS peer's unexpected EOF,
-        # which maps to a connection reset like ECONNRESET. IO::Stream 0.14
-        # swallows other SSL errors, which would read as a clean EOF and
-        # truncate a close-delimited body.
+        # Raises every native read failure, as IO::Stream does. A TLS peer's
+        # unexpected EOF maps to a connection reset like ECONNRESET.
         def sysread(buffer)
           loop do
             result = @io.read_nonblock(READ_SIZE, buffer, exception: false)

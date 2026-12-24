@@ -48,6 +48,36 @@ The [changelog](../CHANGELOG.md) lists every change.
   `Server#call_grpc_web` must abort the response when that call raises after the
   head was published, and must not end the body normally. Its output can define
   `atomic_writes?` to keep a readable status when nothing of a message was taken.
+- `connectrpc-async` now requires async-http 0.107, protocol-http2 0.30,
+  io-stream 0.15, protocol-http1 0.43.1 or later and protocol-hpack 1.7 or later.
+  An application that locks an older one must update them together:
+  `bundle update async-http protocol-http2 io-stream protocol-http1 protocol-hpack`.
+- The native HTTP/2 client transport now limits each response header block to
+  10 MiB, as Go's `net/http` client does. A larger one fails its call with
+  `resource_exhausted`. Previously there was no limit, so a server could fill the
+  client's memory with headers. See [Response header
+  lists](../gems/connectrpc-async/README.md#response-header-lists).
+- The same transport now rejects a response with a malformed header block, such
+  as a missing or repeated `:status`, status 101, a pseudo-header field in
+  trailers or a second final header block. Only that call fails, and the
+  connection stays open. A Connect call gets `unavailable`, a gRPC or gRPC-Web
+  call `internal`, and neither is retried. A call whose trailers are malformed
+  fails even if its message arrived.
+- A TLS failure on an open connection is now reported as such: a client call
+  gets `unavailable` with `HTTP/2 transport failed: TLS error` instead of
+  `connection closed`, and the `OpenSSL::SSL::SSLError` as its `cause`. Over
+  HTTP/1.1 the message starts with `HTTP/1`. With TLS 1.3 that includes a server
+  that rejects a missing or untrusted client certificate, which the client only
+  learns after its handshake. `connection closed` still means that the server
+  went away.
+- On the Async `Host` and Falcon, a handler that is still reading a request body
+  when its trailers go over `max_header_list_size:` now gets the error at once,
+  without the body bytes it had not read yet.
+- With protocol-rack 0.24, which `bundle update` can install, a Falcon or Async
+  fallback application no longer sees request headers with an underscore in
+  their name, such as `x_request_id`, in the Rack `env`. A client could use one
+  to forge the header that a proxy sets with dashes. Read it from
+  `env["protocol.http.request"].headers` if you need it.
 
 ### Fixes
 

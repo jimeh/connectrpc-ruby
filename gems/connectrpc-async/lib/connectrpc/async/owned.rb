@@ -716,9 +716,8 @@ module ConnectRPC
 
             # Whether protocol-http finds the header fields invalid, such as two
             # content-type fields. As today, such a request gets 400 without
-            # reaching the session, its admission or its hooks. Values that it
-            # cannot join raise other errors, which must not leave this callback:
-            # the engine would end the connection.
+            # reaching the session, its admission or its hooks. No error may leave
+            # this callback: the engine would end the connection.
             def bad_request?
               return @bad_request unless @bad_request.nil?
 
@@ -740,10 +739,8 @@ module ConnectRPC
             def read_input(timeout)
               chunk = @engine.read(timeout: timeout)
               # The engine still returns the content of a message that ended. As
-              # today, a forbidden trailer takes it back and an oversized one does not.
-              if @trailer_error && (chunk.nil? || @trailer_error.code == CODES::PROTOCOL_ERROR)
-                raise @input.failed(@trailer_error)
-              end
+              # today, rejected trailers take it back.
+              raise @input.failed(@trailer_error) if @trailer_error
 
               trailers unless chunk
               chunk
