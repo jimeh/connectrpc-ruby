@@ -402,20 +402,22 @@ RSpec.describe "Falcon response write timeout" do
   it "sends nothing after a write that the socket's own timeout ended" do
     reactor do |task|
       seen = []
+      waits = observe_waits
       allow(watchdog).to receive(:new).and_return(double(progressed?: true))
       rack = lambda do |env|
         interim = env["protocol.http.request"]
         2.times do
+          before = waits.size
           loop { interim.send_interim_response(103, { "x-fill" => "a" * 65_536 }) }
         rescue IOError => e
-          seen << [e.class, e.message]
+          seen << [e.class, e.message, waits.size > before]
         end
         [200, { "content-length" => "5" }, ["final"]]
       end
       with_small_buffers(server, false, rack_app: rack, frame_write_timeout: timeout) do |host, peer|
         resource(host).raw.timeout = timeout * 2.5
         expect(stall(task, host, peer, get)).to be_between(timeout * 2.5, 3)
-        expect(seen).to eq([[IO::TimeoutError, "write timeout"]] * 2)
+        expect(seen).to eq([[IO::TimeoutError, "write timeout", true], [IO::TimeoutError, "write timeout", false]])
         closed(task, host)
         bytes, ending = drain(task, peer)
         expect(bytes).not_to include("HTTP/1.1 200")
