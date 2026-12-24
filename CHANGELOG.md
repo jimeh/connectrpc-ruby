@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.5.9](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.8...v0.5.9) (2026-12-24)
+
+
+### Features
+
+* **async:** add an opt-in total deadline for request bodies ([#398](https://github.com/jimeh/connectrpc-ruby/issues/398)) ([89cba71](https://github.com/jimeh/connectrpc-ruby/commit/89cba7111222f5324fb3dc4e932cdd84b6005fd4))
+
+
+### Bug Fixes
+
+* **async:** load with protocol-hpack 1.7.0 ([#409](https://github.com/jimeh/connectrpc-ruby/issues/409)) ([c7775cc](https://github.com/jimeh/connectrpc-ruby/commit/c7775ccb94401409c3b45078bafc5e47a243ba81))
+* **async:** make a Rack streaming body wait for its client ([#400](https://github.com/jimeh/connectrpc-ruby/issues/400)) ([d58d8bb](https://github.com/jimeh/connectrpc-ruby/commit/d58d8bba338755e0154699529e54fc2a752963ff))
+* **falcon:** apply request_body_timeout to HTTP/1.1 handler reads ([#401](https://github.com/jimeh/connectrpc-ruby/issues/401)) ([50f5164](https://github.com/jimeh/connectrpc-ruby/commit/50f5164a7d9fe0d92b1d94a2f2c171e5e8eda1e3))
+* **grpc-web:** end a text request or response at its deadline ([#404](https://github.com/jimeh/connectrpc-ruby/issues/404)) ([c244807](https://github.com/jimeh/connectrpc-ruby/commit/c244807a2074e9afec45c53a0e7db6f6f54ad778))
+
 ## [0.5.8](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.7...v0.5.8) (2026-12-22)
 
 

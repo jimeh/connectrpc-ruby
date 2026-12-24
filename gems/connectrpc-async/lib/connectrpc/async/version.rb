@@ -2,6 +2,6 @@
 
 module ConnectRPC
   module Async
-    VERSION = "0.5.8" # x-release-please-version
+    VERSION = "0.5.9" # x-release-please-version
   end
 end
