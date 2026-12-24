@@ -1526,6 +1526,11 @@ module ConnectRPC
           consume_remote_window(frame)
           closing = false
           connection.write_stream_frame(self, final_data: frame.end_stream?) do |framer|
+            # Our reset can take the guard first. Only the empty final DATA
+            # waits here, as ClientOutput already holds the guard for a chunk,
+            # so nothing charged goes unsent.
+            next if @outcome.reset_committed?
+
             closing = transition(frame) == :close
             framer.write_frame(frame)
           end
