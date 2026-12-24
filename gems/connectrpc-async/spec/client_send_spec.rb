@@ -258,7 +258,7 @@ RSpec.describe "HTTP/2 client stream sends" do
     end
   end
 
-  it "closes once when async-http resets invalid trailers on a locally finished stream" do
+  it "closes once when invalid trailers reset on a locally finished stream" do
     reactor do
       open_request
       observed = closes
@@ -266,7 +266,7 @@ RSpec.describe "HTTP/2 client stream sends" do
       headers([[":status", "201"]], ending)
       expect(stream).to be_closed
       expect(observed).to eq([[nil, false]])
-      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::STREAM_CLOSED)
+      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
       expect { stream.check_complete! }.to raise_error(Protocol::HTTP2::ProtocolError)
     end
   end

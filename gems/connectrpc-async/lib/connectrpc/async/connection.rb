@@ -2,6 +2,7 @@
 
 require_relative "engine_observer"
 require_relative "request_fields"
+require_relative "response_fields"
 
 module ConnectRPC
   module Async
@@ -937,7 +938,7 @@ module ConnectRPC
               @grpc_initial_end_stream = end_stream
             end
           end
-          super
+          super(head_fields(headers), end_stream)
         ensure
           @declared_length = @length
         end
@@ -947,6 +948,16 @@ module ConnectRPC
           @grpc_trailers = grpc_fields(headers) if @grpc
           self.headers.trailer!
           super(trailer_fields(headers), end_stream)
+        end
+
+        # What async-http gets of a valid block, once every check has seen the
+        # block as it arrived. It converts each content-length with Integer,
+        # which reads a leading zero as octal, so it gets one plain decimal.
+        def head_fields(headers)
+          length = headers.assoc("content-length") or return headers
+
+          headers.reject { |field| field.first == "content-length" } <<
+            ["content-length", RequestFields.length(length.last).to_s]
         end
 
         def trailer_fields(headers) = headers
@@ -1404,15 +1415,9 @@ module ConnectRPC
         end
 
         # Preserve opaque bytes for the gRPC content-type check and HTTP
-        # parsers without mutating table entries. async-http reads a length
-        # with a leading zero as octal, so it gets the plain decimal.
+        # parsers without mutating table entries.
         def request_values(headers)
-          headers.map! do |field|
-            name, value = field
-            next [name, RequestFields.length(value).to_s] if name == "content-length"
-
-            value.valid_encoding? ? field : [name, value.b]
-          end
+          headers.map! { |field| field.last.valid_encoding? ? field : [field.first, field.last.b] }
         end
 
         def output_class = ResponseOutput
@@ -1681,8 +1686,7 @@ module ConnectRPC
         def receive_initial_headers(headers, end_stream)
           connection.observer&.response_head_received(self, connection.writing_head?(self))
           check_header_list!(headers)
-          check_pseudo_headers!(headers)
-          normalize_content_length!(headers)
+          refuse_malformed!(ResponseFields.head_error(headers))
           status = replace_invalid_status(headers)
           super
           @response.status = status if status
@@ -1692,6 +1696,7 @@ module ConnectRPC
 
         def receive_trailing_headers(headers, end_stream)
           check_header_list!(headers)
+          refuse_malformed!(ResponseFields.trailers_error(headers))
           super
           data_ended if end_stream
         end
@@ -1699,11 +1704,10 @@ module ConnectRPC
         # protocol-http takes no field that is not defined as a trailer, such as
         # `server`, and async-http then fails the response. gRPC allows any
         # metadata name in trailers and reads them from the whole block, and
-        # RFC 9110 section 6.5.1 lets a recipient drop the others. `connection`
-        # is malformed anywhere.
+        # RFC 9110 section 6.5.1 lets a recipient drop the others.
         def trailer_fields(headers)
           policy = self.headers.policy
-          headers.select { |name, _value| name == "connection" || ((rule = policy[name]) && rule.trailer?) }
+          headers.select { |name, _value| (rule = policy[name]) && rule.trailer? }
         end
 
         def receive_reset_stream(frame)
@@ -1741,30 +1745,8 @@ module ConnectRPC
           raise error
         end
 
-        # async-http rejects a second pseudo-header field in a final head, but
-        # takes any in an interim one.
-        def check_pseudo_headers!(headers)
-          return if headers.one? { |name, _value| name.start_with?(":") }
-
-          malformed!("Invalid pseudo-header fields")
-        end
-
-        # Leaves one plain decimal content-length. async-http converts each with
-        # Integer, whose ArgumentError would end the connection, reads a leading
-        # zero as octal and keeps the last of several.
-        def normalize_content_length!(headers)
-          lengths = headers.filter_map { |name, value| [RequestFields.length(value)] if name == "content-length" }.uniq
-          return if lengths.empty?
-
-          length = lengths.first.first
-          malformed!("Invalid content-length") unless length && lengths.one?
-
-          headers.reject! { |name, _value| name == "content-length" }
-          headers << ["content-length", length.to_s]
-        end
-
-        def malformed!(message)
-          raise HeaderBlockError.new(message, ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
+        def refuse_malformed!(error)
+          raise HeaderBlockError.new(error, ::Protocol::HTTP2::Error::PROTOCOL_ERROR) if error
         end
 
         # RFC 9110 section 15: a client treats a status above 599 as a 5xx one,

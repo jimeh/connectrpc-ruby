@@ -383,10 +383,12 @@ plus 32. There is no option for it.
 A response whose header fields break HTTP/2's rules, such as one without a valid
 `:status`, with status 101, or with a second final header block, also fails only
 its own call. A Connect call gets `unavailable` with the message
-`HTTP/2 transport failed: HTTP/2 protocol error`, a gRPC call
-`internal`. The transport retries neither, because the server may have handled
-the request. A trailer field that is not defined as a trailer, such as `server`,
-is ignored, except as gRPC metadata, which may use any name.
+`HTTP/2 transport failed: HTTP/2 protocol error`, a gRPC call `internal`. The
+transport retries neither, because the server may have handled the request. Like
+Go's client, it accepts connection-specific fields other than `connection` in
+response headers, but not in trailers. A trailer field that is not defined as a
+trailer, such as `server`, is ignored, except as gRPC metadata, which may use any
+name.
 
 ### Connect stream resets
 
@@ -2658,8 +2660,7 @@ Discover `async:setup`, `async:test`, `async:check`, `async:build`,
 `vendor/async`, and coverage uses `coverage/async`. `floors:async` repeats specs
 and package checks with every runtime dependency at its gemspec floor.
 `canary:async` is the non-gating pins-lifted lane: it runs the upstream contract
-spec and the suite with the async-http and protocol-http2 patch pins lifted to
-their newest releases. `async:verify` checks the independent bundle, installed
+spec and the suite with this gem's patch pins lifted to the newest releases. `async:verify` checks the independent bundle, installed
 packages and connect-go interoperability. Core require and core/Rails
 dependencies stay independent. The [backend evidence](#verification-evidence)
 above describes what these checks exercise.

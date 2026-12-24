@@ -198,14 +198,78 @@ RSpec.describe "HTTP/2 client response fields" do
                     stream.send_headers([%w[X-Bad a]], Protocol::HTTP2::END_STREAM)
                   } }
     malformed.each do |name, write|
-      # async-http's own choice for a malformed field.
-      reset = name.include?("uppercase") ? Protocol::HTTP2::Error::STREAM_CLOSED : Protocol::HTTP2::Error::PROTOCOL_ERROR
       it "fails only a #{kind} call whose response has #{name}" do
         error = if kind == :grpc then ["internal", "Malformed gRPC response HEADERS"]
                 else ["unavailable", "HTTP/2 transport failed: HTTP/2 protocol error"]
                 end
-        expect_refused(kind, ->(stream, head, message, _) { write.call(stream, head, message) }, error, reset)
+        expect_refused(kind, ->(stream, head, message, _) { write.call(stream, head, message) }, error,
+                       Protocol::HTTP2::Error::PROTOCOL_ERROR)
       end
     end
+  end
+
+  status = %w[:status 200]
+  type = %w[content-type application/proto]
+  length = %w[content-length 7]
+  { "a late status" => [length, status], "a status after a field" => [type, status, length],
+    "another pseudo-header first" => [%w[:path /], status], "a request pseudo-header" => [status, %w[:path /]],
+    "a control character in the length" => [status, type, ["content-length", "7\r\n"]],
+    "a control character in a value" => [status, type, ["x-a", "b\0"]],
+    "a control character in the status" => [[":status", "200\n"], type],
+    "an invalid name" => [status, type, ["x y", "a"]], "an uppercase name" => [status, type, %w[X-A a]],
+    "a connection field" => [status, type, %w[connection close]],
+    "a negative length" => [status, type, %w[content-length -7]],
+    "a length too long to convert" => [status, type, ["content-length", "#{'0' * 20}7"]] }.each do |name, fields|
+    it "refuses a response head with #{name}" do
+      steps = lambda do |stream, _, message, _|
+        stream.send_headers(fields)
+        stream.send_data(message, Protocol::HTTP2::END_STREAM)
+      end
+      expect_refused(:unary, steps, ["unavailable", "HTTP/2 transport failed: HTTP/2 protocol error"],
+                     Protocol::HTTP2::Error::PROTOCOL_ERROR)
+    end
+  end
+
+  { "connection" => "close", "keep-alive" => "timeout=5", "proxy-connection" => "close", "te" => "trailers",
+    "transfer-encoding" => "chunked", "upgrade" => "h2c", ":status" => "200", "x-control" => "a\x01",
+    "x y" => "a" }.each do |name, value|
+    it "refuses response trailers with #{name.inspect} set to #{value.inspect}" do
+      steps = lambda do |stream, head, message, _|
+        stream.send_headers(head)
+        stream.send_data(message)
+        stream.send_headers([[name, value]], Protocol::HTTP2::END_STREAM)
+      end
+      expect_refused(:unary, steps, ["unavailable", "HTTP/2 transport failed: HTTP/2 protocol error"],
+                     Protocol::HTTP2::Error::PROTOCOL_ERROR)
+    end
+  end
+
+  # As Go's client does.
+  it "takes a response head with a connection-specific field other than connection" do
+    steps = lambda do |stream, head, message, kind|
+      valid_answer(stream, head + [%w[keep-alive timeout=5], %w[transfer-encoding chunked]], message, kind)
+    end
+    with_answers(:unary, steps) { |client, _| expect(invoke(client, :unary)).to eq(["reply"]) }
+  end
+
+  it "gives a gRPC caller trailing metadata whose name is no defined trailer" do
+    steps = lambda do |stream, head, message, _|
+      stream.send_headers(head)
+      stream.send_data(message)
+      stream.send_headers([%w[server peer], %w[grpc-status 0]], end_stream)
+    end
+    with_answers(:grpc, steps) do |client, _|
+      method = ConnectRPC::Method.new(service: "wire.Fields", name: "Get", request_type: AsyncHelpers::MESSAGE,
+                                      response_type: AsyncHelpers::MESSAGE)
+      expect(client.call(method, AsyncHelpers::MESSAGE.new(name: "x"), timeout: 5).trailers["server"]).to eq(["peer"])
+    end
+  end
+
+  # The limit counts the fields that arrived, not the one length that is left.
+  it "counts each repeated content-length towards the gRPC field limit" do
+    lengths = [%w[content-length 0000000012]] * 1_200
+    steps = ->(stream, head, message, kind) { valid_answer(stream, head + lengths, message, kind) }
+    expect_refused(:grpc, steps, ["resource_exhausted", "gRPC field block exceeds byte limit"],
+                   Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
   end
 end

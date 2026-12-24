@@ -116,6 +116,7 @@ RSpec.describe "HTTP/2 server request fields" do
     "extended CONNECT with invalid protocol" => [*connect, scheme, target, %w[:protocol bad/name]],
     "duplicate TE" => [*normal, %w[te trailers], %w[te trailers]],
     "negative length" => [*normal, %w[content-length -1]],
+    "length too long to convert" => [*normal, ["content-length", "1" * 21]],
     "duplicate length" => [*normal, %w[content-length 0], %w[content-length 0]]
   }
   regular = {
@@ -238,6 +239,17 @@ RSpec.describe "HTTP/2 server request fields" do
       raw_data(peer, id, "0123456789", end_stream: true)
       wait_until(task, "upload response or reset") { peer.wire.data[id].positive? || peer.wire.resets.key?(id) }
       expect([reading.wait, finished.wait.first(2)]).to eq(["0123456789", [nil, false]])
+    end
+  end
+
+  # The limit counts the length's bytes as they arrived, not as a decimal.
+  it "refuses a gRPC head one byte over its field limit whose length has a leading zero" do
+    with_peer(max_header_list_size: 131_072) do |task, peer|
+      head = [method, scheme, authority, %w[:path /upload], %w[content-type application/grpc], %w[content-length 05]]
+      left = 65_537 - head.sum { |name, value| name.bytesize + value.bytesize + 32 } - 39
+      id = start_request(peer, [*head, ["x-large", "p" * left]], end_stream: false)
+      expect_reset(task, peer, id, KeepaliveClient::ENHANCE_YOUR_CALM)
+      expect(calls).to be_empty
     end
   end
 
