@@ -30,8 +30,7 @@ Gem::Specification.new do |spec|
   #   leaves to the caller.
   # - protocol-hpack: Decompressor's readers call one another as
   #   HeaderList::Decompressor expects, and Huffman's decoding table has the
-  #   layout that our Huffman walks. connectrpc-async takes a range, because it
-  #   checks the readers' shapes when it loads; this gem has no such check.
+  #   layout that our Huffman walks.
   spec.add_dependency "protocol-hpack", "~> 1.7.0"
   spec.add_dependency "protocol-http2", "~> 0.30.0"
 end

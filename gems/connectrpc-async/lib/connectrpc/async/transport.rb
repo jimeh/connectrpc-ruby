@@ -164,7 +164,7 @@ module ConnectRPC
         end
         raise if e.is_a?(ConnectRPC::Error)
 
-        raise (reset_error(operation, :internal) unless operation[:grpc]) || transport_error(e), cause: e
+        raise operation[:grpc] ? transport_error(e) : call_error(operation, e, :internal), cause: e
       ensure
         registration&.unregister
         # The call's one cleanup budget owns stopping a still-blocked task.
@@ -294,7 +294,7 @@ module ConnectRPC
           # the worker's delivered failure is.
           raise if e.is_a?(ConnectRPC::Error) || Internal.foreign_timeout?(e, (result if tag == :error))
 
-          raise reset_error(operation, :unknown) || transport_error(e), cause: e
+          raise call_error(operation, e, :unknown), cause: e
         ensure
           registration&.unregister
           begin
@@ -305,6 +305,16 @@ module ConnectRPC
             @progress.signal
           end
         end
+      end
+
+      # Why a Connect call failed with `error`. A response that the client
+      # refused decides it, whichever side of the stream was in use: an upload
+      # only sees its stream close.
+      def call_error(operation, error, absent)
+        rejection = operation[:response]&.stream&.rejection
+        return transport_error(rejection) if rejection
+
+        reset_error(operation, absent) || transport_error(error)
       end
 
       def transport_error(error)

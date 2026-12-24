@@ -184,11 +184,14 @@ module ConnectRPC
             ["protocol-hpack", "Protocol::HPACK::Decompressor", name, visibility, shape, "Protocol::HPACK::Decompressor"]
           end,
           ["async-http", "#{H2}::Request::Stream", :receive_trailing_headers, :public, "(_, _)", "#{H2}::Stream"],
-          # RequestStream decodes HEADERS for a half-closed (remote) stream
-          # before upstream's STREAM_CLOSED reset.
-          ["protocol-http2", "#{H2}::Request::Stream", :receive_headers, :public, "(_)", "Protocol::HTTP2::Stream"],
-          # ResponseStream gives a gRPC call whose response async-http rejects
-          # its status.
+          # Both sides decode HEADERS for a half-closed (remote) stream before
+          # upstream's STREAM_CLOSED reset.
+          *%w[Request Response].map do |side|
+            ["protocol-http2", "#{H2}::#{side}::Stream", :receive_headers, :public, "(_)", "Protocol::HTTP2::Stream"]
+          end,
+          # RequestStream resets the stream of a block that async-http rejects
+          # through the control writer, and ResponseStream records why.
+          ["async-http", "#{H2}::Request::Stream", :reset_stream, :private, "(_)", "#{H2}::Stream"],
           ["async-http", "#{H2}::Response::Stream", :reset_stream, :private, "(_)", "#{H2}::Response::Stream"],
           ["protocol-http2", "Protocol::HTTP2::PendingSettings", :append, :public, "(_, ...)",
            "Protocol::HTTP2::PendingSettings"],

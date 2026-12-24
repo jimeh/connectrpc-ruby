@@ -32,6 +32,8 @@ Gem::Specification.new do |spec|
   # - protocol-http2: receive-window enforcement and credit-before-WINDOW_UPDATE ordering replace
   #   its flow-control accounting; bounded header decoding, on both sides, replaces decode_headers
   #   and reads its @decoder context.
+  # - protocol-hpack: HeaderList::Decompressor bounds decoding through the readers it overrides, so
+  #   a release whose readers no longer call one another would lift those bounds without an error.
   # - io-stream: Internal::ReadAhead appends bytes it reads ahead of the HTTP/1.1 parser to
   #   Buffered's private @read_buffer, which every parser read consumes first.
   # async is guarded coupling (same section): Internal::ListUnlink wraps Async::List's private
@@ -43,6 +45,6 @@ Gem::Specification.new do |spec|
     "connectrpc" => local_requirement, "async-http" => "~> 0.107.0", "async" => [">= 2.46.0", "< 3"],
     "protocol-http2" => "~> 0.30.0", "protocol-http1" => [">= 0.43.1", "< 1"],
     "protocol-http" => [">= 0.72.1", "< 1"], "io-endpoint" => [">= 0.19.0", "< 1"],
-    "protocol-hpack" => [">= 1.7.0", "< 2"], "io-stream" => "~> 0.15.0", "openssl" => ">= 3.3"
+    "protocol-hpack" => "~> 1.7.0", "io-stream" => "~> 0.15.0", "openssl" => ">= 3.3"
   }.each { |name, requirement| spec.add_dependency(name, *requirement) }
 end
