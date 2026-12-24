@@ -151,8 +151,7 @@ For the first release, in this order:
    returns 404. Within 12 hours before the release, create the pending trusted
    publisher for `connectrpc-http2` with the values in
    [the account setup](#one-time-account-setup).
-7. Merge the release PR, approve the `release` deployment, and check the gem on
-   RubyGems.org.
+7. Merge the release PR, which publishes the gem, and check it on RubyGems.org.
 8. Only then merge a PR in which connectrpc-async depends on
    `connectrpc-http2 ~> 0.1.0`, and release the train after it.
 
@@ -167,8 +166,8 @@ GitHub, RubyGems.org or the App. Watch these in the first run of each:
   on the branch in the table above, while the train's release PR stays open and
   mergeable.
 - The engine's first tag: it starts one release run, `hyper_gems` is skipped,
-  and `publish` still starts and asks for approval. A deployment rejected for its
-  tag means step 3 above is missing.
+  and `publish` still starts. A deployment rejected for its tag means step 3
+  above is missing.
 - The trusted publisher exchange for a new gem name, and the GitHub release of
   the engine, which must not take the latest mark from the train.
 
@@ -259,9 +258,9 @@ into the checkout, or ask for private-key values in chat.
 
 Both reference names were listed in the `release-please` environment on
 2026-11-14. App installation and token permissions are verified only by the
-first run on main. Publishing approvals belong to the separate `release`
-environment, so its protection never gates PR preparation. Tags pushed with the
-App token start the release workflow; tags pushed with `GITHUB_TOKEN` would not.
+first run on main. Publishing uses the separate `release` environment, so its
+tag policy never gates PR preparation. Tags pushed with the App token start the
+release workflow; tags pushed with `GITHUB_TOKEN` would not.
 
 Both action pins meet the seven-day age policy: release-please-action v5.0.0,
 published 2026-04-22, and create-github-app-token v3.3.0, published 2026-10-12.
@@ -284,8 +283,9 @@ For each release PR:
    download anything.
 3. Run `mise run release:check`, focused tests and the candidate procedure below.
    Capture the exact head and CI/review evidence after the final bot update.
-4. Merge the PR once the release decision is made. The release workflow then
-   waits for any `release` environment approval.
+4. Merge the PR once the release decision is made. **The merge is the release
+   gate:** the tag, the build and the publication follow from it without another
+   approval.
 
 **Validate the final head after every bot regeneration of a minor release.**
 Release Please rebuilds its branch from main when its generated body changes,
@@ -437,10 +437,10 @@ selected by glob.
 ## Publish a release
 
 The release workflow runs only on `v*` and `connectrpc-http2-v*` tags. Its first
-job, `tag`, has only `contents: read` and runs `release:tag`: the tag must be the
-exact tag of one unit at the checkout's version, that unit's releases must be on,
-and its manifest must record the version. So a wrong tag fails before anything is
-built or approved. `hyper_gems` runs only for the train. `publish` runs for the
+job, `tag`, has only `contents: read` and runs `release:tag`: the tag must be
+the exact tag of one unit at the checkout's version, that unit's releases must
+be on, and its manifest must record the version. So a wrong tag fails before
+anything is built. `hyper_gems` runs only for the train. `publish` runs for the
 train only after `hyper_gems` succeeded and verified its archives, and for the
 engine only when `hyper_gems` was skipped.
 
@@ -510,7 +510,7 @@ source gem. The release workflow's `hyper_gems` job calls the reusable
 runs, so a release builds and tests exactly what CI does:
 
 - Its jobs have only `contents: read`: no `id-token`, no environment and no
-  caches. They run before the `release` approval prompt.
+  caches. They finish before `publish` starts.
 - `build` runs `HYPER_CROSS_TWICE=1 mise run hyper:cross` for each platform and
   the source gem. Platform gems build in rb-sys-dock images pinned by OCI index
   digest (`HyperPlatforms::IMAGES`, whose tag must equal the bundled rb_sys
@@ -554,7 +554,7 @@ runs, so a release builds and tests exactly what CI does:
   job. With no secrets or `id-token`, it downloads the archives and evidence
   into the same flat directories as `publish` and runs `release:build` (below)
   at the run's checkout. In pull request CI this proves the publish inputs
-  before a release; in a release run it checks them before the approval prompt.
+  before a release; in a release run it checks them before `publish` starts.
 - `verified` runs after the others with `if: always()` and sets its output to
   `true` only when every other job succeeded. No other job is conditional or
   `continue-on-error`. Every smoke job needs the whole build matrix, so one
@@ -598,19 +598,19 @@ These settings live outside the repository. They are not verified by CI.
 | Where | Setting |
 | --- | --- |
 | RubyGems.org, `jimeh` account | One pending trusted publisher per gem name (one covers all of a gem's platform archives): repository owner `jimeh`, repository `connectrpc-ruby`, workflow `release.yml`, environment `release`. |
-| GitHub `release` environment | Deployment policy allowing only `v*` tags, plus `connectrpc-http2-v*` before the [engine's first release](#turn-the-engines-releases-on); add `jimeh` as a required reviewer. |
-| GitHub repository settings | Enable immutable releases. Optionally add a tag ruleset that lets only the release App create `v*` and `connectrpc-http2-v*` tags. It restricts tag creation only: anyone with write access can still dispatch the workflow on an existing tag, so the environment reviewer remains the approval checkpoint. |
+| GitHub `release` environment | Deployment policy allowing only `v*` tags, plus `connectrpc-http2-v*` before the [engine's first release](#turn-the-engines-releases-on). No required reviewer, on purpose: [the release PR is the gate](#the-release-gate). |
+| GitHub repository settings | Enable immutable releases. Optionally add a tag ruleset that lets only the release App create `v*` and `connectrpc-http2-v*` tags. It restricts tag creation only: anyone with write access can still dispatch the workflow on an existing tag. |
 
 **Pending publishers expire 12 hours after creation**, and a pending publisher
 does not reserve a gem name. Create each one shortly before merging the release
-PR that first ships its gem, or before approving its waiting release job. After
-the first publication each one becomes a normal trusted publisher on its gem. On
-2026-11-14 the original seven gem names returned 404 from the RubyGems.org API,
-on 2026-11-15 so did `connectrpc-prometheus` and `connectrpc-yabeda`, and on
-2026-11-16 so did `connectrpc-health`, and on 2026-11-19 so did
-`connectrpc-hyper`. On 2026-12-20 so did `connectrpc-http2`. `connectrpc-sentry`
-is already published. A release that first ships a gem needs its pending
-publisher created within 12 hours before that release.
+PR that first ships its gem. After the first publication each one becomes a
+normal trusted publisher on its gem. On 2026-11-14 the original seven gem names
+returned 404 from the RubyGems.org API, on 2026-11-15 so did
+`connectrpc-prometheus` and `connectrpc-yabeda`, and on 2026-11-16 so did
+`connectrpc-health`, and on 2026-11-19 so did `connectrpc-hyper`. On 2026-12-20
+so did `connectrpc-http2`. `connectrpc-sentry` is already published. A release
+that first ships a gem needs its pending publisher created within 12 hours
+before that release.
 
 ### Before 0.3.0
 
@@ -626,14 +626,18 @@ PR:
    `https://rubygems.org/api/v1/gems/connectrpc-hyper.json`.
 3. Recommended: make `Hyper gems / Verified` a required status check on main,
    so a PR cannot merge with a failing or skipped archive leg.
-4. The `release` approval prompt appears only after every `hyper_gems` job,
-   including `Check the release candidate`, succeeded. Review that run's build,
-   smoke and candidate logs before approving.
+4. Review the build, smoke and candidate logs of that hyper-gems run before
+   merging. The release run repeats those jobs, and `publish` starts by itself
+   once they succeed.
 
+### The release gate
 
-Without a required reviewer, merging a release PR publishes without a further
-checkpoint. On 2026-11-14 the `release` environment allowed only `v*` tags and
-had no required reviewers, variables or secrets.
+Merging a release PR is the only approval of a release. The `release`
+environment has no required reviewer, by the maintainer's choice, so check
+everything before the merge. The environment still limits which tags can
+publish. A person with write access who pushes a tag that matches its checkout's
+version, or dispatches the workflow on such a tag, also publishes without a
+further approval.
 
 ## Partial failure recovery
 
@@ -656,10 +660,9 @@ reverse. The only link is a train gem that needs an engine version. Finish that
 engine release first, then re-run the train's `publish` job.
 
 The hyper-gems artifacts are kept for 14 days. A publish-only re-run more than
-14 days after the build, for example after a long approval wait, fails at the
-download step before it uploads or pushes anything. If a publish-only re-run is
-skipped or cannot download the run's artifacts, dispatch the workflow on the
-same tag to rebuild and retest them.
+14 days after the build fails at the download step before it uploads or pushes
+anything. If a publish-only re-run is skipped or cannot download the run's
+artifacts, dispatch the workflow on the same tag to rebuild and retest them.
 
 Either way the candidate is rebuilt from the tagged commit, and its bytes must
 match every asset already on the draft and every archive already on
