@@ -30,7 +30,8 @@ Gem::Specification.new do |spec|
   #   and Output ivar roles replace eager-start, ownership and credit-wait semantics that the boot
   #   check cannot prove.
   # - protocol-http2: receive-window enforcement and credit-before-WINDOW_UPDATE ordering replace
-  #   its flow-control accounting; the server's bounded header decoding reads its @decoder context.
+  #   its flow-control accounting; bounded header decoding, on both sides, replaces decode_headers
+  #   and reads its @decoder context.
   # - io-stream: Internal::ReadAhead appends bytes it reads ahead of the HTTP/1.1 parser to
   #   Buffered's private @read_buffer, which every parser read consumes first.
   # async is guarded coupling (same section): Internal::ListUnlink wraps Async::List's private
@@ -39,9 +40,9 @@ Gem::Specification.new do |spec|
   # The rest use only public APIs, so they follow the floor policy: the tested release as floor,
   # capped below 1.
   {
-    "connectrpc" => local_requirement, "async-http" => "~> 0.105.0", "async" => [">= 2.46.0", "< 3"],
-    "protocol-http2" => "~> 0.29.2", "protocol-http1" => [">= 0.41.1", "< 1"],
+    "connectrpc" => local_requirement, "async-http" => "~> 0.107.0", "async" => [">= 2.46.0", "< 3"],
+    "protocol-http2" => "~> 0.30.0", "protocol-http1" => [">= 0.43.1", "< 1"],
     "protocol-http" => [">= 0.72.1", "< 1"], "io-endpoint" => [">= 0.19.0", "< 1"],
-    "protocol-hpack" => [">= 1.5.1", "< 2"], "io-stream" => "~> 0.14.0", "openssl" => ">= 3.3"
+    "protocol-hpack" => [">= 1.7.0", "< 2"], "io-stream" => "~> 0.15.0", "openssl" => ">= 3.3"
   }.each { |name, requirement| spec.add_dependency(name, *requirement) }
 end

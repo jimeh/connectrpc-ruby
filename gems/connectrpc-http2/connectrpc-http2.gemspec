@@ -19,19 +19,19 @@ Gem::Specification.new do |spec|
   spec.metadata["documentation_uri"] = "#{spec.homepage}/blob/main/gems/connectrpc-http2/README.md"
   spec.files = Dir.glob(["lib/**/*.rb", "sig/**/*.{rbs,yaml}", "LICENSE", "README.md"], base: __dir__).sort
   spec.require_paths = ["lib"]
-  # Only documented API, so a floor and a major cap.
+  # Only documented API, so a floor and a major cap. io-stream reports a failed
+  # TLS read as the end of the input before 0.15.
   spec.add_dependency "async", ">= 2.46.0", "< 3"
+  spec.add_dependency "io-stream", ">= 0.15.0", "< 1"
   # Patch pins, see docs/development.md#gem-dependency-constraints. The model
   # relies on behaviour behind both gems' public methods that only the specs in
   # spec/contract_spec.rb check:
   # - protocol-http2: which payload checks each frame class makes, and which it
   #   leaves to the caller.
-  # - protocol-hpack: Decompressor#decode appends each field with <<, and its
-  #   readers call one another as HeaderList::Decompressor expects.
-  # io-stream follows connectrpc-async, the engine's host, which pins the same
-  # patch series. Only documented API is used here, but 0.15 raises TLS read
-  # errors that 0.14 reports as the end of the input.
-  spec.add_dependency "io-stream", "~> 0.14.0"
-  spec.add_dependency "protocol-hpack", "~> 1.5.1"
-  spec.add_dependency "protocol-http2", "~> 0.29.2"
+  # - protocol-hpack: Decompressor's readers call one another as
+  #   HeaderList::Decompressor expects, and Huffman's decoding table has the
+  #   layout that our Huffman walks. connectrpc-async takes a range, because it
+  #   checks the readers' shapes when it loads; this gem has no such check.
+  spec.add_dependency "protocol-hpack", "~> 1.7.0"
+  spec.add_dependency "protocol-http2", "~> 0.30.0"
 end

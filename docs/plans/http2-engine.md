@@ -40,8 +40,8 @@ revisited it on 2026-12-19:
   [async-http#258](https://github.com/socketry/async-http/pull/258), all from
   another contributor on 2026-10-31, have no review. async-http itself is
   maintained: it merged HTTP/1, test and dependency changes on 2026-12-19,
-  including "Require io-stream v0.15" (#268), so a new async-http release may
-  soon move off the io-stream this package pins.
+  including "Require io-stream v0.15" (#268), and released them as 0.107.0. The
+  package moved to that release, with protocol-http2 0.30, in 0.5.10.
 - **h2spec.** The [baseline](../development.md#reading-the-failures) from #349
   lists 25 failures common to every target (tracked in #351). 14 are header
   validation (`8.1.2/1`, `8.1.2.1/1–4`, `8.1.2.2/1–2`, `8.1.2.3/1–7`). PR #366
@@ -3316,9 +3316,10 @@ or to notify. The deleted adapter stays recoverable from the phase 5 and phase
   so the prototype tests them early.
 - **Two engines in CI** cost about 46 extra runner-minutes per affected run
   until phases 5 and 8.
-- **async-http moving.** async-http now requires io-stream 0.15 on its main
-  branch. The upstream engine stays patch-pinned, so a new async-http release
-  does not reach it, but it can block other dependency updates until phase 8.
+- **async-http moving.** The upstream engine stays patch-pinned, so a new
+  async-http release does not reach it, but it can block other dependency
+  updates until phase 8. In 0.5.10 that took a move of async-http,
+  protocol-http2 and io-stream together, which the engine's host followed.
 - **Frame-layer coupling remains.** protocol-http2's frame classes and
   protocol-hpack stay dependencies; a bug there still needs an upstream fix or
   a local frame class.

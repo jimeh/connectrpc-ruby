@@ -17,6 +17,30 @@ RSpec.describe "Classified client transport failures" do
     expect(error.message).not_to include("127.0.0.1", "localhost", ".invalid", "certificate", "SSL")
   end
 
+  # A TLS 1.3 peer that rejects the client only after the client's handshake
+  # is done, as for a missing client certificate.
+  def with_rejecting_tls_peer(task)
+    bound = IO::Endpoint.tcp("127.0.0.1", 0).bound
+    listener = bound.sockets.first
+    context = OpenSSL::SSL::SSLContext.new
+    context.min_version = OpenSSL::SSL::TLS1_3_VERSION
+    context.add_certificate(*tls_material.fetch(:leaf), [])
+    context.verify_mode = OpenSSL::SSL::VERIFY_PEER | OpenSSL::SSL::VERIFY_FAIL_IF_NO_PEER_CERT
+    context.alpn_select_cb = lambda(&:first)
+    raws = []
+    acceptor = task.async do
+      raws << listener.accept.first
+      OpenSSL::SSL::SSLSocket.new(raws.last, context).accept
+    rescue OpenSSL::SSL::SSLError
+      nil # The socket stays open, so the client reads the alert.
+    end
+    yield listener.local_address.ip_port
+  ensure
+    AsyncHelpers::INTERNAL.cancel(acceptor) if acceptor
+    raws&.each { |raw| AsyncHelpers::INTERNAL.raw_close(raw) }
+    bound&.close
+  end
+
   # Binding without listening reserves a port whose connections are refused.
   def with_refusing_port
     reserved = Socket.new(Socket::AF_INET, Socket::SOCK_STREAM, 0)
@@ -90,6 +114,17 @@ RSpec.describe "Classified client transport failures" do
       reactor do
         error = failure { call_once(kind, "http://connectrpc-ruby-client-failure.invalid:443") }
         expect_failure(error, prefix, "name resolution failed", SocketError)
+      end
+    end
+
+    it "reports a TLS alert that ends an established #{prefix} connection" do
+      with_ca do |ca_file|
+        reactor do |task|
+          with_rejecting_tls_peer(task) do |port|
+            error = failure { call_once(kind, "https://localhost:#{port}", ca_file: ca_file) }
+            expect_failure(error, prefix, "TLS error", OpenSSL::SSL::SSLError)
+          end
+        end
       end
     end
 

@@ -74,9 +74,13 @@ class SocketPeer
     frames
   end
 
-  # Ends only our side.
+  # Ends only our side. A TLS end without close_notify is an error, not an end.
   def leave
-    @io.to_io.shutdown(Socket::SHUT_WR) unless @left
+    unless @left
+      # Sends close_notify and does not wait for the peer's.
+      @io.send(:stop) if @io.is_a?(OpenSSL::SSL::SSLSocket)
+      @io.to_io.shutdown(Socket::SHUT_WR)
+    end
     @left = true
   end
 

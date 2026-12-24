@@ -347,6 +347,8 @@ end.wait
   proxy hop adds the fixed [proxy](#proxies) reasons. A server's `RST_STREAM`
   has its own codes: see [Connect stream resets](#connect-stream-resets) and the
   [gRPC guide](https://github.com/jimeh/connectrpc-ruby/blob/main/docs/grpc.md).
+  So do response headers that the transport refuses: see
+  [Response header lists](#response-header-lists).
 - No redirects or HTTP/1 fallback.
 - The transport carries opaque encoded bytes; core owns compression and
   negotiation.
@@ -355,6 +357,30 @@ end.wait
 reconnection, backoff, GOAWAY replacement, admission, rerouting of unsent calls
 and the single resend of a refused Connect unary call. For TLS options, see
 [TLS and client authentication](#tls-and-client-authentication).
+
+### Response header lists
+
+Since 0.5.10, the transport advertises a `SETTINGS_MAX_HEADER_LIST_SIZE` of
+10 MiB (10,485,760 bytes) and enforces it on each response header block: the
+headers, interim responses and trailers. This is the default of Go's `net/http`
+client, which connect-go uses. A list counts each field's name and value bytes
+plus 32. There is no option for it.
+
+- A list over the limit fails its call with `resource_exhausted` and the message
+  `Response header list exceeds 10485760 bytes`. The transport resets the stream
+  with `ENHANCE_YOUR_CALM` and keeps the connection for other calls.
+- gRPC and gRPC-Web calls stay bound by core's 64 KiB gRPC field limit, which
+  also fails with `resource_exhausted`.
+- A header block so large that decoding its next fragment could cost far more
+  than the limit fails the connection, by the rules the server's
+  [header list limit](#header-list-limit) describes.
+
+A response whose header fields break HTTP/2's rules, such as one without a valid
+`:status`, with status 101, or with a second final header block, also fails only
+its own call. A Connect call gets `unavailable` with the message
+`HTTP/2 transport failed: HTTP/2 protocol error`, a gRPC or gRPC-Web call
+`internal`. The transport retries neither, because the server may have handled
+the request.
 
 ### Connect stream resets
 

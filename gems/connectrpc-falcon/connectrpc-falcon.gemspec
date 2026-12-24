@@ -33,13 +33,13 @@ Gem::Specification.new do |spec|
   # write_body, write_response and write_interim_response, and calls only its public read_body,
   # receive_end_stream!, state and persistent=. It relies on protocol-http1's reader and writer
   # calling those overrides, and on the head_size_limit: and field_count_limit: options, which
-  # raise the limits that 0.42 added above the documented request head limit. The Falcon suite
+  # raise its own limits above the documented request head limit. The Falcon suite
   # exercises them on every fresh resolution.
   # protocol-rack 0.23.1 closes a request body whose read failed. Before it, an HTTP/1.1 connection
   # whose fallback read ended at request_body_timeout stayed open until idle_timeout.
   {
     "connectrpc-async" => local_requirement, "falcon" => [">= 0.57.0", "< 1"], "protocol-rack" => [">= 0.23.1", "< 1"],
     "async-service" => [">= 0.25.0", "< 1"], "async-utilization" => [">= 0.5.0", "< 1"],
-    "protocol-http1" => [">= 0.41.1", "< 1"]
+    "protocol-http1" => [">= 0.43.1", "< 1"]
   }.each { |name, requirement| spec.add_dependency(name, *requirement) }
 end
