@@ -118,18 +118,16 @@ RSpec.describe "HTTP/2 client response fields" do
           method = ConnectRPC::BidiStreamMethod.new(service: "wire.Fields", name: "Chat",
                                                     request_type: AsyncHelpers::MESSAGE,
                                                     response_type: AsyncHelpers::MESSAGE)
-          raised = nil
-          client.bidi_stream(method, timeout: 5) do |stream|
-            stream.send_message(AsyncHelpers::MESSAGE.new(name: "first"))
-            wait_until(task, "the client's reset") { peer.wire.fetch(:resets).any? }
-            act.call(stream)
-          rescue ConnectRPC::Error => e
-            raised = e
-            raise
+          refused = raise_error(ConnectRPC::Error) do |error|
+            expect([error.code, error.message]).to match([code, message])
           end
-        rescue ConnectRPC::Error => e
-          expect([raised, e].map(&:code)).to eq([code, code])
-          expect(e.message).to match(message)
+          expect do
+            client.bidi_stream(method, timeout: 5) do |stream|
+              stream.send_message(AsyncHelpers::MESSAGE.new(name: "first"))
+              wait_until(task, "the client's reset") { peer.wire.fetch(:resets).any? }
+              expect { act.call(stream) }.to refused
+            end
+          end.to refused
           expect(invoke(client, :connect)).to eq(["reply"])
           expect(peer.accepted).to eq(1)
         end
