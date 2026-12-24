@@ -57,9 +57,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   deadline or cancellation comes first. Previously the call waited for its
   deadline, or without limit if it had none, and until then held up the other
   calls, its places in `max_requests` and `connection_limit`, and
-  `close(grace:)`. A call that is still uploading when the server resets its
-  stream no longer hangs either if the connection fails at that moment. It ends
-  with the code of the reset.
+  `close(grace:)`. Calls that the server resets or refuses, by `RST_STREAM` or
+  `GOAWAY`, no longer hang either if the connection fails at that moment while
+  one of them is still uploading. They end or are sent again as usual.
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an
   application's own `with_timeout`, or by the cancellation of its task. The

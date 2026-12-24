@@ -1737,6 +1737,7 @@ module ConnectRPC
         def receive_goaway(frame)
           last_stream_id, code, debug = frame.unpack
           @observer&.goaway_received(self, last_stream_id, @head)
+          open = streams.values
           @receiving_goaway = true
           @graceful_goaway = code.zero?
           @resource&.calmed! if code == ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM && debug == "too_many_pings"
@@ -1744,6 +1745,7 @@ module ConnectRPC
         ensure
           @receiving_goaway = false
           @resource&.unusable
+          close_refused(open) if open
         end
 
         # Only one frame can be in flight. Keep the head or final DATA
@@ -1823,6 +1825,17 @@ module ConnectRPC
         end
 
         private
+
+        # protocol-http2 takes every refused stream off the connection, and then
+        # closes one after the other. A retirement that cancels the reader while
+        # one of them stops its output would leave the later ones to nobody.
+        def close_refused(open)
+          open.each do |stream|
+            next if stream.closed? || streams.key?(stream.id)
+
+            stream.close(::Protocol::HTTP::RefusedError.new("GOAWAY: request not processed."))
+          end
+        end
 
         def refused_head
           @head if @head && goaway_received? && @head.id > goaway_stream_id

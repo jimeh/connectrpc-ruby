@@ -43,15 +43,21 @@ module CaughtWriter
     failures
   end
 
-  # Fails the connection of each request for PATH as its reader closes the
-  # request's stream with an error. Retirement then cancels the reader while it
-  # stops the request's output.
+  # Fails the first connection whose reader closes a stream with an error while
+  # the stream's request body still uploads. Retirement then cancels the reader
+  # as it stops the upload. Unlike other observers, this one yields. Returns a
+  # queue with the closing stream.
   def fail_closing_reader
+    failures = Thread::Queue.new
     observer = Object.new.extend(AsyncHelpers::INTERNAL::EngineObserver)
     observer.define_singleton_method(:stream_closed) do |stream, error|
-      CaughtWriter.abort(stream.connection.resource) if error && stream.output_task&.alive?
+      next unless error && stream.output_task&.alive? && failures.empty?
+
+      failures << stream
+      CaughtWriter.abort(stream.connection.resource)
     end
     allow(AsyncHelpers::INTERNAL).to receive(:engine_observer).and_return(observer)
+    failures
   end
 
   # How many streams a request for PATH has started.

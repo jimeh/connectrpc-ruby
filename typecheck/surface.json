@@ -37,6 +37,7 @@
     "ConnectRPC::Async::Internal::ClientConnection#accepted_write_ended?": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientConnection#await_refused_head": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientConnection#close!": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::ClientConnection#close_refused": {"kind":"method","visibility":"private","parameters":"open","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientConnection#create_response": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientConnection#drain_refused_head": {"kind":"method","visibility":"private","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::ClientConnection#forget_grpc_reset": {"kind":"method","visibility":"public","parameters":"id","classification":"internal"},

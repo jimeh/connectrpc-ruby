@@ -140,15 +140,42 @@ RSpec.describe "A client call caught by its connection's retirement" do
     end
   end
 
-  # The stream has left the connection by then, so finish_close cannot end the
-  # call, which keeps the peer's reset as its result.
+  # A stream leaves the connection before the reader closes it, so finish_close
+  # cannot end its call. Each upload is larger than the peer's window, so it
+  # still runs then.
   it "ends when retirement cancels the reader that is closing the call's stream" do
-    fail_closing_reader
+    failures = fail_closing_reader
     reset = ->(incoming) { incoming.stream.send_reset_stream(Protocol::HTTP2::Error::INTERNAL_ERROR) }
     with_peer(reset) do |task, transport, origin|
-      # More than the peer's window, so the upload still runs at the reset.
       call = start(task, transport, "#{origin}/caught", body: "x" * 100_000)
       expect(settle(task, call)).to eq("internal")
+      expect(failures.size).to eq(1)
+    end
+  end
+
+  { "a graceful" => Protocol::HTTP2::Error::NO_ERROR,
+    "an error" => Protocol::HTTP2::Error::INTERNAL_ERROR }.each do |kind, code|
+    it "ends every call that #{kind} GOAWAY refuses when retirement cancels the reader" do
+      failures = fail_closing_reader
+      refusing = nil
+      # Answers only on the connection after the refusing one.
+      later = lambda do |incoming|
+        refusing ||= incoming.stream.connection
+        respond(incoming) unless incoming.stream.connection.equal?(refusing)
+      end
+      with_peer(later) do |task, transport, origin, peer|
+        calls = %w[POST GET POST].map do |method|
+          start(task, transport, "#{origin}/later", method: method, body: method == "GET" ? "" : "x" * 100_000)
+        end
+        3.times { peer.requests.dequeue }
+        # The server processed none of them, so each is safe to send again.
+        goaway = Protocol::HTTP2::GoawayFrame.new
+        goaway.pack(0, code, "")
+        refusing.write_frame(goaway)
+        expect(calls.map { |call| settle(task, call) }).to eq(%w[ok ok ok])
+        expect(failures.size).to eq(1)
+        expect(peer.accepted).to eq(2)
+      end
     end
   end
 
