@@ -20,7 +20,8 @@ module ConnectRPC
       module UpstreamContract # rubocop:disable Metrics/ModuleLength
         ISSUE = "https://github.com/jimeh/connectrpc-ruby/issues/68"
         TESTED = {
-          "async" => "2.46.0", "async-http" => "0.105.0", "protocol-http2" => "0.29.2", "io-stream" => "0.14.0"
+          "async" => "2.46.0", "async-http" => "0.105.0", "protocol-http2" => "0.29.2",
+          "protocol-hpack" => "1.7.0", "io-stream" => "0.14.0"
         }.freeze
         VERSIONS = {
           "async" => "Async::VERSION", "async-http" => "Async::HTTP::VERSION", "protocol-http" => "Protocol::HTTP::VERSION",
@@ -54,16 +55,16 @@ module ConnectRPC
           # Rows as in UpstreamContract::HOOKS, which includes them.
           HOOKS = [
             ["async", "Async::List", :remove!, :private, "(_)", "Async::List"],
-            ["async", "Async::List", :append, :public, "(_)", "Async::List"],
-            ["async", "Async::List", :remove, :public, "(_)", "Async::List"],
+            ["async", "Async::List", :append, :public, "(_, ...)", "Async::List"],
+            ["async", "Async::List", :remove, :public, "(_, ...)", "Async::List"],
             *[%w[Async::List::Node Async::List::Node], %w[Async::Task Async::Node]].flat_map do |receiver, owner|
-              [["async", receiver, :head, :public, "()", owner], ["async", receiver, :tail, :public, "()", owner],
-               ["async", receiver, :tail=, :public, "(_)", owner]]
+              [["async", receiver, :head, :public, "(...)", owner], ["async", receiver, :tail, :public, "(...)", owner],
+               ["async", receiver, :tail=, :public, "(_, ...)", owner]]
             end,
-            ["async", "Async::Node", :consume, :public, "()", "Async::Node"],
-            ["async", "Async::Task", :consume, :public, "()", "Async::Node"],
+            ["async", "Async::Node", :consume, :public, "(...)", "Async::Node"],
+            ["async", "Async::Task", :consume, :public, "(...)", "Async::Node"],
             *%w[Async::Node Async::Task Async::Scheduler].map do |receiver|
-              ["async", receiver, :remove_child, :protected, "(_)", "Async::Node"]
+              ["async", receiver, :remove_child, :protected, "(_, ...)", "Async::Node"]
             end
           ].freeze
 
@@ -131,13 +132,22 @@ module ConnectRPC
 
         # gem, receiver, method, visibility, parameter shape, defining owner.
         # Positional names are ignored; "?" marks a default value.
+        #
+        # A shape that ends in "..." belongs to a method this package only
+        # calls, directly or through super with its own arguments, or that only
+        # upstream calls. Upstream may add arguments its callers can omit, but no
+        # optional positional next to a listed one: without names, the check can
+        # not tell which of them receives the argument we pass. Any other row is
+        # a method this package replaces or wraps, whose shape must match
+        # exactly: upstream may start to pass an added argument, which the
+        # replacement would reject or drop. In doubt, leave "..." out.
         HOOKS = [
           ["async-http", "#{H2}::Output", :start, :public, "(parent: ?)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :stream, :private, "(_)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :passthrough, :private, "(_)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :write, :public, "(_)", "#{H2}::Output"],
-          ["async-http", "#{H2}::Output", :close_write, :public, "(_ = ?)", "#{H2}::Output"],
-          ["async-http", "#{H2}::Output", :send_data, :private, "(_, _, _)", "#{H2}::Output"],
+          ["async-http", "#{H2}::Output", :close_write, :public, "(_ = ?, ...)", "#{H2}::Output"],
+          ["async-http", "#{H2}::Output", :send_data, :private, "(_, _, _, ...)", "#{H2}::Output"],
           *%w[Client Server].flat_map { |side| CONNECTION_HOOKS.map { |gem, *hook| [gem, "#{H2}::#{side}", *hook] } },
           ["async-http", "#{H2}::Client", :close, :public, "(_ = ?)", "#{H2}::Connection"],
           ["async-http", "#{H2}::Server", :close, :public, "(_ = ?)", "#{H2}::Server"],
@@ -163,11 +173,12 @@ module ConnectRPC
           # Decompressor subclass bounds read_integer, read_bytes, read_string
           # and read_header, reads bytes with read_byte and checks end?.
           ["protocol-http2", "#{H2}::Server", :decode_headers, :public, "(_)", "Protocol::HTTP2::Connection"],
-          ["protocol-http2", "Protocol::HTTP2::HeadersFrame", :continuation, :public, "()", "Protocol::HTTP2::Continued"],
-          *[[:initialize, :private, "(_, _ = ?, table_size_limit: ?)"], [:decode, :public, "(_ = ?)"],
-            [:offset, :public, "()"], [:read_byte, :public, "()"], [:read_integer, :public, "(_)"],
+          ["protocol-http2", "Protocol::HTTP2::HeadersFrame", :continuation, :public, "(...)",
+           "Protocol::HTTP2::Continued"],
+          *[[:initialize, :private, "(_, _ = ?, table_size_limit: ?, ...)"], [:decode, :public, "(_ = ?, ...)"],
+            [:offset, :public, "(...)"], [:read_byte, :public, "(...)"], [:read_integer, :public, "(_)"],
             [:read_bytes, :public, "(_)"], [:read_string, :public, "()"], [:read_header, :public, "()"],
-            [:end?, :public, "()"]].map do |name, visibility, shape|
+            [:end?, :public, "(...)"]].map do |name, visibility, shape|
             ["protocol-hpack", "Protocol::HPACK::Decompressor", name, visibility, shape, "Protocol::HPACK::Decompressor"]
           end,
           ["async-http", "#{H2}::Request::Stream", :receive_trailing_headers, :public, "(_, _)", "#{H2}::Stream"],
@@ -175,15 +186,15 @@ module ConnectRPC
           # before upstream's STREAM_CLOSED reset, and restores the closed
           # state upstream overwrites after async-http's own resets.
           ["protocol-http2", "#{H2}::Request::Stream", :receive_headers, :public, "(_)", "Protocol::HTTP2::Stream"],
-          ["protocol-http2", "Protocol::HTTP2::PendingSettings", :append, :public, "(_)",
+          ["protocol-http2", "Protocol::HTTP2::PendingSettings", :append, :public, "(_, ...)",
            "Protocol::HTTP2::PendingSettings"],
-          ["protocol-http2", "Protocol::HTTP2::Window", :capacity=, :public, "(_)", "Protocol::HTTP2::Window"],
+          ["protocol-http2", "Protocol::HTTP2::Window", :capacity=, :public, "(_, ...)", "Protocol::HTTP2::Window"],
           *%w[Request Response].flat_map do |side|
             STREAM_HOOKS.map { |gem, *hook| [gem, "#{H2}::#{side}::Stream", *hook] }
           end,
-          ["async-http", "#{H2}::Response::Stream", :close_if_finished, :private, "()", "#{H2}::Stream"],
+          ["async-http", "#{H2}::Response::Stream", :close_if_finished, :private, "(...)", "#{H2}::Stream"],
           # ReadAhead reads the wrapped socket.
-          ["io-stream", "IO::Stream::Buffered", :io, :public, "()", "IO::Stream::Buffered"],
+          ["io-stream", "IO::Stream::Buffered", :io, :public, "(...)", "IO::Stream::Buffered"],
           # UnflushedRefill skips the flush a refill starts with.
           ["io-stream", "IO::Stream::Buffered", :fill_read_buffer, :private, "(_ = ?)", "IO::Stream::Readable"],
           ["io-stream", "IO::Stream::Buffered", :flush, :public, "()", "IO::Stream::Writable"],
@@ -252,23 +263,47 @@ module ConnectRPC
 
         def self.hook_failures(hooks)
           hooks.filter_map do |gem, receiver, name, *expected|
-            expected = Hook.format(name, *expected)
             found = Hook.describe(receiver, name)
-            failure(gem, "#{receiver}##{name} expected #{expected}, found #{found}") unless found == expected
+            next if found && Hook.accepts?(expected, found)
+
+            failure(gem, "#{receiver}##{name} expected #{Hook.format(name, *expected)}, " \
+                         "found #{found ? Hook.format(name, *found) : 'nothing'}")
           end
         end
 
         # Visibility, parameter shape and defining owner, ignoring positional names.
         module Hook
+          POSITIONAL = ["_", "_ = ?"].freeze
+          # Arguments that a caller can omit, other than an optional positional.
+          OMISSIBLE = /\A(?:\w+: \?|\*{1,2}|&)\z/
+
           def self.format(name, visibility, parameters, owner) = "#{visibility} #{name}#{parameters} from #{owner}"
 
+          # Whether a hook is as expected, or only adds arguments that a caller
+          # can omit to a shape that ends in "...".
+          def self.accepts?(expected, found)
+            visibility, shape, owner = expected
+            return found == expected unless shape.end_with?("...)")
+
+            positional, named = tokens(shape)[0..-2].partition { |token| POSITIONAL.include?(token) }
+            rest = tokens(found[1])
+            return false if found.values_at(0, 2) != [visibility, owner] || rest.shift(positional.size) != positional
+
+            added = rest - named
+            added.delete("_ = ?") unless positional.include?("_ = ?")
+            (named - rest).empty? && added.all?(OMISSIBLE)
+          end
+
+          def self.tokens(shape) = shape[1..-2].split(", ")
+
+          # The method's visibility, parameter shape and defining owner, or nil.
           def self.describe(receiver, name)
             target = Object.const_get(receiver)
             method = target.instance_method(name)
             inherit = true
             # Describe the upstream definition beneath our own prepended patch.
             if method.owner.equal?(ListUnlink)
-              method = method.super_method or return "nothing"
+              method = method.super_method or return
               target = method.owner
               inherit = false
             end
@@ -276,9 +311,9 @@ module ConnectRPC
                          elsif target.protected_method_defined?(name, inherit) then :protected
                          else :private
                          end
-            format(name, visibility, shape(method.parameters), method.owner)
+            [visibility, shape(method.parameters), method.owner.to_s]
           rescue NameError
-            "nothing"
+            nil
           end
 
           def self.shape(parameters)

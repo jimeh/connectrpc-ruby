@@ -108,8 +108,8 @@ RSpec.describe "HTTP/2 header list decoding" do
     expect(decode(block, 100, fragments: [block.bytesize - 320, 320])).to be_exceeded
   end
 
-  # protocol-hpack's own integer loop shifts a growing Integer for every
-  # continuation byte. x/net/http2 stops after nine.
+  # Before 1.6, protocol-hpack's own integer loop shifts a growing Integer for
+  # every continuation byte. x/net/http2 stops after nine.
   it "fails an HPACK integer with more than nine continuation bytes" do
     expect { decode(("\xff" * 147_456).b, 65_536, fragments: [16_384] * 9) }
       .to compression_error("HPACK integer too long")

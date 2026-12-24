@@ -51,8 +51,8 @@ module ConnectRPC
         class Decompressor < ::Protocol::HPACK::Decompressor
           # x/net/http2's readVarInt fails once its shift reaches 63, after
           # nine continuation bytes, which still admits every 32-bit value
-          # with room to spare. protocol-hpack's own loop is unbounded and
-          # shifts an ever larger Integer for each byte.
+          # with room to spare. protocol-hpack's own loop is unbounded before
+          # 1.6 and shifts an ever larger Integer for each byte.
           INTEGER_CONTINUATIONS = 9
 
           # Every valid index, string length and table size fits in 32 bits,

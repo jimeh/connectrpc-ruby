@@ -2547,13 +2547,23 @@ result, so a held finished task keeps neither.
 
 ### Upstream contract guard
 
-This package replaces or calls a few async, async-http and protocol-http2
-hooks.
+This package replaces or calls a few async, async-http, protocol-http2,
+protocol-hpack and io-stream hooks.
 `require "connectrpc/async"` checks each hook's owner, visibility and parameter
 shape once per process, in about a millisecond. If any check fails, require
 raises one error that names each broken contract, the installed gem version
 and the versions the package was verified with. That replaces a hang or
 misbehavior at runtime. There is no switch to skip the check.
+
+A method that this package replaces or wraps must have exactly the expected
+parameters: upstream could start to pass an added one, which the replacement
+would reject or drop. A method that this package only calls may gain parameters
+that a caller can omit, such as the keyword that protocol-hpack 1.7.0 added to
+`Decompressor#initialize`. A new required parameter, a removed one or a renamed
+keyword fails require for either kind. So does an optional positional parameter
+added to a method that already has one, because the check ignores positional
+names and cannot tell which of them receives our argument.
+
 `connectrpc/falcon` checks its async-http `Endpoint` hooks the same way. The
 guards cover the patch-pinned async-http and protocol-http2 hooks. Async itself
 is not patch-pinned. The retirement joins use only its public task API

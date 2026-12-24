@@ -542,7 +542,10 @@ into one of three tiers, and internal gems follow the train:
    floor-and-cap range only when all of the following hold:
    - `require` detects the coupling at boot. A contract check runs before any
      request, fails loudly with a named error (`UpstreamContractError`) and has
-     no opt-out.
+     no opt-out. A row for a method we only call ends its shape in `...`, which
+     accepts added arguments that a caller can omit, except an optional
+     positional next to a listed one; a row for a method we replace or wrap
+     matches exactly.
    - An `upstream_contract_spec.rb` example pins each relied-on behavior and
      each worked-around behavior.
    - The daily newest-allowed CI run exercises it.
