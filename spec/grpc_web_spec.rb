@@ -505,10 +505,13 @@ RSpec.describe "gRPC-Web server" do
       nil
     end
     output.define_singleton_method(:finish) { |terminal:| written << terminal }
+    output.define_singleton_method(:abort) { nil }
     server(&).call_grpc_web(path: method.path, http_method: "POST", input: input, output: output, publish: ->(*) {},
                             headers: { "content-type" => ["application/grpc-web#{'-text' if representation == :text}"],
                                        "grpc-timeout" => ["300m"] })
     [clock.call, written]
+  rescue ConnectRPC::Error => e
+    [clock.call, written, e.code]
   end
 
   { "ends a binary read that stalls at the call's deadline" => [:binary, [1.0], 0.3, 4],
@@ -549,14 +552,11 @@ RSpec.describe "gRPC-Web server" do
     it "ends a #{representation} response message that needs two writes at the call's deadline" do
       message = "x" * size
       body = representation == :text ? text(frame("q")) : frame("q")
-      elapsed, written = call_on_clock(representation, body: body, write_waits: [0, 0.2, 0.2]) { message }
+      elapsed, written, code = call_on_clock(representation, body: body, write_waits: [0, 0.2, 0.2]) { message }
       expect(elapsed).to be_within(1e-6).of(0.3)
       sent = [frame(message).byteslice(0, 5), message.byteslice(0, first)]
       sent = sent.map { |bytes| text(bytes) } if representation == :text
-      expect(written).to start_with(sent.join)
-      rest = written.byteslice(sent.sum(&:bytesize)..)
-      rest = rest.unpack1("m0") if representation == :text
-      expect(rest.byteslice(5..)).to start_with("grpc-status: 4\r\n")
+      expect([written, code]).to eq([sent.join, "deadline_exceeded"])
     end
   end
 

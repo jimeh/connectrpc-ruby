@@ -41,7 +41,7 @@ module ConnectRPC
       # `connection`, `closed?`, `declared_length`, `exchange=`, `bound_input`,
       # `bound_output`, `processing_cancellation`, `detach_cancellation`,
       # `dispatch_finished?`, `reclaim_input`, `finish_input`,
-      # `input_stalled`, and for the whole body's deadline:
+      # `input_stalled`, `fail_response(error)`, and for the whole body's deadline:
       #
       # - `input_pending?`: whether the open stream has a request body whose
       #   END_STREAM has not arrived and that the application has not closed.
@@ -49,6 +49,12 @@ module ConnectRPC
       # - `expire_input`: does nothing unless `input_pending?`. Otherwise it
       #   fails the body with RequestBodyTimeout, for a blocked read and every
       #   later one, and then resets the stream with CANCEL.
+      #
+      # `fail_response(error)` ends a response whose processing failed after its
+      # head was published. It never yields and does nothing on a stream that has
+      # ended or that its peer reset. Otherwise it makes `error` the exchange's
+      # failure, and then resets the stream with `H2.failure_code` at once, also
+      # while its output waits for credit. No other reset follows that one.
       #
       # What an engine calls back:
       #
@@ -121,6 +127,18 @@ module ConnectRPC
         class << self
           # The engine of `role`, :client or :server, in this process.
           def engine(role) = ENGINES.fetch(role)
+
+          # The code that resets a response whose processing failed with `error`.
+          # As in grpc-go, a gRPC call that ran out of time or was cancelled ends
+          # with CANCEL.
+          def failure_code(error, grpc:, web:)
+            codes = ::Protocol::HTTP2::Error
+            code = error.code if error.is_a?(ConnectRPC::Error)
+            return codes::ENHANCE_YOUR_CALM if (grpc || web) && code == "resource_exhausted"
+            return codes::CANCEL if grpc && %w[deadline_exceeded canceled].include?(code)
+
+            codes::INTERNAL_ERROR
+          end
 
           # A server connection of the selected engine on `io`.
           def server(io, **) = SERVERS.fetch(engine(:server)).server(io, **)

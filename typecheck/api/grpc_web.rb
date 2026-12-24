@@ -15,6 +15,9 @@ server.cors_response(path: "/typed.API/Call", http_method: "OPTIONS", headers: {
 output = APIWebOutput.new
 # @type var capability: ConnectRPC::_GRPCWebOutput
 capability = output
+# @type var atomic: ConnectRPC::_AtomicOutput
+atomic = output
+warn("atomic") if atomic.atomic_writes?
 capability.write("data", timeout: nil)
 capability.finish(terminal: "prepared")
 server.call_grpc_web(path: "/typed.API/Call", http_method: "POST", headers: {}, input: APIStreamExchange.new,

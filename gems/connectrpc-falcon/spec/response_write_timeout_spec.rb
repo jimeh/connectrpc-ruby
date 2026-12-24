@@ -428,6 +428,59 @@ RSpec.describe "Falcon response write timeout" do
     end
   end
 
+  # Ways to stop a write that are not its own limit. The bytes it had left are
+  # lost all the same.
+  interrupted = {
+    "the deadline of the body read that flushed it" => [
+      { request_body_deadline: 0.3 }, lambda do |env, stream, _waits|
+        early.fetch("the flush before a body read").call(env, stream)
+      end
+    ],
+    "the application's own timeout" => [
+      {}, lambda do |env, stream, _waits|
+        Async::Task.current.with_timeout(0.3) { early.fetch("an interim response").call(env, stream) }
+      end
+    ],
+    "the cancellation of its task" => [
+      {}, lambda do |env, stream, waits|
+        writer = Async { early.fetch("an interim response").call(env, stream) }
+        wait_until(Async::Task.current, "the write waits") { waits.any? }
+        writer.cancel
+      end
+    ]
+  }
+  interrupted.each do |name, (options, write)|
+    it "sends nothing after a write that #{name} ended" do
+      reactor do |task|
+        seen = []
+        waits = observe_waits
+        host = nil
+        rack = lambda do |env|
+          begin
+            instance_exec(env, resource(host).connection.stream, waits, &write)
+          rescue Async::TimeoutError, IOError => e
+            seen << e.class
+          end
+          begin
+            env["protocol.http.request"].send_interim_response(103, {})
+          rescue IOError => e
+            seen << e.message
+          end
+          [200, { "content-length" => "5" }, ["final"]]
+        end
+        with_small_buffers(server, false, rack_app: rack, frame_write_timeout: ample, **options) do |started, peer|
+          host = started
+          stall(task, host, peer, "POST /page HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n" \
+                                  "Content-Length: 10\r\n\r\na")
+          bytes, ending = drain(task, peer)
+          expect(bytes).not_to include("HTTP/1.1 200")
+          expect(ending).to eq(Errno::ECONNRESET)
+          expect(seen.last).to eq("HTTP/1.1 response output was cut short")
+        end
+      end
+    end
+  end
+
   { "close(grace:)" => ->(host, _peer) { host.close(grace: 0.1) },
     "drain_tls" => lambda do |host, _peer|
       host.reload_tls(**host_tls)

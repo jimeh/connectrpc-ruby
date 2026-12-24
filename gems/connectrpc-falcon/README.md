@@ -882,6 +882,10 @@ hold an admission slot, a connection and the response's memory without limit.
   or a `rack.input` read that has to flush output raises it, on an application
   thread too. After that, the app can neither read its input nor send a
   response on this connection.
+- A write that something else interrupts while it waits loses the bytes it had
+  left too, for example at `request_body_deadline`, or when the app's own
+  `with_timeout` expires or its task is cancelled. The connection is then reset
+  in the same way, and later writes and body reads raise an `IOError`.
 
 ```ruby
 server_options do

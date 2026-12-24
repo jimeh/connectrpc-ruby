@@ -699,6 +699,7 @@ files:
     engine: any
     except:
       - { match: "HTTP/2 unary product integration reads exact", role: none, peer: none, engine: none }
+  unfinished_message_spec.rb: { role: server, peer: raw, engine: any }
   upstream_contract_spec.rb:
     role: none
     peer: none

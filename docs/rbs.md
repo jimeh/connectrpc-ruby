@@ -236,7 +236,7 @@ are an explicit bridge described [below](#opt-in-framework-compatibility).
 | Core | Method, non-generic Service, Client/Server options and calls, records, Metadata, CancellationSource/Token/Registration, Deadline/Context, Error/ErrorDetail, `Keepalive` (since 0.3.0), explicit NetHTTP (since 0.3.0 with `ca_file:`, `certificate_chain:`, `private_key:` and `proxy:`) and Google binding entry points |
 | Core shared, unary and observation SPI | `_Cancellation`, `_Binding`, `_Transport`, `_Input`, `_Handler`, `_Invoker`, callable clocks/error handlers, `Deadline#monotonic_expiry` (since 0.4.0), `_Subscriber`, eight separate optional observer callback capabilities (two since 0.5.1), host lifecycle Handle, `Server#start_call`, and `Server#request_protocol` and `Server#rpc_for` (since 0.4.0) |
 | Core metrics (`connectrpc/metrics`) | `Metrics::Definitions`, `Instrument`, `Subscriber` and `ConnectionObserver` (custom sinks call its `publish_state` once their metrics exist); the `Metrics::_Recorder` sink SPI and the structural `Metrics::_ConnectionEvent` shape |
-| Core streaming and gRPC/Web SPI | `_StreamingTransport`, `_StreamExchange`, streaming input/output, `_GRPCTransport`, `_GRPCStreamExchange`, `_GRPCStatusCodec`, native server publication/output interfaces including `_GRPCWebOutput`; see the protocol-specific sections below |
+| Core streaming and gRPC/Web SPI | `_StreamingTransport`, `_StreamExchange`, streaming input/output, `_GRPCTransport`, `_GRPCStreamExchange`, `_GRPCStatusCodec`, native server publication/output interfaces including `_GRPCWebOutput`, and the optional output capability `_AtomicOutput` (since 0.5.10); see the protocol-specific sections below |
 | Rack | Middleware constructor/call and shared `_App`, `_Body`, `_CallableBody`, `_Stream`, env and response contracts; the framework adapter `transfer_response` SPI (since 0.4.0); the `connectrpc.cancellation` env key, whose host-supplied value must satisfy `_Cancellation` (since 0.5.0); the `PumaDisconnect` middleware constructor and `call` (since 0.5.0) |
 | Testing | In-process Transport constructor/call, reusable as the core transport |
 | Rails | Controller inclusion and `connect`; documented private overrides for service, binding, handlers, limits, instrumentation, interceptors and Web protocol/status/CORS; nullable request/context/method readers |
@@ -525,7 +525,11 @@ normalizing unknown codes. Native `Server#call_grpc` requires explicit HTTP/2,
 Server protocol selection accepts `:grpc_web` and explicit distinct protocol
 arrays; `:auto` remains Connect plus native gRPC. Client protocol types remain
 `:connect | :grpc`. `_GRPCWebOutput` separates prepared writes from staged
-`finish(terminal:)`; `call_grpc_web` grants only unary by default.
+`finish(terminal:)`; `call_grpc_web` grants only unary by default. Since 0.5.10,
+the output of `call_stream`, `call_grpc` or `call_grpc_web` may also satisfy the
+separate `_AtomicOutput` interface, whose `atomic_writes?` [the streaming
+guide](streaming.md#responses-that-fail-inside-a-message) describes. The output
+interfaces do not require it, so existing outputs still satisfy them.
 `GRPCWebCORS` is an immutable public configuration value, and `cors_response` is
 the pure host evaluation/decorating SPI. Rails declares its three private Web
 hooks and two status limits. Call.protocol includes `:grpc_web` before observer

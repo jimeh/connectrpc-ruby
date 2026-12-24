@@ -473,7 +473,7 @@ module ConnectRPC
           # The handler's own result stays nil: a finished task keeps its result
           # for as long as anything holds that task.
           returned = nil
-          handler = ::Async::Task.new(@lifetime, finished: false) do |task|
+          handler = ::Async::Task.new(@lifetime, finished: false) do |task| # rubocop:disable Metrics/BlockLength
             @identities[task] = resource.snapshot.authenticated_leaf
             work = lambda do
               if publication && @application.respond_to?(:call_with_publication)
@@ -493,6 +493,8 @@ module ConnectRPC
             nil
           rescue Exception => e # rubocop:disable Lint/RescueException -- cancellation also completes publication
             failure = e
+            # First, so that the output which completion wakes finds its stream ended.
+            fail_response(request.stream, e) if http2 && publication.published?
             raise unless publication && e.is_a?(StandardError)
 
             lifecycle&.record_failure(e)
@@ -598,6 +600,12 @@ module ConnectRPC
                   @application.send(:output_stream_route?, request)
 
         request.stream.bound_output(@clock, @response_body_timeout)
+      end
+
+      # No status can follow a head once processing failed. Retirement decides
+      # itself how its streams end.
+      def fail_response(stream, error)
+        stream.fail_response(error) unless stream.connection.retiring?
       end
 
       def complete_processor(publication, task, key, resource, error)

@@ -341,7 +341,8 @@ interfaces are shared with streaming and gRPC execution.
 - Streaming and gRPC: `_StreamingTransport`, `_StreamExchange`, streaming I/O,
   `_GRPCTransport`, `_GRPCStreamExchange` and `_GRPCStatusCodec`.
 - Server hosting and observation: native publication/output interfaces,
-  including `_GRPCWebOutput`, host lifecycle handles, subscriber/observer
+  including `_GRPCWebOutput` and, since 0.5.10, the optional `_AtomicOutput`,
+  host lifecycle handles, subscriber/observer
   callbacks, and the host `Server#start_call` and `Server#cors_response`
   methods. Since 0.4.0 it also covers the host `Server#request_protocol` and
   `Server#rpc_for` methods ([design](design.md#rpc-lifecycle-observation)),

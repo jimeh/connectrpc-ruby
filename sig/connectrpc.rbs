@@ -684,6 +684,11 @@ module ConnectRPC
     def write: (String, ?timeout: Numeric?) -> nil
     def abort: () -> nil
   end
+  # Since 0.5.10, optional for the output of every native entry point: true when
+  # a write of a message's five-byte prefix that raises has taken none of its bytes.
+  interface _AtomicOutput
+    def atomic_writes?: () -> bool
+  end
   interface _PublishStreamHead
     def call: (StreamHead) -> void
   end

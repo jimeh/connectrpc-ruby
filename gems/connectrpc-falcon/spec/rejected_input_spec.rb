@@ -527,18 +527,15 @@ RSpec.describe "Falcon rejected Web HTTP/1 input" do
             expect(events[:outcomes].first.error.code).to eq("resource_exhausted")
             expect(closed_states).not_to be_empty
             case failure
-            when :abort
-              # Forced retirement leaves raw open, already shut down, until its
-              # tasks have joined, and ends framed input without closing it.
+            when :abort, :cancel
+              # Raw stays open, already shut down, until its tasks have joined,
+              # and framed input ends without closing it.
               expect(closed_states.map(&:first)).to all(eq([false, true]))
               expect(backend_closes).to be_empty
             when :drain
               # Input cleanup or the expired grace may retire raw first.
               expect(closed_states.map(&:first)).to all(satisfy { |closed, failed| closed || failed })
               expect(backend_closes).to all(satisfy { |closed, failed| closed || failed })
-            else
-              expect(closed_states.map(&:first)).to all(eq([true, false]))
-              expect(backend_closes).to all(eq([true, false]))
             end
             expect(closed_states.first.last).to equal(processor)
             wire = +"".b

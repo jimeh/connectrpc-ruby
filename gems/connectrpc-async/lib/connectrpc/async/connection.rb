@@ -1241,6 +1241,15 @@ module ConnectRPC
           connection.control_writer&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
         end
 
+        # The control writer sends the reset, and the stream closes without
+        # yielding, which stops its output.
+        def fail_response(error)
+          return if closed? || @signalled.cancelled?
+
+          exchange&.failure = error
+          connection.control_writer&.reset(self, H2.failure_code(error, grpc: @grpc, web: @grpc_web))
+        end
+
         def response_written? = end_stream_sent? && (!@grpc || @grpc_terminal_written)
 
         # Whether this stream wrote END_STREAM before any peer reset.

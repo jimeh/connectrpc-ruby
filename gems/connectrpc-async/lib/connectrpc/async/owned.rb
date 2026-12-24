@@ -798,6 +798,15 @@ module ConnectRPC
               nil
             end
 
+            def fail_response(error)
+              return if @closed || @settled
+
+              exchange&.failure = error
+              @engine.reset(H2.failure_code(error, grpc: grpc?, web: @grpc == :grpc_web))
+            rescue HTTP2::Error
+              nil
+            end
+
             # Why a response that this stream did not carry was not sent: what ended
             # the stream or its connection, or else the `failure` to end it.
             def unsent_error(failure = nil)

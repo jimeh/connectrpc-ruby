@@ -80,10 +80,11 @@ RSpec.describe "Falcon rejected-input absolute time ownership" do
 
   it "does not start a tail read while an earlier processor cancellation is unwinding" do
     reactor do
-      raw = double("raw TCP", closed?: false)
+      resource = double("HTTP/1 resource", raw_failed?: false)
       body = double("framed HTTP/1 body")
-      owner = owner_type.new(body, raw: raw, connection: double(:connection), headers: {})
-      expect(raw).to receive(:close).ordered
+      owner = owner_type.new(body, raw: double("raw TCP"), connection: double(:connection), resource: resource,
+                                   headers: {})
+      expect(resource).to receive(:fail_raw).ordered
       expect(body).to receive(:close).ordered
       expect(body).not_to receive(:read)
       canceled = Async::Cancel.new

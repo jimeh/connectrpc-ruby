@@ -47,7 +47,9 @@ RSpec.describe "Connect H1 review corrections" do
           wait_until(task, "failed connection and original processor finished") do
             session.instance_variable_get(:@resources).all?(&:finished?)
           end
-          expect(retired_admission.first).to eq([false])
+          # The slot goes once both have finished, and either can be first: the
+          # disconnect cancels the handler inside a message or in between two.
+          expect([[false], []]).to include(retired_admission.first)
           expect(session.instance_variable_get(:@admitted)).to be_empty
           expect(session.instance_variable_get(:@h1_wire)).to be_empty
           other = ConnectH1Wire.new(origin, context: secure ? tls_context : nil)

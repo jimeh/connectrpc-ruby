@@ -153,6 +153,7 @@ module ConnectRPC
     def render_grpc_terminal(state, output)
       context = state.context ||= grpc_context(state, headers: {})
       fail_unpublished_head(state, "gRPC") if grpc_head_failed?(state, context)
+      fail_unfinished_message(state)
       fields, effective, trailers = grpc_terminal_fields(state, context)
       observe_stream_result(state, effective, trailers) if state.error
       publish_grpc_head(state)

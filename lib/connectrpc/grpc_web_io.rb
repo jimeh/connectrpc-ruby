@@ -118,6 +118,15 @@ module ConnectRPC
       end
 
       def abort = @output.abort
+      def atomic_writes? = Streaming.atomic_writes?(@output)
+
+      # Whether nothing is sent before the call returns.
+      def portable?
+        case @output
+        when Aggregate then true
+        else false
+        end
+      end
     end
 
     # Portable unary materializes one bounded response, never a native stream.

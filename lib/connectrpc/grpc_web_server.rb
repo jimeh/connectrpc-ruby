@@ -212,6 +212,10 @@ module ConnectRPC
     def render_grpc_web_terminal(state, output) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
       context = state.context ||= web_context(state, headers: {})
       check_web_head(state, context)
+      if state.session&.unfinished?
+        # Nothing of a portable response was sent yet, so it can still be only a status.
+        output.portable? ? output.abort : fail_unfinished_message(state)
+      end
       failed = state.error
       bytes, effective, trailers = web_terminal(state, context)
       observe_stream_result(state, effective, trailers) if failed

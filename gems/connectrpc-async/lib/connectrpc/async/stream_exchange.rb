@@ -469,6 +469,9 @@ module ConnectRPC
         end
 
         def write(bytes, timeout: nil) = @body.write(bytes, timeout: timeout)
+
+        # A write that raises has queued nothing.
+        def atomic_writes? = true
         def abort = @body.close(IOError.new("Processing abandoned"))
       end
 
@@ -528,8 +531,10 @@ module ConnectRPC
           bytes
         end
 
+        def discard_terminal = @terminal = nil
+
         def close(error = nil)
-          @terminal = nil
+          discard_terminal
           super
         end
       end
@@ -538,6 +543,9 @@ module ConnectRPC
         def finish(terminal:)
           @body.stage_terminal(terminal)
         end
+
+        # Publication closes the body, with the error that failed processing.
+        def abort = @body.discard_terminal
       end
 
       class StreamExchange

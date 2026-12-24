@@ -1,0 +1,205 @@
+# frozen_string_literal: true
+
+require_relative "support/keepalive_client"
+
+# A response that fails inside a message resets its stream at once, also while its
+# client grants no credit, and never puts a status after the part it sent.
+RSpec.describe "HTTP/2 responses that fail inside a message" do
+  include KeepaliveClient
+
+  let(:watch) do
+    ConnectRPC::ServerStreamMethod.new(service: "test.Parts", name: "Watch", request_type: AsyncHelpers::MESSAGE,
+                                       response_type: AsyncHelpers::MESSAGE)
+  end
+  # Three fragments.
+  let(:large) { AsyncHelpers::MESSAGE.new(name: "x" * 40_000) }
+  let(:completions) { [] }
+  let(:reported) { [] }
+  let(:window) { 1_000 }
+  let(:outcomes) { [] }
+
+  def media = { connect: "application/connect+proto", grpc: "application/grpc", grpc_web: "application/grpc-web" }
+  def enveloped(message) = AsyncHelpers::MESSAGE.encode(message).then { |bytes| [0, bytes.bytesize].pack("CN") + bytes }
+
+  # Serves Watch with the block on a host that has room for one request, to a
+  # client that grants each stream `window` bytes.
+  def with_parts_host(task, handler)
+    observer = Object.new
+    log = completions
+    processed = outcomes
+    observer.define_singleton_method(:processing_finished) { |outcome| processed << outcome }
+    observer.define_singleton_method(:finished) { |completion| log << completion }
+    subscriber = Object.new
+    subscriber.define_singleton_method(:start) { |_| observer }
+    core = ConnectRPC::Server.new(
+      services: [ConnectRPC::Service.new(name: watch.service, rpcs: [watch])], handlers: { watch.path => handler },
+      binding: ConnectRPC::Bindings::GoogleProtobuf.new, protocol: %i[connect grpc grpc_web],
+      instrumentation: ConnectRPC::Instrumentation.new(subscribers: [subscriber]),
+      on_error: ->(error) { reported << error }
+    )
+    host = ConnectRPC::Async::Host.new(server: core, max_requests: 1, idle_timeout: nil).start
+    client = keepalive_client(task, host.port, settings: { KeepaliveClient::INITIAL_WINDOW_SIZE => window })
+    yield client, host_session(host)
+  ensure
+    close_keepalive_client(client)
+    host&.close(grace: 0)
+  end
+
+  def call(client, protocol, *extra)
+    id = client.connection.next_stream_id
+    raw_headers(client, id, [[":method", "POST"], [":scheme", "http"], [":authority", "127.0.0.1"],
+                             [":path", watch.path], ["content-type", media.fetch(protocol)], %w[te trailers], *extra])
+    raw_data(client, id, enveloped(AsyncHelpers::MESSAGE.new(name: "go")), end_stream: true)
+    id
+  end
+
+  def timeout(protocol, milliseconds)
+    protocol == :connect ? ["connect-timeout-ms", milliseconds.to_s] : ["grpc-timeout", "#{milliseconds}m"]
+  end
+
+  def await_completion(task) = wait_until(task, "the call's completion", within: 4) { completions.any? }
+
+  # The end of a stream whose client granted no more than `window`: a head, that
+  # many bytes, one reset and nothing else.
+  def expect_reset(task, client, id, code)
+    wait_until(task, "the reset; #{client.wire.resets}", within: 4) { client.wire.resets.key?(id) }
+    await_completion(task)
+    ping_through(task, client, "afterend")
+    expect([client.wire.reset_counts[id], client.wire.resets[id]]).to eq([1, code])
+    expect([client.wire.headers[id], client.wire.data_bytes[id]]).to eq([1, window])
+  end
+
+  def expect_aborted(code)
+    expect(completions.map { |completion| [completion.outcome.code, completion.delivery] }).to eq([[code, :aborted]])
+    # The very error that failed the call, not what ended its output.
+    expect(completions.first.error).to be_a(ConnectRPC::Error)
+    expect(completions.first.error).to equal(completions.first.outcome.normalized_error)
+  end
+
+  def codes = Protocol::HTTP2::Error
+
+  { connect: :INTERNAL_ERROR, grpc: :CANCEL, grpc_web: :INTERNAL_ERROR }.each do |protocol, code|
+    it "resets a #{protocol} stream with #{code} at the deadline, without credit, and serves the next call" do
+      reactor do |task|
+        messages = [large, AsyncHelpers::MESSAGE.new(name: "small")]
+        with_parts_host(task, ->(_, writer, _) { writer.send_message(messages.shift) }) do |client, session|
+          expect_reset(task, client, call(client, protocol, timeout(protocol, 200)), codes.const_get(code))
+          expect_aborted("deadline_exceeded")
+          expect(reported).to be_empty
+          # The host has one admission slot, and the connection goes on.
+          wait_until(task, "the slot") { session.instance_variable_get(:@admitted).empty? }
+          id = call(client, protocol)
+          wait_until(task, "the next response") { completions.size == 2 }
+          expect(completions.last.delivery).to eq(:completed)
+          expect(client.wire.resets.keys).not_to include(id)
+        end
+      end
+    end
+  end
+
+  { connect: :INTERNAL_ERROR, grpc: :ENHANCE_YOUR_CALM, grpc_web: :ENHANCE_YOUR_CALM }.each do |protocol, code|
+    it "resets a #{protocol} stream whose handler ran out of a resource with #{code}" do
+      reactor do |task|
+        handler = lambda do |_, writer, _|
+          Async::Task.current.with_timeout(0.1) { writer.send_message(large) }
+        rescue StandardError
+          raise ConnectRPC::Error.new(:resource_exhausted, "too much")
+        end
+        with_parts_host(task, handler) do |client|
+          expect_reset(task, client, call(client, protocol), codes.const_get(code))
+          expect(completions.map { |completion| [completion.outcome.code, completion.delivery] })
+            .to eq([["resource_exhausted", :aborted]])
+        end
+      end
+    end
+  end
+
+  it "resets a stream whose processing is cancelled inside a message" do
+    reactor do |task|
+      processor = nil
+      handler = lambda do |_, writer, _|
+        processor = Async::Task.current
+        writer.send_message(large)
+      end
+      with_parts_host(task, handler) do |client|
+        id = call(client, :grpc)
+        wait_until(task, "the window to fill") { client.wire.data_bytes[id] == window }
+        processor.cancel
+        expect_reset(task, client, id, codes::INTERNAL_ERROR)
+        expect(completions.map(&:delivery)).to eq([:aborted])
+        expect(completions.first.error).to be_a(Async::Cancel)
+      end
+    end
+  end
+
+  # The output has credit then, but cannot write yet.
+  it "resets a stream once while its output waits for another frame's write" do
+    reactor do |task|
+      go = Async::Promise.new
+      held = Async::Promise.new
+      release = Async::Promise.new
+      handler = lambda do |_, writer, _|
+        writer.send_headers
+        go.wait
+        writer.send_message(large)
+      end
+      with_parts_host(task, handler) do |client, session|
+        id = call(client, :grpc, timeout(:grpc, 400))
+        wait_until(task, "the head") { client.wire.headers[id] == 1 }
+        probe = engine_probe(session.instance_variable_get(:@resources).first.connection)
+        holder = task.async do
+          probe.hold_writes do
+            held.resolve(true)
+            release.wait
+          end
+        end
+        held.wait
+        go.resolve(true)
+        wait_until(task, "the output at the guard") { probe.waiting_writers.positive? }
+        wait_until(task, "the deadline") { outcomes.any? }
+        release.resolve(true)
+        holder.wait
+        wait_until(task, "the reset") { client.wire.resets.key?(id) }
+        await_completion(task)
+        ping_through(task, client, "afterend")
+        expect_aborted("deadline_exceeded")
+        expect([client.wire.reset_counts[id], client.wire.resets[id]]).to eq([1, codes::CANCEL])
+        expect([client.wire.headers[id], client.wire.data_bytes[id]]).to eq([1, 0])
+      ensure
+        release.resolve(true) unless release.resolved?
+      end
+    end
+  end
+
+  it "sends no reset of its own to a client that reset the stream first" do
+    reactor do |task|
+      with_parts_host(task, ->(_, writer, _) { writer.send_message(large) }) do |client|
+        id = call(client, :grpc)
+        wait_until(task, "the window to fill") { client.wire.data_bytes[id] == window }
+        raw_reset(client, id)
+        await_completion(task)
+        ping_through(task, client, "afterend")
+        expect(client.wire.resets).to eq({})
+        expect(completions.map(&:delivery)).to eq([:aborted])
+      end
+    end
+  end
+
+  # Nothing of the second message was taken when the deadline passed.
+  it "still ends with trailers when the deadline passes while a message waits for its turn" do
+    reactor do |task|
+      first = AsyncHelpers::MESSAGE.new(name: "x" * 20_000)
+      handler = ->(_, writer, _) { 2.times { writer.send_message(first) } }
+      with_parts_host(task, handler) do |client|
+        id = call(client, :grpc, timeout(:grpc, 200))
+        wait_until(task, "the window to fill") { client.wire.data_bytes[id] == window }
+        wait_until(task, "the deadline") { outcomes.any? }
+        raw_window_update(client, id, 100_000)
+        await_completion(task)
+        expect([client.wire.headers[id], client.wire.data_bytes[id]]).to eq([2, enveloped(first).bytesize])
+        expect(completions.map { |completion| [completion.outcome.code, completion.delivery] })
+          .to eq([["deadline_exceeded", :completed]])
+      end
+    end
+  end
+end

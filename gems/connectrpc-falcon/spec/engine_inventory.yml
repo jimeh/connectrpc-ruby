@@ -223,6 +223,13 @@ files:
     engine: none
     except:
       - { match: "ConnectRPC::Falcon::Server serves native", role: both, peer: own, engine: any }
+  unfinished_message_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "resets an HTTP/2 stream", role: server, peer: raw, engine: any }
+      - { match: "/over HTTP/2 an error and no message\\z/", role: both, peer: own, engine: any }
   upgrade_spec.rb:
     role: none
     peer: none

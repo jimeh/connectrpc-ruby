@@ -4,9 +4,10 @@ module ConnectRPC
   class Server
     private
 
-    def render_stream_terminal(state, output)
+    def render_stream_terminal(state, output) # rubocop:disable Metrics/MethodLength
       context = state.context ||= streaming_context(state, headers: {})
       fail_unpublished_head(state, "Connect") if context.send(:head_failed?)
+      fail_unfinished_message(state)
       bytes, effective, trailers = stream_terminal_bytes(state, context)
       handler_error = state.error
       # A peer reset may reject terminal delivery. Retain the handler failure
@@ -26,6 +27,16 @@ module ConnectRPC
       error = state.error
       observe_stream_result(state, error) if error
       raise(error || Error.new(:internal, "#{protocol} headers were not published"))
+    end
+
+    # A client would take a status after a part of a message for the rest of that
+    # message. So the call raises instead, and the host ends the response abnormally.
+    def fail_unfinished_message(state)
+      error = state.error
+      return unless error && state.session&.unfinished?
+
+      observe_stream_result(state, error)
+      raise error
     end
 
     # Closes the session once: before the terminal goes to the output, or at
