@@ -60,9 +60,9 @@ The [changelog](../CHANGELOG.md) lists every change.
 - The same transport now rejects a response with a malformed header block, such
   as a missing or repeated `:status`, status 101, an invalid `content-length`, a
   pseudo-header field in trailers or a second final header block. Only that call
-  fails, and the connection stays open. A Connect call gets `unavailable`, a gRPC or gRPC-Web
-  call `internal`, and neither is retried. A call whose trailers are malformed
-  fails even if its message arrived.
+  fails, and the connection stays open. A Connect call gets `unavailable`, a
+  gRPC or gRPC-Web call `internal`, and neither is retried. A call whose trailers
+  are malformed fails even if its message arrived.
 - A TLS failure on an open connection is now reported as such: a client call
   gets `unavailable` with `HTTP/2 transport failed: TLS error` instead of
   `connection closed`, and the `OpenSSL::SSL::SSLError` as its `cause`. Over
