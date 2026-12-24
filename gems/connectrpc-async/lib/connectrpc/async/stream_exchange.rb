@@ -254,45 +254,57 @@ module ConnectRPC
         # A few chunks wait here, since each change between a thread that writes and
         # the output can take 100 ms beside a busy thread.
         #
-        # Ruby can crash when it wakes several waiters of a queue in one call, as
-        # `close`, `clear` and `max=` do, if one of them leaves meanwhile. So only
-        # the reader ever waits in `@slots`. Writes wait in `@signals`, where each
-        # push wakes one of them, and which must never be closed or cleared.
+        # Ruby can crash when it wakes several waiters of one queue in one call, as
+        # closing or resizing it does, if one of them leaves meanwhile. So only the
+        # reader waits for `@chunks`, and each write that finds no room waits in a
+        # queue of its own, its turn. The reader puts such a chunk into `@chunks`
+        # itself, so that no room is lost when the write is interrupted.
         class Queue < ::Protocol::HTTP::Body::Writable
           CHUNKS = 8
 
           def initialize
-            super(queue: @slots = Thread::SizedQueue.new(CHUNKS))
-            @signals = Thread::Queue.new
+            super(queue: @chunks = Thread::Queue.new)
+            @waiting = {}.compare_by_identity
+            @lock = Thread::Mutex.new
           end
 
-          # What was written before an error is still read. Each write that waits
-          # needs a signal. One is also left if none waits, for a write that found no
-          # room and is about to.
+          # What was written before an error is still read.
           def read
-            chunk = @slots.pop
+            chunk = @chunks.pop
+            @lock.synchronize { give_turns }
             raise @error if chunk.nil? && @error
 
-            signal if @signals.empty? || @signals.num_waiting.positive?
             chunk
           end
 
           # The writer may reuse its buffer, as IO.copy_stream does.
           def write(chunk)
-            raise ended if closed?
+            chunk = chunk.dup
+            turn = nil
+            @lock.synchronize do
+              raise ended if closed?
 
-            push(chunk.dup)
+              if @chunks.size < CHUNKS
+                @chunks.push(chunk)
+              else
+                @waiting[turn = Thread::Queue.new] = chunk
+              end
+            end
+            wait_for(turn) if turn
           end
 
           def close_write(error = nil)
-            @error ||= error
-            super
-            signal_all
+            @lock.synchronize do
+              super
+              give_turns
+            end
           end
 
           def close(error = nil)
-            super
-            signal_all
+            @lock.synchronize do
+              super
+              give_turns
+            end
           end
 
           private
@@ -307,33 +319,34 @@ module ConnectRPC
           # the tasks below one that ends cancelled.
           def ended = @error && ::Async::Task.current? ? @error : failed
 
-          # A signal only tells a write to try again, so one too many does no harm. A
-          # write that ends without having written passes its own on, or the rest could
-          # wait beside a queue with room.
-          def push(chunk)
-            until (written = @slots.push(chunk, timeout: 0))
-              raise failed if closed?
-
-              waiting = true
-              @signals.pop
-              waiting = false
+          # Under the lock. A thread that closes the queue can be killed in here, so
+          # after the end each call tells all that are left, some of them twice.
+          def give_turns
+            if closed?
+              @waiting.each_key { |turn| turn.push(false) }
+              @waiting.clear
+            else
+              while @chunks.size < CHUNKS && (turn, chunk = @waiting.shift)
+                @chunks.push(chunk)
+                turn.push(true)
+              end
             end
-          rescue ClosedQueueError
-            raise unless closed?
-
-            waiting = false
-            raise failed
-          ensure
-            signal unless written
-            Wakeups.flush if waiting
           end
 
-          def signal = @signals.push(true)
+          def wait_for(turn)
+            written = turn.pop
+            raise failed unless written
+          ensure
+            leave(turn) if written.nil?
+          end
 
-          # `push` would pass a single signal on from write to write, but threads
-          # would then take turns with a busy one, up to 100 ms each. The one more is
-          # for a write that is about to wait.
-          def signal_all = (@signals.num_waiting + 1).times { signal }
+          # The lock is also held by whoever gives the turn, so the wake-up that this
+          # lets pass has been sent by then.
+          def leave(turn)
+            @lock.synchronize { @waiting.delete(turn) }
+          ensure
+            Wakeups.flush
+          end
         end
         private_constant :Queue
 

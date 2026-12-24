@@ -1,8 +1,8 @@
 # frozen_string_literal: true
 
-require "open3"
 require "protocol/http/body/completable"
 require "protocol/http/body/streamable"
+require_relative "support/perturbed_require"
 require_relative "support/streaming_body_examples"
 
 RSpec.describe "Host streaming fallback body" do
@@ -141,6 +141,19 @@ RSpec.describe "Host streaming fallback body" do
       end
     end
 
+    it "send nothing when they are stopped before their turn" do
+      reactor do |task|
+        body = full_body(task, slots + 2, :alive?) do |stream, chunk|
+          Async::Task.current.async { stream.write(chunk) }
+        end
+        writers[slots].tap(&:stop).wait
+        chunks = Array.new(slots + 1) { body.read }
+        expect(chunks).to eq([*0...slots, slots + 1].map(&:to_s))
+      ensure
+        body&.close
+      end
+    end
+
     it "end cancelled when a cancellation follows another interruption" do
       reactor do |task|
         went_on = []
@@ -162,6 +175,30 @@ RSpec.describe "Host streaming fallback body" do
         body&.close
       end
     end
+
+    # The end wakes the write first. An application can raise this error, too.
+    it "end with the application's own ClosedQueueError when that comes right after the end" do
+      reactor do |task|
+        raised = []
+        slept = []
+        fibers = []
+        body = full_body(task, slots + 1, :alive?) do |stream, chunk|
+          Async::Task.current.async do
+            fibers << Fiber.current
+            stream.write(chunk)
+          rescue ClosedQueueError, IOError => e
+            raised << e.class
+            start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            sleep(0.05)
+            slept << (Process.clock_gettime(Process::CLOCK_MONOTONIC) - start)
+          end
+        end
+        body.close
+        Fiber.scheduler.raise(fibers.last, ClosedQueueError, "the application's")
+        writers.last.wait
+        expect([raised, slept]).to match([[ClosedQueueError], [be >= 0.05]])
+      end
+    end
   end
 
   # Ruby can crash when it wakes several waiters of one queue and the next of them
@@ -169,26 +206,30 @@ RSpec.describe "Host streaming fallback body" do
   # scheduler makes the waiting thread leave while it wakes the task before it.
   # Another thread then writes over the stack that the first one had.
   describe "an application thread that is killed while the end of the response wakes the writes" do
-    let(:script) { <<~'RUBY' }
-      require "connectrpc/async"
-      Thread.new { sleep 20; abort "timed out" }
-      Thread.report_on_exception = false
-      killed = 0
-      fill = ->(depth) { depth.zero? || "x".sub(/x/) { fill.(depth - 1).to_s } }
+    include PerturbedRequire
+
+    # The thread may need a lock of whoever wakes the task, so its end is not
+    # waited for without a limit.
+    let(:kill_the_next) { <<~RUBY }
+      $killed = 0
       Async::Scheduler.prepend(Module.new do
-        define_method(:unblock) do |blocker, fiber|
-          super(blocker, fiber)
+        def unblock(...)
+          super
           thread, $next_waiter = $next_waiter, nil
-          next unless thread
+          return unless thread
 
-          thread.kill.join
-          Thread.new { fill.(50) }.join
-          killed += 1
+          thread.kill.join(0.1)
+          Thread.new { fill(50) }.join
+          $killed += 1
         end
-      end)
 
+        def fill(depth) = depth.zero? || "x".sub(/x/) { fill(depth - 1).to_s }
+      end)
+    RUBY
+
+    let(:responses) { <<~'RUBY' }
       10.times do
-        Sync do |task|
+        Sync do
           stream = nil
           written = 0
           call = lambda do |output|
@@ -204,18 +245,19 @@ RSpec.describe "Host streaming fallback body" do
           body.read
           sleep 0.001 until written == 9
           thread = Thread.new { stream.write("x") }
-          sleep 0.001 until thread.stop?
+          sleep 0.001 until thread.status == "sleep"
           Thread.new { $next_waiter = thread; stream.close }.join
+          thread.join
           body.close
         end
       end
-      puts "killed #{killed}"
+      puts "killed #{$killed}"
     RUBY
 
     # The crash would end the examples, too, so another process runs this.
     it "does not crash Ruby" do
-      output, errors, status = Open3.capture3(RbConfig.ruby, "-e", script, rlimit_core: 0)
-      expect([output, status.success?]).to eq(["killed 10\n", true]), "stderr: #{errors[0, 2_000]}"
+      output = require_perturbed("connectrpc/async", kill_the_next, after: responses, seconds: 30)
+      expect(output).to include("killed 10\n")
     end
   end
 end
