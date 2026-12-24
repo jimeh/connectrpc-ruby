@@ -293,6 +293,31 @@ RSpec.describe "HTTP/2 client stream sends" do
     end
   end
 
+  # The caller learns of the refusal before the reset is written, so it can
+  # close the upload while the reset still waits for another writer.
+  it "sends nothing after the reset of a refused response when the upload closes during it" do
+    reactor do |task|
+      stream.send_headers(fields)
+      body = AsyncHelpers::INTERNAL::OutputBody.new
+      stream.send_body(body)
+      refused = Protocol::HTTP2::HeadersFrame.new(stream.id, 0)
+      refused.pack(connection.encode_headers([[":status", "101"]]))
+      reader = nil
+      connection.synchronize do
+        reader = task.async(finished: false) { connection.receive_headers(refused) }
+        expect(guard_waiters(connection)).to eq(1)
+        expect { response.wait }.to raise_error(Protocol::HTTP2::ProtocolError)
+        body.close_write
+        wait_until(task, "the final DATA to wait") { guard_waiters(connection) == 2 }
+      end
+      reader.wait
+      expect { stream.output_task.wait }.not_to raise_error
+      expect(frames.map(&:class)).to eq([Protocol::HTTP2::HeadersFrame, Protocol::HTTP2::ResetStreamFrame])
+      expect(frames.last.unpack).to eq(Protocol::HTTP2::Error::PROTOCOL_ERROR)
+      expect(connection.streams).to be_empty
+    end
+  end
+
   it "excludes queued admission, cleanup and response.close once a local reset commits" do
     reactor do |task|
       stream.send_headers(fields)
