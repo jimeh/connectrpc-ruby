@@ -2705,6 +2705,9 @@ behind the seam.
     - A write that is interrupted when its turn has just come is still due that
       wake-up, which would end the fiber's next wait at once. So it lets the wake-up
       pass before it goes on, also if another thread has yet to send it.
+      This holds for writes. An output that is cancelled just after a chunk came
+      can still be due its own wake-up, as with any body that protocol-http reads
+      from a queue.
     - An output that ends early closes the queue, so that a write that waits raises,
       before it runs the body's close, which may wait for the writer. The rest is
       Async's cancellation of a task's children, which can interrupt the writer's

@@ -154,6 +154,84 @@ RSpec.describe "Host streaming fallback body" do
       end
     end
 
+    it "end when they are stopped, also with nil for a chunk" do
+      reactor do |task|
+        body = full_body(task, slots + 1, :alive?) do |stream, chunk|
+          Async::Task.current.async { stream.write(chunk == slots.to_s ? nil : chunk) }
+        end
+        writers.last.tap(&:stop).wait
+        expect(writers.last.cancelled?).to be(true)
+      ensure
+        body&.close
+      end
+    end
+
+    # The thread is held when it has given the first write its turn and looked for
+    # more to do, so the turn that the second read allows is left to it.
+    it "go on when room comes while another thread is about to have given a turn" do
+      reactor do |task|
+        body = full_body(task, slots + 2, :alive?) do |stream, chunk|
+          Async::Task.current.async { stream.write(chunk) }
+        end
+        release = Thread::Queue.new
+        held = false
+        trace = TracePoint.new(:call, :c_call) do |event|
+          next unless event.method_id == :unlock && Thread.current[:held]
+
+          held = true
+          release.pop
+        end
+        trace.enable
+        reader = Thread.new do
+          Thread.current[:held] = true
+          body.read
+        end
+        wait_until(task, "the thread") { held }
+        body.read
+        release.close
+        writers.last.wait
+        expect(writers.last.completed?).to be(true)
+      ensure
+        trace&.disable
+        release&.close
+        reader&.join
+        body&.close
+      end
+    end
+
+    # The thread is killed as its write has just got its turn. It has a reactor of
+    # its own, and an older error is on its way through the write's cleanup.
+    it "let their thread end when it is killed while they handle an error" do
+      reactor do |task|
+        rescued = []
+        trace = TracePoint.new(:call, :c_call) do |event|
+          next unless event.method_id == :unlock
+
+          trace.disable
+          victim = Thread.current
+          killer = Thread.new { victim.kill }
+          Thread.pass while killer.alive?
+        end
+        body = full_body(task, 1, :alive?) do |stream, chunk|
+          Thread.new do
+            Sync do
+              raise ArgumentError, "older"
+            ensure
+              trace.enable(target_thread: Thread.current)
+              stream.write(chunk)
+            end
+          rescue ArgumentError => e
+            rescued << e
+          end
+        end
+        wait_until(task, "the thread") { !writers.first.alive? }
+        expect([body.read, rescued]).to eq(["0", []])
+      ensure
+        trace&.disable
+        body&.close
+      end
+    end
+
     it "end cancelled when a cancellation follows another interruption" do
       reactor do |task|
         went_on = []
@@ -171,6 +249,32 @@ RSpec.describe "Host streaming fallback body" do
         writers.last.stop
         writers.last.wait
         expect([writers.last.cancelled?, went_on]).to eq([true, []])
+      ensure
+        body&.close
+      end
+    end
+
+    # `Timeout.timeout` raises an exception that is no StandardError. It comes here
+    # while the cancelled write lets its wake-up pass.
+    it "end cancelled, and leave their cleanup's waits alone, when a timeout follows" do
+      reactor do |task|
+        slept = nil
+        fibers = []
+        body = full_body(task, slots + 1, :alive?) do |stream, chunk|
+          Async::Task.current.async do
+            fibers << Fiber.current
+            stream.write(chunk)
+          ensure
+            start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
+            Async::Task.current.defer_cancel { sleep(0.05) }
+            slept = Process.clock_gettime(Process::CLOCK_MONOTONIC) - start
+          end
+        end
+        body.read
+        writers.last.stop
+        Fiber.scheduler.raise(fibers.last, Timeout::ExitException, "execution expired")
+        writers.last.wait
+        expect([writers.last.cancelled?, slept]).to match([true, be >= 0.05])
       ensure
         body&.close
       end
@@ -202,15 +306,17 @@ RSpec.describe "Host streaming fallback body" do
 
     # A thread that ends the response is held, and killed, while it wakes the first
     # write. That wake-up, once sent, would end the sleep. The second interruption
-    # comes while the write waits for it.
+    # comes while the write waits for it. The thread still ends the last write.
     it "end cancelled, and leave their cleanup's waits alone, beside a thread that is about to wake them" do
       reactor do |task|
         slept = {}
         fibers = []
-        body = full_body(task, slots + 2, :alive?) do |stream, chunk|
+        body = full_body(task, slots + 3, :alive?) do |stream, chunk|
           Async::Task.current.async do
             fibers << Fiber.current
             stream.write(chunk)
+          rescue Protocol::HTTP::Body::Writable::Closed
+            nil
           ensure
             start = Process.clock_gettime(Process::CLOCK_MONOTONIC)
             Async::Task.current.defer_cancel { sleep(0.05) }
@@ -231,14 +337,15 @@ RSpec.describe "Host streaming fallback body" do
           body.close
         end
         wait_until(task, "the thread") { held }
-        first, second = writers.last(2)
+        first, second, last = writers.last(3)
         [first, second].each(&:stop)
-        Fiber.scheduler.raise(fibers[-2], IOError, "interrupted")
+        Fiber.scheduler.raise(fibers[-3], IOError, "interrupted")
         second.wait
         closer.kill
         release.close
         first.wait
         closer.join
+        last.wait
         expect([first.cancelled?, second.cancelled?, *slept.values_at(slots.to_s, (slots + 1).to_s)])
           .to match([true, true, be >= 0.05, be >= 0.05])
       ensure

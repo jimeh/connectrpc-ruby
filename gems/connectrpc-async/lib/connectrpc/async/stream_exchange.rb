@@ -230,16 +230,17 @@ module ConnectRPC
           end
 
           # Another interruption that comes meanwhile takes the place of the first,
-          # unless that is a cancellation.
+          # unless that is a cancellation. The first goes on by itself, also if it is
+          # the end of the thread, which is no exception.
           def flush
             interruption = $ERROR_INFO
             begin
               pass until @sent && !@queued
-            rescue ::Async::Cancel, StandardError => e
+            rescue Exception => e # rubocop:disable Lint/RescueException -- raised again below
               interruption = e unless interruption.is_a?(::Async::Cancel)
               retry
             end
-            raise interruption if interruption
+            raise interruption unless interruption.equal?($ERROR_INFO)
           end
 
           # The scheduler's side, which takes this for a fiber.
@@ -304,13 +305,12 @@ module ConnectRPC
             raise ended if closed?
 
             chunk = chunk.dup
-            turn = Thread::Queue.new
+            turn = nil
             begin
-              @writes[turn] = chunk
-              advance
+              advance { @writes[turn = Thread::Queue.new] = chunk }
               written = turn.pop
             ensure
-              Wakeups.flush(turn) if written.nil? && !@writes.delete(turn)
+              @writes.delete(turn) { Wakeups.flush(turn) } if turn && written.nil?
             end
             raise failed unless written
           end
