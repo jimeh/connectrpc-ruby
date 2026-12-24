@@ -262,14 +262,16 @@ RSpec.describe "Falcon response write timeout" do
     end
   end
 
-  # With the kernel's own buffers, a blocked write goes on only after the client
-  # has read over a megabyte, which takes this one longer than the limit.
+  # With the kernel's own send buffer, a blocked write goes on only after the
+  # client has read most of a megabyte, which takes this one about three limits.
+  # Its small receive buffer makes it acknowledge many times within each.
   def read_below_writable(task)
     waits = observe_waits
     huge = AsyncHelpers::MESSAGE.new(name: "x" * 6_000_000)
     with_host(server(echo: ->(*) { huge }, response_limit: 8_000_000), false, frame_write_timeout: 0.3) do |_, peer|
+      peer.raw.setsockopt(:SOCKET, :RCVBUF, 65_536)
       peer.write(unary_call(extra: "Connection: close\r\n"))
-      bytes, ending = drain(task, peer, slow: 2_000_000, pause: 0.005)
+      bytes, ending = drain(task, peer, slow: 2_000_000, pause: 0.015)
       yield bytes.split("\r\n\r\n", 2).last == AsyncHelpers::MESSAGE.encode(huge), ending, waits
     end
   end
