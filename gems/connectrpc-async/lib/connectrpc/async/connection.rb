@@ -599,7 +599,7 @@ module ConnectRPC
         end
       end
 
-      class GRPCHeaderError < ::Protocol::HTTP2::HeaderError
+      class HeaderBlockError < ::Protocol::HTTP2::HeaderError
         def initialize(message, code)
           super(message)
           @code = code
@@ -608,10 +608,10 @@ module ConnectRPC
 
       # A response header block over the client's header list limit. It fails
       # only its own call.
-      class HeaderListError < ::Protocol::HTTP2::HeaderError
+      class HeaderListError < HeaderBlockError
         def initialize
-          super("Response header list exceeds #{HeaderList::CLIENT_LIMIT} bytes")
-          @code = ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM
+          super("Response header list exceeds #{HeaderList::CLIENT_LIMIT} bytes",
+                ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
         end
       end
 
@@ -909,7 +909,7 @@ module ConnectRPC
         def grpc_fields(headers)
           if GRPCFields.oversized?(headers)
             @grpc_error = Error.new(:resource_exhausted, "gRPC field block exceeds byte limit")
-            raise GRPCHeaderError.new("gRPC field block exceeds byte limit", ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
+            raise HeaderBlockError.new("gRPC field block exceeds byte limit", ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
           end
           values = {}
           headers.each { |key, value| (values[key] ||= []) << value unless key.start_with?(":") }
@@ -930,7 +930,7 @@ module ConnectRPC
             informational = status.between?(100, 199)
             if informational && end_stream
               @grpc_error = Error.new(:internal, "Informational gRPC HEADERS ended the stream")
-              raise GRPCHeaderError.new("Informational END_STREAM", ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
+              raise HeaderBlockError.new("Informational END_STREAM", ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
             end
             unless informational
               @grpc_initial_headers = fields
@@ -1661,6 +1661,7 @@ module ConnectRPC
         def receive_initial_headers(headers, end_stream)
           connection.observer&.response_head_received(self, connection.writing_head?(self))
           check_header_list!(headers)
+          check_content_length!(headers)
           super
           # Interim HEADERS set no headers. A rejected head closed the stream.
           data_ended if end_stream && self.headers && !closed?
@@ -1705,6 +1706,14 @@ module ConnectRPC
           error = HeaderListError.new
           @grpc_error = Error.new(:resource_exhausted, error.message)
           raise error
+        end
+
+        # async-http converts the length unchecked, and its ArgumentError would
+        # end the connection.
+        def check_content_length!(headers)
+          return if headers.all? { |name, value| name != "content-length" || value.match?(/\A\d+\z/) }
+
+          raise HeaderBlockError.new("Invalid content-length", ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
         end
 
         # As grpc-go does, a gRPC call whose response HEADERS or trailers
