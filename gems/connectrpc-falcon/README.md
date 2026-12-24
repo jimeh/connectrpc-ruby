@@ -851,12 +851,18 @@ hold an admission slot, a connection and the response's memory without limit.
 - They bound each wait for the client to take more bytes, not a whole response.
   A response that fits the socket's send buffer never waits.
 - On Linux 4.6 and later, a wait that reaches its limit gets the same time again
-  if the client acknowledged data in the meantime, so a client that keeps
-  reading, however slowly, gets its whole response. One that stops is cut off
-  one to two limits after its last progress. On other platforms and older
-  kernels the limit is fixed, and a slow reader can miss it, because the kernel
-  accepts more only after the client has read a large part of the send buffer,
-  over 1 MB with Linux's defaults. Raise both options there.
+  if the client acknowledged data in the meantime, so a slow client that keeps
+  reading gets its whole response. One that stops is cut off one to two limits
+  after its last progress.
+- A client can also read too slowly to count. Once its receive buffer is full,
+  its kernel acknowledges more only after the client has read about a sixteenth
+  of that buffer. With Linux's default maximum of 6 MB that is about 370 KB, so
+  at 60 seconds the client has to read about 6 KB/s, or less with a smaller
+  buffer. Raise the options for clients that read more slowly on purpose.
+- On other platforms and older kernels the limit is fixed, and a faster reader
+  can miss it too, because the server's kernel accepts more only after the
+  client has read a large part of the send buffer, over 1 MB with Linux's
+  defaults. Raise both options there.
 - A server stream, or a fallback's streamed response, now ends if its client
   pauses for longer than that while the buffers between them are full. If
   clients pause on purpose, for example to apply backpressure, raise the options

@@ -14,7 +14,8 @@ The [changelog](../CHANGELOG.md) lists every change.
   response whose client takes no bytes for that long ends, and its connection is
   reset. Previously such a write waited without limit, and a client that stopped
   reading kept its admission slot, its connection and the response's memory. On
-  Linux, a client that keeps reading slowly renews the wait. A server stream or
+  Linux, a client that keeps reading slowly renews the wait, unless it reads less
+  than about 6 KB/s with the default buffers and timeouts. A server stream or
   a fallback's streamed response now ends if its client pauses for longer than
   that while the socket buffers are full. If legitimate clients do, raise the
   options on `ConnectRPC::Falcon::Server.new` or in `server_options`, for example

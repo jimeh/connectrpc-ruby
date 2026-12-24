@@ -202,6 +202,25 @@ RSpec.describe "Falcon response write timeout" do
     end
   end
 
+  # The close that resets the connection comes before the disposal steps that
+  # every retirement takes, and must not skip them either.
+  it "completes retirement when the close that resets the connection fails" do
+    reactor do |task|
+      with_small_buffers(server(echo: ->(*) { large }), true, frame_write_timeout: timeout) do |host, peer|
+        raw = resource(host).raw
+        attempts = 0
+        raw.define_singleton_method(:close) { (attempts += 1) == 1 ? raise("raw close failed") : super() }
+        expect do
+          stall(task, host, peer, unary_call)
+          wait_until(task, "the retirement to end") { resource(host).instance_variable_get(:@cleanup)&.finished? }
+        end.to output(teardown_warnings(RuntimeError)).to_stderr
+        expect(resource(host).send(:retirement_completed?)).to be(true)
+        expect(raw).to be_closed
+        expect(drain(task, peer).last).to eq(Errno::ECONNRESET)
+      end
+    end
+  end
+
   # While the handler stays busy after the expiry, a client that reads again
   # must not get to an end that looks clean.
   it "sends no FIN before the reset while the application holds on to a cut-off response" do
@@ -289,11 +308,34 @@ RSpec.describe "Falcon response write timeout" do
     end
   end
 
+  # Fills the socket's buffers, TCP's to the last byte, so the next write has to
+  # wait. TLS allows no other size after a write that did not fit.
+  fill = lambda do |raw, sizes = [65_536, 1]|
+    loop do
+      next if sizes.any? { |size| raw.write_nonblock("x" * size, exception: false).is_a?(Integer) }
+      break unless raw.wait_writable(0.05)
+    end
+  end
+
+  # No request started, so no route decides whether response_body_timeout applies.
+  { 400 => "bad header", 431 => "x: #{'a' * 3000}" }.each do |status, field|
+    it "ends a #{status} response that its client does not read at response_body_timeout" do
+      reactor do |task|
+        waits = observe_waits
+        with_small_buffers(server, false, http1_max_request_head_bytes: 1024, idle_timeout: nil,
+                                          frame_write_timeout: nil, response_body_timeout: timeout) do |host, peer|
+          fill.call(resource(host).raw)
+          peer.write("GET /page HTTP/1.1\r\nHost: localhost\r\n#{field}\r\n\r\n")
+          closed(task, host)
+          expect(waits.size).to eq(1)
+          expect(drain(task, peer).last).to eq(Errno::ECONNRESET)
+        end
+      end
+    end
+  end
+
   # What a Rack app can do that writes to its client before its response. Each
   # blocks on a client that does not read.
-  fill = lambda do |raw|
-    raw.write_nonblock("x" * 10_000, exception: false) while raw.wait_writable(0.05)
-  end
   early = {
     "an interim response" => lambda do |env, _stream|
       loop { env["protocol.http.request"].send_interim_response(103, { "x-fill" => "a" * 65_536 }) }
@@ -307,7 +349,7 @@ RSpec.describe "Falcon response write timeout" do
   # What OpenSSL can ask for: TLS 1.3 answers a key update from within a read.
   tls = {
     "a TLS read that has to write" => lambda do |env, stream|
-      fill.call(stream.io)
+      fill.call(stream.io, [10_000])
       allow(stream).to receive(:sysread_nonblock).and_return(:wait_writable)
       env["rack.input"].read
     end,
@@ -339,7 +381,9 @@ RSpec.describe "Falcon response write timeout" do
           attempt.call(env, ->(again, _) { again["protocol.http.request"].body.read })
           [200, { "content-length" => "5" }, ["final"]]
         end
-        with_small_buffers(server, tls.key?(name), rack_app: rack, frame_write_timeout: timeout) do |started, peer|
+        # A read that has to write is the client's failure to read, not to send.
+        with_small_buffers(server, tls.key?(name), rack_app: rack, frame_write_timeout: timeout,
+                                                   request_body_timeout: timeout) do |started, peer|
           host = started
           stall(task, host, peer, "POST /page HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\n\r\na")
           failure = [expired, message(:frame_write_timeout)]
@@ -349,6 +393,33 @@ RSpec.describe "Falcon response write timeout" do
           expect(bytes).not_to include("200")
           expect(ending).to eq(Errno::ECONNRESET)
         end
+      end
+    end
+  end
+
+  # An endpoint can set the socket's own timeout. It covers a whole wait, which
+  # progress does not extend.
+  it "sends nothing after a write that the socket's own timeout ended" do
+    reactor do |task|
+      seen = []
+      allow(watchdog).to receive(:new).and_return(double(progressed?: true))
+      rack = lambda do |env|
+        interim = env["protocol.http.request"]
+        2.times do
+          loop { interim.send_interim_response(103, { "x-fill" => "a" * 65_536 }) }
+        rescue IOError => e
+          seen << [e.class, e.message]
+        end
+        [200, { "content-length" => "5" }, ["final"]]
+      end
+      with_small_buffers(server, false, rack_app: rack, frame_write_timeout: timeout) do |host, peer|
+        resource(host).raw.timeout = timeout * 2.5
+        expect(stall(task, host, peer, get)).to be_between(timeout * 2.5, 3)
+        expect(seen).to eq([[IO::TimeoutError, "write timeout"]] * 2)
+        closed(task, host)
+        bytes, ending = drain(task, peer)
+        expect(bytes).not_to include("HTTP/1.1 200")
+        expect(ending).to eq(Errno::ECONNRESET)
       end
     end
   end

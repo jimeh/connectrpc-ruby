@@ -128,7 +128,7 @@ module ConnectRPC
           expire(error.new(message)) unless progressed?
           timeout &&= timeout - limit
         end
-        @io.public_send(event, timeout) or raise ::IO::TimeoutError, "write timeout"
+        @io.public_send(event, timeout) or expire(::IO::TimeoutError.new("write timeout"))
       end
 
       # Whether the client acknowledged more data since the last call.
@@ -197,15 +197,15 @@ module ConnectRPC
       end
 
       # Waits for `event` on the socket during a read of this body, and raises
-      # at the earliest limit: the socket's own timeout, request_body_timeout
-      # for this one wait, the write limit if TLS has to write or, without an
-      # Async task, request_body_deadline.
+      # at the earliest limit, the first of equal ones: the write limit if TLS
+      # has to write, the socket's own timeout, request_body_timeout for this
+      # one wait or, without an Async task, request_body_deadline.
       def wait_ready(io, event)
         seconds, error, message = [
+          (@resource.write_limit if event == :wait_writable),
           [io.timeout, ::IO::TimeoutError, event == :wait_writable ? "write timeout" : "read timeout"],
           [@resource.input_timeout, RequestBodyTimeout, NO_PROGRESS],
-          [(@expires - now if @expires && !::Async::Task.current?), RequestBodyTimeout, LATE],
-          (@resource.write_limit if event == :wait_writable)
+          [(@expires - now if @expires && !::Async::Task.current?), RequestBodyTimeout, LATE]
         ].compact.min_by { |limit, *| limit || Float::INFINITY }
         raise error, message if seconds&.negative?
         return if io.public_send(event, seconds)
@@ -1105,7 +1105,8 @@ module ConnectRPC
       end
 
       def request_ended
-        @output_timeout = nil
+        # Covers the 400 or 431 that answers a head which starts no request.
+        @output_timeout = @response_body_timeout
         @source = nil
         @armed = false
         release_fallback
@@ -1535,7 +1536,7 @@ module ConnectRPC
         # is reported or retained and skips neither a later one nor
         # retirement's completion. A reset comes first, so TLS sends no
         # close_notify.
-        close_raw if @resetting
+        escapes << Teardown.capture { close_raw } if @resetting
         escapes << Teardown.capture { @connection.close }
         escapes << Teardown.capture { @socket&.close }
         escapes << Teardown.capture { @raw.close if @raw && !@raw.closed? }
