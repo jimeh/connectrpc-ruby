@@ -2559,8 +2559,10 @@ A method that this package replaces or wraps must have exactly the expected
 parameters: upstream could start to pass an added one, which the replacement
 would reject or drop. A method that this package only calls may gain parameters
 that a caller can omit, such as the keyword that protocol-hpack 1.7.0 added to
-`Decompressor#initialize`. A new required parameter, or a removed or renamed
-one, fails require for either kind.
+`Decompressor#initialize`. A new required parameter, a removed one or a renamed
+keyword fails require for either kind. So does an optional positional parameter
+added to a method that already has one, because the check ignores positional
+names and cannot tell which of them receives our argument.
 
 `connectrpc/falcon` checks its async-http `Endpoint` hooks the same way. The
 guards cover the patch-pinned async-http and protocol-http2 hooks. Async itself

@@ -43,7 +43,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   UTF-8 strings when valid as UTF-8. RPC metadata holds only ASCII values, so
   only `String#encoding` differs there. A fallback application that expects
   UTF-8 in a non-ASCII path, query, cookie or other header value must label it,
-  for example `value.dup.force_encoding(Encoding::UTF_8)`.
+  for example `value.dup.force_encoding(Encoding::UTF_8)`. So must a custom
+  instrumentation subscriber that reads non-ASCII headers from
+  `ConnectRPC::Instrumentation::Call#carrier`.
 
 ### Fixes
 

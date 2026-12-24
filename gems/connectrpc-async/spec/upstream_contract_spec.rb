@@ -127,7 +127,7 @@ RSpec.describe "connectrpc-async upstream contract" do
       {
         "an optional keyword" => "def call(a, b = 1, limit: 1, added: 1) = nil",
         "an optional keyword before a known one" => "def call(a, b = 1, added: 1, limit: 1) = nil",
-        "an optional positional argument" => "def call(a, b = 1, added = 1, limit: 1) = nil",
+        "a positional splat" => "def call(a, b = 1, *added, limit: 1) = nil",
         "a keyword splat" => "def call(a, b = 1, limit: 1, **added) = nil"
       }.each do |change, definition|
         it "accepts #{change} only on a method this package calls but does not replace" do
@@ -139,6 +139,8 @@ RSpec.describe "connectrpc-async upstream contract" do
 
       {
         "a new required argument" => "def call(a, added, b = 1, limit: 1) = nil",
+        "a new last required argument" => "def call(a, b = 1, added, limit: 1) = nil",
+        "an optional argument inserted before a known one" => "def call(a, added = 1, b = 1, limit: 1) = nil",
         "a new required keyword" => "def call(a, b = 1, added:, limit: 1) = nil",
         "a removed optional argument" => "def call(a, limit: 1) = nil",
         "a renamed keyword" => "def call(a, b = 1, renamed: 1) = nil",
@@ -152,6 +154,13 @@ RSpec.describe "connectrpc-async upstream contract" do
               .to contain_exactly(include("expected public call#{shape} from ChangedUpstream, found "))
           end
         end
+      end
+
+      # With no other optional positional, our arguments cannot reach the added one.
+      it "accepts an optional positional argument after only required ones" do
+        upstream.define_method(:call) { |a, added = 1| [a, added] }
+        expect(found_failures("(_, ...)")).to eq([])
+        expect(found_failures("(_)")).to contain_exactly(start_with("async-http"))
       end
 
       # A replacement would raise on, or drop, an argument that upstream starts to pass.

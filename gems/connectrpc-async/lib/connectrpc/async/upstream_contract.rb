@@ -135,9 +135,11 @@ module ConnectRPC
         #
         # A shape that ends in "..." belongs to a method this package only
         # calls, directly or through super with its own arguments, or that only
-        # upstream calls. Upstream may add arguments its callers can omit. Any
-        # other row is a method this package replaces or wraps, whose shape must
-        # match exactly: upstream may start to pass an added argument, which the
+        # upstream calls. Upstream may add arguments its callers can omit, but no
+        # optional positional next to a listed one: without names, the check can
+        # not tell which of them receives the argument we pass. Any other row is
+        # a method this package replaces or wraps, whose shape must match
+        # exactly: upstream may start to pass an added argument, which the
         # replacement would reject or drop. In doubt, leave "..." out.
         HOOKS = [
           ["async-http", "#{H2}::Output", :start, :public, "(parent: ?)", "#{H2}::Output"],
@@ -271,8 +273,9 @@ module ConnectRPC
 
         # Visibility, parameter shape and defining owner, ignoring positional names.
         module Hook
-          # An argument that a caller can omit.
-          OMISSIBLE = /\A(?:_ = \?|\w+: \?|\*{1,2}|&)\z/
+          POSITIONAL = ["_", "_ = ?"].freeze
+          # Arguments that a caller can omit, other than an optional positional.
+          OMISSIBLE = /\A(?:\w+: \?|\*{1,2}|&)\z/
 
           def self.format(name, visibility, parameters, owner) = "#{visibility} #{name}#{parameters} from #{owner}"
 
@@ -282,9 +285,13 @@ module ConnectRPC
             visibility, shape, owner = expected
             return found == expected unless shape.end_with?("...)")
 
-            *wanted, _open = tokens(shape)
-            added = tokens(found[1]).reject { |token| token == wanted.first && wanted.shift }
-            wanted.empty? && added.all?(OMISSIBLE) && [visibility, owner] == found.values_at(0, 2)
+            positional, named = tokens(shape)[0..-2].partition { |token| POSITIONAL.include?(token) }
+            rest = tokens(found[1])
+            return false if found.values_at(0, 2) != [visibility, owner] || rest.shift(positional.size) != positional
+
+            added = rest - named
+            added.delete("_ = ?") unless positional.include?("_ = ?")
+            (named - rest).empty? && added.all?(OMISSIBLE)
           end
 
           def self.tokens(shape) = shape[1..-2].split(", ")
