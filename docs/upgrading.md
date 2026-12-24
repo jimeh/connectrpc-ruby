@@ -5,6 +5,25 @@ every ConnectRPC gem to the same version, as the
 [support policy](support.md#match-the-connectrpc-package-versions) requires.
 The [changelog](../CHANGELOG.md) lists every change.
 
+## 0.5.10
+
+### Behavior changes
+
+- Falcon's `frame_write_timeout:` and `response_body_timeout:` (default 60
+  seconds each) now also apply on HTTP/1.1, as they already did on HTTP/2. A
+  response whose client takes no bytes for that long ends, and its connection is
+  reset. Previously such a write waited without limit, and a client that stopped
+  reading kept its admission slot, its connection and the response's memory. On
+  Linux, a client that keeps reading slowly renews the wait. A server stream or
+  a fallback's streamed response now ends if its client pauses for longer than
+  that while the socket buffers are full. If legitimate clients do, raise the
+  options on `ConnectRPC::Falcon::Server.new` or in `server_options`, for example
+  `server_options { { frame_write_timeout: 300, response_body_timeout: 300 } }`,
+  or turn them off with nil. `response_body_timeout:` does not cover
+  server-streaming RPCs, and elsewhere the smaller option counts. Both options
+  also bound HTTP/2 responses. See [Response write timeout on
+  HTTP/1.1](../gems/connectrpc-falcon/README.md#response-write-timeout-on-http11).
+
 ## 0.5.9
 
 ### Behavior changes

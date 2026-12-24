@@ -63,18 +63,34 @@ module ConnectRPC
     # The connection's stream. One request body read can refill it many times,
     # such as for a chunk's size line and trailers, so the body bounds each
     # refill's wait rather than the whole read. Every other refill, such as for
-    # a request head, is io-stream's own.
+    # a request head, is io-stream's own. Every write waits here, whatever it
+    # carries, so a client that stops reading cannot hold one without limit.
     class HTTP1Stream < ::IO::Stream::Buffered
       # The request body whose read is in progress, if any.
       attr_writer :reader
 
       # Takes over `stream`'s socket and the bytes protocol detection read.
-      def initialize(stream)
+      def initialize(stream, resource)
         super(stream.io)
         @read_buffer = stream.peek { true }
+        @resource = resource
       end
 
+      # Raises the error that ended this connection's writes, if any. The bytes
+      # of the expired write are lost, so nothing may follow them.
+      def check_expired = (raise @expired if @expired)
+
       protected
+
+      # As io-stream's, except that each wait is bounded. Bytes that the socket
+      # takes at once start no timer.
+      def syswrite(buffer)
+        check_expired
+        until buffer.empty?
+          result = @io.write_nonblock(buffer, exception: false)
+          result.is_a?(Symbol) ? wait_to_write(result) : buffer = buffer.byteslice(result..)
+        end
+      end
 
       # As io-stream's, errors included, except for who waits. Bytes that have
       # arrived are read without a wait.
@@ -92,6 +108,38 @@ module ConnectRPC
         raise ::IO::Stream::ConnectionResetError, "Connection reset by peer!"
       rescue Errno::EBADF
         raise ::IOError, "stream closed"
+      rescue ResponseBodyTimeout => e
+        expire(e)
+      end
+
+      private
+
+      # The socket reports room only once the client has read a large part of
+      # what is queued, so while the client acknowledges data the wait gets its
+      # limit again. The socket's own timeout covers the whole wait.
+      def wait_to_write(event)
+        timeout = @io.timeout
+        limit, error, message = @resource.write_limit
+        progressed? if limit
+        while limit && (timeout.nil? || limit < timeout)
+          # As in a body read's wait, the second look must not yield.
+          return if @io.public_send(event, limit) || ::Fiber.blocking { @io.public_send(event, 0) }
+
+          expire(error.new(message)) unless progressed?
+          timeout &&= timeout - limit
+        end
+        @io.public_send(event, timeout) or raise ::IO::TimeoutError, "write timeout"
+      end
+
+      # Whether the client acknowledged more data since the last call.
+      def progressed?
+        @acknowledgements ||= WriteWatchdog.new(@resource, clock: nil, timeout: nil, progress: true)
+        @acknowledgements.send(:progressed?)
+      end
+
+      def expire(error)
+        @resource.reset_on_close
+        raise @expired = error
       end
     end
     private_constant :HTTP1Stream
@@ -130,6 +178,7 @@ module ConnectRPC
         ambient = $ERROR_INFO
         raise @read_error if FINAL_ERRORS.any? { |type| @read_error.is_a?(type) }
 
+        @stream&.check_expired
         @stream&.reader = self
         chunk = @expires ? read_bounded { super() } : super
       rescue StandardError => e
@@ -149,20 +198,23 @@ module ConnectRPC
 
       # Waits for `event` on the socket during a read of this body, and raises
       # at the earliest limit: the socket's own timeout, request_body_timeout
-      # for this one wait or, without an Async task, request_body_deadline.
+      # for this one wait, the write limit if TLS has to write or, without an
+      # Async task, request_body_deadline.
       def wait_ready(io, event)
         seconds, error, message = [
           [io.timeout, ::IO::TimeoutError, event == :wait_writable ? "write timeout" : "read timeout"],
           [@resource.input_timeout, RequestBodyTimeout, NO_PROGRESS],
-          [(@expires - now if @expires && !::Async::Task.current?), RequestBodyTimeout, LATE]
-        ].min_by { |limit, *| limit || Float::INFINITY }
+          [(@expires - now if @expires && !::Async::Task.current?), RequestBodyTimeout, LATE],
+          (@resource.write_limit if event == :wait_writable)
+        ].compact.min_by { |limit, *| limit || Float::INFINITY }
         raise error, message if seconds&.negative?
         return if io.public_send(event, seconds)
 
         # A reactor that was blocked can fire its timers before it polls again,
         # so bytes that arrived within request_body_timeout may still be unseen.
         # This look must not yield, or another expired limit could decide first.
-        raise error, message unless message.equal?(NO_PROGRESS) && ::Fiber.blocking { io.public_send(event, 0) }
+        raise error, message unless (message.equal?(NO_PROGRESS) || error == ResponseBodyTimeout) &&
+                                    ::Fiber.blocking { io.public_send(event, 0) }
       end
 
       def read_failed? = !!@read_error
@@ -983,8 +1035,9 @@ module ConnectRPC
     class HTTP1Resource
       DEFAULT_MAX_REQUEST_HEAD_BYTES = 1_048_576
 
-      # Write and read failures that mean the peer is gone.
-      TRANSPORT_ERRORS = [::Protocol::HTTP::RemoteError, SystemCallError, ::OpenSSL::SSL::SSLError].freeze
+      # Write and read failures that mean the peer is gone, or no longer reads.
+      TRANSPORT_ERRORS = [::Protocol::HTTP::RemoteError, SystemCallError, ::OpenSSL::SSL::SSLError,
+                          ResponseBodyTimeout].freeze
 
       attr_accessor :raw, :socket, :task, :snapshot, :ready, :draining, :active, :exchange, :input_retirement
       attr_reader :connection, :generation, :progress, :activity_at, :max_request_head_bytes
@@ -993,13 +1046,17 @@ module ConnectRPC
       def self.transport_error?(error) = TRANSPORT_ERRORS.any? { |type| error.is_a?(type) }
 
       def initialize(stream, progress:, generation:, request_body_timeout: nil, unary_route: nil,
-                     input_stream_route: nil, max_request_head_bytes: DEFAULT_MAX_REQUEST_HEAD_BYTES)
+                     input_stream_route: nil, response_body_timeout: nil, frame_write_timeout: nil,
+                     output_stream_route: nil, max_request_head_bytes: DEFAULT_MAX_REQUEST_HEAD_BYTES)
         @max_request_head_bytes = max_request_head_bytes
         @thread = Thread.current
         @request_body_timeout = request_body_timeout
         @unary_route = unary_route
         @input_stream_route = input_stream_route
-        @connection = HTTP1Connection.new(HTTP1Stream.new(stream), "HTTP/1.1",
+        @response_body_timeout = response_body_timeout
+        @frame_write_timeout = frame_write_timeout
+        @output_stream_route = output_stream_route
+        @connection = HTTP1Connection.new(HTTP1Stream.new(stream, self), "HTTP/1.1",
                                           **HTTP1Connection.head_limits(max_request_head_bytes))
         @connection.resource = self
         @shared_progress = progress
@@ -1039,6 +1096,8 @@ module ConnectRPC
         @framed = request.body
         # Client-streaming and bidi routes may idle between messages.
         @input_timeout = (@request_body_timeout if @framed && !@input_stream_route&.call(request))
+        # Server-streaming and bidi responses may wait for their consumer.
+        @output_timeout = (@response_body_timeout unless @output_stream_route&.call(request))
         @source = CancellationSource.new
         # Go's connection context: a peer known gone cancels every later
         # request before core builds its Context.
@@ -1046,6 +1105,7 @@ module ConnectRPC
       end
 
       def request_ended
+        @output_timeout = nil
         @source = nil
         @armed = false
         release_fallback
@@ -1087,6 +1147,24 @@ module ConnectRPC
       # limit. Input hygiene times its own reads, and async-http's discard of an
       # unread body after the response keeps idle_timeout.
       def input_timeout = (@input_timeout if @active && !@hygiene)
+
+      # How long one wait of a response write may last, with the error its
+      # expiry raises, or nil for no limit.
+      def write_limit
+        option, seconds = { frame_write_timeout: @frame_write_timeout, response_body_timeout: @output_timeout }
+                          .compact.min_by(&:last)
+        [seconds, ResponseBodyTimeout, "HTTP/1.1 client took no response bytes within #{option}"] if seconds
+      end
+
+      # Makes the close reset the connection and drop what the kernel still
+      # queues. After a normal close, an HTTP/1.0 client could take a cut-off
+      # response without a length for a whole one.
+      def reset_on_close
+        @resetting = true
+        @raw.setsockopt(::Socket::Option.linger(true, 0))
+      rescue IOError, SystemCallError
+        nil
+      end
 
       # Bounds the current request's whole body, if it has one.
       def bound_input(seconds) = @framed&.bound(seconds)
@@ -1140,8 +1218,10 @@ module ConnectRPC
       # (`ambient`) is not this read's. A Rack fallback's failed rack.input
       # read keeps its outcome too. An expired request_body_timeout or
       # request_body_deadline cancels the call as on HTTP/2, but the peer is
-      # still there.
+      # still there. A read first flushes response output, whose expiry is a
+      # failed write.
       def read_failed(error, ambient = nil)
+        return write_failed(error) if error.is_a?(ResponseBodyTimeout)
         return if raw_failed? || !@armed || @source.nil? || @hygiene
         return @source.cancel if error.is_a?(RequestBodyTimeout)
 
@@ -1288,10 +1368,11 @@ module ConnectRPC
       # Fails the peer at once without closing the descriptor, as the HTTP/2
       # resource does: on Ruby 4, IO#close interrupts every fiber blocked on
       # the socket, even after it has left the read. Retirement closes the
-      # descriptor once its tasks have all left it.
+      # descriptor once its tasks have all left it. A connection that its close
+      # resets sends no FIN first, which would end a cut-off response cleanly.
       def fail_raw
         @raw_failed = true
-        @raw.shutdown(Socket::SHUT_RDWR) if @raw && !@raw.closed?
+        @raw.shutdown(@resetting ? Socket::SHUT_RD : Socket::SHUT_RDWR) if @raw && !@raw.closed?
       rescue IOError, SystemCallError
         nil
       end
@@ -1452,7 +1533,9 @@ module ConnectRPC
         escapes << Teardown.capture { @progress.wait } while @discarding
         # A failed or interrupted disposal step, the final raw close included,
         # is reported or retained and skips neither a later one nor
-        # retirement's completion.
+        # retirement's completion. A reset comes first, so TLS sends no
+        # close_notify.
+        close_raw if @resetting
         escapes << Teardown.capture { @connection.close }
         escapes << Teardown.capture { @socket&.close }
         escapes << Teardown.capture { @raw.close if @raw && !@raw.closed? }

@@ -11,6 +11,9 @@ module ConnectRPC
     ReadAhead = ConnectRPC::Async.const_get(:Internal).const_get(:ReadAhead)
     # Falcon's HTTP/1.1 bodies fail as connectrpc-async's HTTP/2 ones do.
     RequestBodyTimeout = ConnectRPC::Async.const_get(:Internal).const_get(:RequestBodyTimeout)
-    private_constant :CompletionJoin, :Teardown, :ReadAhead, :RequestBodyTimeout
+    ResponseBodyTimeout = ConnectRPC::Async.const_get(:Internal).const_get(:ResponseBodyTimeout)
+    # HTTP/1.1 writes sample the client's progress as HTTP/2's watchdog does.
+    WriteWatchdog = ConnectRPC::Async.const_get(:Internal).const_get(:WriteWatchdog)
+    private_constant :CompletionJoin, :Teardown, :ReadAhead, :RequestBodyTimeout, :ResponseBodyTimeout, :WriteWatchdog
   end
 end

@@ -663,6 +663,14 @@ whole response of every stream shape, which is why streaming servers leave it
 off. See [Stream
 admission](../gems/connectrpc-async/README.md#stream-admission).
 
+Since 0.5.10, both options also apply on Falcon's HTTP/1.1. A response whose
+client takes no bytes for `frame_write_timeout`, or for a shorter
+`response_body_timeout` unless it is a server stream, ends with a connection
+reset and frees its admission slot. Progress renews the wait on Linux as above.
+Raise the options if clients pause for longer while they read a response. See
+[Response write timeout on
+HTTP/1.1](../gems/connectrpc-falcon/README.md#response-write-timeout-on-http11).
+
 `async:interop:keepalive` checks client keepalive, PING enforcement, BDP PINGs
 and the age drain between the pinned grpc-go peer and the Async `Transport` and
 `Host`. `falcon:interop:grpc` checks only the age drain through real Falcon
@@ -697,7 +705,8 @@ reason `:canceled`, while its handler still runs when:
 - the peer resets the connection, or its TLS session fails;
 - a request body read fails because the peer reset or closed early, or, since
   0.5.9, because `request_body_timeout` or `request_body_deadline` expired;
-- a response write fails on the transport;
+- a response write fails on the transport or, since 0.5.10, because
+  `frame_write_timeout` or `response_body_timeout` expired;
 - the host stops hard: `close(grace:)` once its grace expires or with
   `grace: 0`, and owner abort.
 

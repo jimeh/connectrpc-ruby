@@ -136,10 +136,10 @@ RSpec.describe "Falcon HTTP/1.1 disconnect cancellation" do
         skip "TCP_INFO has no send window" unless send_window(resource.raw)
         resource.raw.setsockopt(Socket::SOL_SOCKET, Socket::SO_SNDBUF, 4096)
         writing = false
-        allow(resource.socket).to receive(:write).and_wrap_original do |write, *args|
+        allow(resource.socket).to receive(:wait_writable).and_wrap_original do |wait, *args|
           writing = true
           begin
-            write.call(*args)
+            wait.call(*args)
           ensure
             writing = false
           end

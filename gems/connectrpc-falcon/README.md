@@ -480,8 +480,10 @@ its own client identity.
 Since 0.5.9, a Rack streaming body, one without `each`, writes only as fast as
 the client reads, over HTTP/2 and HTTP/1.1. Before, it could write its whole
 response into memory. Its `call` runs in a child of the task that writes the
-response, not in the request task, and is cancelled when the client goes away,
-`response_body_timeout` expires (HTTP/2 only) or the connection retires. If the
+response, not in the request task, and is cancelled when the client goes away or
+stops reading for longer than the response timeouts allow (over HTTP/1.1 since
+0.5.10, see [Response write timeout on
+HTTP/1.1](#response-write-timeout-on-http11)), or the connection retires. If the
 body raises, the client sees a failed response: a reset over HTTP/2, a closed
 connection over HTTP/1.1. The callbacks get the error, and may run before a body
 that was interrupted has finished its own cleanup. They run in the request task,
@@ -787,8 +789,9 @@ of its last progress and the blocked write's start, much like grpc-go's
 a fixed deadline, which a slow reader can miss because a blocked write waits for
 the peer to drain about 950 KB; raise `frame_write_timeout:` there. Neither
 grpc-go nor Go's net/http has such a bound by default. See [Stream
-admission](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission). Neither bound
-applies to HTTP/1 connections.
+admission](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#stream-admission). Since
+0.5.10 both options also bound HTTP/1.1 responses, see [Response write timeout on
+HTTP/1.1](#response-write-timeout-on-http11).
 
 `falcon:interop:grpc` also runs a grpc-go bidi stream through an age drain on
 two real workers over TLS. On a second pair of workers with the default
@@ -827,11 +830,56 @@ must raise it.
   holds the slot by its own work. After a fallback's response, a body it left
   unread or unclosed keeps `idle_timeout` and holds no slot.
 - Before it waits for more input, Falcon flushes response output that the
-  application has already written. A client that does not read can block that
-  flush, which `request_body_timeout` does not bound.
+  application has already written. `request_body_timeout` does not bound that
+  flush. Since 0.5.10 the [response write
+  timeout](#response-write-timeout-on-http11) does.
 - The deadline of a Connect unary call does not interrupt a waiting read, on
   HTTP/1.1 or HTTP/2. If it has passed once this timeout ends the read, the call
   reports `deadline_exceeded`.
+
+### Response write timeout on HTTP/1.1
+
+Since 0.5.10, `frame_write_timeout:` and `response_body_timeout:` (default 60
+seconds each, nil turns one off) also end an HTTP/1.1 response whose client
+stops reading it. Before, they applied to HTTP/2 only, so such a client could
+hold an admission slot, a connection and the response's memory without limit.
+
+- `frame_write_timeout` bounds every write on the connection: response heads,
+  interim responses, bodies, trailers and error responses.
+  `response_body_timeout` bounds the same writes for every response except those
+  of server-streaming RPCs. Where both apply, the smaller one counts.
+- They bound each wait for the client to take more bytes, not a whole response.
+  A response that fits the socket's send buffer never waits.
+- On Linux 4.6 and later, a wait that reaches its limit gets the same time again
+  if the client acknowledged data in the meantime, so a client that keeps
+  reading, however slowly, gets its whole response. One that stops is cut off
+  one to two limits after its last progress. On other platforms and older
+  kernels the limit is fixed, and a slow reader can miss it, because the kernel
+  accepts more only after the client has read a large part of the send buffer,
+  over 1 MB with Linux's defaults. Raise both options there.
+- A server stream, or a fallback's streamed response, now ends if its client
+  pauses for longer than that while the buffers between them are full. If
+  clients pause on purpose, for example to apply backpressure, raise the options
+  or set them to nil. A fallback response needs both changed, and a server
+  stream only `frame_write_timeout`. Both options also bound HTTP/2 responses.
+- The client sees an incomplete response and a connection reset, never a clean
+  end, so an HTTP/1.0 client can also tell that bytes are missing. The kernel
+  discards the response bytes that it still held for the client.
+- The call counts as not delivered, with an `IOError` that names the option that
+  expired. A handler that still runs has its Context cancelled, as when its
+  client disconnects, and the call finishes `canceled`. A unary call whose
+  handler had returned keeps its status. Neither is reported to `on_error`.
+- A fallback's `env["connectrpc.cancellation"]` is cancelled while the app runs,
+  and its `rack.response_finished` callbacks get the error. An interim response
+  or a `rack.input` read that has to flush output raises it, on an application
+  thread too. After that, the app can neither read its input nor send a
+  response on this connection.
+
+```ruby
+server_options do
+  { frame_write_timeout: 300, response_body_timeout: 300 }
+end
+```
 
 ### Request body deadline
 
