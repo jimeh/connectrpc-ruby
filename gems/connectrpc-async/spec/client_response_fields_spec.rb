@@ -101,6 +101,28 @@ RSpec.describe "HTTP/2 client response fields" do
       with_answers(kind, steps) { |client, _| expect(invoke(client, kind)).to eq(["reply"]) }
     end
 
+    # RFC 9110 section 6.5.1 lets a recipient drop such a field, and gRPC
+    # allows any metadata name in trailers.
+    it "takes a #{kind} response whose trailers carry a field that is no trailer" do
+      steps = lambda do |stream, head, message, _|
+        stream.send_headers(head)
+        stream.send_data(message)
+        stream.send_data("#{[2, 2].pack('CN')}{}") if kind == :connect
+        stream.send_headers([%w[server peer], %w[grpc-status 0]], Protocol::HTTP2::END_STREAM)
+      end
+      with_answers(kind, steps) { |client, _| expect(invoke(client, kind)).to eq(["reply"]) }
+    end
+
+    # RFC 9110 section 15: a client treats an invalid status as a 5xx one.
+    it "maps a #{kind} response with a status above 599 to unknown" do
+      steps = ->(stream, _, _, _) { stream.send_headers([[":status", "800"]], Protocol::HTTP2::END_STREAM) }
+      with_answers(kind, steps) do |client, _|
+        expect { invoke(client, kind) }.to raise_error(ConnectRPC::Error) { |error|
+          expect([error.code, error.message]).to match(["unknown", kind == :grpc ? /content type/ : "HTTP 800"])
+        }
+      end
+    end
+
     malformed = { "no status" => ->(stream, head, _) { stream.send_headers(head.drop(1), Protocol::HTTP2::END_STREAM) },
                   "status 101" => ->(stream, _, _) { stream.send_headers([[":status", "101"]]) },
                   "an invalid length" => ->(stream, head, _) { stream.send_headers(head + [%w[content-length abc]]) },

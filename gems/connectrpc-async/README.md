@@ -380,7 +380,8 @@ A response whose header fields break HTTP/2's rules, such as one without a valid
 its own call. A Connect call gets `unavailable` with the message
 `HTTP/2 transport failed: HTTP/2 protocol error`, a gRPC or gRPC-Web call
 `internal`. The transport retries neither, because the server may have handled
-the request.
+the request. A trailer field that is not defined as a trailer, such as `server`,
+is ignored, except as gRPC metadata, which may use any name.
 
 ### Connect stream resets
 

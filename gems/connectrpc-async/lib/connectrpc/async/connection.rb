@@ -946,8 +946,10 @@ module ConnectRPC
           grpc_fields(headers) if @grpc_web
           @grpc_trailers = grpc_fields(headers) if @grpc
           self.headers.trailer!
-          super
+          super(trailer_fields(headers), end_stream)
         end
+
+        def trailer_fields(headers) = headers
 
         def header_list_exceeds?(headers) = headers.is_a?(HeaderList::Fields) && headers.exceeded?
 
@@ -1662,7 +1664,9 @@ module ConnectRPC
           connection.observer&.response_head_received(self, connection.writing_head?(self))
           check_header_list!(headers)
           check_content_length!(headers)
+          status = replace_invalid_status(headers)
           super
+          @response.status = status if status
           # Interim HEADERS set no headers. A rejected head closed the stream.
           data_ended if end_stream && self.headers && !closed?
         end
@@ -1671,6 +1675,16 @@ module ConnectRPC
           check_header_list!(headers)
           super
           data_ended if end_stream
+        end
+
+        # protocol-http takes no field that is not defined as a trailer, such as
+        # `server`, and async-http then fails the response. gRPC allows any
+        # metadata name in trailers and reads them from the whole block, and
+        # RFC 9110 section 6.5.1 lets a recipient drop the others. `connection`
+        # is malformed anywhere.
+        def trailer_fields(headers)
+          policy = self.headers.policy
+          headers.select { |name, _value| name == "connection" || ((rule = policy[name]) && rule.trailer?) }
         end
 
         def receive_reset_stream(frame)
@@ -1708,12 +1722,23 @@ module ConnectRPC
           raise error
         end
 
-        # async-http converts the length unchecked, and its ArgumentError would
+        # async-http converts the length with Integer, whose ArgumentError would
         # end the connection.
         def check_content_length!(headers)
-          return if headers.all? { |name, value| name != "content-length" || value.match?(/\A\d+\z/) }
+          return if headers.all? { |name, value| name != "content-length" || Integer(value, exception: false) }
 
           raise HeaderBlockError.new("Invalid content-length", ::Protocol::HTTP2::Error::PROTOCOL_ERROR)
+        end
+
+        # RFC 9110 section 15: a client treats a status above 599 as a 5xx one,
+        # but async-http fails such a response. It gets a 599 in its place, and
+        # the caller the original, which this returns.
+        def replace_invalid_status(headers)
+          name, value = headers.first
+          return unless name == ":status" && value.match?(/\A[6-9]\d\d\z/)
+
+          headers[0] = [name, "599"]
+          Integer(value, 10)
         end
 
         # As grpc-go does, a gRPC call whose response HEADERS or trailers
