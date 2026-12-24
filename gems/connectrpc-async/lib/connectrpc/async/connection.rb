@@ -1683,6 +1683,11 @@ module ConnectRPC
           # the output and closes the same body with its own cancellation.
           @output&.stream_closed(error) if error && !response_ended?
           super
+        ensure
+          # Stopping the output switches to its task. A retirement that cancels
+          # the reader there keeps upstream from ending the call, and no later
+          # step can: the stream has left the connection.
+          @ready.reject(error || EOFError.new("Stream closed before its response")) unless @ready.resolved?
         end
 
         private
@@ -1732,6 +1737,7 @@ module ConnectRPC
         def receive_goaway(frame)
           last_stream_id, code, debug = frame.unpack
           @observer&.goaway_received(self, last_stream_id, @head)
+          open = streams.values
           @receiving_goaway = true
           @graceful_goaway = code.zero?
           @resource&.calmed! if code == ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM && debug == "too_many_pings"
@@ -1739,6 +1745,7 @@ module ConnectRPC
         ensure
           @receiving_goaway = false
           @resource&.unusable
+          close_refused(open) if open
         end
 
         # Only one frame can be in flight. Keep the head or final DATA
@@ -1819,6 +1826,17 @@ module ConnectRPC
 
         private
 
+        # protocol-http2 takes every refused stream off the connection, and then
+        # closes one after the other. A retirement that cancels the reader while
+        # one of them stops its output would leave the later ones to nobody.
+        def close_refused(open)
+          open.each do |stream|
+            next if stream.closed? || streams.key?(stream.id)
+
+            stream.close(::Protocol::HTTP::RefusedError.new("GOAWAY: request not processed."))
+          end
+        end
+
         def refused_head
           @head if @head && goaway_received? && @head.id > goaway_stream_id
         end
@@ -1843,6 +1861,7 @@ module ConnectRPC
         end
 
         def writer_left(task)
+          @resource&.client_writer_left(task)
           return unless task.equal?(@drained_writer)
 
           @drained_writer = nil
@@ -2472,6 +2491,18 @@ module ConnectRPC
           !@connection&.open_streams? && @tasks.all?(&:finished?)
         end
 
+        # A client's writer has left the frame guard. If retirement captured a
+        # call there and has not cancelled it, the call can now wait for a
+        # response that only finish_close, after the joins, ends, so retirement
+        # must not join it. The call uses raw no more: a retiring connection
+        # admits no new writer. A drain does use raw after its GOAWAY, and ends
+        # without finish_close, so it stays a member.
+        def client_writer_left(task)
+          return if @retirement_members.empty? || task.equal?(@drain_task)
+
+          forget_member(task)
+        end
+
         def finished? = @aborted
         def finishing? = @finishing
         # Whether retirement has failed the raw socket, or it is closed.
@@ -2764,6 +2795,13 @@ module ConnectRPC
             task = task.parent
           end
           false
+        end
+
+        def forget_member(task)
+          return if @cancelled_roots.key?(task)
+
+          @retirement_members.delete(task)
+          task.children&.to_a&.each { |child| forget_member(child) }
         end
 
         def cancel_root(task)

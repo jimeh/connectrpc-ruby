@@ -56,6 +56,47 @@ RSpec.describe "Shared resource retirement ownership" do
     end
   end
 
+  # The handler waits for its child, and the child waits for retirement unless
+  # retirement still counts it as its own.
+  it "keeps owning a handler's child that turns transient before the handler is cancelled" do
+    reactor do |task|
+      with_retirement_connection(task) do |state|
+        resource, session, gate = state.values_at(:resource, :session, :gate)
+        turned = Async::Queue.new
+        again = Async::Queue.new
+        child = nil
+        state[:on_cleanup] = -> { child.wait }
+        state.fetch(:commands).enqueue(lambda { |_state|
+          child = Async::Task.current.async(finished: false) do |current|
+            session.abort
+            current.transient = true
+            turned.enqueue(retirement_complete?(resource))
+            again.dequeue
+            session.abort
+          end
+          Async::Condition.new.wait
+        })
+        expect(turned.dequeue).to be(false)
+        aborter = task.async(finished: false) do
+          resource.abort
+          child.finished?
+        end
+        gate.release
+        wait_until(task, "retirement to join its tasks") do
+          retirement_complete?(resource) || resource.instance_variable_get(:@cleanup).backtrace&.any? do |frame|
+            frame.include?("completion_join")
+          end
+        end
+        again.enqueue(true)
+        join_retirement_tasks(task, aborter, child, state.fetch(:handler))
+        expect(aborter.wait).to be(true)
+        expect(retirement_complete?(resource)).to be(true)
+      ensure
+        child&.cancel unless child&.finished?
+      end
+    end
+  end
+
   it "retains only each external resource joiner's first interruption through repeated interruption" do
     reactor do |task|
       with_retirement_connection(task) do |state|
