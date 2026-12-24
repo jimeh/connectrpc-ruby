@@ -1,0 +1,174 @@
+# frozen_string_literal: true
+
+require "protocol/http/body/writable"
+require_relative "support/caught_writer"
+require_relative "support/per_call_helpers"
+
+# A connection can fail while a call writes a frame. The call then leaves the
+# frame guard and waits for its response, which only the end of the
+# connection's retirement fails, so retirement must not wait for the call.
+RSpec.describe "A client call caught by its connection's retirement" do
+  include CaughtWriter
+  include PerCallHelpers
+
+  # Answers only later calls.
+  def respond(incoming)
+    incoming.send_response(Protocol::HTTP::Response[200, {}, ["ok"]]) if incoming.path == "/later"
+  end
+
+  def with_peer(handler = method(:respond), **)
+    reactor do |task|
+      bound = IO::Endpoint.tcp("127.0.0.1", 0).bound
+      peer = ConnectionPeer::RecordingServer.new(task, bound.sockets.first, &handler)
+      origin = "http://127.0.0.1:#{bound.sockets.first.local_address.ip_port}"
+      transport = ConnectRPC::Async::Transport.new(origin: origin, **)
+      @calls = []
+      yield task, transport, origin, peer
+    ensure
+      # A call that still waits would keep the transport from closing.
+      @calls.each { |call| AsyncHelpers::INTERNAL.cancel(call) }
+      transport&.close(grace: 0)
+      peer&.stop
+      bound&.close
+    end
+  end
+
+  def outcome
+    response = yield
+    response.is_a?(ConnectRPC::TransportResponse) ? response.body : response
+  rescue ConnectRPC::Error => e
+    e.code
+  end
+
+  def start(task, transport, url, **)
+    task.async(finished: false) { outcome { transport.call(request(url, **)) } }.tap { |call| @calls << call }
+  end
+
+  def settle(task, waiting)
+    task.with_timeout(CaughtWriter::WITHIN) { waiting.wait }
+  rescue Async::TimeoutError
+    :still_waiting
+  end
+
+  { "POST" => CaughtWriter::BODY, "GET" => CaughtWriter::HEAD }.each do |method, frame|
+    it "ends while it waits for the response to a #{method} without a deadline" do
+      failures = fail_caught_writer(frame: frame)
+      with_peer do |task, transport, origin|
+        call = start(task, transport, "#{origin}/caught", method: method)
+        expect(settle(task, call)).to eq("unavailable")
+        expect(failures.pop(timeout: 0)).to have_attributes(writer: true)
+      end
+    end
+  end
+
+  it "ends while it waits for more of the response body" do
+    failures = fail_caught_writer(frame: CaughtWriter::STREAM_CREDIT)
+    body = Protocol::HTTP::Body::Writable.new
+    respond = lambda do |incoming|
+      incoming.send_response(Protocol::HTTP::Response[200, {}, body])
+      body.write("x" * 40_000)
+    end
+    with_peer(respond, stream_receive_window: 65_536) do |task, transport, origin|
+      call = start(task, transport, "#{origin}/caught")
+      expect(settle(task, call)).to eq("unavailable")
+      expect(failures.pop(timeout: 0)).to have_attributes(writer: true)
+    end
+  end
+
+  # The descriptor closes only once every task has left it, and the call's
+  # request is not sent again: the server may have it.
+  it "leaves a closed connection behind and is not sent again" do
+    failures = fail_caught_writer
+    with_peer do |task, transport, origin|
+      settle(task, start(task, transport, "#{origin}/caught"))
+      resource = failures.pop(timeout: 0).resource
+      expect(resource.send(:retirement_completed?)).to be(true)
+      expect(resource.raw).to be_closed
+      expect(settle(task, start(task, transport, "#{origin}/later"))).to eq("ok")
+      expect(failures).to be_empty
+    end
+  end
+
+  it "keeps a response that was complete before the connection failed" do
+    complete = lambda do |stream|
+      deadline = Async::Clock.now + CaughtWriter::WITHIN
+      Async::Task.current.yield until stream.outcome.complete? || Async::Clock.now > deadline
+    end
+    failures = fail_caught_writer(frame: CaughtWriter::HEAD, before: complete)
+    respond = ->(incoming) { incoming.send_response(Protocol::HTTP::Response[200, {}, ["complete"]]) }
+    with_peer(respond) do |task, transport, origin|
+      call = start(task, transport, "#{origin}/caught", method: "GET")
+      expect(settle(task, call)).to eq("complete")
+      expect(failures.pop(timeout: 0)).to have_attributes(writer: true)
+    end
+  end
+
+  it "does not hold up another call on the connection" do
+    fail_caught_writer
+    with_peer do |task, transport, origin, peer|
+      sibling = start(task, transport, "#{origin}/sibling")
+      peer.requests.dequeue
+      start(task, transport, "#{origin}/caught")
+      expect(settle(task, sibling)).to eq("unavailable")
+    end
+  end
+
+  it "gives up the connection's place in connection_limit" do
+    failures = fail_caught_writer
+    with_peer(connection_limit: 1) do |task, transport, origin, peer|
+      start(task, transport, "#{origin}/caught")
+      failures.pop(timeout: CaughtWriter::WITHIN)
+      expect(settle(task, start(task, transport, "#{origin}/later"))).to eq("ok")
+      expect(peer.accepted).to eq(2)
+    end
+  end
+
+  it "gives up its place in max_requests" do
+    fail_caught_writer
+    with_peer(max_requests: 1, connection_limit: 2) do |task, transport, origin|
+      settle(task, start(task, transport, "#{origin}/caught"))
+      expect(settle(task, start(task, transport, "#{origin}/later"))).to eq("ok")
+    end
+  end
+
+  it "lets the transport close within its grace" do
+    failures = fail_caught_writer
+    with_peer do |task, transport, origin|
+      start(task, transport, "#{origin}/caught")
+      failures.pop(timeout: CaughtWriter::WITHIN)
+      closing = task.async(finished: false) { transport.close(grace: 0.1) }
+      expect(settle(task, closing)).to be(true)
+    end
+  end
+
+  it "ends without a deadline on a ThreadedTransport, which then closes" do
+    failures = fail_caught_writer
+    peer = threaded_recording_peer { |incoming| respond(incoming) }
+    origin = "http://127.0.0.1:#{peer.peer.port}"
+    transport = threaded(origin: origin, max_requests: 1)
+    call = Thread.new { outcome { transport.call(request("#{origin}/caught")) } }
+    expect(call.join(CaughtWriter::WITHIN)&.value).to eq("unavailable")
+    expect(failures.pop(timeout: 0)).to have_attributes(writer: true)
+    expect(outcome { transport.call(request("#{origin}/later")) }).to eq("ok")
+    closing = Thread.new { transport.close(grace: 0.1) }
+    expect(closing.join(CaughtWriter::WITHIN)&.value).to be(true)
+  ensure
+    transport&.close(grace: 0)
+    call&.join(CaughtWriter::WITHIN)
+    peer&.stop
+  end
+
+  PerCallHelpers::PATHS.each do |path|
+    it "ends before its deadline on a PerCallTransport (#{path})" do
+      failures = fail_caught_writer
+      peer = threaded_recording_peer { |incoming| respond(incoming) }
+      origin = "http://127.0.0.1:#{peer.peer.port}"
+      deadline = ConnectRPC::Deadline.new(CaughtWriter::WITHIN)
+      code = on_path(path) { outcome { per_call.call(request("#{origin}/caught", deadline: deadline)) } }
+      expect(code).to eq("unavailable")
+      expect(failures.pop(timeout: 0)).to have_attributes(writer: true)
+    ensure
+      peer&.stop
+    end
+  end
+end

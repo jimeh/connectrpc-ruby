@@ -2789,6 +2789,14 @@ module ConnectRPC
           task.children&.to_a&.each { |child| mark_cancelled(child) unless child.transient? }
         end
 
+        # The members to join: those that a cancel reached. A captured writer can
+        # have left the frame guard before the cancels, and wait for a response
+        # that only finish_close, after the joins, ends. It is forgotten: it uses
+        # raw no more, because a retiring connection admits no new writer.
+        def cancelled_members
+          @retirement_members.keep_if { |task, _| @cancelled_roots.key?(task) }.keys
+        end
+
         def retire(error)
           # Failing raw TCP precedes any protocol, buffered stream or TLS
           # disposal.
@@ -2831,7 +2839,7 @@ module ConnectRPC
             # A join retains an interruption until its member has settled. A
             # join's own failure, such as joining the current task, still
             # escapes: retrying that member would never end.
-            @retirement_members.keys.reverse_each do |task|
+            cancelled_members.reverse_each do |task|
               Internal.join_complete(task)
             rescue StandardError
               raise

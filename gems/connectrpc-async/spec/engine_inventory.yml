@@ -503,6 +503,7 @@ files:
     engine: owned
     except:
       - { match: "the queued fragment", role: none, peer: none, engine: none }
+  retirement_caught_writer_spec.rb: { role: client, peer: raw, engine: any }
   retirement_corrections_spec.rb:
     role: both
     peer: own
