@@ -451,8 +451,8 @@ module ConnectRPC
                   @resource&.reader_ended!
                   # A peer that ends its side once no stream is open, by its
                   # GOAWAY or in a drain, can still wait for a queued reset.
-                  # After a reset or a truncated TLS stream, it waits for
-                  # nothing.
+                  # After a reset, a TLS alert or a truncated TLS stream, it
+                  # waits for nothing.
                   await_reset if e.nil? || (e.is_a?(EOFError) && @resource&.outlives_peer?(e))
                 ensure
                   close(e)

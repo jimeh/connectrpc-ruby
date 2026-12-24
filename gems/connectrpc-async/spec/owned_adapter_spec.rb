@@ -17,7 +17,7 @@ RSpec.describe "Owned HTTP/2 adapter" do
     %i[finished? raw_failed? finishing? outlives_peer? peer_departed? draining].each do |name|
       resource.define_singleton_method(name) { |*| false }
     end
-    %i[retirement_error upkeep frame_read stream_opened ping_acknowledged].each do |name|
+    %i[retirement_error upkeep frame_read reader_ended! stream_opened ping_acknowledged].each do |name|
       resource.define_singleton_method(name) { |*| nil }
     end
     resource

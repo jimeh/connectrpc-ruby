@@ -290,7 +290,9 @@ module ConnectRPC
               unless goaway_received? && !lost
                 reason = Owned.error(error) || EOFError.new("The peer closed the connection")
               end
-              note_end(@h2.reader&.current? ? :reader : :local, lost, reason)
+              by_reader = @h2.reader&.current?
+              @resource&.reader_ended! if by_reader
+              note_end(by_reader ? :reader : :local, lost, reason)
               @last_stream = @h2.goaway
               @end.resolve(true)
             end
