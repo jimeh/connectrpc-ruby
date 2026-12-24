@@ -264,6 +264,8 @@ class APIStreamingTransport
 end
 
 class APIWebOutput
+  def atomic_writes? = true
+
   def write(_bytes, timeout: nil) # rubocop:disable Lint/UnusedMethodArgument -- structural consumer
     nil
   end

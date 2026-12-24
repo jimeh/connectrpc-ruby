@@ -208,6 +208,7 @@ end
 
 class APIWebOutput
   def initialize: () -> void
+  def atomic_writes?: () -> bool
   def write: (String, ?timeout: Numeric?) -> nil
   def finish: (terminal: String) -> nil
   def abort: () -> nil

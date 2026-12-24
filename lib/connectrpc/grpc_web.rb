@@ -112,9 +112,22 @@ module ConnectRPC
       end
     end
 
+    # Each fragment fills one 16 KiB write of base64, so core's checks before a
+    # fragment precede every write.
+    class TextFraming < Framing
+      private
+
+      def fragment_size = 12_288
+    end
+
     class Strategy
+      def initialize(representation)
+        @framing = representation == :text ? TextFraming : Framing
+      end
+
+      attr_reader :framing
+
       def grpc? = false
-      def framing = Framing
       def wait(timeout) = [timeout || Deadline::MAX_NATIVE_WAIT, Deadline::MAX_NATIVE_WAIT].min
       def single_response?(method) = method.is_a?(Method)
       def decode_error(_server) = :invalid_argument

@@ -137,7 +137,7 @@ module ConnectRPC
         request_encoding: :identity, response_encoding: :identity,
         terminal_wire_limit: @grpc_status_wire_limit, terminal_limit: @grpc_status_limit,
         server: true, context: context, lifecycle: state.lifecycle,
-        publish: -> { publish_web_head(state) }, strategy: GRPCWeb::Strategy.new
+        publish: -> { publish_web_head(state) }, strategy: GRPCWeb::Strategy.new(state.representation)
       )
       message = session.receive
       if message.nil? || incoming.read(1, timeout: context.deadline&.remaining)
@@ -212,6 +212,10 @@ module ConnectRPC
     def render_grpc_web_terminal(state, output) # rubocop:disable Metrics/AbcSize, Metrics/CyclomaticComplexity, Metrics/MethodLength, Metrics/PerceivedComplexity
       context = state.context ||= web_context(state, headers: {})
       check_web_head(state, context)
+      if state.session&.unfinished?
+        # Nothing of a portable response was sent yet, so it can still be only a status.
+        output.portable? ? output.abort : fail_unfinished_message(state)
+      end
       failed = state.error
       bytes, effective, trailers = web_terminal(state, context)
       observe_stream_result(state, effective, trailers) if failed
@@ -224,7 +228,7 @@ module ConnectRPC
       publish_web_fallback(state) if state.rejection
       # A send after a rejected head keeps raising the call's error.
       close_stream_session(state) unless state.rejection
-      output.finish(terminal: bytes)
+      deliver_terminal(state, observed: failed) { output.finish(terminal: bytes) }
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless failed
     end

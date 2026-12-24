@@ -459,20 +459,22 @@ RSpec.describe "gRPC-Web server" do
     end
   end
 
-  [12_288, 12_289].each do |size|
+  { 12_288 => [16_384], 12_289 => [16_384, 4] }.each do |size, expected|
     it "bounds encoded text output fragments for #{size} raw bytes and flushes small prefixes" do
-      output = Object.new
+      message = "x" * size
       fragments = []
+      output = Object.new
       output.define_singleton_method(:write) do |bytes, **|
         fragments << bytes
         nil
       end
-      wrapper = ConnectRPC.const_get(:GRPCWeb)::Output.new(output, :text)
-      wrapper.write("first")
-      expect(fragments).to eq([text("first")])
-      wrapper.write("x" * size)
-      expect(fragments.map(&:bytesize).max).to be <= 16_384
-      expect(fragments.drop(1).map { |part| part.unpack1("m0") }.join).to eq("x" * size)
+      output.define_singleton_method(:finish) { |**| nil }
+      input = StringIO.new(text(frame("q")))
+      input.define_singleton_method(:read) { |length, **| super(length) }
+      server { message }.call_grpc_web(path: method.path, http_method: "POST", input: input, output: output,
+                                       publish: ->(*) {}, headers: { "content-type" => ["application/grpc-web-text"] })
+      expect(fragments.map(&:bytesize)).to eq([8, *expected])
+      expect(fragments.map { |part| part.unpack1("m0") }.join).to eq(frame(message))
     end
   end
 
@@ -505,10 +507,13 @@ RSpec.describe "gRPC-Web server" do
       nil
     end
     output.define_singleton_method(:finish) { |terminal:| written << terminal }
+    output.define_singleton_method(:abort) { nil }
     server(&).call_grpc_web(path: method.path, http_method: "POST", input: input, output: output, publish: ->(*) {},
                             headers: { "content-type" => ["application/grpc-web#{'-text' if representation == :text}"],
                                        "grpc-timeout" => ["300m"] })
     [clock.call, written]
+  rescue ConnectRPC::Error => e
+    [clock.call, written, e.code]
   end
 
   { "ends a binary read that stalls at the call's deadline" => [:binary, [1.0], 0.3, 4],
@@ -544,19 +549,16 @@ RSpec.describe "gRPC-Web server" do
     end
   end
 
-  # A binary message of two fragments is the reference for a text fragment of two writes.
+  # Text has less room in each write than binary, for the same bound on what is sent.
   { binary: [20_000, 16_384], text: [16_384, 12_288] }.each do |representation, (size, first)|
     it "ends a #{representation} response message that needs two writes at the call's deadline" do
       message = "x" * size
       body = representation == :text ? text(frame("q")) : frame("q")
-      elapsed, written = call_on_clock(representation, body: body, write_waits: [0, 0.2, 0.2]) { message }
+      elapsed, written, code = call_on_clock(representation, body: body, write_waits: [0, 0.2, 0.2]) { message }
       expect(elapsed).to be_within(1e-6).of(0.3)
       sent = [frame(message).byteslice(0, 5), message.byteslice(0, first)]
       sent = sent.map { |bytes| text(bytes) } if representation == :text
-      expect(written).to start_with(sent.join)
-      rest = written.byteslice(sent.sum(&:bytesize)..)
-      rest = rest.unpack1("m0") if representation == :text
-      expect(rest.byteslice(5..)).to start_with("grpc-status: 4\r\n")
+      expect([written, code]).to eq([sent.join, "deadline_exceeded"])
     end
   end
 

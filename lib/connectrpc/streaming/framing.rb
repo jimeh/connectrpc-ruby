@@ -27,6 +27,14 @@ module ConnectRPC
       result
     end
 
+    # Whether the write that carries a message's prefix, when it raises, has taken
+    # none of its bytes. That is five bytes, or eight for gRPC-Web text. An output
+    # that does not say so may have taken some.
+    def self.atomic_writes?(output)
+      probe = output #: _AtomicOutput & _StreamCapabilityProbe
+      probe.respond_to?(:atomic_writes?) && probe.atomic_writes?
+    end
+
     class Framing
       attr_reader :messages, :terminal
       attr_writer :encoding

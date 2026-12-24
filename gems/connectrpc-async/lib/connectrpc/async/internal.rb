@@ -12,6 +12,9 @@ module ConnectRPC
       # Retained by the host through response output, independent of handler tasks.
       class Exchange
         attr_accessor :decision, :http_status
+        # What failed processing after the response's head. It is why the exchange
+        # ends, whatever the output that this stops ends with.
+        attr_writer :failure
 
         def initialize(lifecycle)
           @lifecycle = lifecycle
@@ -19,7 +22,7 @@ module ConnectRPC
         end
 
         def finish(completed, error = nil)
-          @lifecycle.finish(delivery: completed ? :completed : :aborted, error: error,
+          @lifecycle.finish(delivery: completed ? :completed : :aborted, error: @failure || error,
                             decision: @lifecycle.host_rejected? ? :host_rejected : @decision,
                             http_status: @http_status)
         end

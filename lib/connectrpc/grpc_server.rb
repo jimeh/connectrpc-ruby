@@ -150,14 +150,15 @@ module ConnectRPC
       [fields, effective, emitted_fields(trailers, state.error, effective)]
     end
 
-    def render_grpc_terminal(state, output)
+    def render_grpc_terminal(state, output) # rubocop:disable Metrics/AbcSize
       context = state.context ||= grpc_context(state, headers: {})
       fail_unpublished_head(state, "gRPC") if grpc_head_failed?(state, context)
+      fail_unfinished_message(state)
       fields, effective, trailers = grpc_terminal_fields(state, context)
       observe_stream_result(state, effective, trailers) if state.error
       publish_grpc_head(state)
       close_stream_session(state)
-      output.finish(headers: fields)
+      deliver_terminal(state) { output.finish(headers: fields) }
       context.commit! unless state.error
       observe_stream_result(state, effective, trailers) unless state.error
     end

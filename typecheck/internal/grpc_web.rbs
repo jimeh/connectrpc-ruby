@@ -26,9 +26,12 @@ module ConnectRPC
       private
       def validate_flags: (Integer) -> void
     end
+    class TextFraming < Framing
+    end
     class Strategy
+      attr_reader framing: singleton(Framing)
+      def initialize: (representation) -> void
       def grpc?: () -> bool
-      def framing: () -> singleton(Framing)
       def wait: (Numeric?) -> Numeric
       def single_response?: (declaration) -> bool
       def decode_error: (bool) -> :invalid_argument
@@ -58,6 +61,8 @@ module ConnectRPC
       def write: (String, ?timeout: Numeric?) -> nil
       def finish: (terminal: String) -> nil
       def abort: () -> nil
+      def portable?: () -> bool
+      def atomic_writes?: () -> bool
     end
     class Aggregate
       @limit: Integer

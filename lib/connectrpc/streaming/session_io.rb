@@ -2,11 +2,11 @@
 
 module ConnectRPC
   module Streaming
-    class Session
+    class Session # rubocop:disable Metrics/ClassLength
       def write(bytes)
-        check_open!
+        check_sending!
         write_chunk(bytes)
-        check_open!
+        check_sending!
         nil
       rescue StandardError => e
         record_send_failure(e)
@@ -27,10 +27,23 @@ module ConnectRPC
 
       def write_chunk(bytes)
         if @server
-          output = @output #: _StreamingOutput
-          output.write(bytes, timeout: @strategy.wait(@context&.deadline&.remaining))
+          write_response(bytes)
         else
           @output.write(bytes)
+        end
+      end
+
+      # A message is unfinished from the start of its first write, the prefix, as a
+      # write that raises may have taken bytes.
+      def write_response(bytes)
+        output = @output #: _StreamingOutput
+        prefix_failed = !@unfinished
+        @unfinished = true
+        begin
+          output.write(bytes, timeout: @strategy.wait(@context&.deadline&.remaining))
+          prefix_failed = false
+        ensure
+          @unfinished = false if prefix_failed && Streaming.atomic_writes?(output)
         end
       end
 

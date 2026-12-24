@@ -223,6 +223,15 @@ A gRPC-Web head that core rejects before the host publisher runs gets a
 replacement head and an error terminal instead; see
 [gRPC-Web CORS](grpc-web.md#cors-and-rails).
 
+A response that fails inside a message ends without a terminal; see
+[Responses that fail inside a message](#responses-that-fail-inside-a-message).
+
+A send that starts after the handler and its interceptors have ended, through an
+endpoint that one of them kept, raises `StreamStateError`. It writes nothing,
+and neither encodes its message nor publishes the head. Since 0.5.10 this holds
+from the moment the outermost interceptor returns or raises, before `on_error`
+and subscribers run. An interceptor can still send after the handler ended.
+
 A server stream closes before core hands its terminal to the output. A send or
 receive through an endpoint kept past that point, for example by a
 `processing_finished` subscriber, raises `StreamStateError` ("Stream scope is
@@ -584,6 +593,69 @@ aborts the response instead. On HTTP/2 that resets the stream with
 slot the host reserves for each accepted request. A request holds its admission,
 and a graceful drain waits for it, through processing, the wire tail (sending
 the rest of the response on the wire) and cleanup.
+
+### Responses that fail inside a message
+
+Core writes a message as its five-byte prefix and then fragments of up to
+16 KiB, and checks the call's deadline before each. A fragment for gRPC-Web text
+holds up to 12 KiB, which is 16 KiB of base64. So a deadline, a cancellation or a
+failed write can end a response when the client has only a part of a message. A
+Connect or gRPC-Web status written there would be read as the rest of that
+message, and gRPC trailers would follow a truncated one. Since 0.5.10, core
+writes nothing more, and the host ends the response abnormally:
+
+- On HTTP/2, the Async `Host` and Falcon reset the stream at once, also while the
+  response waits for a client that grants no flow-control credit. The other
+  streams of the connection go on. The reset code is `INTERNAL_ERROR`, except
+  that native gRPC uses `CANCEL` for `deadline_exceeded` and `canceled`, and gRPC
+  and gRPC-Web use `ENHANCE_YOUR_CALM` for `resource_exhausted`.
+- On Falcon's HTTP/1.1, the response gets no last chunk and the connection
+  closes. A Connect write that waits for the client to read ends first, within
+  `frame_write_timeout`.
+
+The server still records the real code in `processing_finished`, metrics and
+traces, with empty response trailers, and the delivery is `aborted`. If only the
+terminal of a successful call cannot be written, that failure is the recorded
+code. The client
+cannot see that code. Unless its own deadline has passed, which it reports as
+`deadline_exceeded`, it gets no part of the message and one of these codes from
+`Hyper::Transport`, from `Async::Transport`, `ThreadedTransport` or
+`PerCallTransport` over HTTP/2, or from `HTTP1Transport` over HTTP/1.1:
+
+| Call | Server failed with `deadline_exceeded` or `canceled` | With `resource_exhausted` | With another code |
+| --- | --- | --- | --- |
+| Connect over HTTP/1.1 | `unavailable` | `unavailable` | `unavailable` |
+| Connect over HTTP/2 | `internal` | `internal` | `internal` |
+| gRPC over HTTP/2 | `canceled` | `resource_exhausted` | `internal` |
+
+A failure between two messages still ends with a readable status. So does a
+deadline that passes on these hosts while a message waits for its turn, before
+any of it was taken.
+
+A handler cannot hide the failure. After it, every `send_message` raises the same
+error and writes nothing. A handler that rescues the error and returns, or that
+returns while another task is still inside `send_message`, fails the call. An
+error that the handler raises instead becomes the call's error.
+
+Other servers also send no readable status there. grpc-go 1.85.0 resets the
+stream with `CANCEL` when the deadline passes and drops what it had queued.
+connect-go 1.21.1 does not check the deadline inside a message, so it finishes
+one that it started, for as long as a slow client takes. When a handler aborts,
+Go's `net/http` resets the stream with `INTERNAL_ERROR`, or closes an HTTP/1.1
+connection without the last chunk.
+
+This concerns custom hosts in two ways:
+
+- When `Server#call_stream`, `Server#call_grpc` or `Server#call_grpc_web` raises
+  after the head was published, the host must abort the response: reset the
+  stream, or close the connection without a last chunk. It must never end the
+  body normally.
+- The output can define `atomic_writes?`. True means that the `write` that
+  carries a message's prefix, when it raises, has taken none of its bytes. That
+  write is five bytes as the output receives it, or eight for gRPC-Web text,
+  whose prefix is base64. The call can then still end with a readable status.
+  Without the method, core assumes that the client may have a part of the
+  prefix. A failed write of any later part always counts as inside the message.
 
 ### Falcon HTTP/1.1 server
 

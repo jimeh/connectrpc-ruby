@@ -77,7 +77,7 @@ module ConnectRPC
       end
 
       # Raises the error that ended this connection's writes, if any. The bytes
-      # of the expired write are lost, so nothing may follow them.
+      # that the write still had are lost, so nothing may follow them.
       def check_expired = (raise @expired if @expired)
 
       protected
@@ -90,6 +90,10 @@ module ConnectRPC
           result = @io.write_nonblock(buffer, exception: false)
           result.is_a?(Symbol) ? wait_to_write(result) : buffer = buffer.byteslice(result..)
         end
+      ensure
+        # io-stream drops what a failed write had left, also when its task's
+        # own timeout or cancellation ended it.
+        cut_short unless buffer.empty? || @expired
       end
 
       # As io-stream's, errors included, except for who waits. Bytes that have
@@ -138,8 +142,13 @@ module ConnectRPC
       end
 
       def expire(error)
+        cut_short(error)
+        raise error
+      end
+
+      def cut_short(error = ::IOError.new("HTTP/1.1 response output was cut short"))
+        @expired = error
         @resource.reset_on_close
-        raise @expired = error
       end
     end
     private_constant :HTTP1Stream
@@ -917,7 +926,7 @@ module ConnectRPC
     # Its processor reads the unread remainder as Connect input does, before
     # releasing the staged terminal and rejection head.
     class HTTP1RejectedInput
-      def initialize(body, raw:, connection:, headers:, resource: nil, fields: nil, request_body_timeout: nil)
+      def initialize(body, raw:, connection:, headers:, resource:, fields: nil, request_body_timeout: nil)
         @body = body
         @raw = raw
         @connection = connection
@@ -955,10 +964,10 @@ module ConnectRPC
         end
       end
 
-      # Forced retirement has already failed raw TCP and closes it once every
-      # task has left it.
+      # Retirement closes raw TCP once every task has left it. A close here would
+      # leave the connection's task waiting if it is writing the response.
       def abort_read
-        @raw.close unless @raw.closed? || @resource&.send(:raw_failed?)
+        @resource.send(:fail_raw) unless @resource.send(:raw_failed?)
       end
 
       private
@@ -975,7 +984,7 @@ module ConnectRPC
         input.processor_finished
         input.head_resolved(nil)
         input.read_first
-        raise IOError, "Connection retired" if @resource&.send(:raw_failed?)
+        raise IOError, "Connection retired" if @resource.send(:raw_failed?)
 
         input if input.retiring?
       end

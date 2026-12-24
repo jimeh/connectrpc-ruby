@@ -100,17 +100,7 @@ module ConnectRPC
       end
 
       def write(bytes, timeout: nil)
-        size = @text ? 12_288 : 16_384
-        offset = 0
-        # All fragments share one timeout.
-        expires = Deadline.new(timeout) if timeout && bytes.bytesize > size
-        while offset < bytes.bytesize
-          fragment = bytes.byteslice(offset, size) #: String
-          @output.write(@text ? [fragment].pack("m0") : fragment, timeout: timeout)
-          offset += fragment.bytesize
-          timeout = expires&.remaining
-        end
-        nil
+        @output.write(@text ? [bytes].pack("m0") : bytes, timeout: timeout)
       end
 
       def finish(terminal:)
@@ -118,6 +108,15 @@ module ConnectRPC
       end
 
       def abort = @output.abort
+      def atomic_writes? = Streaming.atomic_writes?(@output)
+
+      # Whether nothing is sent before the call returns.
+      def portable?
+        case @output
+        when Aggregate then true
+        else false
+        end
+      end
     end
 
     # Portable unary materializes one bounded response, never a native stream.

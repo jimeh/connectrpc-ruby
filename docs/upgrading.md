@@ -27,6 +27,36 @@ The [changelog](../CHANGELOG.md) lists every change.
   server-streaming RPCs, and elsewhere the smaller option counts. Both options
   also bound HTTP/2 responses. See [Response write timeout on
   HTTP/1.1](../gems/connectrpc-falcon/README.md#response-write-timeout-on-http11).
+- A native streaming, gRPC or gRPC-Web response that fails after a part of a
+  message was sent, for example because the call's deadline passed, now ends with
+  a stream reset on HTTP/2 or a closed connection on HTTP/1.1. Previously the
+  server wrote the status after that part. A client could take it for the rest of
+  the message, and a Connect client could deliver a corrupted message to the
+  application. The server still records the real code, but a client whose own
+  deadline has not passed now reports a code such as `internal`, `canceled` or
+  `unavailable`, and the delivery is recorded as `aborted`. See [Responses that
+  fail inside a message](streaming.md#responses-that-fail-inside-a-message) for
+  the codes.
+- A handler can no longer hide such a failure. If it rescues the error from
+  `send_message` and returns, the call fails with that error, and every later
+  `send_message` raises it again. A handler that returns while another task is
+  still inside `send_message` fails the call. A send through an endpoint that was
+  kept past the end of the handler and its interceptors, such as one from an
+  `on_error` callback, raises `StreamStateError`. It writes nothing, and no longer
+  encodes its message or publishes the head.
+- A custom host that calls `Server#call_stream`, `Server#call_grpc` or
+  `Server#call_grpc_web` must abort the response when that call raises after the
+  head was published, and must not end the body normally. Its output can define
+  `atomic_writes?` to keep a readable status when nothing of a message was taken.
+
+### Fixes
+
+- On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
+  their write was interrupted, such as by `request_body_deadline:`, by an
+  application's own `with_timeout`, or by the cancellation of its task. The
+  connection is reset, and a later write raises an `IOError`. Previously the
+  next response bytes followed the gap, so a client could get a second status
+  line in the middle of an earlier response.
 
 ## 0.5.9
 

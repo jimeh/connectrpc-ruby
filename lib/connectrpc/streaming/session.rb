@@ -23,7 +23,7 @@ module ConnectRPC
       end
     end
 
-    class Session
+    class Session # rubocop:disable Metrics/ClassLength
       attr_reader :trailers, :received, :sent
 
       def initialize(binding:, method:, codec:, state:, input:, output:, request_limit:, response_limit:,
@@ -55,6 +55,23 @@ module ConnectRPC
         nil
       end
 
+      # Whether the output may hold a part of a message, which nothing may follow.
+      def unfinished? = @unfinished
+
+      # The handler and its interceptors are done: from now on a send through a
+      # kept endpoint writes nothing.
+      def seal
+        @sealed = true
+        nil
+      end
+
+      # A handler can rescue the failure of a send, or leave one behind in another
+      # task. Either way a message is not sent, and the call fails.
+      def seal_sent!
+        seal
+        raise unfinished_error if @unfinished || @writing.busy
+      end
+
       private
 
       def initialize_owner(binding, method, codec, state)
@@ -64,7 +81,7 @@ module ConnectRPC
         @state = state
         @thread = Thread.current
         @scheduler = Fiber.scheduler
-        @closed = @send_closed = @eof = @abandoned = false
+        @closed = @send_closed = @eof = @abandoned = @sealed = @unfinished = false
       end
 
       def initialize_channels(input, output, server, context, lifecycle)
@@ -119,10 +136,31 @@ module ConnectRPC
         raise StreamStateError, "Use the stream's owning reactor and thread"
       end
 
+      def check_sending!
+        check_open!
+        raise StreamStateError, "Stream scope is closed" if @sealed
+      end
+
+      # A late send neither encodes its message nor publishes the head. Once the head
+      # failed, publishing does not try it again, and raises why.
+      def check_late_send!
+        return unless @sealed
+
+        context = @context #: StreamingContext
+        publish_head if context.send(:head_failed?)
+        check_sending!
+      end
+
+      def unfinished_error
+        @unfinished_failure || StreamStateError.new("A response message was not sent to its end")
+      end
+
       def operation(direction)
         guard = direction == :reading ? @reading : @writing
         guard.run do
           check_open!
+          raise unfinished_error if @unfinished && direction == :writing
+
           @state.check!
           yield
         end

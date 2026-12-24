@@ -226,6 +226,9 @@ module ConnectRPC
               @h2.flush
             end
 
+            # The GOAWAY and its flush follow every reset queued before.
+            def await_reset = nil
+
             # Raw-first retirement already shut the socket down.
             def close!(*)
               @decided = true
@@ -794,6 +797,15 @@ module ConnectRPC
                        CODES::INTERNAL_ERROR
                      end
               @engine.reset(code)
+            rescue HTTP2::Error
+              nil
+            end
+
+            def fail_response(error)
+              return if @closed || @settled
+
+              exchange&.failure = error
+              @engine.reset(H2.failure_code(error, grpc: grpc?, web: @grpc == :grpc_web))
             rescue HTTP2::Error
               nil
             end

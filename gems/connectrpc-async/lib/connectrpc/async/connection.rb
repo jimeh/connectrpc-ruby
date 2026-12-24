@@ -441,7 +441,16 @@ module ConnectRPC
             ensure
               if @reader
                 @reader = nil
-                close(e)
+                begin
+                  @resource&.reader_ended!
+                  # A peer that ends its side once no stream is open, by its
+                  # GOAWAY or in a drain, can still wait for a queued reset.
+                  # After a reset or a truncated TLS stream, it waits for
+                  # nothing.
+                  await_reset if e.nil? || (e.is_a?(EOFError) && @resource&.outlives_peer?(e))
+                ensure
+                  close(e)
+                end
               end
             end
           end
@@ -490,6 +499,9 @@ module ConnectRPC
 
         # Writes the GOAWAY that ends a drain, and closes the connection state.
         def final_goaway = send_goaway
+
+        # Only server connections queue their resets.
+        def await_reset = nil
 
         def receive_reset_stream(frame)
           if @observer
@@ -1241,6 +1253,15 @@ module ConnectRPC
           connection.control_writer&.reset(self, ::Protocol::HTTP2::Error::CANCEL) unless closed?
         end
 
+        # The control writer sends the reset, and the stream closes without
+        # yielding, which stops its output.
+        def fail_response(error)
+          return if closed? || @signalled.cancelled?
+
+          exchange&.failure = error
+          connection.control_writer&.reset(self, H2.failure_code(error, grpc: @grpc, web: @grpc_web))
+        end
+
         def response_written? = end_stream_sent? && (!@grpc || @grpc_terminal_written)
 
         # Whether this stream wrote END_STREAM before any peer reset.
@@ -1950,6 +1971,12 @@ module ConnectRPC
           self
         end
 
+        # Waits for the queued resets of streams that have ended. A connection can end
+        # as soon as its last stream has, which would drop them.
+        def await_reset
+          control_writer&.await_reset unless @defer_close || retirement_started?
+        end
+
         def setup
           read_connection_preface(Internal.settings(stream_limit, stream_window: stream_receive_window,
                                                                   max_header_list_size: max_header_list_size))
@@ -2465,8 +2492,9 @@ module ConnectRPC
         # frame or keepalive PING write that fails this way leaves the decision
         # to the reader, which may still read frames the peer sent before it
         # left. On TLS such a write raises the socket's own errno; OpenSSL
-        # raises SSLError from a write only after a read has already failed,
-        # which the reader decides before anything else runs.
+        # raises SSLError from a write only after a read has already met the
+        # peer's end. The reader can then still wait for a queued reset, and
+        # a write that fails meanwhile does not change the decision.
         def outlives_peer?(error)
           return false if @raw_failed
           return false unless @drain_running && !@finishing && !@aborted && !@connection.open_streams?
@@ -2475,9 +2503,13 @@ module ConnectRPC
           case error
           when nil then @connection.goaway_received?
           when EOFError, *PEER_LEFT then true
+          when OpenSSL::SSL::SSLError then !!@reader_ended
           else false
           end
         end
+
+        # The reader has read all that the peer sent, and reads no more.
+        def reader_ended! = @reader_ended = true
 
         # Nothing more reaches the peer, so upkeep and control writers stop,
         # and the drain ends the connection once the remaining work finishes
@@ -2632,6 +2664,9 @@ module ConnectRPC
         def streams_finished_by?(expires) = !!@streams_finished_at && @streams_finished_at <= expires
 
         def finish_drain
+          # Stopping the control writer would drop the reset of a stream that
+          # has just failed.
+          @connection.await_reset
           @finishing = true
           @connection.defer_close = true
           yield if block_given?

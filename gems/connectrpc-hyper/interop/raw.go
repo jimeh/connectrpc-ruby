@@ -357,6 +357,9 @@ func (c *rawConn) script(stream uint32, grpc bool, tag string, steps []string) {
 				c.streamHead(stream, grpc)
 			case "reply":
 				return c.framer.WriteData(stream, false, replyMessage)
+			case "cut":
+				whole := append([]byte{0, 0, 0, 0, 102, 0x0a, 100}, strings.Repeat("x", 100)...)
+				return c.framer.WriteData(stream, false, whole[:len(whole)-code])
 			case "status":
 				c.status(stream, grpc, code)
 			case "trailers-only":
@@ -517,8 +520,9 @@ func (c *rawConn) request(frame *http2.MetaHeadersFrame) {
 		// script:<tag>:<step>,... writes the response step by step, and resets
 		// the stream only where a step says so: a leading "noread" never
 		// reopens the stream's window; "gate" waits for "release <tag>.<n>",
-		// the stream's nth gate; "head", "reply" (one message), "status=<grpc
-		// code>" (as end-on-data's status, with END_STREAM),
+		// the stream's nth gate; "head", "reply" (one message), "cut=<n>" (a
+		// 107-byte message in its envelope without its last n bytes),
+		// "status=<grpc code>" (as end-on-data's status, with END_STREAM),
 		// "trailers-only=<grpc code>", "window" (reopens the stream's window by
 		// 1 GiB) and "reset=<code>" (RST_STREAM) write those frames. Each
 		// written step is reported as "script <tag> <step>", and the request's

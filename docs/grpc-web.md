@@ -76,6 +76,15 @@ JS runtime collapses duplicate trailer keys. Rich errors use the canonical
 private Any/Status codec described in [native gRPC](grpc.md). All six grpc-timeout
 units work; zero expires immediately and absence means no logical expiry.
 
+Since 0.5.10, a response of a native host that fails inside a message has no
+terminal, because the client would read it as the rest of the message. HTTP/2 resets
+the stream, with `ENHANCE_YOUR_CALM` for `resource_exhausted` and
+`INTERNAL_ERROR` otherwise. Falcon's HTTP/1.1 closes the connection without the
+last chunk. See [Responses that fail inside a
+message](streaming.md#responses-that-fail-inside-a-message). Rack and Rails hold a
+whole unary response before they send any of it, so there the message is dropped
+and the client gets a readable status alone.
+
 ## CORS and Rails
 
 CORS is disabled by default. One owner controls each mount. `GRPCWebCORS` is an
@@ -174,7 +183,10 @@ reuse `_StreamingInput` and `StreamHead`; `_GRPCWebOutput` provides bounded
 prepared bytes. Hosts must hold **all terminal bytes** until the original
 processor and outer application cleanup succeed, then release those bytes.
 Body consumers perform no handler, codec, status or base64 work. Cleanup failure
-discards the candidate terminal and aborts delivery. Admission includes original
+discards the candidate terminal and aborts delivery. A call that raises after its
+head was published must also end abnormally, never with a normal end of the body.
+The output can define `atomic_writes?`; see [Responses that fail inside a
+message](streaming.md#responses-that-fail-inside-a-message). Admission includes original
 processing and wire/callback completion. H1 has explicit resources, not fake H2
 streams. On HTTP/2, any peer reset, an abnormal local reset, connection loss and
 a hard stop signal Context cancellation. On Falcon native H1, peer EOF or reset

@@ -148,6 +148,13 @@ not terminal. Server terminal fields are staged behind processor completion;
 late application cleanup failure prevents successful delivery. Success includes
 transport-owned cleanup, never peer receipt or TLS shutdown.
 
+A response that fails inside a message ends with a reset instead of trailers
+since 0.5.10: `CANCEL` for `deadline_exceeded` and `canceled`, as grpc-go sends at
+the deadline, `ENHANCE_YOUR_CALM` for `resource_exhausted`, and `INTERNAL_ERROR`
+for any other code. See [Responses that fail inside a
+message](streaming.md#responses-that-fail-inside-a-message) for what clients
+report and what a custom host has to do.
+
 Status accepts a nonempty ASCII digit sequence with leading zeros, bounded by
 the field block budget. Numeric values above uint32 map to unknown; there is no
 10-character spelling limit or unbounded integer parse. Output is canonical.
