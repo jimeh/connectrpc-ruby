@@ -586,23 +586,24 @@ into one of three tiers, and internal gems follow the train:
    | async-http | connectrpc-async | `~> 0.105.0` | Own copies of `read_in_background` and `Output#start` publish their task before the eager first pass; an `Output` subclass calls the private `stream`/`passthrough`; the `Stream` module writes `@input`/`@output` and reads `@length`; `Server#each` is an owned loop. The require guard checks their shape, but not the eager-start ordering or ivar roles they replace, and reverting them hangs the suite. | Upstream ask U2 in [issue #68](https://github.com/jimeh/connectrpc-ruby/issues/68): publish the reader and output tasks before their first run, a stream-class hook, and a `Stream#length` reader. |
    | protocol-http2 | connectrpc-async | `~> 0.29.2` | Receive-window enforcement (`consume_local_window` and the stream `receive_data` check) and recording credit before writing WINDOW_UPDATE replace its flow-control accounting. `update_local_settings` keeps the configured connection window target, and streams take the advertised stream window before SETTINGS ACK. The server's bounded header decoding (`Internal::HeaderList`) replaces `decode_headers` and reads its private `@decoder` HPACK context. | Upstream ask U3 in issue #68: enforce receive flow control and expand the local window before writing WINDOW_UPDATE. |
    | io-stream | connectrpc-http2 (unreleased) | `~> 0.14.0` | Follows its host, connectrpc-async, so that both resolve together. The engine uses only documented API, but 0.15 raises TLS read errors that 0.14 reports as the end of the input. | connectrpc-async's move to a newer io-stream. The engine's specs pass on 0.15 once their TLS peer sends `close_notify` before it half-closes. |
-   | io-stream | connectrpc-async | `~> 0.14.0` | The HTTP/1.1 disconnect watcher (`Internal::ReadAhead`) appends the bytes it reads ahead of the parser to `Buffered`'s private `@read_buffer`, which every parser read consumes first. The require guard checks that a new stream holds a mutable String there, but not that every read consumes it first, and a change would hand a pipelined request's bytes to the wrong reader or lose them. connectrpc-falcon's `HTTP1Stream` relies on the same pin: it subclasses `Buffered`, replaces the protected `sysread` to bound a request body read's waits, calls `sysread_nonblock`, and takes over the read buffer of the stream that protocol detection used. Its own require guard checks the shape of both methods, but not that every refill calls `sysread`. | A public io-stream API to push bytes back into the read buffer, or a nonconsuming peek for EOF, and one to bound a refill's wait. Not filed upstream for now. |
+   | io-stream | connectrpc-async | `~> 0.14.0` | The HTTP/1.1 disconnect watcher (`Internal::ReadAhead`) appends the bytes it reads ahead of the parser to `Buffered`'s private `@read_buffer`, which every parser read consumes first. The require guard checks that a new stream holds a mutable String there, but not that every read consumes it first, and a change would hand a pipelined request's bytes to the wrong reader or lose them. connectrpc-falcon's `HTTP1Stream` relies on the same pin: it subclasses `Buffered`, replaces the protected `sysread` to bound a request body read's waits and the protected `syswrite` to bound every write's waits, calls `sysread_nonblock`, and takes over the read buffer of the stream that protocol detection used. Its own require guard checks the shape of these methods, but not that every refill calls `sysread` and every write `syswrite`. | A public io-stream API to push bytes back into the read buffer, or a nonconsuming peek for EOF, and one to bound a refill's wait. Not filed upstream for now. |
 
    connectrpc-falcon has no patch pins of its own. Its `HTTP1Connection`
    subclasses async-http's `HTTP1::Server`, and Falcon's `UpstreamContract`
    checks its `Endpoint` hooks at require; connectrpc-async's async-http pin
    holds that coupling. `HTTP1Stream` subclasses io-stream's `Buffered`, whose
-   `sysread` and `sysread_nonblock` the same guard checks. `HTTP1Connection`
-   also overrides ten public protocol-http1 `Connection` methods: `read_request`
-   and `read_line?`, which count and limit the request head;
-   `read_request_body`, which frames the body of a request that offers `Upgrade`
-   with normal Content-Length or chunked framing, and takes the message version
-   that protocol-http1 0.42 added; `read_fixed_body`, `read_chunked_body` and
-   `read_remainder_body`, which return `Fixed`, `Chunked` and `Remainder`
-   subclasses whose `read` reports a completed or failed request body read for
-   disconnect detection and ends persistence after a failed one,
-   `read_remainder_body` always ending persistence as upstream's does;
-   `close_read`, which ends only the read state after forced retirement;
+   `sysread`, `sysread_nonblock` and `syswrite` the same guard checks. Its
+   writes sample `TCP_INFO` with connectrpc-async's private `WriteWatchdog`.
+   `HTTP1Connection` also overrides ten public protocol-http1 `Connection`
+   methods: `read_request` and `read_line?`, which count and limit the request
+   head; `read_request_body`, which frames the body of a request that offers
+   `Upgrade` with normal Content-Length or chunked framing, and takes the
+   message version that protocol-http1 0.42 added; `read_fixed_body`,
+   `read_chunked_body` and `read_remainder_body`, which return `Fixed`,
+   `Chunked` and `Remainder` subclasses whose `read` reports a completed or
+   failed request body read for disconnect detection and ends persistence after
+   a failed one, `read_remainder_body` always ending persistence as upstream's
+   does; `close_read`, which ends only the read state after forced retirement;
    `write_body`, which observes the response body's final flush and a failed
    write; `write_response`, which can read the unread request input before
    writing the head, refuses a 101 status and observes a failed write; and
@@ -617,7 +618,8 @@ into one of three tiers, and internal gems follow the train:
    `http1_disconnect_reads_spec.rb` and `upstream_contract_spec.rb`, exercises
    on every fresh resolution. The disconnect watcher's io-stream coupling lives
    in connectrpc-async, whose io-stream pin also holds `HTTP1Stream`'s.
-   `request_body_timeout_spec.rb` exercises that one.
+   `request_body_timeout_spec.rb` and `response_write_timeout_spec.rb` exercise
+   that one.
 4. **Internal gems** keep the train's `~> M.m.0` requirement.
 
 Raise a floor only when code needs a newer release, and prove it in the

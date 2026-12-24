@@ -895,7 +895,9 @@ set `max_concurrent_streams` lower explicitly.
   client-streaming RPCs and fallback responses are bounded.
   Server-streaming and bidi RPCs are exempt, since their
   consumers may apply backpressure for as long as they need. The value is
-  finite positive seconds; nil turns the bound off.
+  finite positive seconds; nil turns the bound off. Since 0.5.10 it also bounds
+  waiting writes on [Falcon's
+  HTTP/1.1](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#response-write-timeout-on-http11).
 - Since 0.3.0, `frame_write_timeout` bounds each frame write on an HTTP/2
   connection, once it holds the connection's frame guard. The default is 60
   seconds, independent of keepalive. This covers response HEADERS, DATA,
@@ -930,7 +932,9 @@ set `max_concurrent_streams` lower explicitly.
   behind a stalled write then still ends the connection after the keepalive
   `timeout`, or 20 seconds without keepalive. Otherwise the value is finite
   positive seconds. Application work under the guard, such as closing a HEAD
-  response's body, does not count as a frame write.
+  response's body, does not count as a frame write. Since 0.5.10 it also bounds
+  every waiting write on [Falcon's
+  HTTP/1.1](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-falcon/README.md#response-write-timeout-on-http11).
 
 These two response bounds go beyond grpc-go and Go's `golang.org/x/net/http2`,
 which have no equivalent. grpc-go waits for flow-control credit without a bound
@@ -2232,13 +2236,15 @@ wakes waiting calls before joining its connection close.
 
 The session forwards TLS lifecycle/identity operations, bounded `close` and
 raw-first `abort` for listener/setup failure. Its `keepalive:` (default
-`ServerKeepalive.new`), graceful `idle_timeout`, `max_concurrent_streams:`,
-`response_body_timeout:` and `frame_write_timeout:` (all since 0.3.0), the
-[receive windows](#flow-control-windows) and `max_header_list_size:` (since
-0.5.7, see [Header list limit](#header-list-limit)) apply to HTTP/2 resources
-only; see [Stream admission](#stream-admission). Since 0.5.9,
-`request_body_timeout:` and `request_body_deadline:` apply to HTTP/2 resources
-and to Falcon's HTTP/1 resource, where they bound the body's reads. An
+`ServerKeepalive.new`), graceful `idle_timeout`, `max_concurrent_streams:` (all
+since 0.3.0), the [receive windows](#flow-control-windows) and
+`max_header_list_size:` (since 0.5.7, see [Header list
+limit](#header-list-limit)) apply to HTTP/2 resources only; see [Stream
+admission](#stream-admission). Since 0.5.9, `request_body_timeout:` and
+`request_body_deadline:` apply to HTTP/2 resources and to Falcon's HTTP/1
+resource, where they bound the body's reads. Since 0.5.10,
+`response_body_timeout:` and `frame_write_timeout:` do too, and bound that
+resource's waiting writes. An
 application other than `Application` gets the request and response body bounds
 on every HTTP/2 request, and `request_body_deadline` on every request. Falcon's
 HTTP/1 resource keeps closing idle connections, has no keepalive, and answers a

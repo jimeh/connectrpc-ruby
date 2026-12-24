@@ -98,6 +98,20 @@ RSpec.describe "connectrpc-falcon upstream contract" do
       expect(writes.join).to eq("transfer-encoding: chunked\r\n\r\n2\r\nhe\r\n3\r\nllo\r\n0\r\n\r\n")
       expect(events.last(4)).to eq([[:write, "0\r\n\r\n"], :flush, [:close, nil], :returned])
     end
+
+    it "hands all output of a buffered stream to syswrite, which HTTP1Stream bounds" do
+      output = []
+      stream = Class.new(IO::Stream::Buffered) { define_method(:syswrite) { |buffer| output << buffer.dup } }
+                    .new(StringIO.new(+"input"))
+      stream.write("flush")
+      stream.flush
+      stream.write("x" * stream.minimum_write_size)
+      stream.write("read")
+      stream.read(1)
+      stream.write("close")
+      stream.close
+      expect(output).to eq(["flush", "x" * stream.minimum_write_size, "read", "close"])
+    end
   end
 
   describe "perturbed at require" do

@@ -336,10 +336,10 @@ RSpec.describe "Connect H1 adversarial wire lifecycle" do
         resource = session.instance_variable_get(:@resources).first
         writing = false
         resource.raw.setsockopt(Socket::SOL_SOCKET, Socket::SO_SNDBUF, 4096)
-        allow(resource.socket).to receive(:write).and_wrap_original do |write, *args|
+        allow(resource.socket).to receive(:wait_writable).and_wrap_original do |wait, *args|
           writing = true
           begin
-            write.call(*args)
+            wait.call(*args)
           ensure
             writing = false
           end

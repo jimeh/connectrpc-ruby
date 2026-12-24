@@ -649,6 +649,14 @@ TCP writes and waits for the rest of that budget without reading, like
 either phase. Failed or incomplete delivery gets no success grace. Late
 hygiene/grace failures preserve completed processing and delivery facts.
 
+Since 0.5.10, `frame_write_timeout` (default 60 seconds) ends a server stream
+whose client stops reading while the buffers between them are full. The
+handler's Context is cancelled, the call finishes `canceled`, and the connection
+is reset. `response_body_timeout` does not apply to server streams. Raise
+`frame_write_timeout`, or set it to nil, if consumers pause for longer. See
+[Response write timeout on
+HTTP/1.1](../gems/connectrpc-falcon/README.md#response-write-timeout-on-http11).
+
 A retiring connection is one that Falcon will not reuse and closes after the
 response. The request keeps its admission slot, and Falcon keeps ownership of
 the socket, until retirement finishes and the original processing task has been
