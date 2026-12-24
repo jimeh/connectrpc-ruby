@@ -6,7 +6,7 @@ name: Release
 # releases off. Then, for the connectrpc unit only, hyper_gems builds the nine
 # connectrpc-hyper archives in unprivileged jobs and installs and smokes each on
 # its native runner (hyper-gems.yml); publish runs only after every one of those
-# jobs succeeded, so the `release` approval comes after the build and test.
+# jobs succeeded. The merged release PR is the approval; nothing waits here.
 # publish never runs Docker: it checks the downloaded archives and smoke
 # evidence against the canonical candidate.
 # Re-run the failed publish job to reuse this run's tested archives, or dispatch
