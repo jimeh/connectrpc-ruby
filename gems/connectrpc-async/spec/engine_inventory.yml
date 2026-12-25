@@ -165,6 +165,14 @@ files:
     engine: any
     except:
       - { match: "cancels an attempt when close runs during its connecting publication", role: none, peer: none, engine: none }
+  deadline_pause_spec.rb:
+    role: none
+    peer: none
+    engine: none
+    except:
+      - { match: "over HTTP/2", role: both, peer: own, engine: any }
+      - { match: "through ThreadedTransport", role: both, peer: own, engine: any }
+      - { match: "HTTP/2", role: client, peer: raw, engine: any }
   deadline_spec.rb:
     role: both
     peer: own

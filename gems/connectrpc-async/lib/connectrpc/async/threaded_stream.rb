@@ -438,8 +438,10 @@ module ConnectRPC
       # cancellation allowance; nil bounds wait until a signal or interrupt. An
       # operation also ends once the scope took or abandoned the stream.
       def await_stream(stream, request, seq: nil, timeout: nil)
+        # Read before our clock, so a pause between the two cannot end the wait early.
+        left = request.deadline&.remaining
         now = Internal.now
-        sampled = now + request.deadline.remaining + Internal::CLEANUP_SECONDS if request.deadline
+        sampled = now + left + Internal::CLEANUP_SECONDS if left
         expires = now + timeout + Internal::CLEANUP_SECONDS if timeout
         lock = stream.engine.admission.lock
         lock.synchronize do
