@@ -254,6 +254,23 @@ RSpec.describe "Client waits bounded by the call's deadline" do
             end
           end
         end
+
+        it "keeps a stream operation's own timeout running through the pause while the owner is stalled" do
+          stub_const("ClockPause::LEFT", 0.5)
+          with_threaded_host do |transport, origin|
+            outcome = gate = nil
+            expect do
+              transport.open_stream(open_request(origin, mixed::WATCH, deadline)) do |exchange|
+                gate = hold_owner(transport)
+                deadline.pause_in(:await_stream)
+                outcome = deadline_outcome(deadline) { exchange.response_head(timeout: 0.05) }
+              end
+            end.to raise_error(ConnectRPC::Error)
+            expect(outcome).to match(["unavailable", be_positive])
+          ensure
+            gate&.push(true)
+          end
+        end
       end
     end
 
@@ -288,6 +305,41 @@ RSpec.describe "Client waits bounded by the call's deadline" do
       end
     end.to raise_error(ConnectRPC::Error)
     expect(finish_error.code).to eq("canceled")
+  end
+
+  # An exhausted enumerator raises StopIteration, which Kernel.loop would turn
+  # into the wait's result.
+  it "never takes a result for an unanswered HTTP/2 call from its clock's own error" do
+    with_raw_http2 do |transport, origin, _task, peer|
+      samples = [:response, "not an answer"].each.tap { |all| 2.times { all.next } }
+      raised = false
+      clock = lambda do
+        next 0.0 if raised || peer.headers_frames.empty?
+
+        raised = true
+        samples.next
+      end
+      expect { transport.call(request("#{origin}/held", deadline: ConnectRPC::Deadline.new(0.1, clock: clock))) }
+        .to raise_error(ConnectRPC::Error) { |error| expect(error.cause).to be_a(StopIteration) }
+      expect(peer.accepted).to eq(1)
+    end
+  end
+
+  # The owner thread follows the clock, but its caller gives up after one
+  # allowance, inside a reactor too.
+  { "a plain thread" => ->(&call) { call.call }, "an Async task" => ->(&call) { Sync(&call) } }.each do |label, run|
+    it "ends a ThreadedTransport call from #{label} by the cleanup allowance over a stopped clock" do
+      stub_const("ConnectRPC::Async::Internal::CLEANUP_SECONDS", 0.2)
+      host = threaded_host(server: silent_server.call)
+      origin = "http://127.0.0.1:#{host.peer.port}"
+      transport = threaded(origin: origin)
+      deadline = ClockPause::StoppedClock.new.deadline
+      outcome = run.call { deadline_outcome(deadline) { transport.call(lookup_request(origin, deadline: deadline)) } }
+      expect(outcome).to match(["deadline_exceeded", be_positive])
+    ensure
+      transport&.close(grace: 0)
+      host&.stop
+    end
   end
 
   describe "on a custom clock slower than real time" do
@@ -389,37 +441,45 @@ RSpec.describe "Client waits bounded by the call's deadline" do
     "a stopped clock" => -> { ClockPause::StoppedClock.new.deadline } }.each do |label, build|
     it "keeps unavailable for an HTTP/2 stream operation's own timeout before the deadline on #{label}" do
       deadline = build.call
+      elapsed = nil
       with_raw_http2 do |transport, origin|
         code, left = deadline_outcome(deadline) do
           transport.open_stream(open_request(origin, Struct.new(:path).new("/held"), deadline)) do |exchange|
+            started = AsyncHelpers::INTERNAL.now
             exchange.response_head(timeout: 0.05)
+          ensure
+            elapsed = AsyncHelpers::INTERNAL.now - started
           end
         end
         expect(code).to eq("unavailable")
         expect(left).to be_positive
+        expect(elapsed).to be >= 0.05
       end
     end
 
     it "keeps unavailable for an HTTP/1.1 stream operation's own timeout before the deadline on #{label}" do
       deadline = build.call
+      elapsed = nil
       with_raw_http1(peer: unanswered) do |transport, origin|
         code, left = deadline_outcome(deadline) do
           transport.open_stream(stream_request(origin, deadline: deadline)) do |exchange|
+            started = AsyncHelpers::INTERNAL.now
             exchange.read(1, timeout: 0.05)
+          ensure
+            elapsed = AsyncHelpers::INTERNAL.now - started
           end
         end
         expect(code).to eq("unavailable")
         expect(left).to be_positive
+        expect(elapsed).to be >= 0.05
       end
     end
   end
 
-  # The task fails between two parts of the wait that a stopped clock extends.
+  # The task fails between two parts of the extended wait.
   it "raises a joined task's own expiry once and unchanged when it lands as the wait is extended" do
     internal = AsyncHelpers::INTERNAL
     reactor do |task|
-      clock = ClockPause::StoppedClock.new
-      outgoing = request("http://127.0.0.1:1/", deadline: clock.deadline)
       failure = internal::Expired.new("the task's own")
       fail = Async::Promise.new
       joined = task.async(finished: false) do
@@ -428,9 +488,9 @@ RSpec.describe "Client waits bounded by the call's deadline" do
       end
       extensions = 0
       expect do
-        internal.wait(joined, internal.call_expiry(outgoing, nil)) do
+        internal.wait(joined, internal.now) do
           fail.resolve(nil) if (extensions += 1) == 3
-          internal.extend_expiry(outgoing, nil)
+          internal.now + 0.01
         end
       end.to raise_error(internal::Expired) { |error| expect(error).to equal(failure) }
       expect(extensions).to eq(3)

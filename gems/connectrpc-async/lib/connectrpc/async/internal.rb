@@ -157,7 +157,7 @@ module ConnectRPC
       def self.wait(task, expires = nil)
         return task.wait unless expires
 
-        loop do
+        while true # rubocop:disable Style/InfiniteLoop -- Kernel.loop would return an application clock's StopIteration as the result.
           remaining = expires - now
           if remaining <= 0
             later = yield if block_given?

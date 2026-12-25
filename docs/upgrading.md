@@ -69,7 +69,9 @@ The [changelog](../CHANGELOG.md) lists every change.
   `ConnectRPC::Deadline`. If that clock runs slowly or stops, for example in a
   test, the call waits for the response, a cancellation or another limit.
   Previously it ended with `unavailable` once the time that the deadline had left
-  had passed in real time. See [Deadlines](unary.md#deadlines).
+  had passed in real time. `ThreadedTransport` calls, and `PerCallTransport` calls
+  from a plain thread, still give up in real time, with `deadline_exceeded`. See
+  [Deadlines](unary.md#deadlines).
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an
   application's own `with_timeout`, or by the cancellation of its task. The
