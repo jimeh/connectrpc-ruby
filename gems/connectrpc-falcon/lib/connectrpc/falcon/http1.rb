@@ -1201,6 +1201,9 @@ module ConnectRPC
       # Signals the current processing and returns the escapes for
       # Teardown.finish, as the HTTP/2 resource does. Never yields itself.
       def cancel_processing
+        # A listener can make a child transient or move it away before the cancel
+        # of its parent.
+        cancel_relay.add(retirement_roots)
         source = @source
         escape = Teardown.capture { source&.cancel }
         escape ? [escape] : []
@@ -1445,6 +1448,8 @@ module ConnectRPC
       # A loop replaced while busy stays a root until retirement ends it.
       def retirement_roots = [*@tasks, @task, *@watch_loops&.map(&:task)].compact.uniq
 
+      def cancel_relay = @cancel_relay ||= CancelRelay.new
+
       def capture_retirement
         retirement_roots.each { |task| capture_task(task) }
         members = [*@retirement_members.keys, *@cancel_relay&.tasks]
@@ -1490,8 +1495,6 @@ module ConnectRPC
       end
 
       def retire
-        # A child can turn transient or move away before its parent's cancel.
-        @cancel_relay = CancelRelay.new(retirement_roots)
         # Failing raw TCP precedes any protocol, buffered stream or TLS
         # disposal.
         fail_raw
@@ -1516,7 +1519,7 @@ module ConnectRPC
             end
             covered
           end
-          @cancel_relay.add(retirement_roots)
+          cancel_relay.add(retirement_roots)
           roots.each do |task|
             next unless (interruption = Teardown.capture { cancel_root(task) })
 
@@ -1525,7 +1528,7 @@ module ConnectRPC
             # It can still skip forcing a deferred request.
             escapes.push(interruption, Teardown.capture { force_deferred(task) })
           end
-          escapes << Teardown.capture { @cancel_relay.follow }
+          escapes << Teardown.capture { cancel_relay.follow }
           # A join retains an interruption until its member has settled. A
           # join's own failure, such as joining the current task, still
           # escapes: retrying that member would never end.

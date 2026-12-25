@@ -2570,7 +2570,12 @@ module ConnectRPC
         # escapes are returned for the caller's Teardown.finish. Never yields
         # itself. A graceful drain never calls it; only its expiry into an
         # abort does.
-        def cancel_processing = @connection ? @connection.cancel_processing : []
+        def cancel_processing
+          # A listener can make a child transient or move it away before the
+          # cancel of its parent.
+          cancel_relay.add(owned_roots)
+          @connection ? @connection.cancel_processing : []
+        end
 
         # An interruptible caller raises an interruption at once and leaves
         # retirement to the cleanup task.
@@ -2793,6 +2798,8 @@ module ConnectRPC
            @task, *@connection&.output_tasks].compact.uniq
         end
 
+        def cancel_relay = @cancel_relay ||= CancelRelay.new
+
         def capture_retirement
           retirement_roots.each { |task| capture_task(task) }
           members = [*@retirement_members.keys, *@cancel_relay&.tasks]
@@ -2846,8 +2853,6 @@ module ConnectRPC
         end
 
         def retire(error)
-          # A child can turn transient or move away before its parent's cancel.
-          @cancel_relay = CancelRelay.new(owned_roots)
           # Failing raw TCP precedes any protocol, buffered stream or TLS
           # disposal.
           fail_raw
@@ -2875,7 +2880,7 @@ module ConnectRPC
               end
               covered
             end
-            @cancel_relay.add(owned_roots)
+            cancel_relay.add(owned_roots)
             roots.each do |task|
               next unless (interruption = Internal::Teardown.capture { cancel_root(task) })
 
@@ -2887,7 +2892,7 @@ module ConnectRPC
             # An ancestor's cascade can leave the registered frame writer with
             # only a deferred request. Logical coverage is not forced delivery.
             writers.each { |writer| escapes << Internal::Teardown.capture { force_deferred(writer) } }
-            escapes << Internal::Teardown.capture { @cancel_relay.follow }
+            escapes << Internal::Teardown.capture { cancel_relay.follow }
             # A join retains an interruption until its member has settled. A
             # join's own failure, such as joining the current task, still
             # escapes: retrying that member would never end.

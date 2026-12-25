@@ -579,19 +579,26 @@ into one of three tiers, and internal gems follow the train:
    not drive would not fail at boot.
 
    `Internal::CancelRelay`, which passes a retirement's cancels on below tasks
-   that do not end with theirs, also wraps `Task#cancel` and `Task#async` on the
-   tasks that it follows. Hook rows match both exactly. Once a followed task has
-   ended, the relay passes its cancels on itself, in place of async. For a task
-   that still runs, it relies on async's cascade to call each child's public
-   `cancel`. A last check at require cancels a plain `Async::Node` tree, where the
-   cancel must reach the child's own `cancel` and skip a transient child. A shape
-   row pins that tasks inherit that `stop_children`. `upstream_contract_spec.rb`
-   pins the same for a running task, that the cancel of an ended task goes through
-   to its children, and that `Task#async` runs its block on a new child of the
-   receiver. A later async that cancelled the children of a task in another way,
-   on a path the check does not drive, would not fail at boot. The relay would not
-   see those cancels, so a child could get a second one, but none would be left
-   running.
+   that do not end with theirs, also wraps `Task#cancel`, `Task#async`,
+   `Task#transient=` and `Task#consume` on the tasks that it tracks. Hook rows
+   match all four exactly, and `Scheduler#push`, with which the relay starts its
+   own task without a yield. Once the caller has cancelled its tasks, one that
+   ends passes its cancel on itself, when async calls its `consume`. After its end,
+   further cancels go through the relay, in place of async. For a task that still
+   runs, the relay relies on async's cascade to call each child's public `cancel`.
+   Two last checks run at require. One cancels a plain `Async::Node` tree, where
+   the cancel must reach the child's own `cancel` and skip a transient child. A
+   shape row pins that tasks inherit that `stop_children`. The other cancels a task
+   that never ran, which must call its own `consume` once it has ended.
+   `upstream_contract_spec.rb` pins both for tasks that run, however they end, that
+   the cancel of an ended task goes through to its children, that the cancel of a
+   transient task clears its flag through `transient=`, and that `Task#async` runs
+   its block on a new child of the receiver. A later async that cancelled the
+   children of a task in another way, on a path the checks do not drive, would not
+   fail at boot. The relay would not see those cancels, so a child could get a
+   second one, but none would be left running. One that called `consume` at the end
+   of a task that never ran, but not of one that did, would leave children running,
+   and only the spec shows that.
 3. **Patch-pinned.** Everything else coupled to private internals keeps a
    patch-only `~> x.y.z` requirement, named with its reason in the gemspec
    comment:

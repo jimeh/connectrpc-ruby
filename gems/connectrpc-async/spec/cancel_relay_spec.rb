@@ -56,8 +56,8 @@ RSpec.describe "CancelRelay" do
     end
   end
 
-  # The root's cascade reaches the ended task after the filler. By then its
-  # watcher has seen it end without a cancel.
+  # The root's cascade reaches the ended task after the filler. By then that has
+  # ended without a cancel.
   it "leaves the children to a cascade that goes through a task that ended by itself" do
     with_tree(open: %i[filler]) do |task, tree|
       over = Async::Promise.new
@@ -83,8 +83,8 @@ RSpec.describe "CancelRelay" do
     end
   end
 
-  # Async cancels one child per turn of the reactor, and the relay's watchers
-  # start meanwhile.
+  # Async cancels one child per turn of the reactor, and the relay's own
+  # task starts meanwhile.
   it "waits for a cancel that is still on its way through an ended task" do
     with_tree do |task, tree|
       children = Array.new(12) { |index| :"child#{index}" }
@@ -181,6 +181,29 @@ RSpec.describe "CancelRelay" do
       tree.release(:child)
       expect_end(task, tree, :child)
       expect(tree.cancels(:child)).to eq(child: 1)
+    end
+  end
+
+  # Async's cascade comes at the end of the parent that a child has by then.
+  %i[cancel raise].each do |ending|
+    it "leaves a child to a task that it moved below, which has yet to end with a #{ending}" do
+      with_tree do |task, tree|
+        root = tree.start(:root, ending) { tree.start(:branch, :raise) { tree.start(:child) } }
+        expect_ready(task, tree)
+        branch, child = tree.tasks.values_at(:branch, :child)
+        both = relay.new([root, branch])
+        [root, branch].each(&:cancel)
+        both.follow
+        child.parent = root
+        tree.release(:branch)
+        expect_end(task, tree, :branch)
+        tree.release(:root)
+        expect_cancel(task, tree, :child)
+        wait_until(task, "the root's end") { !root.alive? }
+        tree.release(:child)
+        expect_end(task, tree, :child)
+        expect(tree.cancels(:child)).to eq(child: 1)
+      end
     end
   end
 
@@ -299,6 +322,37 @@ RSpec.describe "CancelRelay" do
     end
   end
 
+  # The relay passes a cancel on while the ended root still does. Neither may take
+  # the other's for an earlier one, which it would force.
+  it "lets every child of a root that raised finish the section in which it defers its cancel" do
+    with_tree(open: %i[root]) do |task, tree|
+      children = []
+      events = []
+      section = Async::Promise.new
+      root = tree.start(:root, :raise) do
+        6.times do
+          Async::Task.current.async(finished: false) do |child|
+            children << child
+            child.defer_cancel do
+              section.wait
+              events << :finished
+            end
+          end
+        end
+      end
+      expect_ready(task, tree)
+      wait_until(task, "the children") { children.size == 6 }
+      cancel_followed(root)
+      wait_until(task, "the deferred cancels") { children.all?(&:cancel_deferred?) }
+      10.times { task.yield }
+      expect(events).to eq([])
+      section.resolve(true)
+      wait_until(task, "the end of the children") { children.all? { |child| join.settled?(child) } }
+      expect(events).to eq([:finished] * 6)
+      expect(children).to all(be_cancelled)
+    end
+  end
+
   # Task.new escapes the `async` that the relay overrides.
   { cancel: "Async has cancelled", raise: "nobody has cancelled" }.each do |ending, state|
     it "gives one cancel to a child made with Task.new during the cleanup, which #{state}" do
@@ -343,17 +397,16 @@ RSpec.describe "CancelRelay" do
     end
   end
 
-  # The first interruption lands in the cancel and the second in `follow`.
+  # The interruption lands in the cancel. `follow` never yields, so the caller has
+  # ended before anything else runs.
   it "follows every task although its caller is interrupted and ends" do
     with_tree do |task, tree|
       root = tree.start(:root, :raise) { 3.times { |index| tree.start(:"child#{index}") } }
       expect_ready(task, tree)
       caller = task.async(finished: false) { cancel_followed(root) }
-      2.times do
-        expect(caller).to be_alive
-        Fiber.scheduler.raise(caller.fiber, Async::Cancel.new("interrupted"))
-      end
-      expect(caller.tap(&:wait)).to be_cancelled
+      expect(caller).to be_alive
+      Fiber.scheduler.raise(caller.fiber, Async::Cancel.new("interrupted"))
+      expect(caller).to be_cancelled
       tree.release(:root)
       children = Array.new(3) { |index| :"child#{index}" }
       children.each { |name| expect_cancel(task, tree, name) }
@@ -436,20 +489,147 @@ RSpec.describe "CancelRelay" do
     end
   end
 
+  # It is an ordinary child once the flag is cleared, and nobody has cancelled it.
+  it "cancels a transient child, and what is below it, that its parent's cleanup only makes ordinary" do
+    with_tree(open: %i[root]) do |task, tree|
+      root = task.async(finished: false) do
+        helper = tree.start(:helper, :raise, transient: true) { tree.start(:child) }
+        tree.wait(:root, :raise) { helper.transient = false }
+      end
+      expect_ready(task, tree, :root)
+      cancel_followed(root)
+      %i[helper child].each do |name|
+        expect_cancel(task, tree, name)
+        tree.release(name)
+        expect_end(task, tree, name)
+      end
+      expect(tree.cancels(:helper, :child).values).to eq([1, 1])
+    end
+  end
+
+  # The sibling keeps the root in the tree, so whoever joins the root joins the
+  # helper, too.
+  %i[raise cancel].each do |ending|
+    it "cancels a transient child that turns ordinary below a root that has ended by #{ending}" do
+      with_tree(open: %i[root]) do |task, tree|
+        root = tree.start(:root, ending) do
+          tree.start(:helper, :raise, transient: true) { tree.start(:child) }
+          tree.start(:sibling)
+        end
+        expect_ready(task, tree)
+        cancel_followed(root)
+        expect_cancel(task, tree, :sibling)
+        wait_until(task, "the root's fiber to end") { !root.alive? }
+        expect(tree.cancelled?(:helper)).to be(false)
+        tree.tasks.fetch(:helper).transient = false
+        %i[helper child].each do |name|
+          expect_cancel(task, tree, name)
+          tree.release(name)
+          expect_end(task, tree, name)
+        end
+        tree.release(:sibling)
+        expect_end(task, tree, :sibling)
+        expect(tree.cancels(:helper, :child, :sibling).values).to eq([1, 1, 1])
+      end
+    end
+  end
+
+  # Nothing waits for a helper that runs on, and nothing cancels it later.
+  it "ends while a transient child runs on, which then belongs to the application" do
+    with_tree(open: %i[root sibling]) do |task, tree|
+      holder = task.async(finished: false) do |current|
+        tree.start(:root, :raise) do
+          tree.start(:helper, :raise, transient: true) { tree.start(:child) }
+          tree.start(:sibling)
+        end
+        wait_until(current, "the tree") { tree.ready? }
+        cancel_followed(tree.tasks.fetch(:root))
+      end
+      wait_until(task, "the end of all but the helper") do
+        holder.finished? && task.children.to_a == [tree.tasks.fetch(:helper)]
+      end
+      helper = tree.tasks.fetch(:helper)
+      helper.transient = false
+      expect(tree.cancelled?(:helper)).to be(false)
+      helper.cancel
+      tree.release(:helper)
+      expect_end(task, tree, :helper)
+      wait_until(task, "the helper's fiber to end") { !helper.alive? }
+      expect(tree.cancels(:helper, :child)).to eq(helper: 1, child: 0)
+    end
+  end
+
+  # Nothing that the relay overrides sees the child start.
+  it "cancels a task made with Task.new below an ended one after the cancel went through it" do
+    with_tree do |task, tree|
+      middle = nil
+      root = tree.start(:root) do
+        middle = tree.start(:middle, nil) do
+          Async::Task.current.async(finished: false) do
+            tree.wait(:child, :raise) { Async::Task.new(middle, finished: false) { tree.wait(:late) }.run }
+          end
+        end
+      end
+      tree.release(:root)
+      expect_ready(task, tree, :child)
+      cancel_followed(root)
+      expect_cancel(task, tree, :child)
+      expect_end(task, tree, :root)
+      wait_until(task, "the late task") { tree.ready?(:late) }
+      tree.release(:child)
+      expect_cancel(task, tree, :late)
+      tree.release(:late)
+      expect_end(task, tree, :child, :late)
+      expect(tree.cancels(:child, :late).values).to eq([1, 1])
+    end
+  end
+
+  it "goes through a deep tree" do
+    reactor do |task|
+      chain = []
+      grow = lambda do |current|
+        chain << current
+        current.async(finished: false, &grow) if chain.size < 300
+        Async::Condition.new.wait
+      ensure
+        raise IOError, "cleanup"
+      end
+      root = task.async(finished: false, &grow)
+      wait_until(task, "the chain") { chain.size == 300 }
+      cancel_followed(root)
+      wait_until(task, "the end of the chain") { chain.all?(&:finished?) }
+      expect(chain).to all(be_failed)
+    ensure
+      chain.each { |link| link.cancel unless link.finished? }
+    end
+  end
+
   # Random trees whose tasks end early, start others from their cleanup, move
-  # away, defer their cancel, and end in any way.
+  # away, defer their cancel, are transient, stop their own transient children,
+  # and end in any way.
   describe "on random trees" do
-    counted = Struct.new(:task, :cancels)
+    counted = Struct.new(:task, :cancels, :above, :stopped) do
+      # Whether it is, or is below, a transient task that nobody has cancelled. The
+      # cancel of one that has ended leaves the flag.
+      def outside? = (task.transient? && !stopped) || !!above&.outside?
+
+      # Async cancels all children of a task that ends with its cancel, also one
+      # that this task has stopped itself.
+      def limit = stopped && above.task.cancelled? ? 2 : 1
+    end
 
     # rubocop:disable-next Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity -- one random choice per way to end
-    define_method(:plant) do |random, depth, log, outside|
+    define_method(:plant) do |random, depth, log, outside, above = nil|
       kids = depth.zero? ? 0 : random.rand(3)
-      early, late, moves, defers = [0.2, 0.25, 0.1, 0.1].map { |chance| random.rand < chance }
+      early, late, moves, defers, stops = [0.2, 0.25, 0.1, 0.1, 0.5].map { |chance| random.rand < chance }
       ending = %i[cancel cancel raise return].sample(random: random)
       turns = random.rand(3)
       lambda do |task|
-        log << (entry = counted.new(task, 0))
-        kids.times { task.async(finished: false, &plant(random, depth - 1, log, outside)) }
+        log << (entry = counted.new(task, 0, above))
+        kids.times do
+          transient = random.rand < 0.2
+          task.async(finished: false, transient: transient, &plant(random, depth - 1, log, outside, entry))
+        end
         next turns.times { task.yield } if early
 
         begin
@@ -458,7 +638,11 @@ RSpec.describe "CancelRelay" do
         rescue Async::Cancel => e
           entry.cancels += 1
           begin
-            task.async(finished: false, &plant(random, depth - 1, log, outside)) if late && depth.positive?
+            log.select { |other| stops && other.above.equal?(entry) && other.task.transient? }.each do |helper|
+              helper.stopped = true
+              helper.task.cancel
+            end
+            task.async(finished: false, &plant(random, depth - 1, log, outside, entry)) if late && depth.positive?
             turns.times { task.yield }
             task.parent = outside if moves
             turns.times { task.yield }
@@ -468,6 +652,13 @@ RSpec.describe "CancelRelay" do
           raise e if ending == :cancel
           raise IOError, "cleanup" if ending == :raise
         end
+      end
+    end
+
+    # Ends the transient tasks that run on, and those below them.
+    define_method(:stop_all) do |task, log|
+      wait_until(task, "the end of the transient tasks") do
+        log.map(&:task).reject { |found| join.settled?(found) }.each(&:cancel).empty?
       end
     end
 
@@ -485,13 +676,20 @@ RSpec.describe "CancelRelay" do
           root.run
           random.rand(3).times { task.yield }
           if seed.even?
-            first = log.reject { |entry| entry.task.equal?(root) || entry.task.finished? }.sample(random: random)
+            first = log.drop(1).reject { |entry| entry.outside? || entry.task.finished? }.sample(random: random)
             cancel_followed(first.task) if first
             random.rand(8).times { task.yield }
           end
           cancel_followed(root)
-          wait_until(task, "the end of tree #{seed}") { log.all? { |entry| join.settled?(entry.task) } }
-          log.none? { |entry| entry.cancels > (entry.equal?(first) ? 2 : 1) }
+          wait_until(task, "the end of tree #{seed}") do
+            log.all? { |entry| entry.outside? || join.settled?(entry.task) }
+          end
+          outcome = log.all? do |entry|
+            limit = entry.equal?(first) ? 2 : entry.limit
+            entry.cancels <= (entry.outside? ? 0 : limit)
+          end
+          stop_all(task, log)
+          outcome
         end
         expect(failed).to eq([])
       ensure

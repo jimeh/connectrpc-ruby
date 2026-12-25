@@ -191,20 +191,63 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
     end
   end
 
+  # The helper is an ordinary task once the handler has cancelled it.
+  %i[raise return].each do |ending|
+    it "end below a transient one that the handler cancels, whose own cleanup ends by #{ending}" do
+      helper = nil
+      plant = -> { helper = tree.start(:helper, ending, transient: true) { tree.start(:child) } }
+      with_handler(plant) do |task, state|
+        state[:on_cleanup] = lambda do
+          helper.cancel
+          raise TaskTree::Failure, "handler"
+        end
+        aborter = task.async(finished: false) { state.fetch(:resource).abort }
+        expect_one_cancel_each(task, :helper, :child)
+        join_retirement_tasks(task, aborter)
+        expect_retired(task, state.fetch(:resource))
+      end
+    end
+  end
+
+  # Async logs the failure of a task that nobody waits for. Retirement joins one
+  # task at a time, from the last.
+  describe "without a reader for their failures" do
+    let(:tree) { TaskTree.new(quiet: false) }
+
+    def reactor(&) = super(failures: TaskTree::Failure, &)
+
+    it "have them logged when the host closes without grace, except that of the one it waits for" do
+      failures = record_failures
+      with_handler(-> { %i[first second last].each { |name| tree.start(name, :raise) } }) do |task, state|
+        state.fetch(:gate).release
+        with_joins(state.fetch(:resource), :last) do |joins|
+          closing = task.async(finished: false) { state.fetch(:host).close(grace: 0) }
+          wait_until(task, "retirement to wait for the last") { joins.call }
+          expect_one_cancel_each(task, :first, :second, :last)
+          expect(task.with_timeout(2) { closing.wait }).to be(false)
+        end
+        expect(failures).to contain_exactly("first", "second")
+      end
+    end
+  end
+
   # Ways for a task to leave those that Async cancels below its parent.
   {
     "turns transient" => ->(child, _task) { child.transient = true },
     "moves away" => ->(child, task) { child.parent = task }
   }.each do |leaves, leave|
     # A listener runs when retirement signals the handlers, before it cancels them.
-    it "end when a child #{leaves} between the signal and the handler's cancel" do
-      with_handler(tree.method(:family)) do |task, state|
-        state.fetch(:gate).release
-        state.fetch(:context).on_cancel { leave.call(tree.tasks.fetch(:child), task) }
-        aborter = task.async(finished: false) { state.fetch(:resource).abort }
-        expect_one_cancel_each(task, :child, :grandchild)
-        join_retirement_tasks(task, aborter)
-        expect_retired(task, state.fetch(:resource))
+    # A session signals those of all its connections before it retires any.
+    %i[resource session].each do |owner|
+      it "end when a child #{leaves} between the signal and the handler's cancel, as the #{owner} aborts" do
+        with_handler(tree.method(:family)) do |task, state|
+          state.fetch(:gate).release
+          state.fetch(:context).on_cancel { leave.call(tree.tasks.fetch(:child), task) }
+          aborter = task.async(finished: false) { state.fetch(owner).abort }
+          expect_one_cancel_each(task, :child, :grandchild)
+          join_retirement_tasks(task, aborter)
+          expect_retired(task, state.fetch(:resource))
+        end
       end
     end
 
@@ -319,7 +362,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
       # Nothing cancels the task that sends the response here: it fails, and closes
       # the body.
       it "end when the response fails while its streaming body runs, whose cleanup raises" do
-        allow(Console).to receive(:warn)
+        failures = record_failures
         streaming = lambda do |stream|
           tree.family
           stream.write("sent")
@@ -332,7 +375,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
           body = Protocol::HTTP::Body::Streamable.response(request, &streaming)
           Protocol::HTTP::Response[200, {}, request.path == "/held" ? failing.new(body) : ["fresh"]]
         end
-        reactor do |task|
+        reactor(failures: TaskTree::Failure) do |task|
           host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, max_requests: 1).start
           client = keepalive_client(task, host.port)
           get(client, "/held")
@@ -340,6 +383,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
             tree.ready?(:call) && tree.settled?(:call, :child, :grandchild)
           end
           expect(tree.cancels(:call, :child, :grandchild)).to eq(call: 1, child: 1, grandchild: 1)
+          expect(failures).to eq(%w[call])
           ping_through(task, client, "released")
           fresh = get(client, "/fresh")
           wait_until(task, "a served request; resets #{client.wire.resets}") { client.wire.data_bytes[fresh] == 5 }
@@ -352,7 +396,6 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
     end
 
     it "end when the client resets the stream of a body whose cleanup raises, and free its request slot" do
-      allow(Console).to receive(:warn)
       fallback = lambda do |request|
         Protocol::HTTP::Response[200, {}, request.path == "/held" ? body : ["fresh"]]
       end
@@ -373,10 +416,37 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
       end
     end
 
+    # A failure is only logged if nobody waits for the task.
+    it "have their failures logged once when the client resets the stream" do
+      tree = TaskTree.new(%i[call child], quiet: false)
+      failures = record_failures
+      call = lambda do |stream|
+        tree.start(:child, :raise)
+        stream.write("sent")
+        tree.wait(:call, :raise)
+      end
+      fallback = lambda do |request|
+        Protocol::HTTP::Response[200, {}, Protocol::HTTP::Body::Streamable.response(request, &call)]
+      end
+      reactor(failures: TaskTree::Failure) do |task|
+        host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
+        client = keepalive_client(task, host.port)
+        held = get(client, "/held")
+        wait_until(task, "the body's tasks") { tree.ready?(:call, :child) }
+        raw_reset(client, held)
+        wait_until(task, "the end of both") { tree.settled?(:call, :child) }
+        ping_through(task, client, "released")
+        expect(failures).to contain_exactly("call", "child")
+      ensure
+        tree.stop
+        close_keepalive_client(client)
+        host&.close(grace: 0)
+      end
+    end
+
     # Retirement's cancel goes through the read and the child, which have ended.
     %i[raise cancel].product(%i[raise cancel]).each do |read, child|
       it "get one cancel from a reset and a disconnect, when the read and the child end by #{read} and #{child}" do
-        allow(Console).to receive(:warn)
         response = waiting_body(read, child)
         reactor do |task|
           fallback = ->(_request) { Protocol::HTTP::Response[200, {}, response] }

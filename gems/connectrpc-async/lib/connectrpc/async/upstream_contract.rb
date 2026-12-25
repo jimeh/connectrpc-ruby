@@ -131,12 +131,25 @@ module ConnectRPC
         private_constant :ListContract
 
         # CancelRelay learns which children Async has cancelled from their public
-        # `cancel`. The row pins that a task inherits the cascade checked here.
+        # `cancel`, and that a task has ended from its public `consume`.
         module CascadeContract
-          HOOKS = [["async", "Async::Task", :stop_children, :private, "(_ = ?, cause:, ...)", "Async::Node"]].freeze
+          HOOKS = [
+            # A task inherits the cascade checked here.
+            ["async", "Async::Task", :stop_children, :private, "(_ = ?, cause:, ...)", "Async::Node"],
+            # CancelRelay::Tracked wraps these on the tasks that it extends.
+            ["async", "Async::Task", :cancel, :public, "(_ = ?, cause: ?)", "Async::Task"],
+            ["async", "Async::Task", :async, :public, "(*, **, &)", "Async::Task"],
+            ["async", "Async::Task", :transient=, :public, "(_)", "Async::Node"],
+            ["async", "Async::Task", :consume, :public, "()", "Async::Node"],
+            # It takes any object with `alive?` and `transfer`, as Async::Cancel::Later.
+            ["async", "Async::Scheduler", :push, :public, "(_)", "Async::Scheduler"]
+          ].freeze
 
-          # Cancels a plain tree, which needs no reactor.
-          def self.failures
+          # Neither check needs a reactor.
+          def self.failures = [cascade, ending].compact
+
+          # Cancels a plain tree.
+          def self.cascade
             parent = ::Async::Node.new
             reached = []
             { "the child" => false, "the transient child" => true }.each do |name, transient|
@@ -144,13 +157,31 @@ module ConnectRPC
               child.define_singleton_method(:cancel) { |*, **| reached << name }
             end
             parent.cancel
-            return [] if reached == ["the child"]
+            return if reached == ["the child"]
 
             found = reached.empty? ? "no call" : "calls on #{reached.join(', ')}"
-            [UpstreamContract.failure("async", "Async::Node#cancel expected to call `cancel` on the child only, and " \
-                                               "not on the transient one, found #{found}")]
+            UpstreamContract.failure("async", "Async::Node#cancel expected to call `cancel` on the child only, and " \
+                                              "not on the transient one, found #{found}")
           rescue StandardError => e
-            [UpstreamContract.failure("async", "Async::Node#cancel raised #{e.class}: #{e.message}")]
+            UpstreamContract.failure("async", "Async::Node#cancel raised #{e.class}: #{e.message}")
+          end
+
+          # Cancels a task that has never run.
+          def self.ending
+            task = ::Async::Task.new(::Async::Node.new, finished: false) { nil }
+            states = []
+            task.define_singleton_method(:consume) do
+              states << (cancelled? && finished?)
+              super()
+            end
+            task.cancel
+            return if states.first
+
+            found = states.empty? ? "no call" : "a call before its end"
+            UpstreamContract.failure("async", "Async::Task#cancel expected to call `consume` once the task has " \
+                                              "ended, found #{found}")
+          rescue StandardError => e
+            UpstreamContract.failure("async", "Async::Task#cancel raised #{e.class}: #{e.message}")
           end
         end
         private_constant :CascadeContract
@@ -224,9 +255,6 @@ module ConnectRPC
           # UnflushedRefill skips the flush a refill starts with.
           ["io-stream", "IO::Stream::Buffered", :fill_read_buffer, :private, "(_ = ?)", "IO::Stream::Readable"],
           ["io-stream", "IO::Stream::Buffered", :flush, :public, "()", "IO::Stream::Writable"],
-          # CancelRelay::Tracked wraps both, on the tasks that it extends.
-          ["async", "Async::Task", :cancel, :public, "(_ = ?, cause: ?)", "Async::Task"],
-          ["async", "Async::Task", :async, :public, "(*, **, &)", "Async::Task"],
           *CascadeContract::HOOKS,
           *ListContract::HOOKS
         ].freeze

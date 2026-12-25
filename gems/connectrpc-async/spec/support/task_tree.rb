@@ -23,6 +23,18 @@ class TaskTree
       expect(tree.cancels(*names)).to eq(names.to_h { |name| [name, 1] })
     end
 
+    # Collects the failures of the tree's tasks that Async logs.
+    def record_failures
+      [].tap do |failures|
+        allow(Console).to receive(:warn).and_wrap_original do |warn, *arguments, **options|
+          next warn.call(*arguments, **options) unless options[:exception].is_a?(Failure)
+
+          expect(arguments.last).to eq("Task may have ended with unhandled exception.")
+          failures << options[:exception].message
+        end
+      end
+    end
+
     def expect_retired(task, resource)
       wait_until(task, "retirement") { retirement_complete?(resource) }
       expect(resource.raw).to be_closed
@@ -31,17 +43,19 @@ class TaskTree
 
   attr_reader :tasks
 
-  def initialize(names = [])
+  # Async logs the failure of a task that nobody waits for only if `quiet` is off.
+  def initialize(names = [], quiet: true)
     @tasks = {}
+    @options = quiet ? { finished: false } : {}
     @gates = Hash.new { |gates, name| gates[name] = RetirementHelpers::CleanupGate.new }
     @open = names
   end
 
   # Starts a task that runs the block, if any, and then waits, or ends at once if
   # `ending` is nil. It can return before that; see `ready?`.
-  def start(name, ending = :cancel, parent: Async::Task.current)
+  def start(name, ending = :cancel, parent: Async::Task.current, **)
     @tasks[name] = nil
-    parent.async(finished: false) do
+    parent.async(**@options, **) do
       yield if block_given?
       ending ? wait(name, ending) : add(name)
     end

@@ -416,6 +416,9 @@ module ConnectRPC
       def relay(interruption)
         forced = ::Async::Task.current.cancel_deferred?
         pending = @owner.cancel_deferred?
+        # A callback that raises ends the task without its cancel, which Async
+        # would then not pass on to the tasks below it.
+        CancelRelay.new([@owner]).release
         @owner.cancel(cause: interruption)
         return if pending || !@owner.cancel_deferred?
         return interruption unless forced

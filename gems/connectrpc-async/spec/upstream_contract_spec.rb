@@ -474,6 +474,45 @@ RSpec.describe "connectrpc-async upstream contract" do
       end
     end
 
+    { "returns" => :completed, "raises" => :failed, "is cancelled" => :cancelled }.each do |ending, status|
+      it "async calls the public consume of a task that #{ending} once its fiber is gone and its cascade over" do
+        reactor do |task|
+          child = nil
+          finish = Async::Promise.new
+          parent = task.async(finished: false) do |current|
+            child = current.async(finished: false) { Async::Condition.new.wait }
+            finish.wait
+            raise IOError, "ended" if status == :failed
+          end
+          wait_until(task, "the child") { child }
+          record_cancels(calls = [], child: child)
+          parent.define_singleton_method(:consume) do
+            calls << self.status unless alive?
+            super()
+          end
+          status == :cancelled ? parent.cancel : finish.resolve(true)
+          wait_until(task, "the parent's end") { parent.status == status && !parent.alive? }
+          expect(calls).to eq(status == :cancelled ? %i[child cancelled] : [status])
+        ensure
+          child&.cancel
+        end
+      end
+    end
+
+    it "async clears the flag of a transient task that it cancels through the public writer" do
+      reactor do |task|
+        helper = task.async(transient: true) { Async::Condition.new.wait }
+        values = []
+        helper.define_singleton_method(:transient=) do |value|
+          values << value
+          super(value)
+        end
+        helper.cancel
+        wait_until(task, "the helper's end") { helper.cancelled? }
+        expect(values).to eq([false])
+      end
+    end
+
     it "async starts the block of Task#async on a new child of its receiver" do
       reactor do |task|
         found = nil
@@ -704,6 +743,16 @@ RSpec.describe "connectrpc-async upstream contract" do
           "async #{Async::VERSION}: Async::Node#cancel expected to call `cancel` on the child only, and not on " \
           "the transient one, found #{found}"
         )
+      end
+    end
+
+    { "no longer calls consume at the end of a task" => ["@fiber = @block = nil", "no call"],
+      "calls consume before the task has ended" => ["consume; @fiber = @block = nil", "a call before its end"] }
+      .each do |change, (ending, found)|
+      it "fails require by name when async #{change}" do
+        output = require_async("Async::Task.class_eval { private def finish! = (#{ending}) }")
+        expect_async_error(output, "async #{Async::VERSION}: Async::Task#cancel expected to call `consume` once the " \
+                                   "task has ended, found #{found}")
       end
     end
 

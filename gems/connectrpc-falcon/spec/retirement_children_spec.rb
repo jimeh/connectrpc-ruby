@@ -18,16 +18,16 @@ RSpec.describe "The tasks below a Falcon handler whose cleanup raises" do
     tree.wait(:handler, :raise)
   end
 
-  # Closes the host once the handler and its children wait, with a grace that
-  # they outlast.
+  # Closes the host once the handler and its children wait, by default with a
+  # grace that they outlast.
   def expect_closed(task, host)
     names = %i[handler child grandchild]
     wait_until(task, "the handler and its children") { tree.ready?(*names) }
     session = host.instance_variable_get(:@session)
     resource = session.instance_variable_get(:@resources).first
-    closing = task.async(finished: false) { host.close(grace: 0.05) }
+    closing = task.async(finished: false) { block_given? ? yield : host.close(grace: 0.05) }
     expect_one_cancel_each(task, *names)
-    expect(task.with_timeout(2) { closing.wait }).to be(false)
+    expect(task.with_timeout(2) { closing.wait }).to be(block_given? ? session : false)
     expect_retired(task, resource)
     expect(session.instance_variable_get(:@state)).to eq(:closed)
   end
@@ -44,18 +44,21 @@ RSpec.describe "The tasks below a Falcon handler whose cleanup raises" do
     end
   end
 
-  # A listener runs when retirement signals the handler, before it cancels it.
-  it "end when a child turns transient between the signal and the cancel of an HTTP/1.1 handler" do
-    reactor do |task|
-      echo = lambda do |_message, context|
-        context.on_cancel { tree.tasks.fetch(:child).transient = true }
-        handle
-      end
-      with_host(server(echo: echo), false) do |host, peer|
-        peer.write(request_head(AsyncHelpers::ECHO::ECHO, :fixed, length: 0, media: "application/proto"))
-        expect_closed(task, host)
-      ensure
-        tree.stop
+  # A listener runs when retirement signals the handler, before it cancels it. An
+  # abort signals the handlers of all connections before it retires any.
+  { "a close" => nil, "an abort" => :abort }.each do |ending, abort|
+    it "end when a child turns transient between the signal and the cancel of an HTTP/1.1 handler, on #{ending}" do
+      reactor do |task|
+        echo = lambda do |_message, context|
+          context.on_cancel { tree.tasks.fetch(:child).transient = true }
+          handle
+        end
+        with_host(server(echo: echo), false) do |host, peer|
+          peer.write(request_head(AsyncHelpers::ECHO::ECHO, :fixed, length: 0, media: "application/proto"))
+          expect_closed(task, host, &(host.method(abort) if abort))
+        ensure
+          tree.stop
+        end
       end
     end
   end
@@ -107,6 +110,36 @@ RSpec.describe "The tasks below a Falcon handler whose cleanup raises" do
   end
 
   describe "over HTTP/2" do
+    # A body whose read failed closes before its stream is reset, so the client can
+    # still do that while a completion callback runs.
+    it "end when the client resets the stream during a completion callback that raises" do
+      failing = Enumerator.new do |chunks|
+        chunks << "sent"
+        raise IOError, "read"
+      end
+      app = lambda do |env|
+        env["rack.response_finished"] << ->(*) { handle }
+        [200, {}, failing]
+      end
+      reactor do |task|
+        falcon(rack_app: app) do |host, origin|
+          raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
+          client = Async::HTTP::Protocol::HTTP2.client(raw)
+          request = Protocol::HTTP::Request["GET", "/", {}, nil, scheme: "http", authority: "localhost"]
+          response = client.call(request)
+          wait_until(task, "the callback") { tree.ready?(:handler, :child, :grandchild) }
+          response.stream.send_reset_stream(Protocol::HTTP2::Error::CANCEL)
+          expect_one_cancel_each(task, :handler, :child, :grandchild)
+          resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
+          expect(resource.raw).not_to be_closed
+        ensure
+          tree.stop
+          client&.close
+          AsyncHelpers::INTERNAL.raw_close(raw) if raw
+        end
+      end
+    end
+
     it "end once the grace of a close expires" do
       reactor do |task|
         falcon(rack_app: ->(_env) { handle }) do |host, origin|

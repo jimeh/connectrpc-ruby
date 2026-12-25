@@ -8,24 +8,20 @@ module ConnectRPC
       # whose cleanup raises, or that swallows the cancel, leaves its children
       # running.
       #
-      # A second cancel would interrupt a task's cleanup, so each task gets one,
-      # and one more only to force a cancel that it still defers. How a task
-      # ended does not tell whether Async reached its children, so each tracked
-      # task records its own cancels: Async's cascade calls each child's public
-      # `cancel`, which Tracked overrides. The record stays with the task, where
-      # a later relay finds it, as when a connection retires after its client
-      # reset a stream.
+      # A task has to be tracked before its cancel. From then on it records its
+      # own cancels, as Async's cascade calls each child's public `cancel`. From
+      # `follow` on, which comes after all cancels of the caller, a task that has
+      # ended cancels the children that no cancel has reached. A second cancel
+      # would interrupt a child's cleanup, so each gets one, and one more only to
+      # force a cancel that it still defers. Async itself does not check that: the
+      # children of a task that ends with its cancel get one from it, also after
+      # one from the application.
       #
-      # A task has to be tracked before its cancel. From `follow` on, a watcher
-      # waits for each task to end and cancels the children that no cancel has
-      # reached. Async does not log the failure of a task that has a watcher by
-      # then, as it does for one that nobody waits for.
+      # A child that is transient when it is first seen is left alone for as long
+      # as it stays that. A cancel by the application clears the flag. A child that
+      # turned transient or moved away before its parent was tracked is left alone,
+      # too.
       class CancelRelay
-        # Marks a child that was transient when it was first seen. It belongs to
-        # nobody here, also once a cancel by the application has cleared the flag.
-        module Outsider; end
-        private_constant :Outsider
-
         # Extends a tracked task.
         module Tracked
           attr_accessor :connectrpc_cancel_member
@@ -36,18 +32,38 @@ module ConnectRPC
             connectrpc_cancel_member.cancelling
             return super unless connectrpc_cancel_member.settled?
 
-            connectrpc_cancel_member.pass_through(cause)
+            interruption = connectrpc_cancel_member.pass_through(cause)
+            raise interruption if interruption
           end
 
           def async(*, **options, &block)
-            return super unless block
+            return super if !block || connectrpc_cancel_member.outside?
 
             child = super do |task, *rest|
               connectrpc_cancel_member.adopt(task)
               block.call(task, *rest)
             end
-            connectrpc_cancel_member.started(child)
+            connectrpc_cancel_member.cancel_late(child)
             child
+          end
+
+          # Async's cancel of a transient task clears the flag here, too.
+          def transient=(value)
+            super
+            connectrpc_cancel_member.enter unless value
+          end
+
+          # Async calls it when the task has ended, with its fiber gone and its own
+          # cascade over, and again each time that a child is removed. It can hand
+          # the children to another parent.
+          def consume
+            return super unless connectrpc_cancel_member.ending?
+
+            connectrpc_cancel_member.children
+            super
+            interruption = connectrpc_cancel_member.finish
+            # A task that ends by itself has nobody left to interrupt.
+            raise interruption if interruption && ::Async::Task.current?
           end
         end
 
@@ -56,37 +72,43 @@ module ConnectRPC
         # transient.
         class Member
           attr_reader :task
-          attr_accessor :relay
 
-          # Returns the member of `task`, which `relay` tracks from now on unless
-          # another one still does.
-          def self.track(task, relay, cancelled: false)
-            if task.is_a?(Tracked)
-              member = task.connectrpc_cancel_member
-              member.relay = relay if member.relay.over?
-              return member
-            end
-
-            member = new(task, relay, cancelled)
-            task.extend(Tracked)
-            task.connectrpc_cancel_member = member
-            member.children
-            member
+          # The member of `task`, which is tracked from now on, as is all below it.
+          # It can be transient itself.
+          def self.track(task)
+            member = task.is_a?(Tracked) ? task.connectrpc_cancel_member : new(task)
+            member.tap(&:join)
           end
 
-          def initialize(task, relay, cancelled)
+          def initialize(task, cancelled: false)
             @task = task
-            @relay = relay
             @cancelled = cancelled
+            @outside = task.transient?
+            @finished = ended?
             @children = {}.compare_by_identity
+            task.extend(Tracked)
+            task.connectrpc_cancel_member = self
           end
 
           def cancelled? = @cancelled
+          def outside? = @outside
           def settled? = CompletionJoin.settled?(@task)
 
           # Whether the task has settled, and its fiber has cancelled the children
           # if it does so.
           def ended? = settled? && !@task.alive?
+
+          # Whether the task has ended and `finish` is due.
+          def ending? = !@finished && !@outside && ended?
+
+          def join
+            @outside = false
+            children
+          end
+
+          # Lets the task pass its cancel on once it has ended, as all that is
+          # found below it.
+          def release = @released = true
 
           # Called before each cancel of the task. It remembers the children made
           # with Task.new, too, which `async` never saw.
@@ -96,124 +118,148 @@ module ConnectRPC
             @cancelled = true
           end
 
-          # The members of all children seen until now. A child made with Task.new
-          # that is first seen after the task ended with its cancel has got one
-          # from Async, unless it is newer than that.
+          # The members of all children seen until now. What is below a new one is
+          # tracked as well, without recursion, as a tree can be deep.
           def children
-            reached = @cancelled && !@passed && @task.cancelled?
-            @task.children&.each { |child| adopt(child, cancelled: reached) }
+            found = scan
+            while (member = found.pop)
+              found.concat(member.scan)
+            end
             @children.keys
           end
 
-          # Called on a new child before the application's block, and for each
-          # child found later.
+          # Called on a new child before the application's block, and for each child
+          # found later. Returns the child's member if it was not tracked before.
           def adopt(child, cancelled: false)
-            return if child.is_a?(Outsider)
-            return child.extend(Outsider) if child.transient? && !child.is_a?(Tracked)
+            known = child.is_a?(Tracked)
+            member = known ? child.connectrpc_cancel_member : Member.new(child, cancelled: cancelled)
+            return if member.still_outside?
 
-            @children[Member.track(child, @relay, cancelled: cancelled)] = true
+            member.release if @released
+            @children[member] = true
+            member unless known
           end
 
-          # Nobody else cancels a child that starts below a task whose cancel is over.
-          def started(task)
-            return unless task.is_a?(Tracked)
+          # Nobody else cancels a child that comes below a task whose cancel is over.
+          def cancel_late(child)
+            return unless @released && @cancelled && ended? && child.is_a?(Tracked)
 
-            child = task.connectrpc_cancel_member
-            CancelRelay.follow(task) { task.cancel } if @cancelled && ended? && !child.cancelled?
-          ensure
-            child&.watch
+            member = child.connectrpc_cancel_member
+            child.cancel(true, cause: nil) unless member.outside? || member.cancelled?
           end
 
-          # Passes a cancel of this settled task on, through children that have
-          # settled, too. An interruption of the caller comes after the delivery,
-          # so it is raised once every child has its cancel.
-          def pass_through(cause)
-            interruption = deliver_below(cause, {}.compare_by_identity)
-            raise interruption if interruption
+          # The task is no longer transient. If it is still below a tracked task,
+          # it belongs there from now on, with its children.
+          def enter
+            return unless @outside && (parent = @task.parent).is_a?(Tracked)
+
+            parent.connectrpc_cancel_member.adopt(@task)
+            children
+            parent.connectrpc_cancel_member.cancel_late(@task)
           end
 
-          # Has the task watched, unless that is over: its children get the cancel
-          # that it leaves out.
-          def watch
-            return if @watched || (ended? && (@passed || !@cancelled)) || !@relay.following?
-
-            @watched = true
-            @relay.start do
-              await
-              @watched = false
-              pass_on
-            end
+          # Called once, when the task has ended.
+          def finish
+            @finished = true
+            @ended&.signal
+            pass_on if @released
           end
 
           # Gives the children the cancel that this ended task got, if any. If it
-          # ended with that, Async has passed it on, except to those that were no
-          # longer among its children or had turned transient. Called again, it goes
-          # to those made with Task.new since.
+          # ended with that, Async has passed it on, except to those that had moved
+          # away or turned transient. Called again, it goes to those that came
+          # since. Returns the first interruption of the caller.
           def pass_on
-            return unless @cancelled
+            return unless @cancelled && ended?
             return pass_through(nil) unless @passed || @task.cancelled?
 
-            members = children
             @passed = true
-            members.each do |child|
-              child.task.cancel unless child.cancelled?
-              child.watch
-            end
+            children.filter_map { |child| child.deliver(nil) if child.due? }.first
           end
 
-          def await
-            begin
-              @task.wait
-            rescue Exception # rubocop:disable Lint/RescueException -- the task's own end, unless it still runs
-              raise unless settled?
+          # Passes a cancel of this settled task on, through children that have
+          # settled, too. It goes to those that got none, unless their parent's
+          # fiber is still about to cancel them, and to those that defer one from
+          # before, which forces it. Returns the first interruption of the caller.
+          def pass_through(cause)
+            interruption = nil
+            seen = {}.compare_by_identity
+            pending = [[self, nil, false]]
+            while (member, parent, forced = pending.pop)
+              if !member.settled?
+                due = member.cancelled? ? forced && member.deferring? : parent.ended? && member.due?
+                interruption = [interruption, member.deliver(cause)].compact.first if due
+              elsif !seen.key?(member)
+                seen[member] = true
+                pending.concat(member.passing.reverse.map { |child| [child, member, child.deferring?] })
+              end
             end
-            ::Async::Task.current.yield until ended?
+            # As Async does. It removes a task whose last child moved away.
+            seen.keys.reverse_each { |member| member.task.consume }
+            interruption
+          end
+
+          # Waits until the task has ended, but not on its promise: Async logs the
+          # failure of a task only if nobody does that.
+          def await
+            (@ended ||= ::Async::Condition.new).wait until ended?
           end
 
           def forget = @children.clear
 
           protected
 
-          # The cancel goes to children that got none, unless this task's fiber is
-          # still about to cancel them, and to those that defer theirs, which
-          # forces it. Returns the first interruption of the caller.
-          def deliver_below(cause, seen)
-            members = children
-            seen[self] = @cancelled = true
+          # Remembers the children that the task has now. One made with Task.new
+          # that is first seen when the task has just ended with its cancel has got
+          # one from Async.
+          def scan
+            reached = @cancelled && !@finished && @task.cancelled?
+            @task.children.to_a.filter_map { |child| adopt(child, cancelled: reached && !child.transient?) }
+          end
+
+          # Whether the task is still as transient as when it was first seen.
+          def still_outside? = @outside &&= @task.transient?
+
+          def passing
+            found = children
+            @cancelled = true
             @passed = ended?
-            interruptions = members.map do |child|
-              if child.settled?
-                child.deliver_below(cause, seen) unless seen.key?(child)
-              elsif child.due?(self)
-                child.deliver(cause)
-              end
-            end
-            # As Async does. It removes a task whose last child moved away.
-            @task.consume
-            interruptions.compact.first
+            found
           end
 
-          def due?(parent) = @cancelled ? !@forced && @task.cancel_deferred? : parent.ended?
+          # Whether the task still needs a cancel. A parent that it has moved to can
+          # be about to give it one: at its end, as it got a cancel itself.
+          def due?
+            parent = @task.parent
+            !@cancelled && !(parent.is_a?(Tracked) && parent.connectrpc_cancel_member.unwinding?)
+          end
 
+          def unwinding? = @released && @cancelled && !@outside && !ended?
+
+          # Whether the task still defers its one cancel.
+          def deferring? = !@forced && @cancelled && @task.cancel_deferred?
+
+          # An interruption of the caller comes after the delivery, so it is raised
+          # once every child has its cancel.
           def deliver(cause)
-            [interruption { @task.cancel(true, cause: cause) }, interruption { watch }].compact.first
-          end
-
-          private
-
-          def interruption
-            yield
+            @task.cancel(true, cause: cause)
             nil
           rescue Exception => e # rubocop:disable Lint/RescueException -- raised once every child has its cancel
             e
           end
         end
-        private_constant :Tracked, :Member
 
-        # Runs the block, which cancels `task`, and follows it. A finished task
-        # needs no relay, and one that a relay tracks already needs no other.
+        # Runs a new task on the reactor's next turn. `Task#run` would let other
+        # tasks go first, and a caller can still have a cancel to time.
+        Start = Struct.new(:task) do
+          def alive? = true
+          def transfer = (task.run unless task.finished?)
+        end
+        private_constant :Tracked, :Member, :Start
+
+        # Runs the block, which cancels `task`, and follows it.
         def self.follow(task)
-          return yield if task.finished? || (task.is_a?(Tracked) && !task.connectrpc_cancel_member.relay.over?)
+          return yield if task.finished?
 
           relay = new([task])
           begin
@@ -224,36 +270,32 @@ module ConnectRPC
         end
 
         # Never yields.
-        def initialize(tasks)
+        def initialize(tasks = [])
           @roots = {}.compare_by_identity
-          @over = false
           add(tasks)
         end
 
         def add(tasks)
-          tasks.each { |task| @roots[Member.track(task, self)] = true }
+          tasks.each { |task| @roots[Member.track(task)] = true }
         end
 
         # Every task seen until now, wherever it is.
         def tasks = members.map(&:task)
 
-        # Called once the roots are cancelled. One transient task starts and
-        # outlives all watchers, so neither an interruption nor the end of the
-        # caller leaves a task without one.
+        # Lets the tasks pass their cancels on when they end. Never yields.
+        def release = members.each(&:release)
+
+        # Called once the roots are cancelled, and never yields either. One
+        # transient task does what is left, which neither an interruption nor the
+        # end of the caller stops: it passes on the cancels of the tasks that have
+        # ended by now, and later those to what came below an ended task in another
+        # way than through `async`.
         def follow
-          return finish if members.all?(&:ended?)
+          return forget if release.all?(&:ended?)
 
-          @over = false
-          @follower = ::Async::Task.new(::Async::Task.current, transient: true, finished: false) { run }
-          @follower.run
+          follower = ::Async::Task.new(::Async::Task.current, transient: true, finished: false) { run }
+          Fiber.scheduler.push(Start.new(follower))
         end
-
-        # The rest is for Member.
-
-        # Whether every task has ended, so that a later one needs another relay.
-        def over? = @over
-        def following? = !!@follower && !@over
-        def start(&) = ::Async::Task.new(@follower, transient: true, finished: false, &).run
 
         private
 
@@ -275,20 +317,14 @@ module ConnectRPC
           finished = @roots.keys.select { |root| root.task.finished? && !root.cancelled? }
           finished.each { |root| root.task.cancel }
           until (found = members).all?(&:ended?)
-            found.each do |member|
-              member.relay = self
-              member.ended? ? member.pass_on : member.watch
-            end
+            found.each(&:release).each(&:pass_on)
             found.each(&:await)
           end
-          finish
+          forget
         end
 
         # A task that the application still holds need not keep the others.
-        def finish
-          members.each(&:forget)
-          @over = true
-        end
+        def forget = members.each(&:forget)
       end
       private_constant :CancelRelay
     end
