@@ -2161,15 +2161,22 @@ tasks of its caller.
 
 A task gets this cancel once the task above it has ended. A cleanup that waits for
 a child must therefore cancel the child first. Otherwise each waits for the other,
-and the join has no limit, as with a child that ignores its cancel.
+and the join has no limit, as with a child that ignores its cancel. Only the `call`
+of a streaming body over HTTP/2 usually gets a second cancel when its connection
+ends, which interrupts such a wait, as before 0.5.10.
 
-A task below a handler or body gets one cancel for this, also if its stream and
-then its connection ends, so its cleanup is not interrupted. A second one only
-forces a cancel that the task still defers. Async itself cancels every child of a
-task that ends with its own cancel, though, also one that was cancelled before by
-the application, or before it moved below that task. A child that was transient
-from the start is neither cancelled nor joined, unless the application cancels it
-or clears its flag: from then on it is a child like any other.
+The library adds this cancel only for a task that has had none, so it interrupts no
+cleanup by itself. Async can still cancel a task again, as before 0.5.10. It cancels
+every child of a task that ends with its own cancel, also one that the application
+has cancelled. When a stream is reset and its connection then ends, the second
+cancel can also reach the tasks below a response body that still clean up. A second
+cancel also cuts short the section in which a task defers the first.
+
+A child that was transient from the start is neither cancelled nor joined, unless
+the application cancels it or clears its flag: from then on it is a child like any
+other. To let a job outlive its connection, start it as transient or below a task of
+your own. Once the connection is ending, it is too late to turn a child transient or
+to move it away: the child is still cancelled and joined.
 
 These joins require cooperative tasks, which yield to the scheduler, and a live
 application reactor. A handler or native operation that never yields can delay

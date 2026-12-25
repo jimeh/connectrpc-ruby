@@ -3,7 +3,7 @@
 require_relative "support/task_tree"
 
 # Async cancels the children of a task only if that task ends with its cancel.
-# The relay does it however the task ends, and gives no task a second cancel.
+# The relay does it however the task ends, and only gives a task its first cancel.
 RSpec.describe "CancelRelay" do
   relay = AsyncHelpers::INTERNAL.const_get(:CancelRelay)
   join = AsyncHelpers::INTERNAL.const_get(:CompletionJoin)
@@ -234,10 +234,12 @@ RSpec.describe "CancelRelay" do
     end
   end
 
-  # The later cancel goes through the tasks that have ended, to a grandchild that
-  # the first relay or Async has cancelled.
-  %i[raise cancel].product(%i[raise cancel]).each do |output, child|
-    it "leaves a cancelled grandchild alone when another relay comes later, its parents ended by #{output}, #{child}" do
+  # As when a stream is reset and its connection then retires. The later cancel goes
+  # through the tasks that have ended, and is the grandchild's second only if Async
+  # alone would have given it two.
+  { %i[raise raise] => 1, %i[raise cancel] => 1, %i[cancel raise] => 1, %i[cancel cancel] => 2 }
+    .each do |(output, child), cancels|
+    it "leaves a grandchild #{cancels} of the cancels of two relays, its parents ended by #{output} and #{child}" do
       with_tree do |task, tree|
         root = tree.start(:root) do
           tree.start(:output, output) { tree.start(:child, child) { tree.start(:grandchild) } }
@@ -247,40 +249,51 @@ RSpec.describe "CancelRelay" do
         %i[output child].each do |name|
           expect_cancel(task, tree, name)
           tree.release(name)
+          expect_end(task, tree, name)
         end
         expect_cancel(task, tree, :grandchild)
         cancel_followed(root)
         tree.release(:root)
         wait_until(task, "the end of the root's cascade") { !root.alive? }
-        tree.tasks.fetch(:output).cancel
         tree.release(:grandchild)
         expect_end(task, tree, :grandchild)
-        expect(tree.cancels(:root, :output, :child, :grandchild).values).to eq([1, 1, 1, 1])
+        expect(tree.cancels(:root, :output, :child, :grandchild).values).to eq([1, 1, 1, cancels])
       end
     end
   end
 
-  # Async cancels one child per turn of the reactor. The second cancel comes
-  # between two of them, when the task has settled and its fiber still runs.
-  it "cancels each child once when another cancel comes while Async goes through them" do
+  # The relay's cancel counts for one of Async, not for one of the application.
+  it "holds back no cancel by the application after its own" do
     with_tree(open: %i[root]) do |task, tree|
-      children = Array.new(12) { |index| :"child#{index}" }
-      root = tree.start(:root) { children.each { |name| tree.start(name) } }
+      root = tree.start(:root, :raise) { tree.start(:child) }
       expect_ready(task, tree)
       cancel_followed(root)
-      expect_cancel(task, tree, children.first)
-      expect([root.cancelled?, root.alive?, tree.cancelled?(children.last)]).to eq([true, true, false])
-      root.cancel
-      children.each { |name| expect_cancel(task, tree, name) }
-      wait_until(task, "the cascade's end") { !root.alive? }
-      tree.release(*children)
-      expect_end(task, tree, *children)
-      expect(tree.cancels(*children).values).to all(eq(1))
+      expect_cancel(task, tree, :child)
+      tree.tasks.fetch(:child).cancel
+      expect(tree.cancels(:child)).to eq(child: 2)
+      tree.release(:child)
+      expect_end(task, tree, :child)
     end
   end
 
-  # As Async's own cascade does.
-  it "forces a cancel that a child defers when another one comes through its ended parent" do
+  it "holds back only one cancel that Async passes on, so that the next still gets through" do
+    with_tree(open: %i[root]) do |task, tree|
+      root = tree.start(:root, :raise) { tree.start(:child) }
+      expect_ready(task, tree)
+      cancel_followed(root)
+      expect_cancel(task, tree, :child)
+      wait_until(task, "the root's fiber to end") { !root.alive? }
+      root.cancel
+      expect(tree.cancels(:child)).to eq(child: 1)
+      root.cancel
+      expect(tree.cancels(:child)).to eq(child: 2)
+      tree.release(:child)
+      expect_end(task, tree, :child)
+    end
+  end
+
+  # The first that comes through the parent is the one that the relay gave earlier.
+  it "leaves it to a later cancel through the ended parent to force one that a child defers" do
     with_tree(open: %i[root]) do |task, tree|
       deferring = nil
       root = tree.start(:root, :raise) do
@@ -293,8 +306,10 @@ RSpec.describe "CancelRelay" do
       wait_until(task, "the child's deferred cancel") { deferring.cancel_deferred? }
       wait_until(task, "the root's fiber to end") { !root.alive? }
       expect(tree.cancelled?(:child)).to be(false)
-      # The third finds the child in its cleanup, still in that section.
-      2.times { root.cancel }
+      root.cancel
+      expect(tree.cancelled?(:child)).to be(false)
+      root.cancel
+      expect_cancel(task, tree, :child)
       tree.release(:child)
       expect_end(task, tree, :child)
       expect(tree.cancels(:child)).to eq(child: 1)
@@ -489,7 +504,7 @@ RSpec.describe "CancelRelay" do
     end
   end
 
-  # Its own cancel clears the flag.
+  # The application's cancel clears the flag.
   it "leaves a transient child alone that the application cancels" do
     with_tree(open: %i[child]) do |task, tree|
       helper = nil
@@ -508,7 +523,6 @@ RSpec.describe "CancelRelay" do
       # The relay goes through the children in order, so it has left out the helper.
       expect_cancel(task, tree, :child)
       expect_end(task, tree, :root, :child)
-      root.cancel
       tree.release(:helper)
       expect_end(task, tree, :helper)
       expect(tree.cancels(:helper)).to eq(helper: 1)
@@ -663,11 +677,13 @@ RSpec.describe "CancelRelay" do
     counted = Struct.new(:task, :cancels, :above, :stopped) do
       # Whether it is, or is below, a transient task that nobody has cancelled. The
       # cancel of one that has ended leaves the flag.
-      def outside? = (task.transient? && !stopped) || !!above&.outside?
+      def outside? = task.transient? || !!above&.outside?
+      def reached? = stopped || !!above&.reached?
+      def below?(other) = equal?(other) || !!above&.below?(other)
 
       # Async cancels all children of a task that ends with its cancel, also one
-      # that this task has stopped itself.
-      def limit = stopped && above.task.cancelled? ? 2 : 1
+      # that this task has stopped itself, and passes that on below an ended one.
+      def limit = stopped ? above.limit + 1 : above&.limit || 1
     end
 
     # rubocop:disable-next Metrics/CyclomaticComplexity, Metrics/PerceivedComplexity -- one random choice per way to end
@@ -715,8 +731,8 @@ RSpec.describe "CancelRelay" do
     end
 
     # A relay for some task of the tree comes first in every other one. That task
-    # can still run when the root's cancel reaches it, and then gets both.
-    it "ends every task, with one cancel at most" do
+    # and those below it can then get a cancel from each.
+    it "ends every task, with one cancel from each relay at most" do
       reactor do |task|
         # Async never removes an ended task whose last child moved away, which
         # would keep the reactor running, so the trees grow on a node of their own.
@@ -737,8 +753,8 @@ RSpec.describe "CancelRelay" do
             log.all? { |entry| entry.outside? || join.settled?(entry.task) }
           end
           outcome = log.all? do |entry|
-            limit = entry.equal?(first) ? 2 : entry.limit
-            entry.cancels <= (entry.outside? ? 0 : limit)
+            limit = first && entry.below?(first) ? entry.limit + 1 : entry.limit
+            entry.cancels <= (entry.outside? && !entry.reached? ? 0 : limit)
           end
           stop_all(task, log)
           outcome

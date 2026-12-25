@@ -432,12 +432,12 @@ RSpec.describe "connectrpc-async upstream contract" do
   end
 
   describe "relied on by the cancel relay" do
-    # Names each task whose public `cancel` is called.
+    # Names each task whose public `cancel` is called, and with `later`.
     def record_cancels(calls, **tasks)
       tasks.each do |name, task|
-        task.define_singleton_method(:cancel) do |*arguments, **options|
-          calls << name
-          super(*arguments, **options)
+        task.define_singleton_method(:cancel) do |later = false, **options|
+          calls << (later ? :"#{name} later" : name)
+          super(later, **options)
         end
       end
     end
@@ -454,7 +454,7 @@ RSpec.describe "connectrpc-async upstream contract" do
         record_cancels(calls = [], child: child, transient: transient)
         parent.cancel
         wait_until(task, "the end of both") { [parent, child].all?(&:finished?) }
-        expect(calls).to eq([:child])
+        expect(calls).to eq([:"child later"])
       ensure
         transient&.cancel
       end
@@ -469,7 +469,7 @@ RSpec.describe "connectrpc-async upstream contract" do
         wait_until(task, "the parent's end") { child && parent.completed? }
         record_cancels(calls = [], child: child)
         parent.cancel
-        expect(calls).to eq([:child])
+        expect(calls).to eq([:"child later"])
         wait_until(task, "the child's end") { child.cancelled? }
       end
     end
@@ -492,7 +492,7 @@ RSpec.describe "connectrpc-async upstream contract" do
           end
           status == :cancelled ? parent.cancel : finish.resolve(true)
           wait_until(task, "the parent's end") { parent.status == status && !parent.alive? }
-          expect(calls).to eq(status == :cancelled ? %i[child cancelled] : [status])
+          expect(calls).to eq(status == :cancelled ? [:"child later", :cancelled] : [status])
         ensure
           child&.cancel
         end

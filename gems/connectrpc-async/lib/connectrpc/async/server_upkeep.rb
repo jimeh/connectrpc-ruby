@@ -490,8 +490,9 @@ module ConnectRPC
         def violate
           @violated = true
           # The decision ends every running call, as grpc-go closes the
-          # transport after this GOAWAY.
-          escapes = @resource.cancel_processing
+          # transport after this GOAWAY. The connection itself ends later, so
+          # until then a handler can still detach a task.
+          escapes = @resource.cancel_processing(retiring: false)
           written = @resource.connection.goaway("too_many_pings", code: ::Protocol::HTTP2::Error::ENHANCE_YOUR_CALM)
           maintain(supervisor: true) do |task|
             timer = ::Async::Task.new(task, finished: false) do

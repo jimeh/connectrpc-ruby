@@ -494,9 +494,12 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
       end
     end
 
-    # Retirement's cancel goes through the read and the child, which have ended.
-    %i[raise cancel].product(%i[raise cancel]).each do |read, child|
-      it "get one cancel from a reset and a disconnect, when the read and the child end by #{read} and #{child}" do
+    # Retirement's cancel goes through the read and the child, which have ended. The
+    # grandchild gets it on top of the first only if it always did.
+    { %i[raise raise] => 1, %i[raise cancel] => 1, %i[cancel raise] => 1, %i[cancel cancel] => 2 }
+      .each do |(read, child), cancels|
+      it "get #{cancels} of the cancels of a reset and a disconnect, when the read and the child end by #{read} and " \
+         "#{child}" do
         response = waiting_body(read, child)
         reactor do |task|
           fallback = ->(_request) { Protocol::HTTP::Response[200, {}, response] }
@@ -514,9 +517,83 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
             wait_until(task, "retirement to wait for the grandchild only") do
               joins.call && resource.instance_variable_get(:@retirement_members).keys.one?(&:alive?)
             end
-            expect_one_cancel_each(task, :grandchild)
+            expect(tree.cancels(:grandchild)).to eq(grandchild: cancels)
+            tree.release(:grandchild)
             expect_retired(task, resource)
           end
+        ensure
+          tree.stop
+          close_keepalive_client(client)
+          host&.close(grace: 0)
+        end
+      end
+    end
+
+    # The body never cancels the child it waits for. A second cancel ends that wait,
+    # and with it the body, whose child then gets its own.
+    ["a disconnect", "a close without grace", "a reset and a disconnect"].each do |ending|
+      it "end with a streaming body whose cleanup waits for its child, on #{ending}" do
+        call = lambda do |stream|
+          child = tree.start(:child)
+          stream.write("sent")
+          tree.add(:call)
+          Async::Condition.new.wait
+        ensure
+          child.wait
+        end
+        fallback = lambda do |request|
+          Protocol::HTTP::Response[200, {}, Protocol::HTTP::Body::Streamable.response(request, &call)]
+        end
+        reactor do |task|
+          host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
+          client = keepalive_client(task, host.port)
+          held = get(client, "/held")
+          wait_until(task, "the body's tasks") { tree.ready?(:call, :child) }
+          resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
+          if ending.include?("reset")
+            raw_reset(client, held)
+            ping_through(task, client, "wasreset")
+          end
+          closing = task.async(finished: false) do
+            ending.include?("close") ? host.close(grace: 0) : AsyncHelpers::INTERNAL.raw_close(client.raw)
+          end
+          wait_until(task, "the child's cancel") { tree.cancelled?(:child) }
+          tree.release(:child)
+          expect_retired(task, resource)
+          closing.wait
+        ensure
+          tree.stop
+          close_keepalive_client(client)
+          host&.close(grace: 0)
+        end
+      end
+    end
+
+    # The GOAWAY ends the calls at once, and the connection only once the peer has
+    # seen it. A handler can still hand a job over in between.
+    { "turned transient" => ->(job, _task) { job.transient = true },
+      "moved away" => ->(job, task) { job.parent = task } }.each do |how, detach|
+      it "stay when the handler has #{how} them after a too_many_pings GOAWAY" do
+        reactor do |task|
+          echo = lambda do |message, context|
+            cancelled = Async::Promise.new
+            context.on_cancel { cancelled.resolve(true) }
+            job = tree.start(:job)
+            cancelled.wait
+            detach.call(job, task)
+            message
+          end
+          host = ConnectRPC::Async::Host.new(server: server(echo: echo)).start
+          client = keepalive_client(task, host.port)
+          post(client, AsyncHelpers::ECHO::ECHO.path)
+          wait_until(task, "the handler's job") { tree.ready?(:job) }
+          resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
+          4.times { |index| send_ping(client, format("strike%02d", index)) }
+          wait_until(task, "the server's half-close") { client.eof? }
+          expect(client.wire.goaways.last.last).to eq("too_many_pings")
+          expect_retired(task, resource)
+          expect(tree.cancelled?(:job)).to be(false)
+          expect(tree.tasks.fetch(:job)).to be_alive
         ensure
           tree.stop
           close_keepalive_client(client)

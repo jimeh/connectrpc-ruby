@@ -159,5 +159,36 @@ RSpec.describe "The tasks below a Falcon handler whose cleanup raises" do
         end
       end
     end
+
+    # The body never cancels the child it waits for. A second cancel ends that wait,
+    # and with it the body, whose child then gets its own.
+    it "end with a streaming body whose cleanup waits for its child, on a close without grace" do
+      call = lambda do |stream|
+        child = tree.start(:child)
+        stream.write("sent")
+        tree.add(:call)
+        Async::Condition.new.wait
+      ensure
+        child.wait
+      end
+      reactor do |task|
+        falcon(rack_app: ->(_env) { [200, {}, call] }) do |host, origin|
+          raw = IO::Endpoint.tcp("127.0.0.1", URI(origin).port).connect
+          client = Async::HTTP::Protocol::HTTP2.client(raw)
+          client.call(Protocol::HTTP::Request["GET", "/", {}, nil, scheme: "http", authority: "localhost"])
+          wait_until(task, "the body's tasks") { tree.ready?(:call, :child) }
+          resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
+          closing = task.async(finished: false) { host.close(grace: 0) }
+          wait_until(task, "the child's cancel") { tree.cancelled?(:child) }
+          tree.release(:child)
+          closing.wait
+          expect_retired(task, resource)
+        ensure
+          tree.stop
+          client&.close
+          AsyncHelpers::INTERNAL.raw_close(raw) if raw
+        end
+      end
+    end
   end
 end

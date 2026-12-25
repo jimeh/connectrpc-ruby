@@ -2286,8 +2286,7 @@ module ConnectRPC
             interruption ||= e
             retry
           end
-          # The cancel of an output that has settled would go on to its children.
-          stop_once(output) if !closing && body.closing? && !CompletionJoin.settled?(output)
+          stop_once(output) if !closing && body.closing?
           Internal.join_complete(output)
           raise interruption if interruption
         end
@@ -2569,11 +2568,12 @@ module ConnectRPC
         # grpc-go's transport Close cancels every active stream. The listeners'
         # escapes are returned for the caller's Teardown.finish. Never yields
         # itself. A graceful drain never calls it; only its expiry into an
-        # abort does.
-        def cancel_processing
+        # abort does. Unless the connection retires right after this, its tasks
+        # are not `retiring` yet.
+        def cancel_processing(retiring: true)
           # A listener can make a child transient or move it away before the
           # cancel of its parent.
-          cancel_relay.add(owned_roots)
+          cancel_relay.add(owned_roots) if retiring
           @connection ? @connection.cancel_processing : []
         end
 

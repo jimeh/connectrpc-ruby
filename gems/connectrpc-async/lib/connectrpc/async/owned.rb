@@ -874,8 +874,7 @@ module ConnectRPC
                 interruption ||= e
                 retry
               end
-              # The cancel of an output that has settled would go on to its children.
-              stop_once(task) unless closing || CompletionJoin.settled?(task)
+              stop_once(task) unless closing
               Internal.join_complete(task)
               raise interruption if interruption
             end

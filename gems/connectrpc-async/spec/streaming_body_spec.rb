@@ -72,7 +72,7 @@ RSpec.describe "Host streaming fallback body" do
   end
 
   # The call then ends by itself, so it cancels the body's tasks, and not Async.
-  it "cancels the tasks of a body that was cut short once, also when its output is cancelled after that" do
+  it "cancels the tasks of a body that was cut short, also below one whose cleanup raises" do
     tree = TaskTree.new
     cut = Async::Promise.new
     call = lambda do |stream|
@@ -82,7 +82,6 @@ RSpec.describe "Host streaming fallback body" do
     end
     streaming = Protocol::HTTP::Body::Streamable::ResponseBody.new(call, nil)
     body = AsyncHelpers::INTERNAL::StreamingBody.bound(Protocol::HTTP::Response[200, {}, streaming]).body
-    relay = AsyncHelpers::INTERNAL.const_get(:CancelRelay)
     reactor do |task|
       output = task.async(finished: false) do
         body.read
@@ -91,15 +90,13 @@ RSpec.describe "Host streaming fallback body" do
       wait_until(task, "the output") { tree.ready?(:output) }
       body.close
       cut.resolve(true)
-      wait_until(task, "the child's cancel") { tree.cancelled?(:child) }
-      relay.follow(output) { output.cancel }
-      tree.release(:output)
-      wait_until(task, "the output's cascade") { tree.cancelled?(:output) && !output.alive? }
-      tree.release(:child)
-      wait_until(task, "the grandchild's cancel") { tree.cancelled?(:grandchild) }
-      tree.release(:grandchild)
-      wait_until(task, "the end of both") { tree.settled?(:child, :grandchild) }
-      expect(tree.cancels(:output, :child, :grandchild).values).to eq([1, 1, 1])
+      %i[child grandchild].each do |name|
+        wait_until(task, "a cancel of the #{name}") { tree.cancelled?(name) }
+        tree.release(name)
+        wait_until(task, "the end of the #{name}") { tree.settled?(name) }
+      end
+      expect(tree.cancels(:output, :child, :grandchild).values).to eq([0, 1, 1])
+      expect(output).to be_alive
     ensure
       tree.stop
     end
