@@ -72,7 +72,8 @@ The [changelog](../CHANGELOG.md) lists every change.
   whose client resets the stream. Previously such tasks kept running, and
   `close(grace:)` or a client that went away could wait for them without limit,
   holding the connection's place in `max_connections`. Tasks started with
-  `transient: true` are still left alone. The tasks that a `tls_provider:`
+  `transient: true` are still left alone, and a cleanup that waits for a task must
+  still cancel that task first. The tasks that a `tls_provider:`
   started also end when its refresh times out, and no longer hold up a close.
   See [Task joins](../gems/connectrpc-async/README.md#task-joins).
 

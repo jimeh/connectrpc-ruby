@@ -301,24 +301,27 @@ RSpec.describe "CancelRelay" do
     end
   end
 
-  # Its parent fails, so Async does not pass the second cancel on.
-  it "forces a cancel that a task has deferred since an earlier relay" do
-    with_tree(open: %i[root]) do |task, tree|
-      deferring = nil
-      root = tree.start(:root, :raise) do
-        deferring = Async::Task.current.async(finished: false) do |child|
-          child.defer_cancel { tree.wait(:child) }
+  # The parent's end is no second cancel. Only one that comes later forces it.
+  %i[raise return].each do |ending|
+    it "lets a child finish the section in which it defers the cancel of a parent that then ends by #{ending}" do
+      with_tree(open: %i[root]) do |task, tree|
+        child = nil
+        root = task.async(finished: false) do |current|
+          child = current.async(finished: false) { |own| own.defer_cancel { tree.wait(:child) } }
+          tree.wait(:root, ending) { child.cancel }
         end
+        expect_ready(task, tree, :root, :child)
+        cancel_followed(root)
+        wait_until(task, "the root's fiber to end") { !root.alive? }
+        10.times { task.yield }
+        expect(child).to be_cancel_deferred
+        expect(tree.cancelled?(:child)).to be(false)
+        root.cancel
+        expect_cancel(task, tree, :child)
+        tree.release(:child)
+        expect_end(task, tree, :child)
+        expect(tree.cancels(:child)).to eq(child: 1)
       end
-      expect_ready(task, tree, :child)
-      cancel_followed(deferring)
-      expect(deferring).to be_cancel_deferred
-      expect(tree.cancelled?(:child)).to be(false)
-      cancel_followed(root)
-      expect_cancel(task, tree, :child)
-      tree.release(:child)
-      expect_end(task, tree, :child)
-      expect(tree.cancels(:child)).to eq(child: 1)
     end
   end
 
@@ -372,6 +375,29 @@ RSpec.describe "CancelRelay" do
         expect_end(task, tree, :child)
         expect(tree.cancels(:child)).to eq(child: 1)
       end
+    end
+  end
+
+  # The relay sees such a child only once Async's cascade has cancelled it.
+  it "gives one cancel to a child made with Task.new as its parent ends with the cancel" do
+    with_tree do |task, tree|
+      root = task.async(finished: false) do |current|
+        tree.wait(:root)
+      ensure
+        Async::Task.new(current, finished: false) { tree.wait(:child) }.run
+      end
+      expect_ready(task, tree, :root)
+      cancel_followed(root)
+      expect_cancel(task, tree, :root)
+      # By now the relay runs.
+      10.times { task.yield }
+      tree.release(:root)
+      expect_cancel(task, tree, :child)
+      wait_until(task, "the root's fiber to end") { !root.alive? }
+      10.times { task.yield }
+      tree.release(:child)
+      expect_end(task, tree, :child)
+      expect(tree.cancels(:child)).to eq(child: 1)
     end
   end
 
@@ -581,6 +607,32 @@ RSpec.describe "CancelRelay" do
       tree.release(:late)
       expect_end(task, tree, :child, :late)
       expect(tree.cancels(:child, :late).values).to eq([1, 1])
+    end
+  end
+
+  # The relay waits for the child, which waits for the late task.
+  it "cancels a task that starts below an ended one while the cleanup of another waits for it" do
+    with_tree do |task, tree|
+      middle = nil
+      root = tree.start(:root) do
+        middle = tree.start(:middle, nil) do
+          Async::Task.current.async(finished: false) do
+            tree.wait(:child, :return)
+            tree.start(:late, parent: middle).wait
+          end
+        end
+      end
+      tree.release(:root)
+      expect_ready(task, tree, :child)
+      cancel_followed(root)
+      expect_cancel(task, tree, :child)
+      wait_until(task, "the root's fiber to end") { !root.alive? }
+      10.times { task.yield }
+      tree.release(:child)
+      expect_cancel(task, tree, :late)
+      tree.release(:late)
+      expect_end(task, tree, :root, :child, :late)
+      expect(tree.cancels(:late)).to eq(late: 1)
     end
   end
 

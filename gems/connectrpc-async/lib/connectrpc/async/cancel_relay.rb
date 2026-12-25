@@ -12,15 +12,18 @@ module ConnectRPC
       # own cancels, as Async's cascade calls each child's public `cancel`. From
       # `follow` on, which comes after all cancels of the caller, a task that has
       # ended cancels the children that no cancel has reached. A second cancel
-      # would interrupt a child's cleanup, so each gets one, and one more only to
-      # force a cancel that it still defers. Async itself does not check that: the
-      # children of a task that ends with its cancel get one from it, also after
-      # one from the application.
+      # would interrupt a child's cleanup, or the section in which it defers the
+      # first, so the relay never gives one by itself. Only another cancel of the
+      # ended task, as by a later relay or Async's cascade, forces what a child
+      # below it still defers. Async does not check that: the children of a task
+      # that ends with its cancel get one from it, also after one from the
+      # application or the relay.
       #
       # A child that is transient when it is first seen is left alone for as long
       # as it stays that. A cancel by the application clears the flag. A child that
       # turned transient or moved away before its parent was tracked is left alone,
-      # too.
+      # too. The relay cannot know of a cancel that a child made with Task.new gets
+      # before it is tracked.
       class CancelRelay
         # Extends a tracked task.
         module Tracked
@@ -54,8 +57,8 @@ module ConnectRPC
           end
 
           # Async calls it when the task has ended, with its fiber gone and its own
-          # cascade over, and again each time that a child is removed. It can hand
-          # the children to another parent.
+          # cascade over, and again each time that a child is removed. The cascade
+          # has cancelled a child made with Task.new that is first seen here.
           def consume
             return super unless connectrpc_cancel_member.ending?
 
@@ -171,7 +174,7 @@ module ConnectRPC
           # since. Returns the first interruption of the caller.
           def pass_on
             return unless @cancelled && ended?
-            return pass_through(nil) unless @passed || @task.cancelled?
+            return pass_through(nil, force: false) unless @passed || @task.cancelled?
 
             @passed = true
             children.filter_map { |child| child.deliver(nil) if child.due? }.first
@@ -179,9 +182,9 @@ module ConnectRPC
 
           # Passes a cancel of this settled task on, through children that have
           # settled, too. It goes to those that got none, unless their parent's
-          # fiber is still about to cancel them, and to those that defer one from
-          # before, which forces it. Returns the first interruption of the caller.
-          def pass_through(cause)
+          # fiber is still about to cancel them, and with `force` to those that
+          # defer one from before. Returns the first interruption of the caller.
+          def pass_through(cause, force: true)
             interruption = nil
             seen = {}.compare_by_identity
             pending = [[self, nil, false]]
@@ -191,7 +194,7 @@ module ConnectRPC
                 interruption = [interruption, member.deliver(cause)].compact.first if due
               elsif !seen.key?(member)
                 seen[member] = true
-                pending.concat(member.passing.reverse.map { |child| [child, member, child.deferring?] })
+                pending.concat(member.passing.reverse.map { |child| [child, member, force && child.deferring?] })
               end
             end
             # As Async does. It removes a task whose last child moved away.

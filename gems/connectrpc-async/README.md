@@ -232,10 +232,9 @@ rules above hold for it too:
   such a cleanup in `Async::Task.current.defer_cancel { ... }`.
 - The admission slot is held until `call`, and the tasks that it started, have
   ended, also when that is after the body's `close`. Transient tasks and threads
-  do not hold it. Two cases hold it until the connection retires, as before 0.5.9:
+  do not hold it. One case holds it until the connection retires, as before 0.5.9:
   `call` waits in its cleanup for a task whose own cleanup waits for another task
-  that is idle, or a task that `call` started leaves an idle task below it and
-  raises in its cleanup, as a write there does after `response_body_timeout`.
+  that is idle.
 - A body that raises resets its stream with `INTERNAL_ERROR`, and its `close` gets
   the error, once the client has taken what the body wrote before. If the client
   gives no credit for that, `response_body_timeout` ends the response. Before
@@ -2155,16 +2154,22 @@ handler whose cleanup raised, or that rescued `Async::Cancel`, left its children
 running. Now a retiring connection cancels every non-transient task below its
 handlers and response bodies, however the task above it ends. A stream that
 closes early does the same for the tasks of its response body, and a TLS refresh
-that times out for those of its provider. A task below a handler or body gets
-one cancel for this, also if its stream and then its connection ends, so its
-cleanup is not interrupted. A second one only forces a cancel that the task still
-defers. This also covers a task that starts while the tree unwinds. A child that
-was transient from the start is neither cancelled nor joined, unless the
-application cancels it or clears its flag: from then on it is a child like any
-other. Async still cancels every child of a task that ends with its own cancel,
-also one that the application has cancelled before. The caller of a client
-transport keeps its own tasks: a connection that retires cancels a call that is
-writing a frame, but not the other tasks of its caller.
+that times out for those of its provider. This also covers a task that starts
+while the tree unwinds. The caller of a client transport keeps its own tasks: a
+connection that retires cancels a call that is writing a frame, but not the other
+tasks of its caller.
+
+A task gets this cancel once the task above it has ended. A cleanup that waits for
+a child must therefore cancel the child first. Otherwise each waits for the other,
+and the join has no limit, as with a child that ignores its cancel.
+
+A task below a handler or body gets one cancel for this, also if its stream and
+then its connection ends, so its cleanup is not interrupted. A second one only
+forces a cancel that the task still defers. Async itself cancels every child of a
+task that ends with its own cancel, though, also one that was cancelled before by
+the application, or before it moved below that task. A child that was transient
+from the start is neither cancelled nor joined, unless the application cancels it
+or clears its flag: from then on it is a child like any other.
 
 These joins require cooperative tasks, which yield to the scheduler, and a live
 application reactor. A handler or native operation that never yields can delay

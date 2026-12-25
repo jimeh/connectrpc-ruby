@@ -416,9 +416,55 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
       end
     end
 
+    # Only another cancel may cut such a section short, not the end of the body.
+    %i[raise return].each do |ending|
+      it "finish the section in which they defer the cancel of a client's reset, when the body's cleanup ends by " \
+         "#{ending}" do
+        tree = TaskTree.new(%i[call child])
+        events = []
+        section = Async::Promise.new
+        call = lambda do |stream|
+          Async::Task.current.async(finished: false) do |child|
+            child.defer_cancel do
+              tree.add(:child)
+              section.wait
+              events << :finished
+            end
+          rescue Async::Cancel
+            events << :cancelled
+            raise
+          end
+          stream.write("sent")
+          tree.wait(:call, ending)
+        end
+        fallback = lambda do |request|
+          Protocol::HTTP::Response[200, {}, Protocol::HTTP::Body::Streamable.response(request, &call)]
+        end
+        reactor(failures: TaskTree::Failure) do |task|
+          host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
+          client = keepalive_client(task, host.port)
+          held = get(client, "/held")
+          wait_until(task, "the body's tasks") { tree.ready?(:call, :child) }
+          raw_reset(client, held)
+          wait_until(task, "the body's end") { tree.settled?(:call) }
+          ping_through(task, client, "released")
+          expect(tree.tasks.fetch(:child)).to be_cancel_deferred
+          expect(events).to eq([])
+          section.resolve(true)
+          wait_until(task, "the child's end") { tree.settled?(:child) }
+          expect(events).to eq(%i[finished cancelled])
+        ensure
+          section.resolve(true)
+          tree.stop
+          close_keepalive_client(client)
+          host&.close(grace: 0)
+        end
+      end
+    end
+
     # A failure is only logged if nobody waits for the task.
     it "have their failures logged once when the client resets the stream" do
-      tree = TaskTree.new(%i[call child], quiet: false)
+      tree = TaskTree.new(%i[call], quiet: false)
       failures = record_failures
       call = lambda do |stream|
         tree.start(:child, :raise)
@@ -434,6 +480,10 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
         held = get(client, "/held")
         wait_until(task, "the body's tasks") { tree.ready?(:call, :child) }
         raw_reset(client, held)
+        wait_until(task, "a cancel of the child") { tree.cancelled?(:child) }
+        # By now anything that waits for the child does so.
+        ping_through(task, client, "waiting1")
+        tree.release(:child)
         wait_until(task, "the end of both") { tree.settled?(:call, :child) }
         ping_through(task, client, "released")
         expect(failures).to contain_exactly("call", "child")

@@ -53,7 +53,7 @@
     "ConnectRPC::Async::Internal::CancelRelay::Member#join": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::CancelRelay::Member#outside?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::CancelRelay::Member#pass_on": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
-    "ConnectRPC::Async::Internal::CancelRelay::Member#pass_through": {"kind":"method","visibility":"public","parameters":"cause","classification":"internal"},
+    "ConnectRPC::Async::Internal::CancelRelay::Member#pass_through": {"kind":"method","visibility":"public","parameters":"cause, force: true","classification":"internal"},
     "ConnectRPC::Async::Internal::CancelRelay::Member#passing": {"kind":"method","visibility":"protected","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::CancelRelay::Member#release": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::CancelRelay::Member#scan": {"kind":"method","visibility":"protected","parameters":"","classification":"internal"},
