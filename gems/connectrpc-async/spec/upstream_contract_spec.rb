@@ -91,6 +91,10 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(contract.list_failures).to eq([])
     end
 
+    it "passes the boot-time check of the cancel cascade on the installed stack" do
+      expect(contract.cascade_failures).to eq([])
+    end
+
     it "names only tested versions that the gemspec allows" do
       gemspec = Gem::Specification.load(File.expand_path("../connectrpc-async.gemspec", __dir__))
       requirements = gemspec.runtime_dependencies.to_h { |dependency| [dependency.name, dependency.requirement] }
@@ -427,6 +431,100 @@ RSpec.describe "connectrpc-async upstream contract" do
     end
   end
 
+  describe "relied on by the cancel relay" do
+    # Names each task whose public `cancel` is called, and with `later`.
+    def record_cancels(calls, **tasks)
+      tasks.each do |name, task|
+        task.define_singleton_method(:cancel) do |later = false, **options|
+          calls << (later ? :"#{name} later" : name)
+          super(later, **options)
+        end
+      end
+    end
+
+    it "async passes the cancel of a task that ends with it on through each child's public cancel" do
+      reactor do |task|
+        child = transient = nil
+        parent = task.async(finished: false) do |current|
+          child = current.async(finished: false) { Async::Condition.new.wait }
+          transient = current.async(transient: true) { Async::Condition.new.wait }
+          Async::Condition.new.wait
+        end
+        wait_until(task, "the children") { child && transient }
+        record_cancels(calls = [], child: child, transient: transient)
+        parent.cancel
+        wait_until(task, "the end of both") { [parent, child].all?(&:finished?) }
+        expect(calls).to eq([:"child later"])
+      ensure
+        transient&.cancel
+      end
+    end
+
+    it "async lets the cancel of an ended task through to its children" do
+      reactor do |task|
+        child = nil
+        parent = task.async(finished: false) do |current|
+          child = current.async(finished: false) { Async::Condition.new.wait }
+        end
+        wait_until(task, "the parent's end") { child && parent.completed? }
+        record_cancels(calls = [], child: child)
+        parent.cancel
+        expect(calls).to eq([:"child later"])
+        wait_until(task, "the child's end") { child.cancelled? }
+      end
+    end
+
+    { "returns" => :completed, "raises" => :failed, "is cancelled" => :cancelled }.each do |ending, status|
+      it "async calls the public consume of a task that #{ending} once its fiber is gone and its cascade over" do
+        reactor do |task|
+          child = nil
+          finish = Async::Promise.new
+          parent = task.async(finished: false) do |current|
+            child = current.async(finished: false) { Async::Condition.new.wait }
+            finish.wait
+            raise IOError, "ended" if status == :failed
+          end
+          wait_until(task, "the child") { child }
+          record_cancels(calls = [], child: child)
+          parent.define_singleton_method(:consume) do
+            calls << self.status unless alive?
+            super()
+          end
+          status == :cancelled ? parent.cancel : finish.resolve(true)
+          wait_until(task, "the parent's end") { parent.status == status && !parent.alive? }
+          expect(calls).to eq(status == :cancelled ? [:"child later", :cancelled] : [status])
+        ensure
+          child&.cancel
+        end
+      end
+    end
+
+    it "async clears the flag of a transient task that it cancels through the public writer" do
+      reactor do |task|
+        helper = task.async(transient: true) { Async::Condition.new.wait }
+        values = []
+        helper.define_singleton_method(:transient=) do |value|
+          values << value
+          super(value)
+        end
+        helper.cancel
+        wait_until(task, "the helper's end") { helper.cancelled? }
+        expect(values).to eq([false])
+      end
+    end
+
+    it "async starts the block of Task#async on a new child of its receiver" do
+      reactor do |task|
+        found = nil
+        child = task.async(:argument, finished: false) do |given, *rest|
+          found = [given, rest, Async::Task.current, given.parent]
+        end
+        child.wait
+        expect(found).to eq([child, [:argument], child, task])
+      end
+    end
+  end
+
   describe "relied on by the owned HTTP/1 client stream" do
     # HTTP1Stream implements only the stream calls protocol-http1 makes.
     stream_calls = %i[gets read readpartial write flush close close_read close_write]
@@ -623,6 +721,46 @@ RSpec.describe "connectrpc-async upstream contract" do
         end
       RUBY
       expect_async_error(output, "async #{Async::VERSION}: Async::List probe raised ArgumentError")
+    end
+
+    # Each keeps the shape of Async::Node#stop_children.
+    {
+      "no longer goes through each child's public cancel" =>
+        ["child.__send__(:stop_children, later, cause: cause) unless child.transient?", "no call"],
+      "reaches transient children" =>
+        ["child.cancel(later, cause: cause)", "calls on the child, the transient child"]
+    }.each do |change, (cascade, found)|
+      it "fails require by name when async's cancel cascade #{change}" do
+        output = require_async(<<~RUBY)
+          Async::Node.class_eval do
+            private def stop_children(later = false, cause:)
+              @children&.each { |child| #{cascade} }
+            end
+          end
+        RUBY
+        expect_async_error(
+          output,
+          "async #{Async::VERSION}: Async::Node#cancel expected to call `cancel` on the child only, and not on " \
+          "the transient one, found #{found}"
+        )
+      end
+    end
+
+    { "no longer calls consume at the end of a task" => ["@fiber = @block = nil", "no call"],
+      "calls consume before the task has ended" => ["consume; @fiber = @block = nil", "a call before its end"] }
+      .each do |change, (ending, found)|
+      it "fails require by name when async #{change}" do
+        output = require_async("Async::Task.class_eval { private def finish! = (#{ending}) }")
+        expect_async_error(output, "async #{Async::VERSION}: Async::Task#cancel expected to call `consume` once the " \
+                                   "task has ended, found #{found}")
+      end
+    end
+
+    it "fails require by name when the cancel cascade probe raises" do
+      output = require_async(<<~RUBY)
+        Async::Node.class_eval { private def stop_children(later = false, cause:) = raise(IOError, "cascade") }
+      RUBY
+      expect_async_error(output, "async #{Async::VERSION}: Async::Node#cancel raised IOError: cascade")
     end
 
     it "fails require by name when io-stream no longer keeps a mutable read buffer" do

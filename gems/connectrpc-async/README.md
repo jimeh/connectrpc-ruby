@@ -232,10 +232,9 @@ rules above hold for it too:
   such a cleanup in `Async::Task.current.defer_cancel { ... }`.
 - The admission slot is held until `call`, and the tasks that it started, have
   ended, also when that is after the body's `close`. Transient tasks and threads
-  do not hold it. Two cases hold it until the connection retires, as before 0.5.9:
+  do not hold it. One case holds it until the connection retires, as before 0.5.9:
   `call` waits in its cleanup for a task whose own cleanup waits for another task
-  that is idle, or a task that `call` started leaves an idle task below it and
-  raises in its cleanup, as a write there does after `response_body_timeout`.
+  that is idle.
 - A body that raises resets its stream with `INTERNAL_ERROR`, and its `close` gets
   the error, once the client has taken what the body wrote before. If the client
   gives no credit for that, `response_body_timeout` ends the response. Before
@@ -2148,6 +2147,36 @@ task's children or clearing its fiber, but that work runs no application code.
 A chance for other tasks to run after a raw socket failure does not mark
 completion. Disposal and the publication of retirement still wait for every
 retained task join.
+
+Before 0.5.10 a connection could wait for such a join without limit. Async
+cancels the tasks below a task only if that task ends with its own cancel, so a
+handler whose cleanup raised, or that rescued `Async::Cancel`, left its children
+running. Now a retiring connection cancels every non-transient task below its
+handlers and response bodies, however the task above it ends. A stream that
+closes early does the same for the tasks of its response body, and a TLS refresh
+that times out for those of its provider. This also covers a task that starts
+while the tree unwinds. The caller of a client transport keeps its own tasks: a
+connection that retires cancels a call that is writing a frame, but not the other
+tasks of its caller.
+
+A task gets this cancel once the task above it has ended. A cleanup that waits for
+a child must therefore cancel the child first. Otherwise each waits for the other,
+and the join has no limit, as with a child that ignores its cancel. Only the `call`
+of a streaming body over HTTP/2 usually gets a second cancel when its connection
+ends, which interrupts such a wait, as before 0.5.10.
+
+The library adds this cancel only for a task that has had none, so it interrupts no
+cleanup by itself. Async can still cancel a task again, as before 0.5.10. It cancels
+every child of a task that ends with its own cancel, also one that the application
+has cancelled. When a stream is reset and its connection then ends, the second
+cancel can also reach the tasks below a response body that still clean up. A second
+cancel also cuts short the section in which a task defers the first.
+
+A child that was transient from the start is neither cancelled nor joined, unless
+the application cancels it or clears its flag: from then on it is a child like any
+other. To let a job outlive its connection, start it as transient or below a task of
+your own. Once the connection is ending, it is too late to turn a child transient or
+to move it away: the child is still cancelled and joined.
 
 These joins require cooperative tasks, which yield to the scheduler, and a live
 application reactor. A handler or native operation that never yields can delay

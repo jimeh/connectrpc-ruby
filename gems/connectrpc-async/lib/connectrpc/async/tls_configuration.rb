@@ -252,7 +252,9 @@ module ConnectRPC
         report(:timeout)
         :timeout
       ensure
-        Internal.cancel(@callback)
+        # The callback catches what the provider raises, so Async would not go on
+        # to the provider's tasks.
+        Internal.cancel_tree(@callback)
         Internal.join(@callback)
         @callback = nil
         @attempt = nil if @attempt.equal?(attempt)
@@ -348,7 +350,7 @@ module ConnectRPC
         return if %i[closing closed].include?(@state)
 
         @state = :closing
-        Internal.cancel(@lifetime)
+        Internal.cancel_tree(@lifetime)
       end
 
       # Sessions close their TLS from their own closer and cleanup tasks,

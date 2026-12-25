@@ -4,6 +4,7 @@ require "protocol/http/body/completable"
 require "protocol/http/body/streamable"
 require_relative "support/perturbed_require"
 require_relative "support/streaming_body_examples"
+require_relative "support/task_tree"
 
 RSpec.describe "Host streaming fallback body" do
   # protocol-http's wrappers, such as Completable, hide that a body streams.
@@ -67,6 +68,37 @@ RSpec.describe "Host streaming fallback body" do
         ping_through(task, client, "the end!")
         expect([client.wire.data_bytes[stream], client.wire.resets, probe.finished]).to eq([8, {}, [nil]])
       end
+    end
+  end
+
+  # The call then ends by itself, so it cancels the body's tasks, and not Async.
+  it "cancels the tasks of a body that was cut short, also below one whose cleanup raises" do
+    tree = TaskTree.new
+    cut = Async::Promise.new
+    call = lambda do |stream|
+      tree.family
+      stream.write("start")
+      cut.wait
+    end
+    streaming = Protocol::HTTP::Body::Streamable::ResponseBody.new(call, nil)
+    body = AsyncHelpers::INTERNAL::StreamingBody.bound(Protocol::HTTP::Response[200, {}, streaming]).body
+    reactor do |task|
+      output = task.async(finished: false) do
+        body.read
+        tree.wait(:output)
+      end
+      wait_until(task, "the output") { tree.ready?(:output) }
+      body.close
+      cut.resolve(true)
+      %i[child grandchild].each do |name|
+        wait_until(task, "a cancel of the #{name}") { tree.cancelled?(name) }
+        tree.release(name)
+        wait_until(task, "the end of the #{name}") { tree.settled?(name) }
+      end
+      expect(tree.cancels(:output, :child, :grandchild).values).to eq([0, 1, 1])
+      expect(output).to be_alive
+    ensure
+      tree.stop
     end
   end
 

@@ -56,6 +56,7 @@ abort "Core package changed" unless core.contents.sort == core_expected && core.
 expected = %w[LICENSE README.md lib/connectrpc/async.rb lib/connectrpc/async/version.rb
               sig/connectrpc-async.rbs sig/manifest.yaml
               lib/connectrpc/async/completion_join.rb lib/connectrpc/async/teardown.rb
+              lib/connectrpc/async/cancel_relay.rb
               lib/connectrpc/async/internal.rb lib/connectrpc/async/read_ahead.rb
               lib/connectrpc/async/ingress.rb lib/connectrpc/async/tls.rb
               lib/connectrpc/async/bdp_estimator.rb lib/connectrpc/async/request_fields.rb

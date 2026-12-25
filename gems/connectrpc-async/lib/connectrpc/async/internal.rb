@@ -2,6 +2,7 @@
 
 require_relative "completion_join"
 require_relative "teardown"
+require_relative "cancel_relay"
 
 module ConnectRPC
   module Async
@@ -255,6 +256,9 @@ module ConnectRPC
         task.cancel
         task.cancel if task.cancel_deferred?
       end
+
+      # Also ends the tasks below it, however it ends.
+      def self.cancel_tree(task) = CancelRelay.follow(task) { cancel(task) }
 
       def self.raw_close(raw)
         raw.close if raw && !raw.closed?

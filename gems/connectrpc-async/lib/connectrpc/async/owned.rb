@@ -203,7 +203,10 @@ module ConnectRPC
               @live.values.filter_map { |stream| stream.output_task unless stream.output_task&.finished? }
             end
 
-            def writer_tasks = [*@h2.writers, *@h2.tasks, *@closers.keys]
+            def writer_tasks = [*@h2.writers, *engine_tasks, *@closers.keys]
+
+            # Its reader runs cancellation listeners, which can start tasks.
+            def engine_tasks = @h2.tasks
 
             # Runs a response body's close on the current dispatch worker. That
             # counts as a writer, so retirement forces a cancel that the close
@@ -850,7 +853,7 @@ module ConnectRPC
               return if @stopped || !task || task.finished?
 
               @stopped = true
-              task.cancel
+              CancelRelay.follow(task) { task.cancel }
             end
 
             # A worker cancelled by retirement stops its output as upstream's
@@ -864,7 +867,7 @@ module ConnectRPC
               return if !task || task.transient? || task.finished? || task.current?
 
               closing = @closing.resolved?
-              stop_once(task)
+              CancelRelay.follow(task) { stop_once(task) }
               begin
                 @closing.wait
               rescue Exception => e # rubocop:disable Lint/RescueException -- the output still settles first

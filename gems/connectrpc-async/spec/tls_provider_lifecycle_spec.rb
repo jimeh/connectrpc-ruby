@@ -1,6 +1,10 @@
 # frozen_string_literal: true
 
+require_relative "support/task_tree"
+
 RSpec.describe "Managed TLS timing and host lifecycle" do
+  include TaskTree::Expectations
+
   it "keeps trust-anchor ordering and equivalent PEM representations unchanged, while validating unchanged returns" do
     reactor do
       anchors = [tls_material[:client_ca], credentials(3, "second client root", authority: true)]
@@ -64,6 +68,59 @@ RSpec.describe "Managed TLS timing and host lifecycle" do
       expect(manager.instance_variable_get(:@attempt)).to be_nil
     ensure
       manager&.close
+    end
+  end
+
+  # Async cancels a task's children only if the task ends with its cancel.
+  describe "a provider or reporter whose tasks raise in their cleanup" do
+    let(:tree) { TaskTree.new }
+
+    # Yields a manager while a refresh runs `provide`, for 50 ms at most.
+    def with_refresh(provide, on_error: ->(_event) {})
+      reactor do |task|
+        loaded = false
+        provider = -> { loaded ? provide.call : host_tls.merge(version: "one") }
+        manager = ConnectRPC::Async::TLSConfiguration.new(tls_provider: provider, refresh_timeout: 0.05,
+                                                          on_error: on_error).start
+        loaded = true
+        refresh = task.async(finished: false) { manager.refresh }
+        yield task, manager, refresh
+      ensure
+        tree.stop
+      end
+    end
+
+    def expect_failed(task, refresh, category)
+      expect { task.with_timeout(2) { refresh.wait } }
+        .to raise_error(ConnectRPC::Async::TLSConfiguration::Error, "TLS configuration failed (#{category})")
+    end
+
+    it "leaves none behind when a refresh times out, and closes" do
+      provide = lambda do
+        tree.family
+        tree.wait(:provider, :raise)
+      end
+      with_refresh(provide) do |task, manager, refresh|
+        expect_one_cancel_each(task, :provider)
+        expect_failed(task, refresh, :timeout)
+        wait_until(task, "the child's cancel") { tree.cancelled?(:child) }
+        # The close goes through the refresh to the child, which is in its cleanup.
+        closing = task.async(finished: false) { manager.close }
+        expect_one_cancel_each(task, :child, :grandchild)
+        task.with_timeout(2) { closing.wait }
+        expect(tree.cancels(:provider, :child, :grandchild).values).to eq([1, 1, 1])
+      end
+    end
+
+    # The reporter runs in the refresh, which then ends by itself.
+    it "leaves none behind when it closes after a reporter started them" do
+      with_refresh(-> { raise IOError, "source" }, on_error: ->(_event) { tree.family }) do |task, manager, refresh|
+        expect_failed(task, refresh, :source)
+        expect(tree).to be_ready(:child, :grandchild)
+        closing = task.async(finished: false) { manager.close }
+        expect_one_cancel_each(task, :child, :grandchild)
+        task.with_timeout(2) { closing.wait }
+      end
     end
   end
 

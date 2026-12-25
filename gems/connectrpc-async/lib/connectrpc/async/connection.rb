@@ -497,6 +497,9 @@ module ConnectRPC
         # The tasks writing a frame or waiting to, except unsent dispatchers.
         def writer_tasks = writers.keys
 
+        # This engine has no task besides the reader.
+        def engine_tasks = []
+
         # Writes the GOAWAY that ends a drain, and closes the connection state.
         def final_goaway = send_goaway
 
@@ -731,6 +734,14 @@ module ConnectRPC
         # Waits until the body's close has started or the output has ended
         # without one, as a streaming body's does.
         def await_closing = @closing.wait
+
+        # Called when the stream closes. The body's tasks end with it, also when
+        # its cleanup raises.
+        def stop(error)
+          return super unless @task
+
+          CancelRelay.follow(@task) { super }
+        end
 
         private
 
@@ -2268,7 +2279,7 @@ module ConnectRPC
           return if !output || !body || output.transient? || output.current? || !@resource&.finished?
 
           closing = body.closing?
-          stop_once(output)
+          CancelRelay.follow(output) { stop_once(output) }
           begin
             body.await_closing unless closing
           rescue Exception => e # rubocop:disable Lint/RescueException -- the output still settles first
@@ -2557,8 +2568,14 @@ module ConnectRPC
         # grpc-go's transport Close cancels every active stream. The listeners'
         # escapes are returned for the caller's Teardown.finish. Never yields
         # itself. A graceful drain never calls it; only its expiry into an
-        # abort does.
-        def cancel_processing = @connection ? @connection.cancel_processing : []
+        # abort does. Unless the connection retires right after this, its tasks
+        # are not `retiring` yet.
+        def cancel_processing(retiring: true)
+          # A listener can make a child transient or move it away before the
+          # cancel of its parent.
+          cancel_relay.add(owned_roots) if retiring
+          @connection ? @connection.cancel_processing : []
+        end
 
         # An interruptible caller raises an interruption at once and leaves
         # retirement to the cleanup task.
@@ -2703,9 +2720,10 @@ module ConnectRPC
           yield if block_given?
           stop_control
           @raw.shutdown(Socket::SHUT_WR)
-          reader = @connection.reader_task
-          cancel_root(reader)
-          Internal.join_complete(reader) if reader
+          if (reader = @connection.reader_task)
+            CancelRelay.follow(reader) { cancel_root(reader) }
+            Internal.join_complete(reader)
+          end
           # Discard unread inbound control bytes before closing TCP, so
           # the peer receives the complete response/GOAWAY rather than RST.
           # Retirement closes raw only after this read has left it.
@@ -2770,14 +2788,21 @@ module ConnectRPC
           unusable
         end
 
-        def retirement_roots
-          [*@connection&.writer_tasks, @connection&.reader_task, *@tasks, *@maintenance, *@controls, *@supervisors,
+        def retirement_roots = [*@connection&.writer_tasks, *owned_roots].uniq
+
+        # The roots whose descendants end with the connection, too. A task that is
+        # a root only because it writes a frame can be a client caller's own, and
+        # its children are the caller's.
+        def owned_roots
+          [@connection&.reader_task, *@connection&.engine_tasks, *@tasks, *@maintenance, *@controls, *@supervisors,
            @task, *@connection&.output_tasks].compact.uniq
         end
 
+        def cancel_relay = @cancel_relay ||= CancelRelay.new
+
         def capture_retirement
           retirement_roots.each { |task| capture_task(task) }
-          members = @retirement_members.keys
+          members = [*@retirement_members.keys, *@cancel_relay&.tasks]
           members.each { |task| capture_task(task) }
         end
 
@@ -2843,7 +2868,7 @@ module ConnectRPC
           # A failed or interrupted protocol close is reported or retained and
           # skips neither the member joins nor the disposal steps below.
           escapes << Internal::Teardown.capture { @connection&.close! }
-          loop do
+          loop do # rubocop:disable Metrics/BlockLength -- one pass, in the order its comments explain
             capture_retirement
             writers = @connection&.writer_tasks || []
             roots = retirement_roots
@@ -2855,6 +2880,7 @@ module ConnectRPC
               end
               covered
             end
+            cancel_relay.add(owned_roots)
             roots.each do |task|
               next unless (interruption = Internal::Teardown.capture { cancel_root(task) })
 
@@ -2866,6 +2892,7 @@ module ConnectRPC
             # An ancestor's cascade can leave the registered frame writer with
             # only a deferred request. Logical coverage is not forced delivery.
             writers.each { |writer| escapes << Internal::Teardown.capture { force_deferred(writer) } }
+            escapes << Internal::Teardown.capture { cancel_relay.follow }
             # A join retains an interruption until its member has settled. A
             # join's own failure, such as joining the current task, still
             # escapes: retrying that member would never end.
