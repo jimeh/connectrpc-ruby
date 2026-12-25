@@ -460,7 +460,9 @@ module ConnectRPC
         # Async cancels the tasks below a call only if that ends cancelled. When the
         # response was cut short, its cleanup can end the call in another way.
         def cancel_children(call)
-          call.children&.each { |child| child.cancel unless child.transient? } if @cut
+          return unless @cut
+
+          call.children&.each { |child| CancelRelay.follow(child) { child.cancel } unless child.transient? }
         end
       end
 

@@ -43,6 +43,21 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
     end
   end
 
+  # Yields a check whether retirement waits for the named task.
+  def with_joins(resource, name)
+    waited = false
+    trace = TracePoint.new(:call) do |event|
+      next unless event.defined_class == Async::Task && event.method_id == :wait
+
+      waited ||= event.self.equal?(tree.tasks[name]) &&
+                 Async::Task.current?.equal?(resource.instance_variable_get(:@cleanup))
+    end
+    trace.enable
+    yield -> { waited }
+  ensure
+    trace&.disable
+  end
+
   def expect_served(task, state)
     transport = ConnectRPC::Async::Transport.new(origin: state.fetch(:origin))
     fresh = task.async(finished: false) do
@@ -156,6 +171,62 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
     end
   end
 
+  # The handler's own cancel clears the helper's flag.
+  it "get no cancel on top of the handler's own, if they were transient" do
+    helper = nil
+    plant = lambda do
+      helper = Async::Task.current.async(transient: true) { tree.wait(:helper) }
+      tree.start(:child)
+    end
+    with_handler(plant) do |task, state|
+      state[:on_cleanup] = lambda do
+        helper.cancel
+        raise TaskTree::Failure, "handler"
+      end
+      aborter = task.async(finished: false) { state.fetch(:resource).abort }
+      # The relay goes through the children in order, so it has left out the helper.
+      expect_one_cancel_each(task, :child, :helper)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, state.fetch(:resource))
+    end
+  end
+
+  # Ways for a task to leave those that Async cancels below its parent.
+  {
+    "turns transient" => ->(child, _task) { child.transient = true },
+    "moves away" => ->(child, task) { child.parent = task }
+  }.each do |leaves, leave|
+    # A listener runs when retirement signals the handlers, before it cancels them.
+    it "end when a child #{leaves} between the signal and the handler's cancel" do
+      with_handler(tree.method(:family)) do |task, state|
+        state.fetch(:gate).release
+        state.fetch(:context).on_cancel { leave.call(tree.tasks.fetch(:child), task) }
+        aborter = task.async(finished: false) { state.fetch(:resource).abort }
+        expect_one_cancel_each(task, :child, :grandchild)
+        join_retirement_tasks(task, aborter)
+        expect_retired(task, state.fetch(:resource))
+      end
+    end
+
+    it "keep the socket open when a child that #{leaves} started in the handler's cleanup" do
+      with_handler(-> {}) do |task, state|
+        resource = state.fetch(:resource)
+        state[:on_cleanup] = lambda do
+          tree.start(:late) { leave.call(Async::Task.current, task) }
+          raise TaskTree::Failure, "handler"
+        end
+        with_joins(resource, :late) do |joins|
+          aborter = task.async(finished: false) { resource.abort }
+          wait_until(task, "retirement to wait for the child or to close raw") { joins.call || resource.raw.closed? }
+          expect(resource.raw).not_to be_closed
+          expect_one_cancel_each(task, :late)
+          join_retirement_tasks(task, aborter)
+          expect_retired(task, resource)
+        end
+      end
+    end
+  end
+
   # Retirement cancels a client call that still writes a frame, and here the
   # caller goes on. Its children are not the connection's.
   it "stay when they are a client caller's own, whose frame write retirement cancelled" do
@@ -184,18 +255,16 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
 
   describe "on a connection that stays open" do
     # Its read waits with a child, and raises once it is cancelled.
-    let(:body) do
-      Class.new(Protocol::HTTP::Body::Readable) do
-        def initialize(tree)
-          super()
-          @tree = tree
-        end
+    let(:body) { waiting_body(:raise, :raise) }
 
-        def read
-          @tree.start(:child, :raise) { @tree.start(:grandchild) }
-          @tree.wait(:read, :raise)
+    def waiting_body(read_ending, child_ending)
+      found = tree
+      Class.new(Protocol::HTTP::Body::Readable) do
+        define_method(:read) do
+          found.start(:child, child_ending) { found.start(:grandchild) }
+          found.wait(:read, read_ending)
         end
-      end.new(tree)
+      end.new
     end
 
     def get(client, path)
@@ -226,7 +295,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
           wait_until(Async::Task.current, "the listener's tasks") { tree.ready?(:child, :grandchild) }
           message
         end
-        Async(finished: false) do |task|
+        reactor do |task|
           host = ConnectRPC::Async::Host.new(server: server(echo: echo)).start
           client = keepalive_client(task, host.port)
           call = post(client, AsyncHelpers::ECHO::ECHO.path)
@@ -244,7 +313,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
           tree.stop
           close_keepalive_client(client)
           host&.close(grace: 0)
-        end.wait
+        end
       end
 
       # Nothing cancels the task that sends the response here: it fails, and closes
@@ -263,7 +332,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
           body = Protocol::HTTP::Body::Streamable.response(request, &streaming)
           Protocol::HTTP::Response[200, {}, request.path == "/held" ? failing.new(body) : ["fresh"]]
         end
-        Async(finished: false) do |task|
+        reactor do |task|
           host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, max_requests: 1).start
           client = keepalive_client(task, host.port)
           get(client, "/held")
@@ -278,7 +347,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
           tree.stop
           close_keepalive_client(client)
           host&.close(grace: 0)
-        end.wait
+        end
       end
     end
 
@@ -287,7 +356,7 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
       fallback = lambda do |request|
         Protocol::HTTP::Response[200, {}, request.path == "/held" ? body : ["fresh"]]
       end
-      Async(finished: false) do |task|
+      reactor do |task|
         host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, max_requests: 1).start
         client = keepalive_client(task, host.port)
         held = get(client, "/held")
@@ -301,7 +370,39 @@ RSpec.describe "The tasks below a handler or body that is cancelled" do
         tree.stop
         close_keepalive_client(client)
         host&.close(grace: 0)
-      end.wait
+      end
+    end
+
+    # Retirement's cancel goes through the read and the child, which have ended.
+    %i[raise cancel].product(%i[raise cancel]).each do |read, child|
+      it "get one cancel from a reset and a disconnect, when the read and the child end by #{read} and #{child}" do
+        allow(Console).to receive(:warn)
+        response = waiting_body(read, child)
+        reactor do |task|
+          fallback = ->(_request) { Protocol::HTTP::Response[200, {}, response] }
+          host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
+          client = keepalive_client(task, host.port)
+          held = get(client, "/held")
+          wait_until(task, "the body's read") { tree.ready?(:read) }
+          resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
+          raw_reset(client, held)
+          expect_one_cancel_each(task, :read, :child)
+          wait_until(task, "the grandchild's cancel") { tree.cancelled?(:grandchild) }
+          with_joins(resource, :grandchild) do |joins|
+            AsyncHelpers::INTERNAL.raw_close(client.raw)
+            # By then, every cancel has gone through the tasks above the grandchild.
+            wait_until(task, "retirement to wait for the grandchild only") do
+              joins.call && resource.instance_variable_get(:@retirement_members).keys.one?(&:alive?)
+            end
+            expect_one_cancel_each(task, :grandchild)
+            expect_retired(task, resource)
+          end
+        ensure
+          tree.stop
+          close_keepalive_client(client)
+          host&.close(grace: 0)
+        end
+      end
     end
   end
 end

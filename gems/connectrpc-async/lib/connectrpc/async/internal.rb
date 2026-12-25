@@ -227,6 +227,9 @@ module ConnectRPC
         task.cancel if task.cancel_deferred?
       end
 
+      # Also ends the tasks below it, however it ends.
+      def self.cancel_tree(task) = CancelRelay.follow(task) { cancel(task) }
+
       def self.raw_close(raw)
         raw.close if raw && !raw.closed?
       rescue IOError, SystemCallError

@@ -2154,12 +2154,14 @@ cancels the tasks below a task only if that task ends with its own cancel, so a
 handler whose cleanup raised, or that rescued `Async::Cancel`, left its children
 running. Now a retiring connection cancels every non-transient task below its
 handlers and response bodies, however the task above it ends. A stream that
-closes early does the same for the tasks of its response body. This cancels a
-task at most once, so it does not interrupt the task's cleanup. It also covers a
-task that starts while the tree unwinds. A child that was transient from the
-start is neither cancelled nor joined. The caller of a client transport keeps
-its own tasks: a connection that retires cancels a call that is writing a frame,
-but not the other tasks of its caller.
+closes early does the same for the tasks of its response body, and a TLS refresh
+that times out for those of its provider. A task below them gets one cancel,
+also if its stream and then its connection ends, so its cleanup is not
+interrupted. A second one only forces a cancel that the task still defers. This
+also covers a task that starts while the tree unwinds. A child that was
+transient from the start is neither cancelled nor joined. The caller of a client
+transport keeps its own tasks: a connection that retires cancels a call that is
+writing a frame, but not the other tasks of its caller.
 
 These joins require cooperative tasks, which yield to the scheduler, and a live
 application reactor. A handler or native operation that never yields can delay

@@ -130,6 +130,31 @@ module ConnectRPC
         end
         private_constant :ListContract
 
+        # CancelRelay learns which children Async has cancelled from their public
+        # `cancel`. The row pins that a task inherits the cascade checked here.
+        module CascadeContract
+          HOOKS = [["async", "Async::Task", :stop_children, :private, "(_ = ?, cause:, ...)", "Async::Node"]].freeze
+
+          # Cancels a plain tree, which needs no reactor.
+          def self.failures
+            parent = ::Async::Node.new
+            reached = []
+            { "the child" => false, "the transient child" => true }.each do |name, transient|
+              child = ::Async::Node.new(parent, transient: transient)
+              child.define_singleton_method(:cancel) { |*, **| reached << name }
+            end
+            parent.cancel
+            return [] if reached == ["the child"]
+
+            found = reached.empty? ? "no call" : "calls on #{reached.join(', ')}"
+            [UpstreamContract.failure("async", "Async::Node#cancel expected to call `cancel` on the child only, and " \
+                                               "not on the transient one, found #{found}")]
+          rescue StandardError => e
+            [UpstreamContract.failure("async", "Async::Node#cancel raised #{e.class}: #{e.message}")]
+          end
+        end
+        private_constant :CascadeContract
+
         # gem, receiver, method, visibility, parameter shape, defining owner.
         # Positional names are ignored; "?" marks a default value.
         #
@@ -147,6 +172,7 @@ module ConnectRPC
           ["async-http", "#{H2}::Output", :passthrough, :private, "(_)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :write, :public, "(_)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :close_write, :public, "(_ = ?, ...)", "#{H2}::Output"],
+          ["async-http", "#{H2}::Output", :stop, :public, "(_)", "#{H2}::Output"],
           ["async-http", "#{H2}::Output", :send_data, :private, "(_, _, _, ...)", "#{H2}::Output"],
           *%w[Client Server].flat_map { |side| CONNECTION_HOOKS.map { |gem, *hook| [gem, "#{H2}::#{side}", *hook] } },
           ["async-http", "#{H2}::Client", :close, :public, "(_ = ?)", "#{H2}::Connection"],
@@ -201,6 +227,7 @@ module ConnectRPC
           # CancelRelay::Tracked wraps both, on the tasks that it extends.
           ["async", "Async::Task", :cancel, :public, "(_ = ?, cause: ?)", "Async::Task"],
           ["async", "Async::Task", :async, :public, "(*, **, &)", "Async::Task"],
+          *CascadeContract::HOOKS,
           *ListContract::HOOKS
         ].freeze
 
@@ -224,7 +251,16 @@ module ConnectRPC
           raise UpstreamContractError, report("connectrpc-async", VERSION, failures, TESTED)
         end
 
+        # Runs after the list checks, as the cascade iterates over such a list.
+        def self.verify_cascade!
+          failures = cascade_failures
+          return if failures.empty?
+
+          raise UpstreamContractError, report("connectrpc-async", VERSION, failures, TESTED)
+        end
+
         def self.list_failures = ListContract.failures
+        def self.cascade_failures = CascadeContract.failures
 
         def self.report(package, version, failures, tested)
           verified = tested.map { |gem, release| "#{gem} #{release}" }.join(", ")

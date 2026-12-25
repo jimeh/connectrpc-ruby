@@ -44,6 +44,22 @@ RSpec.describe "The tasks below a Falcon handler whose cleanup raises" do
     end
   end
 
+  # A listener runs when retirement signals the handler, before it cancels it.
+  it "end when a child turns transient between the signal and the cancel of an HTTP/1.1 handler" do
+    reactor do |task|
+      echo = lambda do |_message, context|
+        context.on_cancel { tree.tasks.fetch(:child).transient = true }
+        handle
+      end
+      with_host(server(echo: echo), false) do |host, peer|
+        peer.write(request_head(AsyncHelpers::ECHO::ECHO, :fixed, length: 0, media: "application/proto"))
+        expect_closed(task, host)
+      ensure
+        tree.stop
+      end
+    end
+  end
+
   it "end once the grace of a close expires on an HTTP/1.1 Rack fallback" do
     reactor do |task|
       falcon(rack_app: ->(_env) { handle }) do |host, origin|

@@ -2795,7 +2795,7 @@ module ConnectRPC
 
         def capture_retirement
           retirement_roots.each { |task| capture_task(task) }
-          members = @retirement_members.keys
+          members = [*@retirement_members.keys, *@cancel_relay&.tasks]
           members.each { |task| capture_task(task) }
         end
 
@@ -2846,6 +2846,8 @@ module ConnectRPC
         end
 
         def retire(error)
+          # A child can turn transient or move away before its parent's cancel.
+          @cancel_relay = CancelRelay.new(owned_roots)
           # Failing raw TCP precedes any protocol, buffered stream or TLS
           # disposal.
           fail_raw
@@ -2873,7 +2875,7 @@ module ConnectRPC
               end
               covered
             end
-            relay = CancelRelay.new(owned_roots)
+            @cancel_relay.add(owned_roots)
             roots.each do |task|
               next unless (interruption = Internal::Teardown.capture { cancel_root(task) })
 
@@ -2885,7 +2887,7 @@ module ConnectRPC
             # An ancestor's cascade can leave the registered frame writer with
             # only a deferred request. Logical coverage is not forced delivery.
             writers.each { |writer| escapes << Internal::Teardown.capture { force_deferred(writer) } }
-            escapes << Internal::Teardown.capture { relay.follow }
+            escapes << Internal::Teardown.capture { @cancel_relay.follow }
             # A join retains an interruption until its member has settled. A
             # join's own failure, such as joining the current task, still
             # escapes: retrying that member would never end.

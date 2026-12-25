@@ -91,6 +91,10 @@ RSpec.describe "connectrpc-async upstream contract" do
       expect(contract.list_failures).to eq([])
     end
 
+    it "passes the boot-time check of the cancel cascade on the installed stack" do
+      expect(contract.cascade_failures).to eq([])
+    end
+
     it "names only tested versions that the gemspec allows" do
       gemspec = Gem::Specification.load(File.expand_path("../connectrpc-async.gemspec", __dir__))
       requirements = gemspec.runtime_dependencies.to_h { |dependency| [dependency.name, dependency.requirement] }
@@ -678,6 +682,36 @@ RSpec.describe "connectrpc-async upstream contract" do
         end
       RUBY
       expect_async_error(output, "async #{Async::VERSION}: Async::List probe raised ArgumentError")
+    end
+
+    # Each keeps the shape of Async::Node#stop_children.
+    {
+      "no longer goes through each child's public cancel" =>
+        ["child.__send__(:stop_children, later, cause: cause) unless child.transient?", "no call"],
+      "reaches transient children" =>
+        ["child.cancel(later, cause: cause)", "calls on the child, the transient child"]
+    }.each do |change, (cascade, found)|
+      it "fails require by name when async's cancel cascade #{change}" do
+        output = require_async(<<~RUBY)
+          Async::Node.class_eval do
+            private def stop_children(later = false, cause:)
+              @children&.each { |child| #{cascade} }
+            end
+          end
+        RUBY
+        expect_async_error(
+          output,
+          "async #{Async::VERSION}: Async::Node#cancel expected to call `cancel` on the child only, and not on " \
+          "the transient one, found #{found}"
+        )
+      end
+    end
+
+    it "fails require by name when the cancel cascade probe raises" do
+      output = require_async(<<~RUBY)
+        Async::Node.class_eval { private def stop_children(later = false, cause:) = raise(IOError, "cascade") }
+      RUBY
+      expect_async_error(output, "async #{Async::VERSION}: Async::Node#cancel raised IOError: cascade")
     end
 
     it "fails require by name when io-stream no longer keeps a mutable read buffer" do

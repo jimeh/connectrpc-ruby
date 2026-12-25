@@ -580,13 +580,18 @@ into one of three tiers, and internal gems follow the train:
 
    `Internal::CancelRelay`, which passes a retirement's cancels on below tasks
    that do not end with theirs, also wraps `Task#cancel` and `Task#async` on the
-   tasks that it follows. Hook rows match both exactly. `upstream_contract_spec.rb`
-   pins that async passes a cancel on through each child's public `cancel`, that
-   the cancel of an ended task goes through to its children, and that
-   `Task#async` runs its block on a new child of the receiver. If a later async
-   cancelled the children in another way, the relay would not see it, and a child
-   could get a second cancel. None would be left running, as the relay cancels
-   every child that it has not seen cancelled.
+   tasks that it follows. Hook rows match both exactly. Once a followed task has
+   ended, the relay passes its cancels on itself, in place of async. For a task
+   that still runs, it relies on async's cascade to call each child's public
+   `cancel`. A last check at require cancels a plain `Async::Node` tree, where the
+   cancel must reach the child's own `cancel` and skip a transient child. A shape
+   row pins that tasks inherit that `stop_children`. `upstream_contract_spec.rb`
+   pins the same for a running task, that the cancel of an ended task goes through
+   to its children, and that `Task#async` runs its block on a new child of the
+   receiver. A later async that cancelled the children of a task in another way,
+   on a path the check does not drive, would not fail at boot. The relay would not
+   see those cancels, so a child could get a second one, but none would be left
+   running.
 3. **Patch-pinned.** Everything else coupled to private internals keeps a
    patch-only `~> x.y.z` requirement, named with its reason in the gemspec
    comment:
