@@ -30,10 +30,11 @@ module ConnectRPC
       # What it calls on a connection of either role: `send_ping(payload)`,
       # which returns once the PING is written or raises; `engine`, `resource`
       # and `retiring?`; and, to retire it, `open_streams?`, `busy?`,
-      # `cancel_processing`, `output_tasks`, `writer_tasks`, `reader_task`,
-      # `defer_close=`, `goaway_received?`, `await_reset`, `final_goaway`,
-      # `close!`, `finish_close(error)` and `read_budget`. `await_reset` returns
-      # once no reset of a server's own waits to be written, or never will be.
+      # `cancel_processing`, `output_tasks`, `writer_tasks`, `engine_tasks`,
+      # `reader_task`, `defer_close=`, `goaway_received?`, `await_reset`,
+      # `final_goaway`, `close!`, `finish_close(error)` and `read_budget`.
+      # `await_reset` returns once no reset of a server's own waits to be
+      # written, or never will be.
       # `open_stream_count` is for observers and probes, which need the number:
       # the host only asks whether any stream is open, and asks often.
       #

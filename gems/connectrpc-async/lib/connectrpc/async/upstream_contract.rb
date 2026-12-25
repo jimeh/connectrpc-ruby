@@ -198,6 +198,9 @@ module ConnectRPC
           # UnflushedRefill skips the flush a refill starts with.
           ["io-stream", "IO::Stream::Buffered", :fill_read_buffer, :private, "(_ = ?)", "IO::Stream::Readable"],
           ["io-stream", "IO::Stream::Buffered", :flush, :public, "()", "IO::Stream::Writable"],
+          # CancelRelay::Tracked wraps both, on the tasks that it extends.
+          ["async", "Async::Task", :cancel, :public, "(_ = ?, cause: ?)", "Async::Task"],
+          ["async", "Async::Task", :async, :public, "(*, **, &)", "Async::Task"],
           *ListContract::HOOKS
         ].freeze
 

@@ -428,7 +428,7 @@ module ConnectRPC
           @started = true
           @cut = error || ::Async::Cancel.new("Response body was cut short") if error || !@queue.closed?
           @queue.close_write(@cut)
-          @call&.cancel if error.is_a?(StandardError)
+          CancelRelay.follow(@call) { @call.cancel } if @call && error.is_a?(StandardError)
         ensure
           super
         end

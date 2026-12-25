@@ -359,6 +359,7 @@ Server side, as phase 0c built it. The last column is the
 | `open_streams?`, `busy?`, `writer_tasks`, both roles | `Resource`, `ServerUpkeep` | For `open_streams?`, whether any of the adapter's streams has its last frame unwritten, as `stream_count` falls when END_STREAM is committed; `stream_count`, `writers`, the adapter's output tasks, and the workers that close a response body |
 | `open_stream_count`, both roles | Observers, probes and the soak | The number of those streams |
 | `cancel_processing`, `output_tasks`, both roles | `Resource` | The adapter's, over streams whose cancellation or output task is still live, including ones the engine already removed |
+| `engine_tasks`, both roles | `Resource` | `tasks`, whose children end with the connection too |
 | `reader_task`, both roles | `Resource` | The adapter's reader task, which outlasts the engine's `reader` until the end is decided, as today's reader does |
 | `final_goaway`, `goaway_received?`, both roles | `Resource` | `goaway` and `flush`; `goaway_received` |
 | `defer_close=`, `close!`, `finish_close(error)`, `read_budget`, both roles | `Resource` | `stop(error)` for `close!`, `close` for `finish_close`; `read_budget` gives the engine's `READ_BATCH` and `READ_SLICE`; the rest is the adapter's |

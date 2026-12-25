@@ -1333,7 +1333,7 @@ module ConnectRPC
           # Cancel an idle parser only after the admitted response and callback
           # complete. Raw half-close preserves the HTTP wire-completion boundary.
           @raw.shutdown(Socket::SHUT_WR)
-          cancel_root(@task)
+          CancelRelay.follow(@task) { cancel_root(@task) }
           join(@task)
           discard
         rescue EOFError
@@ -1514,6 +1514,7 @@ module ConnectRPC
             end
             covered
           end
+          relay = CancelRelay.new(retirement_roots)
           roots.each do |task|
             next unless (interruption = Teardown.capture { cancel_root(task) })
 
@@ -1522,6 +1523,7 @@ module ConnectRPC
             # It can still skip forcing a deferred request.
             escapes.push(interruption, Teardown.capture { force_deferred(task) })
           end
+          escapes << Teardown.capture { relay.follow }
           # A join retains an interruption until its member has settled. A
           # join's own failure, such as joining the current task, still
           # escapes: retrying that member would never end.

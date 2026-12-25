@@ -2,6 +2,7 @@
 
 require_relative "completion_join"
 require_relative "teardown"
+require_relative "cancel_relay"
 
 module ConnectRPC
   module Async

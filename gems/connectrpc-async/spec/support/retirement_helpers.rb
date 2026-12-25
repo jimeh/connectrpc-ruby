@@ -69,10 +69,11 @@ module RetirementHelpers
   end
 
   def retirement_server(state, entered)
-    server(echo: lambda { |message, _context|
+    server(echo: lambda { |message, context|
       next message unless message.name == "held"
 
       begin
+        state[:context] = context
         entered.enqueue(Async::Task.current)
         state.fetch(:commands).dequeue.call(state)
         message

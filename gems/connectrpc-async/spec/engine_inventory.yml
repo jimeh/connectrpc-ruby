@@ -81,6 +81,7 @@ files:
       - { match: "raises the caller's own timeout from an HTTP/2 stream operation", role: client, peer: raw, engine: any }
       - { match: "raises the caller's own timeout from an HTTP/2", role: both, peer: own, engine: any }
       - { match: "re-raises a caller's timeout that lands during HTTP/2", role: both, peer: own, engine: any }
+  cancel_relay_spec.rb: { role: none, peer: none, engine: none }
   cancellation_spec.rb:
     role: both
     peer: own
@@ -504,6 +505,12 @@ files:
     except:
       - { match: "the queued fragment", role: none, peer: none, engine: none }
   retirement_caught_writer_spec.rb: { role: client, peer: raw, engine: any }
+  retirement_children_spec.rb:
+    role: both
+    peer: own
+    engine: any
+    except:
+      - { match: "on a connection that stays open", role: server, peer: raw }
   retirement_corrections_spec.rb:
     role: both
     peer: own
@@ -722,6 +729,7 @@ files:
       - { match: "relied on lets upstream start_connection reuse", role: both, peer: raw }
       - { match: "reports a", engine: none }
       - { match: "relied on by the owned HTTP/1", engine: none }
+      - { match: "relied on by the cancel relay", engine: none }
       - { match: "fails require by name when async's", engine: none }
       - { match: "connectrpc-async upstream contract relied on passes", engine: none }
       - { match: "fails require by name when the Async::List probe raises", engine: none }

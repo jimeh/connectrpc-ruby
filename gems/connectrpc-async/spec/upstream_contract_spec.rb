@@ -427,6 +427,61 @@ RSpec.describe "connectrpc-async upstream contract" do
     end
   end
 
+  describe "relied on by the cancel relay" do
+    # Names each task whose public `cancel` is called.
+    def record_cancels(calls, **tasks)
+      tasks.each do |name, task|
+        task.define_singleton_method(:cancel) do |*arguments, **options|
+          calls << name
+          super(*arguments, **options)
+        end
+      end
+    end
+
+    it "async passes the cancel of a task that ends with it on through each child's public cancel" do
+      reactor do |task|
+        child = transient = nil
+        parent = task.async(finished: false) do |current|
+          child = current.async(finished: false) { Async::Condition.new.wait }
+          transient = current.async(transient: true) { Async::Condition.new.wait }
+          Async::Condition.new.wait
+        end
+        wait_until(task, "the children") { child && transient }
+        record_cancels(calls = [], child: child, transient: transient)
+        parent.cancel
+        wait_until(task, "the end of both") { [parent, child].all?(&:finished?) }
+        expect(calls).to eq([:child])
+      ensure
+        transient&.cancel
+      end
+    end
+
+    it "async lets the cancel of an ended task through to its children" do
+      reactor do |task|
+        child = nil
+        parent = task.async(finished: false) do |current|
+          child = current.async(finished: false) { Async::Condition.new.wait }
+        end
+        wait_until(task, "the parent's end") { child && parent.completed? }
+        record_cancels(calls = [], child: child)
+        parent.cancel
+        expect(calls).to eq([:child])
+        wait_until(task, "the child's end") { child.cancelled? }
+      end
+    end
+
+    it "async starts the block of Task#async on a new child of its receiver" do
+      reactor do |task|
+        found = nil
+        child = task.async(:argument, finished: false) do |given, *rest|
+          found = [given, rest, Async::Task.current, given.parent]
+        end
+        child.wait
+        expect(found).to eq([child, [:argument], child, task])
+      end
+    end
+  end
+
   describe "relied on by the owned HTTP/1 client stream" do
     # HTTP1Stream implements only the stream calls protocol-http1 makes.
     stream_calls = %i[gets read readpartial write flush close close_read close_write]

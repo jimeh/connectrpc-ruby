@@ -577,6 +577,16 @@ into one of three tiers, and internal gems follow the train:
    worked-around example names what to delete. A future async that reads a
    removed node's `tail`, or removes a finished task, on a path the checks do
    not drive would not fail at boot.
+
+   `Internal::CancelRelay`, which passes a retirement's cancels on below tasks
+   that do not end with theirs, also wraps `Task#cancel` and `Task#async` on the
+   tasks that it follows. Hook rows match both exactly. `upstream_contract_spec.rb`
+   pins that async passes a cancel on through each child's public `cancel`, that
+   the cancel of an ended task goes through to its children, and that
+   `Task#async` runs its block on a new child of the receiver. If a later async
+   cancelled the children in another way, the relay would not see it, and a child
+   could get a second cancel. None would be left running, as the relay cancels
+   every child that it has not seen cancelled.
 3. **Patch-pinned.** Everything else coupled to private internals keeps a
    patch-only `~> x.y.z` requirement, named with its reason in the gemspec
    comment:

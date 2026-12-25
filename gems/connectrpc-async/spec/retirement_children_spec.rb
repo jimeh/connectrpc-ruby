@@ -1,0 +1,307 @@
+# frozen_string_literal: true
+
+require_relative "support/keepalive_client"
+require_relative "support/task_tree"
+
+# Async cancels the children of a task only if that task ends with its cancel. A
+# handler or body whose cleanup raises or catches the cancel ends otherwise, and
+# its children must still end with the connection or the response.
+RSpec.describe "The tasks below a handler or body that is cancelled" do
+  include KeepaliveClient
+  include RetirementHelpers
+  include TaskTree::Expectations
+
+  let(:tree) { TaskTree.new }
+  let(:outcomes) { [] }
+
+  # Records how the processing of each request ended.
+  def server(**)
+    finished = outcomes
+    observer = Object.new
+    observer.define_singleton_method(:processing_finished) { |outcome| finished << outcome }
+    subscriber = Object.new
+    subscriber.define_singleton_method(:start) { |_event| observer }
+    super(instrumentation: ConnectRPC::Instrumentation.new(subscribers: [subscriber]), **)
+  end
+
+  # Yields a connection whose handler has run `plant`, which starts its children,
+  # and waits.
+  def with_handler(plant, waiting: -> { Async::Condition.new.wait }, **)
+    reactor do |task|
+      with_retirement_connection(task, **) do |state|
+        planted = false
+        state.fetch(:commands).enqueue(lambda { |_state|
+          plant.call
+          planted = true
+          waiting.call
+        })
+        wait_until(task, "the handler's children") { planted && (tree.tasks.empty? || tree.ready?) }
+        yield task, state
+      ensure
+        tree.stop
+      end
+    end
+  end
+
+  def expect_served(task, state)
+    transport = ConnectRPC::Async::Transport.new(origin: state.fetch(:origin))
+    fresh = task.async(finished: false) do
+      client(transport, state.fetch(:origin)).echo(AsyncHelpers::MESSAGE.new(name: "fresh"), timeout: 2)
+    end
+    expect(fresh.wait.message.name).to eq("fresh")
+  ensure
+    transport&.close(grace: 0)
+  end
+
+  it "end when the client disconnects and every cleanup raises, which frees the connection's place" do
+    with_handler(tree.method(:family), max_connections: 1) do |task, state|
+      state[:on_cleanup] = -> { raise TaskTree::Failure, "handler" }
+      task.async(finished: false) { state.fetch(:transport).close(grace: 0) }
+      state.fetch(:handler).wait
+      expect(retirement_complete?(state.fetch(:resource))).to be(false)
+      expect_one_cancel_each(task, :child, :grandchild)
+      expect_retired(task, state.fetch(:resource))
+      expect_served(task, state)
+      # That of the fresh call, and the handler's own.
+      expect(outcomes.map(&:error)).to contain_exactly(nil, be_a(TaskTree::Failure))
+    end
+  end
+
+  it "end when the host closes without grace and every cleanup raises" do
+    with_handler(tree.method(:family)) do |task, state|
+      state[:on_cleanup] = -> { raise TaskTree::Failure, "handler" }
+      closing = task.async(finished: false) { state.fetch(:host).close(grace: 0) }
+      expect_one_cancel_each(task, :child, :grandchild)
+      expect(task.with_timeout(2) { closing.wait }).to be(false)
+      expect_retired(task, state.fetch(:resource))
+      expect(state.fetch(:session).instance_variable_get(:@state)).to eq(:closed)
+      expect(outcomes.map(&:error)).to contain_exactly(be_a(TaskTree::Failure))
+    end
+  end
+
+  it "end when the handler starts them in a cleanup that raises" do
+    with_handler(-> {}) do |task, state|
+      state[:on_cleanup] = lambda do
+        tree.start(:late)
+        raise TaskTree::Failure, "handler"
+      end
+      aborter = task.async(finished: false) { state.fetch(:resource).abort }
+      expect_one_cancel_each(task, :late)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, state.fetch(:resource))
+    end
+  end
+
+  it "end when the handler catches the cancel and returns" do
+    with_handler(tree.method(:family), waiting: -> { tree.wait(:handler, :return) }) do |task, state|
+      state.fetch(:gate).release
+      aborter = task.async(finished: false) { state.fetch(:resource).abort }
+      expect_one_cancel_each(task, :handler, :child, :grandchild)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, state.fetch(:resource))
+      expect(state.fetch(:handler)).to be_completed
+    end
+  end
+
+  # The listener runs on the task that reads the reset, which is the engine's own
+  # on the owned engine. That engine cancels its tasks itself, too, before
+  # retirement does, so only the grandchild shows what retirement passes on.
+  it "end when a cancellation listener starts them" do
+    with_handler(-> {}) do |task, state|
+      state.fetch(:gate).release
+      state.fetch(:context).on_cancel { tree.family }
+      state.fetch(:call).cancel
+      wait_until(task, "the listener's tasks") { tree.ready?(:child, :grandchild) }
+      resource = state.fetch(:resource)
+      aborter = task.async(finished: false) { resource.abort }
+      wait_until(task, "retirement's cancel of the child") do
+        resource.instance_variable_get(:@cancelled_roots).key?(tree.tasks.fetch(:child))
+      end
+      tree.release(:child)
+      expect_one_cancel_each(task, :grandchild)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, resource)
+    end
+  end
+
+  # Async's own cascade goes through the ended child, so the relay must not.
+  it "get one cancel below a child that ended by itself, once the handler has unwound" do
+    with_handler(-> { tree.start(:child, nil) { tree.start(:grandchild) } }) do |task, state|
+      expect(tree.tasks.fetch(:child)).to be_completed
+      aborter = task.async(finished: false) { state.fetch(:resource).abort }
+      state.fetch(:gate).entered.dequeue
+      expect(tree.cancelled?(:grandchild)).to be(false)
+      state.fetch(:gate).release
+      state.fetch(:handler).wait
+      expect(state.fetch(:handler)).to be_cancelled
+      expect_one_cancel_each(task, :grandchild)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, state.fetch(:resource))
+    end
+  end
+
+  it "stay, if transient, when the handler's cleanup raises" do
+    plant = lambda do
+      Async::Task.current.async(transient: true) { tree.wait(:transient) }
+      tree.start(:child)
+    end
+    with_handler(plant) do |task, state|
+      state[:on_cleanup] = -> { raise TaskTree::Failure, "handler" }
+      aborter = task.async(finished: false) { state.fetch(:resource).abort }
+      expect_one_cancel_each(task, :child)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, state.fetch(:resource))
+      expect(tree.cancelled?(:transient)).to be(false)
+      expect(tree.tasks.fetch(:transient)).to be_alive
+    end
+  end
+
+  # Retirement cancels a client call that still writes a frame, and here the
+  # caller goes on. Its children are not the connection's.
+  it "stay when they are a client caller's own, whose frame write retirement cancelled" do
+    with_handler(-> {}) do |task, state|
+      connection = state.fetch(:transport).instance_variable_get(:@resources).first.connection
+      caught = nil
+      caller = task.async(finished: false) do
+        tree.start(:child)
+        engine_probe(connection).hold_writes { tree.wait(:caller, :return) }
+        caught = true
+      end
+      wait_until(task, "the caller's frame write") { tree.ready?(:caller) }
+      expect(connection.writer_tasks).to include(caller)
+      aborter = task.async(finished: false) { connection.resource.abort }
+      expect_one_cancel_each(task, :caller)
+      caller.wait
+      expect(caught).to be(true)
+      # A whole request passes, so a cancel after the caller's end would show.
+      expect_served(task, state)
+      expect(tree.cancelled?(:child)).to be(false)
+      expect(tree.tasks.fetch(:child)).to be_alive
+      tree.stop
+      join_retirement_tasks(task, aborter)
+    end
+  end
+
+  describe "on a connection that stays open" do
+    # Its read waits with a child, and raises once it is cancelled.
+    let(:body) do
+      Class.new(Protocol::HTTP::Body::Readable) do
+        def initialize(tree)
+          super()
+          @tree = tree
+        end
+
+        def read
+          @tree.start(:child, :raise) { @tree.start(:grandchild) }
+          @tree.wait(:read, :raise)
+        end
+      end.new(tree)
+    end
+
+    def get(client, path)
+      stream = client.connection.next_stream_id
+      raw_headers(client, stream, [[":method", "GET"], [":scheme", "http"], [":authority", "127.0.0.1"],
+                                   [":path", path]], end_stream: true)
+      stream
+    end
+
+    def post(client, path)
+      stream = client.connection.next_stream_id
+      raw_headers(client, stream, [[":method", "POST"], [":scheme", "http"], [":authority", "127.0.0.1"],
+                                   [":path", path], ["content-type", "application/proto"]], end_stream: true)
+      stream
+    end
+
+    # No gate holds a child, which has failed by the time that anything else ends.
+    context "when no cleanup waits" do
+      let(:tree) { TaskTree.new(%i[call child grandchild]) }
+
+      # The listener runs on the task that reads the connection. The peer stays,
+      # so the drain cancels that task itself, before retirement starts.
+      it "end within the grace of a close when a cancellation listener started them" do
+        listening = Async::Queue.new
+        echo = lambda do |message, context|
+          context.on_cancel { tree.family }
+          listening.enqueue(true)
+          wait_until(Async::Task.current, "the listener's tasks") { tree.ready?(:child, :grandchild) }
+          message
+        end
+        Async(finished: false) do |task|
+          host = ConnectRPC::Async::Host.new(server: server(echo: echo)).start
+          client = keepalive_client(task, host.port)
+          call = post(client, AsyncHelpers::ECHO::ECHO.path)
+          listening.dequeue
+          raw_reset(client, call)
+          wait_until(task, "the handler's end") { outcomes.any? }
+          resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
+          closing = task.async(finished: false) { host.close(grace: 30) }
+          wait_until(task, "the end of both") { tree.settled?(:child, :grandchild) }
+          AsyncHelpers::INTERNAL.raw_close(client.raw)
+          expect(task.with_timeout(2) { closing.wait }).to be(true)
+          expect(tree.cancels(:child, :grandchild)).to eq(child: 1, grandchild: 1)
+          expect_retired(task, resource)
+        ensure
+          tree.stop
+          close_keepalive_client(client)
+          host&.close(grace: 0)
+        end.wait
+      end
+
+      # Nothing cancels the task that sends the response here: it fails, and closes
+      # the body.
+      it "end when the response fails while its streaming body runs, whose cleanup raises" do
+        allow(Console).to receive(:warn)
+        streaming = lambda do |stream|
+          tree.family
+          stream.write("sent")
+          tree.wait(:call, :raise)
+        end
+        failing = Class.new(Protocol::HTTP::Body::Wrapper) do
+          def read = super && raise(TaskTree::Failure, "read")
+        end
+        fallback = lambda do |request|
+          body = Protocol::HTTP::Body::Streamable.response(request, &streaming)
+          Protocol::HTTP::Response[200, {}, request.path == "/held" ? failing.new(body) : ["fresh"]]
+        end
+        Async(finished: false) do |task|
+          host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, max_requests: 1).start
+          client = keepalive_client(task, host.port)
+          get(client, "/held")
+          wait_until(task, "the end of the body's tasks") do
+            tree.ready?(:call) && tree.settled?(:call, :child, :grandchild)
+          end
+          expect(tree.cancels(:call, :child, :grandchild)).to eq(call: 1, child: 1, grandchild: 1)
+          ping_through(task, client, "released")
+          fresh = get(client, "/fresh")
+          wait_until(task, "a served request; resets #{client.wire.resets}") { client.wire.data_bytes[fresh] == 5 }
+        ensure
+          tree.stop
+          close_keepalive_client(client)
+          host&.close(grace: 0)
+        end.wait
+      end
+    end
+
+    it "end when the client resets the stream of a body whose cleanup raises, and free its request slot" do
+      allow(Console).to receive(:warn)
+      fallback = lambda do |request|
+        Protocol::HTTP::Response[200, {}, request.path == "/held" ? body : ["fresh"]]
+      end
+      Async(finished: false) do |task|
+        host = ConnectRPC::Async::Host.new(server: server, fallback: fallback, max_requests: 1).start
+        client = keepalive_client(task, host.port)
+        held = get(client, "/held")
+        wait_until(task, "the body's read") { tree.ready? }
+        raw_reset(client, held)
+        expect_one_cancel_each(task, :read, :child, :grandchild)
+        ping_through(task, client, "released")
+        fresh = get(client, "/fresh")
+        wait_until(task, "a served request; resets #{client.wire.resets}") { client.wire.data_bytes[fresh] == 5 }
+      ensure
+        tree.stop
+        close_keepalive_client(client)
+        host&.close(grace: 0)
+      end.wait
+    end
+  end
+end
