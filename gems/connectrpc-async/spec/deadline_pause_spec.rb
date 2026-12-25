@@ -328,17 +328,25 @@ RSpec.describe "Client waits bounded by the call's deadline" do
   # The owner thread follows the clock, but its caller gives up after one
   # allowance, inside a reactor too.
   { "a plain thread" => ->(&call) { call.call }, "an Async task" => ->(&call) { Sync(&call) } }.each do |label, run|
-    it "ends a ThreadedTransport call from #{label} by the cleanup allowance over a stopped clock" do
-      stub_const("ConnectRPC::Async::Internal::CLEANUP_SECONDS", 0.2)
-      host = threaded_host(server: silent_server.call)
-      origin = "http://127.0.0.1:#{host.peer.port}"
+    it "ends an HTTP/2 ThreadedTransport call from #{label} one cleanup allowance later over a stopped clock" do
+      allowance = 0.5
+      stub_const("ConnectRPC::Async::Internal::CLEANUP_SECONDS", allowance)
+      peer = threaded_recording_peer do |incoming|
+        incoming.send_response(Protocol::HTTP::Response[200, {}, []]) unless incoming.path == "/held"
+      end
+      origin = "http://127.0.0.1:#{peer.peer.port}"
       transport = threaded(origin: origin)
+      expect(transport.call(request("#{origin}/warm")).status).to eq(200)
       deadline = ClockPause::StoppedClock.new.deadline
-      outcome = run.call { deadline_outcome(deadline) { transport.call(lookup_request(origin, deadline: deadline)) } }
+      started = AsyncHelpers::INTERNAL.now
+      held = request("#{origin}/held", deadline: deadline)
+      outcome = run.call { deadline_outcome(deadline) { transport.call(held) } }
       expect(outcome).to match(["deadline_exceeded", be_positive])
+      expect(AsyncHelpers::INTERNAL.now - started).to be >= allowance
+      expect(peer.peer.headers_frames.size).to eq(2)
     ensure
       transport&.close(grace: 0)
-      host&.stop
+      peer&.stop
     end
   end
 
@@ -489,8 +497,9 @@ RSpec.describe "Client waits bounded by the call's deadline" do
       extensions = 0
       expect do
         internal.wait(joined, internal.now) do
-          fail.resolve(nil) if (extensions += 1) == 3
-          internal.now + 0.01
+          last = (extensions += 1) == 3
+          fail.resolve(nil) if last
+          internal.now + (last ? 5 : 0.01)
         end
       end.to raise_error(internal::Expired) { |error| expect(error).to equal(failure) }
       expect(extensions).to eq(3)
