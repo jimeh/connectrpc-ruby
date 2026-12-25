@@ -146,8 +146,9 @@ module ConnectRPC
         end
         operation.fetch(:tasks)[child] = true
         expires = Internal.now + timeout if timeout
-        expires = [expires || Float::INFINITY, Internal.now + request.deadline.remaining].min if request.deadline
-        tag, result = Internal.wait_event(event, expires)
+        tag, result = Internal.wait_event(event, Internal.call_expiry(request, expires)) do
+          Internal.extend_expiry(request, expires)
+        end
         check_request!(request)
         raise result if tag == :error
         raise IOError, "HTTP/2 operation stopped" unless tag == :result
@@ -280,8 +281,9 @@ module ConnectRPC
           ensure
             event.resolve([:stopped, nil])
           end
-          expires = Internal.now + request.deadline.remaining if request.deadline
-          tag, result = Internal.wait_event(event, expires)
+          tag, result = Internal.wait_event(event, Internal.call_expiry(request, nil)) do
+            Internal.extend_expiry(request, nil)
+          end
           check_request!(request)
           raise result if tag == :error
           raise Error.new(:unavailable, "HTTP/2 connection closed") unless result
@@ -459,8 +461,10 @@ module ConnectRPC
         response.close
         request = operation.fetch(:request)
         expires = Internal.now + Internal::CLEANUP_SECONDS
-        expires = [expires, Internal.now + request.deadline.remaining].min if request.deadline
-        unless output_retired?(operation[:refused_output], expires)
+        retired = output_retired?(operation[:refused_output], Internal.call_expiry(request, expires)) do
+          Internal.extend_expiry(request, expires)
+        end
+        unless retired
           # An expired call leaves its output to the call's own cleanup.
           check_request!(request)
           # Raw-first abort ends the stuck frame's hazard and its ownership.
@@ -499,8 +503,9 @@ module ConnectRPC
         stream.output_task if stream&.closed?
       end
 
-      # Waits until `expires` for the output and reports whether it finished.
-      def output_retired?(output, expires)
+      # Waits until `expires`, which the block may extend, for the output and
+      # reports whether it finished.
+      def output_retired?(output, expires, &)
         return true unless output && !output.finished?
 
         joiner = ::Async::Task.current.async(finished: false) do
@@ -508,7 +513,7 @@ module ConnectRPC
           nil
         end
         begin
-          Internal.wait(joiner, expires)
+          Internal.wait(joiner, expires, &)
         rescue ::Async::TimeoutError
           nil
         ensure

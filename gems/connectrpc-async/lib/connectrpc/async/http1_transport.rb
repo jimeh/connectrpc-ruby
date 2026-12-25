@@ -218,10 +218,10 @@ module ConnectRPC
           event.resolve([:stopped, nil])
         end
         expires = Internal.now + [timeout, Deadline::MAX_NATIVE_WAIT].min if timeout
-        expires = [expires || Float::INFINITY, Internal.now + request.deadline.remaining].min if request.deadline
-        expires = [expires || Float::INFINITY, operation[:completion_expires]].min if operation[:completion_expires]
+        expires = [expires, operation[:completion_expires]].compact.min
+        bound = Internal.call_expiry(request, expires)
         check_operation!(operation)
-        tag, result = Internal.wait_event(event, expires)
+        tag, result = Internal.wait_event(event, bound) { Internal.extend_expiry(request, expires) }
         check_request!(request)
         check_operation!(operation)
         raise result if tag == :error
@@ -309,7 +309,7 @@ module ConnectRPC
         check_operation!(operation)
         request = operation.fetch(:request)
         started = Internal.now
-        deadline_expires = started + request.deadline.remaining if request.deadline
+        deadline_expires = Internal.call_expiry(request, nil)
         check_operation!(operation)
         resource.attempt = :open
         resource.started_at = started
@@ -347,14 +347,14 @@ module ConnectRPC
         ensure
           task.run unless task.finished?
         end
-        Internal.wait(task, deadline_expires ? [timeout_expires, deadline_expires].min : timeout_expires)
-      rescue Internal::Expired => e
-        # Only connect_timeout expiring strictly first, before the call or the
-        # transport ended the dial, is its verdict.
-        if timeout_expires && (!deadline_expires || timeout_expires < deadline_expires) &&
-           !local_end?(operation, resource)
-          settle_attempt(operation, resource, :failed, :timeout)
+        Internal.wait(task, [timeout_expires, deadline_expires].compact.min) do
+          Internal.extend_expiry(request, timeout_expires)
         end
+      rescue Internal::Expired => e
+        # Only connect_timeout or a passed deadline expires this wait. It is
+        # connect_timeout's verdict unless the call or the transport ended the
+        # dial first.
+        settle_attempt(operation, resource, :failed, :timeout) unless local_end?(operation, resource)
         error = e
         raise
       rescue Exception => e # rubocop:disable Lint/RescueException -- a publication must not replace the escaping error
@@ -634,16 +634,15 @@ module ConnectRPC
             interruption ||= pending
           end
           expires = Internal.now + Internal::CLEANUP_SECONDS
-          expires = [expires, operation[:completion_expires]].min if operation[:completion_expires]
-          if (deadline = operation.fetch(:request).deadline)
-            expires = [expires, Internal.now + deadline.remaining].min
-          end
+          expires = [expires, operation[:completion_expires]].compact.min
+          request = operation.fetch(:request)
+          bound = Internal.call_expiry(request, expires)
           events = operation.fetch(:events).keys
           events.each { |event| event.resolve([:stopped, nil]) }
           operation[:cleanup_task] = current.async(finished: false) do |owned|
             operation[:cleanup_task] = owned
             operation.fetch(:tasks)[owned] = false
-            activate(operation.fetch(:request)) do
+            activate(request) do
               # Normal cleanup waits for natural completion. Destructive paths
               # already raw-aborted and sent each worker its one cancellation.
               tasks.reverse_each(&:wait)
@@ -657,7 +656,7 @@ module ConnectRPC
               end
             end
           end
-          Internal.wait(operation[:cleanup_task], expires)
+          Internal.wait(operation[:cleanup_task], bound) { Internal.extend_expiry(request, expires) }
           # Task completion includes lifecycle detachment, not just body close.
           raise IOError, "HTTP/1 cleanup stopped" unless operation[:cleanup_task].completed?
 
@@ -756,9 +755,11 @@ module ConnectRPC
         raise Error.new(:unavailable, "HTTP/1 exchange is retired"), cause: nil
       end
 
+      # A deadline or cancellation that ended the cleanup keeps its own code.
       def check_cleanup!(operation)
         return unless operation[:cleanup_error]
 
+        check_request!(operation.fetch(:request))
         raise Error.new(:unavailable, "HTTP/1 transport cleanup failed"), cause: operation[:cleanup_error]
       end
 

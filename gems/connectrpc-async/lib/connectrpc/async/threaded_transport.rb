@@ -500,7 +500,9 @@ module ConnectRPC
       def proxy_resolver(option) = Internal::ProxyTunnel.resolver(option)
 
       def await(call, request)
-        expires = Internal.now + request.deadline.remaining + Internal::CLEANUP_SECONDS if request.deadline
+        # Read before our clock, so a pause between the two cannot end the wait early.
+        left = request.deadline&.remaining
+        expires = Internal.now + left + Internal::CLEANUP_SECONDS if left
         lock = call.engine.admission.lock
         lock.synchronize do
           loop do

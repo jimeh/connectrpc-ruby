@@ -60,6 +60,18 @@ The [changelog](../CHANGELOG.md) lists every change.
   `close(grace:)`. Calls that the server resets or refuses, by `RST_STREAM` or
   `GOAWAY`, no longer hang either if the connection fails at that moment while
   one of them is still uploading. They end or are sent again as usual.
+- On the Async client transports, a call whose own deadline ends it now always
+  reports `deadline_exceeded`. Previously a pause of the process, such as garbage
+  collection or a thread switch, could end the call shortly before its deadline
+  with `unavailable`, which callers often retry. `HTTP1Transport` also reported
+  `unavailable` from a stream's `finish` when the deadline passed while it closed
+  the response. These transports now also follow the custom `clock:` of a
+  `ConnectRPC::Deadline`. If that clock runs slowly or stops, for example in a
+  test, the call waits for the response, a cancellation or another limit.
+  Previously it ended with `unavailable` once the time that the deadline had left
+  had passed in real time. `ThreadedTransport` calls, and `PerCallTransport` calls
+  from a plain thread, still give up in real time, with `deadline_exceeded`. See
+  [Deadlines](unary.md#deadlines).
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an
   application's own `with_timeout`, or by the cancellation of its task. The
