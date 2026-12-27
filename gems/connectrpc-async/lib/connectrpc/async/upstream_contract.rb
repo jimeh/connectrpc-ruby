@@ -20,8 +20,8 @@ module ConnectRPC
       module UpstreamContract # rubocop:disable Metrics/ModuleLength
         ISSUE = "https://github.com/jimeh/connectrpc-ruby/issues/68"
         TESTED = {
-          "async" => "2.46.0", "async-http" => "0.105.0", "protocol-http2" => "0.29.2",
-          "protocol-hpack" => "1.7.0", "io-stream" => "0.14.0"
+          "async" => "2.46.0", "async-http" => "0.107.0", "protocol-http2" => "0.30.0",
+          "protocol-hpack" => "1.7.0", "io-stream" => "0.15.0"
         }.freeze
         VERSIONS = {
           "async" => "Async::VERSION", "async-http" => "Async::HTTP::VERSION", "protocol-http" => "Protocol::HTTP::VERSION",
@@ -167,12 +167,14 @@ module ConnectRPC
               "Protocol::HTTP2::FlowControlled"],
              ["protocol-http2", "#{H2}::#{side}", :receive_ping, :public, "(_)", "Protocol::HTTP2::Connection"]]
           end,
-          # The server's bounded header decoding (HeaderList) replaces
-          # decode_headers, reads each block's CONTINUATION frames and passes
+          # Bounded header decoding (HeaderList) replaces decode_headers on
+          # both sides, reads each block's CONTINUATION frames and passes
           # a collector to Decompressor#decode, whose offset it watches. Its
           # Decompressor subclass bounds read_integer, read_bytes, read_string
           # and read_header, reads bytes with read_byte and checks end?.
-          ["protocol-http2", "#{H2}::Server", :decode_headers, :public, "(_)", "Protocol::HTTP2::Connection"],
+          *%w[Client Server].map do |side|
+            ["protocol-http2", "#{H2}::#{side}", :decode_headers, :public, "(_)", "Protocol::HTTP2::Connection"]
+          end,
           ["protocol-http2", "Protocol::HTTP2::HeadersFrame", :continuation, :public, "(...)",
            "Protocol::HTTP2::Continued"],
           *[[:initialize, :private, "(_, _ = ?, table_size_limit: ?, ...)"], [:decode, :public, "(_ = ?, ...)"],
@@ -182,10 +184,15 @@ module ConnectRPC
             ["protocol-hpack", "Protocol::HPACK::Decompressor", name, visibility, shape, "Protocol::HPACK::Decompressor"]
           end,
           ["async-http", "#{H2}::Request::Stream", :receive_trailing_headers, :public, "(_, _)", "#{H2}::Stream"],
-          # RequestStream decodes HEADERS for a half-closed (remote) stream
-          # before upstream's STREAM_CLOSED reset, and restores the closed
-          # state upstream overwrites after async-http's own resets.
-          ["protocol-http2", "#{H2}::Request::Stream", :receive_headers, :public, "(_)", "Protocol::HTTP2::Stream"],
+          # Both sides decode HEADERS for a half-closed (remote) stream before
+          # upstream's STREAM_CLOSED reset.
+          *%w[Request Response].map do |side|
+            ["protocol-http2", "#{H2}::#{side}::Stream", :receive_headers, :public, "(_)", "Protocol::HTTP2::Stream"]
+          end,
+          # RequestStream resets the stream of a block that async-http rejects
+          # through the control writer, and ResponseStream records why.
+          ["async-http", "#{H2}::Request::Stream", :reset_stream, :private, "(_)", "#{H2}::Stream"],
+          ["async-http", "#{H2}::Response::Stream", :reset_stream, :private, "(_)", "#{H2}::Response::Stream"],
           ["protocol-http2", "Protocol::HTTP2::PendingSettings", :append, :public, "(_, ...)",
            "Protocol::HTTP2::PendingSettings"],
           ["protocol-http2", "Protocol::HTTP2::Window", :capacity=, :public, "(_, ...)", "Protocol::HTTP2::Window"],
@@ -193,6 +200,11 @@ module ConnectRPC
             STREAM_HOOKS.map { |gem, *hook| [gem, "#{H2}::#{side}::Stream", *hook] }
           end,
           ["async-http", "#{H2}::Response::Stream", :close_if_finished, :private, "(...)", "#{H2}::Stream"],
+          # ResponseStream ends a call that a cancelled reader left waiting, and
+          # ClientConnection closes the streams that a GOAWAY refused, which
+          # upstream takes off the connection before it closes the first.
+          ["async-http", "#{H2}::Response::Stream", :closed, :public, "(_)", "#{H2}::Response::Stream"],
+          ["protocol-http2", "#{H2}::Client", :receive_goaway, :public, "(_)", "Protocol::HTTP2::Connection"],
           # ReadAhead reads the wrapped socket.
           ["io-stream", "IO::Stream::Buffered", :io, :public, "(...)", "IO::Stream::Buffered"],
           # UnflushedRefill skips the flush a refill starts with.

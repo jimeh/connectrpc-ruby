@@ -66,8 +66,7 @@ module ConnectRPC
       class Decompressor < ::Protocol::HPACK::Decompressor
         # x/net/http2's readVarInt fails once its shift reaches 63, after
         # nine continuation bytes, which still admits every 32-bit value
-        # with room to spare. protocol-hpack's own loop is unbounded and
-        # shifts an ever larger Integer for each byte.
+        # with room to spare. protocol-hpack stops after five.
         INTEGER_CONTINUATIONS = 9
 
         # Every valid index, string length and table size fits in 32 bits,
@@ -178,7 +177,7 @@ module ConnectRPC
           encoded = read_bytes(length)
           raise ::Protocol::HPACK::CompressionError, "Truncated HPACK string" if encoded.bytesize < length
 
-          Huffman.decode(encoded, PROGRESS, &@progress).force_encoding(Encoding::UTF_8)
+          Huffman.decode(encoded, PROGRESS, &@progress)
         end
 
         def integer_byte = read_byte || raise(::Protocol::HPACK::CompressionError, "Truncated HPACK integer")

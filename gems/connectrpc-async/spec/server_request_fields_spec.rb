@@ -6,6 +6,7 @@ RSpec.describe "HTTP/2 server request fields" do
   include KeepaliveClient
 
   let(:calls) { [] }
+  let(:streams) { {} }
   let(:reading) { Async::Promise.new }
   let(:finished) { Async::Promise.new }
   let(:release) { Async::Promise.new }
@@ -32,6 +33,7 @@ RSpec.describe "HTTP/2 server request fields" do
 
   def fallback(request)
     calls << [request.path, request.headers.header.to_a]
+    streams[request.path] = request.stream
     read_held(request) if request.path == "/held"
     read_upload(request) if request.path == "/upload"
     Protocol::HTTP::Response[200, {}, ["ok"]]
@@ -114,6 +116,7 @@ RSpec.describe "HTTP/2 server request fields" do
     "extended CONNECT with invalid protocol" => [*connect, scheme, target, %w[:protocol bad/name]],
     "duplicate TE" => [*normal, %w[te trailers], %w[te trailers]],
     "negative length" => [*normal, %w[content-length -1]],
+    "length too long to convert" => [*normal, ["content-length", "1" * 21]],
     "duplicate length" => [*normal, %w[content-length 0], %w[content-length 0]]
   }
   regular = {
@@ -193,7 +196,64 @@ RSpec.describe "HTTP/2 server request fields" do
     end
   end
 
-  it "gives a reader that comes after oversized gRPC trailers' reset the content before them" do
+  { "a second HEADERS without END_STREAM" => ["application/proto", "/bad", false, :protocol_error],
+    "oversized gRPC trailers" => ["application/grpc", "p" * 65_536, true, :calm] }
+    .each do |name, (type, value, final, code)|
+    it "resets a request with #{name} without holding the reader behind a blocked write" do
+      with_peer(max_header_list_size: 131_072) do |task, peer|
+        head = [method, scheme, authority, ["content-type", type]]
+        sibling, id = %w[/held /upload].map do |path|
+          start_request(peer, [*head.first(3), [":path", path], head.last], end_stream: false)
+        end
+        raw_data(peer, id, "started")
+        expect(reading.wait).to eq("started")
+        wait_until(task, "both fallback calls") { streams.size == 2 }
+        held = Async::Promise.new
+        written = Async::Promise.new
+        holder = task.async do
+          engine_probe(streams["/upload"].connection).hold_writes do
+            held.resolve(true)
+            written.wait
+          end
+        end
+        held.wait
+        raw_headers(peer, id, [["x-large", value]], end_stream: final)
+        # The reader applies this reset only once it is done with the block.
+        raw_reset(peer, sibling)
+        wait_until(task, "the sibling's reset to close its stream") { streams["/held"].closed? }
+        error, cancelled, = finished.wait
+        expect([error.class, cancelled]).to eq([Protocol::HTTP2::StreamError, true])
+        written.resolve(true)
+        expect_reset(task, peer, id, code == :calm ? KeepaliveClient::ENHANCE_YOUR_CALM : protocol_error)
+      ensure
+        written&.resolve(true)
+        release.resolve(true)
+        holder&.wait
+      end
+    end
+  end
+
+  it "reads a content-length with a leading zero as decimal" do
+    with_peer do |task, peer|
+      id = start_request(peer, request_headers("/upload", %w[content-length 010]), end_stream: false)
+      raw_data(peer, id, "0123456789", end_stream: true)
+      wait_until(task, "upload response or reset") { peer.wire.data[id].positive? || peer.wire.resets.key?(id) }
+      expect([reading.wait, finished.wait.first(2)]).to eq(["0123456789", [nil, false]])
+    end
+  end
+
+  # The limit counts the length's bytes as they arrived, not as a decimal.
+  it "refuses a gRPC head one byte over its field limit whose length has a leading zero" do
+    with_peer(max_header_list_size: 131_072) do |task, peer|
+      head = [method, scheme, authority, %w[:path /upload], %w[content-type application/grpc], %w[content-length 05]]
+      left = 65_537 - head.sum { |name, value| name.bytesize + value.bytesize + 32 } - 39
+      id = start_request(peer, [*head, ["x-large", "p" * left]], end_stream: false)
+      expect_reset(task, peer, id, KeepaliveClient::ENHANCE_YOUR_CALM)
+      expect(calls).to be_empty
+    end
+  end
+
+  it "gives a reader that comes after oversized gRPC trailers' reset none of the content" do
     with_peer(max_header_list_size: 131_072) do |task, peer|
       head = [method, scheme, authority, %w[:path /held], %w[content-type application/grpc]]
       id = start_request(peer, head, end_stream: false)
@@ -202,7 +262,9 @@ RSpec.describe "HTTP/2 server request fields" do
       raw_headers(peer, id, [["x-large", "p" * 65_536]], end_stream: true)
       expect_reset(task, peer, id, KeepaliveClient::ENHANCE_YOUR_CALM)
       release.resolve(true)
-      expect(finished.wait).to eq("buffered")
+      error = finished.wait
+      expect(error).to be_a(Protocol::HTTP2::StreamError)
+      expect(error.code).to eq(KeepaliveClient::ENHANCE_YOUR_CALM)
     ensure
       release.resolve(true)
     end

@@ -39,7 +39,8 @@ RSpec.describe "Web request field retention" do
         expect(block.reject { |key, _| key.start_with?(":") }.sum { |key, value| key.bytesize + value.bytesize + 32 })
           .to be < 65_536
         response = connection.create_response
-        response.build_request(block)
+        # Response#send_request sets it and would write its own field block.
+        response.instance_variable_set(:@request, Protocol::HTTP::Request["POST", AsyncHelpers::ECHO::ECHO.path])
         response.stream.send_headers(block, Protocol::HTTP2::END_STREAM)
         if delta.zero?
           connection.read_response(response)

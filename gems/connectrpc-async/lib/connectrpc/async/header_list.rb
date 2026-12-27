@@ -21,6 +21,10 @@ module ConnectRPC
       module HeaderList
         FIELD_OVERHEAD = 32
 
+        # What the client transport advertises and enforces, for each response
+        # header block: net/http's default, which connect-go uses.
+        CLIENT_LIMIT = 10_485_760
+
         # The fields kept within the limit, in block order, and facts about
         # every field of the block, kept or dropped.
         class Fields < Array
@@ -51,8 +55,7 @@ module ConnectRPC
         class Decompressor < ::Protocol::HPACK::Decompressor
           # x/net/http2's readVarInt fails once its shift reaches 63, after
           # nine continuation bytes, which still admits every 32-bit value
-          # with room to spare. protocol-hpack's own loop is unbounded before
-          # 1.6 and shifts an ever larger Integer for each byte.
+          # with room to spare. protocol-hpack stops after five.
           INTEGER_CONTINUATIONS = 9
 
           # Every valid index, string length and table size fits in 32 bits,
@@ -166,7 +169,7 @@ module ConnectRPC
           private
 
           # x/net/http2 fails a fragment larger than twice the header and
-          # trailer budgets left. This server counts no `trailer`
+          # trailer budgets left. This decoder counts no `trailer`
           # declarations, so the trailer budget stays the whole limit until
           # the list is exceeded, when both budgets are 0.
           def check(size)

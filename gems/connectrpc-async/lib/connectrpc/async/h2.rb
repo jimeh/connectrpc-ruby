@@ -61,11 +61,11 @@ module ConnectRPC
       #
       # - Resource: `track` for each dispatch worker and `maintain` for its own
       #   tasks; `stream_opened`, `changed`, `frame_read` (before the frame is
-      #   applied) and `ping_acknowledged`; `abort` when a write or the reader
-      #   fails, unless `outlives_peer?` or `peer_departed?` leaves the end to a
-      #   drain, when a failed reader calls `peer_departed!` instead; and the
-      #   state it reads, such as `finished?`, `finishing?` and
-      #   `retirement_error`.
+      #   applied) and `ping_acknowledged`; `reader_ended!` once the reader reads
+      #   no more; `abort` when a write or the reader fails, unless
+      #   `outlives_peer?` or `peer_departed?` leaves the end to a drain, when a
+      #   failed reader calls `peer_departed!` instead; and the state it reads,
+      #   such as `finished?`, `finishing?` and `retirement_error`.
       # - ServerUpkeep: `stream_written` before a HEADERS or DATA frame is
       #   encoded, and `answers_pings?`. For a PING, in this order:
       #   `ping_violation?`, which never yields, queueing the ACK, then

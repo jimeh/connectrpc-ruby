@@ -80,7 +80,7 @@ The [CI workflow](../.github/workflows/ci.yml) defines the executed combinations
 | --- | --- | --- |
 | Core, Rack, Testing | google-protobuf 4.36.2 (exact development pin); Rack newest allowed and floor 3.2.7 where used | Portable Rack socket checks use rackup/WEBrick |
 | Puma disconnect middleware | Puma newest allowed 8.x, at least 8.1.0 (development dependency only) | `ConnectRPC::Rack::PumaDisconnect` only, on Linux: cancellation under in-process Puma over TCP and TLS and with Rails 8.1; a UNIX socket gets no signal. Puma is not otherwise a qualified Rack host |
-| Native Async | async, async-http, protocol-http2 and the rest of the stack at newest allowed and at the gemspec floors (async 2.46.0, async-http 0.105.0, protocol-http2 0.29.2). async-http, protocol-http2 and io-stream are patch-pinned; async is guarded coupling, checked at require, and takes the floor-and-cap range `>= 2.46.0, < 3` (see [dependency constraints](development.md#gem-dependency-constraints)) | Requires an application-owned Async reactor and thread |
+| Native Async | async, async-http, protocol-http2 and the rest of the stack at newest allowed and at the gemspec floors (async 2.46.0, async-http 0.107.0, protocol-http2 0.30.0). async-http, protocol-http2, protocol-hpack and io-stream are patch-pinned; async is guarded coupling, checked at require, and takes the floor-and-cap range `>= 2.46.0, < 3` (see [dependency constraints](development.md#gem-dependency-constraints)) | Requires an application-owned Async reactor and thread |
 | Falcon | Falcon and its native stack at newest allowed and at the floors (Falcon 0.57.0) | Native RPC and explicit Rack/Rails fallback have separate execution contracts |
 | Rails supported profile | Newest Rails/Action Pack 8.1.x | Native unary controller execution on both MRI versions |
 | Rails lowest allowed | The Action Pack floor 8.1.4.1 | MRI 3.4.12 only (`floors:rails`) |
@@ -460,11 +460,10 @@ server to trigger. A later release may relax it toward grpc-go.
 Since 0.5.7, Falcon limits each H1 request head to 1 MiB by default over TCP
 and TLS, before RPC or Rack dispatch. `http1_max_request_head_bytes:` sets the
 inclusive limit on the request line and headers, including whitespace and all
-CRLFs through the blank line. The upstream per-line guard still applies:
-protocol-http1 0.42 and later answer a line it rejects with HTTP 400, earlier
-versions close without a response. The smaller default head and field count
-limits that protocol-http1 0.42 added do not apply. On aggregate overflow
-Falcon writes an empty HTTP 431 and closes without processing later requests. A
+CRLFs through the blank line. protocol-http1's per-line guard still applies, and
+a line it rejects gets HTTP 400. Its smaller default head and field count limits
+do not apply. On aggregate overflow Falcon writes an empty HTTP 431 and closes
+without processing later requests. A
 peer still sending may see a reset.
 See the [Falcon guide](../gems/connectrpc-falcon/README.md#http1-request-head-limit).
 
@@ -492,6 +491,11 @@ decoding work on the shared Ruby reactor. Raising the limit helps Connect and
 fallback requests only: gRPC and gRPC-Web field blocks stay bound by core's
 64 KiB gRPC field limit. See the
 [Async guide](../gems/connectrpc-async/README.md#header-list-limit).
+
+Since 0.5.10, the native HTTP/2 client transport advertises and enforces a limit
+of its own, 10 MiB for each response header block, as Go's `net/http` client
+does. A larger one fails its call with `resource_exhausted`; see
+[Response header lists](../gems/connectrpc-async/README.md#response-header-lists).
 
 ### Falcon Connect H1 retirement
 
