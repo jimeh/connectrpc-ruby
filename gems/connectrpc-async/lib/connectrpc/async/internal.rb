@@ -8,6 +8,9 @@ module ConnectRPC
     module Internal # rubocop:disable Metrics/ModuleLength
       CLEANUP_SECONDS = 1.0 # Spans several 100 ms GVL time slices; see the README (#187).
       MAX_WAIT = 86_400
+      # The shortest repeated wait for a deadline on a custom clock, so a clock
+      # that stopped or runs slowly is polled instead of spun on.
+      DEADLINE_RECHECK = 0.01
 
       # Retained by the host through response output, independent of handler tasks.
       class Exchange
@@ -44,20 +47,7 @@ module ConnectRPC
       end
 
       # Waits for a promise until `expires`, like `wait` does for a task.
-      def self.wait_event(event, expires)
-        loop do
-          return event.wait unless expires
-
-          remaining = expires - now
-          raise Expired if remaining <= 0
-
-          begin
-            return ::Async::Task.current.with_timeout([remaining, MAX_WAIT].min, WaitTimeout) { event.wait }
-          rescue WaitTimeout
-            raise Expired if now >= expires
-          end
-        end
-      end
+      def self.wait_event(event, expires, &) = wait(event, expires, &)
 
       # Negotiated a protocol other than the one the client requires.
       class ALPNError < OpenSSL::SSL::SSLError; end
@@ -162,21 +152,61 @@ module ConnectRPC
       end
 
       # Timeouts are injected only into a supervisor waiting on a private task.
+      # Once `expires` has passed, the block may return a later end to go on
+      # waiting. The task's own failure, whatever its class, never reaches it.
       def self.wait(task, expires = nil)
         return task.wait unless expires
 
-        loop do
+        while true # rubocop:disable Style/InfiniteLoop -- Kernel.loop would return an application clock's StopIteration as the result.
           remaining = expires - now
-          raise Expired if remaining <= 0
+          if remaining <= 0
+            later = yield if block_given?
+            raise Expired unless later
+
+            expires = later
+            next
+          end
 
           begin
             return ::Async::Task.current.with_timeout([remaining, MAX_WAIT].min, WaitTimeout) { task.wait }
           rescue WaitTimeout
             # Never mistake a child's timeout for this supervisor's timer, or
             # expose our sentinel to a surrounding wait on this task.
-            raise Expired if now >= expires
+            next
           end
         end
+      end
+
+      # When a wait of this call ends: at its own bound `expires`, which may be
+      # nil, or at the call's deadline if that is earlier. A custom clock's
+      # deadline is placed at least `least` seconds from now by its remaining
+      # time, read before our clock: a pause between the two reads can then
+      # only place it later, never before the deadline.
+      def self.call_expiry(request, expires, least = 0)
+        deadline = request.deadline
+        return expires unless deadline
+
+        bound = deadline.monotonic_expiry
+        unless bound
+          remaining = [deadline.remaining, least].max
+          bound = now + remaining
+        end
+        expires ? [expires, bound].min : bound
+      end
+
+      # The later end of a wait that `call_expiry` bounded, or nil when the
+      # wait is over: its own bound `expires` has passed, or the call has
+      # ended. Only a custom clock, which can run slower than ours, can leave
+      # the deadline ahead once its placed end has passed.
+      def self.extend_expiry(request, expires)
+        deadline = request.deadline
+        return if deadline.nil? || deadline.monotonic_expiry || (expires && expires <= now)
+
+        # Asked as the transports' check_request! asks, so both agree.
+        cancellation = request.cancellation
+        return if cancellation ? cancellation.cancelled? : deadline.expired?
+
+        call_expiry(request, expires, DEADLINE_RECHECK)
       end
 
       def self.join(task)

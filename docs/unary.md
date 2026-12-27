@@ -537,9 +537,17 @@ supplied object when it is strictly earlier; a tie keeps the `timeout:`
 budget, which always runs on the default monotonic clock. A `deadline:` built
 on a custom `clock:` is compared with the call's timeout by remaining time at
 call setup, so the choice can be off by the time between those two clock
-reads; deadlines on the default clock compare exactly. A handler passes its
-own deadline to a downstream call so it ends no later than the request that
-caused it:
+reads; deadlines on the default clock compare exactly. The Async client
+transports let a call run until its custom clock reaches the deadline, however
+slowly that clock runs. Two kinds of call instead give up with
+`deadline_exceeded` one [cleanup
+allowance](../gems/connectrpc-async/README.md#cleanup-allowance) after the time
+that the deadline had left, in real time, when the wait started: every
+`ThreadedTransport` call, and a `PerCallTransport` call from a plain thread. A
+custom clock that jumps past the deadline does not wake a wait: the call ends
+once the time that was left when the wait started has passed in real time. A
+handler passes its own deadline to a downstream call so it ends no later than
+the request that caused it:
 
 ```ruby
 def greet(request, context)

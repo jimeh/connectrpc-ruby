@@ -146,8 +146,9 @@ module ConnectRPC
         end
         operation.fetch(:tasks)[child] = true
         expires = Internal.now + timeout if timeout
-        expires = [expires || Float::INFINITY, Internal.now + request.deadline.remaining].min if request.deadline
-        tag, result = Internal.wait_event(event, expires)
+        tag, result = Internal.wait_event(event, Internal.call_expiry(request, expires)) do
+          Internal.extend_expiry(request, expires)
+        end
         check_request!(request)
         raise result if tag == :error
         raise IOError, "HTTP/2 operation stopped" unless tag == :result
@@ -164,7 +165,7 @@ module ConnectRPC
         end
         raise if e.is_a?(ConnectRPC::Error)
 
-        raise (reset_error(operation, :internal) unless operation[:grpc]) || unavailable(e), cause: e
+        raise operation[:grpc] ? transport_error(e) : call_error(operation, e, :internal), cause: e
       ensure
         registration&.unregister
         # The call's one cleanup budget owns stopping a still-blocked task.
@@ -280,8 +281,9 @@ module ConnectRPC
           ensure
             event.resolve([:stopped, nil])
           end
-          expires = Internal.now + request.deadline.remaining if request.deadline
-          tag, result = Internal.wait_event(event, expires)
+          tag, result = Internal.wait_event(event, Internal.call_expiry(request, nil)) do
+            Internal.extend_expiry(request, nil)
+          end
           check_request!(request)
           raise result if tag == :error
           raise Error.new(:unavailable, "HTTP/2 connection closed") unless result
@@ -294,7 +296,7 @@ module ConnectRPC
           # the worker's delivered failure is.
           raise if e.is_a?(ConnectRPC::Error) || Internal.foreign_timeout?(e, (result if tag == :error))
 
-          raise reset_error(operation, :unknown) || unavailable(e), cause: e
+          raise call_error(operation, e, :unknown), cause: e
         ensure
           registration&.unregister
           begin
@@ -307,7 +309,21 @@ module ConnectRPC
         end
       end
 
-      def unavailable(error) = Error.new(:unavailable, Internal::ClientFailure.message("HTTP/2", error))
+      # Why a Connect call failed with `error`. A response that the client
+      # refused decides it, whichever side of the stream was in use: an upload
+      # only sees its stream close.
+      def call_error(operation, error, absent)
+        rejection = operation[:response]&.stream&.rejection
+        return transport_error(rejection) if rejection
+
+        reset_error(operation, absent) || transport_error(error)
+      end
+
+      def transport_error(error)
+        return Error.new(:resource_exhausted, error.message) if error.is_a?(Internal::HeaderListError)
+
+        Error.new(:unavailable, Internal::ClientFailure.message("HTTP/2", error))
+      end
 
       # The error for a peer reset that cut the Connect response short, or nil;
       # see Internal::ConnectReset for `absent`.
@@ -401,7 +417,10 @@ module ConnectRPC
         connection.resource = resource
         connection.receive_windows(stream: @stream_receive_window, connection: @connection_receive_window,
                                    limit: @receive_window_limit)
-        connection.send_connection_preface(Internal.settings(@max_requests, stream_window: @stream_receive_window)) do
+        connection.max_header_list_size = Internal::HeaderList::CLIENT_LIMIT
+        settings = Internal.settings(@max_requests, stream_window: @stream_receive_window,
+                                                    max_header_list_size: connection.max_header_list_size)
+        connection.send_connection_preface(settings) do
           connection.grow_connection_window
         end
         resource.ready = true
@@ -459,8 +478,10 @@ module ConnectRPC
         response.close
         request = operation.fetch(:request)
         expires = Internal.now + Internal::CLEANUP_SECONDS
-        expires = [expires, Internal.now + request.deadline.remaining].min if request.deadline
-        unless output_retired?(operation[:refused_output], expires)
+        retired = output_retired?(operation[:refused_output], Internal.call_expiry(request, expires)) do
+          Internal.extend_expiry(request, expires)
+        end
+        unless retired
           # An expired call leaves its output to the call's own cleanup.
           check_request!(request)
           # Raw-first abort ends the stuck frame's hazard and its ownership.
@@ -499,8 +520,9 @@ module ConnectRPC
         stream.output_task if stream&.closed?
       end
 
-      # Waits until `expires` for the output and reports whether it finished.
-      def output_retired?(output, expires)
+      # Waits until `expires`, which the block may extend, for the output and
+      # reports whether it finished.
+      def output_retired?(output, expires, &)
         return true unless output && !output.finished?
 
         joiner = ::Async::Task.current.async(finished: false) do
@@ -508,7 +530,7 @@ module ConnectRPC
           nil
         end
         begin
-          Internal.wait(joiner, expires)
+          Internal.wait(joiner, expires, &)
         rescue ::Async::TimeoutError
           nil
         ensure

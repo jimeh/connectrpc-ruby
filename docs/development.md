@@ -583,10 +583,11 @@ into one of three tiers, and internal gems follow the train:
 
    | Gem | Package | Requirement | Reason | What would unblock it |
    | --- | --- | --- | --- | --- |
-   | async-http | connectrpc-async | `~> 0.105.0` | Own copies of `read_in_background` and `Output#start` publish their task before the eager first pass; an `Output` subclass calls the private `stream`/`passthrough`; the `Stream` module writes `@input`/`@output` and reads `@length`; `Server#each` is an owned loop. The require guard checks their shape, but not the eager-start ordering or ivar roles they replace, and reverting them hangs the suite. | Upstream ask U2 in [issue #68](https://github.com/jimeh/connectrpc-ruby/issues/68): publish the reader and output tasks before their first run, a stream-class hook, and a `Stream#length` reader. |
-   | protocol-http2 | connectrpc-async | `~> 0.29.2` | Receive-window enforcement (`consume_local_window` and the stream `receive_data` check) and recording credit before writing WINDOW_UPDATE replace its flow-control accounting. `update_local_settings` keeps the configured connection window target, and streams take the advertised stream window before SETTINGS ACK. The server's bounded header decoding (`Internal::HeaderList`) replaces `decode_headers` and reads its private `@decoder` HPACK context. | Upstream ask U3 in issue #68: enforce receive flow control and expand the local window before writing WINDOW_UPDATE. |
-   | io-stream | connectrpc-http2 (unreleased) | `~> 0.14.0` | Follows its host, connectrpc-async, so that both resolve together. The engine uses only documented API, but 0.15 raises TLS read errors that 0.14 reports as the end of the input. | connectrpc-async's move to a newer io-stream. The engine's specs pass on 0.15 once their TLS peer sends `close_notify` before it half-closes. |
-   | io-stream | connectrpc-async | `~> 0.14.0` | The HTTP/1.1 disconnect watcher (`Internal::ReadAhead`) appends the bytes it reads ahead of the parser to `Buffered`'s private `@read_buffer`, which every parser read consumes first. The require guard checks that a new stream holds a mutable String there, but not that every read consumes it first, and a change would hand a pipelined request's bytes to the wrong reader or lose them. connectrpc-falcon's `HTTP1Stream` relies on the same pin: it subclasses `Buffered`, replaces the protected `sysread` to bound a request body read's waits and the protected `syswrite` to bound every write's waits, calls `sysread_nonblock`, and takes over the read buffer of the stream that protocol detection used. Its own require guard checks the shape of these methods, but not that every refill calls `sysread` and every write `syswrite`. | A public io-stream API to push bytes back into the read buffer, or a nonconsuming peek for EOF, and one to bound a refill's wait. Not filed upstream for now. |
+   | async-http | connectrpc-async | `~> 0.107.0` | Own copies of `read_in_background` and `Output#start` publish their task before the eager first pass; an `Output` subclass calls the private `stream`/`passthrough`; the `Stream` module writes `@input`/`@output` and reads `@length`; `Server#each` is an owned loop. The require guard checks their shape, but not the eager-start ordering or ivar roles they replace, and reverting them hangs the suite. | Upstream ask U2 in [issue #68](https://github.com/jimeh/connectrpc-ruby/issues/68): publish the reader and output tasks before their first run, a stream-class hook, and a `Stream#length` reader. |
+   | protocol-http2 | connectrpc-async | `~> 0.30.0` | Receive-window enforcement (`consume_local_window` and the stream `receive_data` check) and recording credit before writing WINDOW_UPDATE replace its flow-control accounting. `update_local_settings` keeps the configured connection window target, and streams take the advertised stream window before SETTINGS ACK. Bounded header decoding (`Internal::HeaderList`) replaces `decode_headers` on the client and the server and reads its private `@decoder` HPACK context. Upstream's own limit, 32 KiB by default, fails the whole connection, where ours fails one stream. | Upstream ask U3 in issue #68: enforce receive flow control and expand the local window before writing WINDOW_UPDATE. |
+   | protocol-http2 | connectrpc-http2 (unreleased) | `~> 0.30.0` | The model relies on which payload checks each frame class makes and which it leaves to the caller. Only `spec/contract_spec.rb` checks that. | Upstream documentation of what each frame class validates. |
+   | protocol-hpack | connectrpc-async, connectrpc-http2 (unreleased) | `~> 1.7.0` | `HeaderList::Decompressor` bounds decoding through the readers of protocol-hpack's `Decompressor` that it overrides, and relies on how they call one another. A release that changes that would lift the bounds without an error. connectrpc-async's require guard checks only the readers' shapes, and connectrpc-http2 has no guard. connectrpc-http2's `HTTP2::Huffman` also walks the decoding table. | An upstream decoder that takes our input bounds and can pause within a string. |
+   | io-stream | connectrpc-async | `~> 0.15.0` | The HTTP/1.1 disconnect watcher (`Internal::ReadAhead`) appends the bytes it reads ahead of the parser to `Buffered`'s private `@read_buffer`, which every parser read consumes first. The require guard checks that a new stream holds a mutable String there, but not that every read consumes it first, and a change would hand a pipelined request's bytes to the wrong reader or lose them. connectrpc-falcon's `HTTP1Stream` relies on the same pin: it subclasses `Buffered`, replaces the protected `sysread` to bound a request body read's waits and the protected `syswrite` to bound every write's waits, calls `sysread_nonblock`, and takes over the read buffer of the stream that protocol detection used. Its own require guard checks the shape of these methods, but not that every refill calls `sysread` and every write `syswrite`. | A public io-stream API to push bytes back into the read buffer, or a nonconsuming peek for EOF, and one to bound a refill's wait. Not filed upstream for now. |
 
    connectrpc-falcon has no patch pins of its own. Its `HTTP1Connection`
    subclasses async-http's `HTTP1::Server`, and Falcon's `UpstreamContract`
@@ -598,7 +599,7 @@ into one of three tiers, and internal gems follow the train:
    methods: `read_request` and `read_line?`, which count and limit the request
    head; `read_request_body`, which frames the body of a request that offers
    `Upgrade` with normal Content-Length or chunked framing, and takes the
-   message version that protocol-http1 0.42 added; `read_fixed_body`,
+   message version, which decides how it frames a transfer coding; `read_fixed_body`,
    `read_chunked_body` and `read_remainder_body`, which return `Fixed`,
    `Chunked` and `Remainder` subclasses whose `read` reports a completed or
    failed request body read for disconnect detection and ends persistence after
@@ -611,7 +612,7 @@ into one of three tiers, and internal gems follow the train:
    failed write. The overrides also call the public `read_body`,
    `receive_end_stream!`, `state` and `persistent=`, and touch no protocol-http1
    instance variables. The `head_size_limit:` and `field_count_limit:` options
-   raise the limits that 0.42 added past the host's own. All of these are
+   raise protocol-http1's own limits past the host's. All of these are
    public, so protocol-http1 keeps its floor and cap. The overrides rely on
    protocol-http1's reader and writer calling them, which the Falcon suite,
    including `upgrade_spec.rb`, `rejected_input_spec.rb`,
@@ -655,7 +656,7 @@ then writes an ignored wrapper beside the owning Gemfile (`Gemfile.floors`, or
 through [`scripts/dependency_floors.rb`](../scripts/dependency_floors.rb), which
 pins every third-party runtime dependency of the loaded connectrpc gemspecs to
 the lowest version its requirement admits (`>= 3.3` becomes 3.3.0 and
-`~> 0.105.0` becomes 0.105.0). Bundler derives a separate ignored
+`~> 0.107.0` becomes 0.107.0). Bundler derives a separate ignored
 `*.floors.lock`, so normal locks stay untouched, and a missing floor release
 fails resolution. Real Gemfiles, `Appraisals` and generated lane Gemfiles carry
 no floors logic. The Ruby 3.4.12 floors tasks delete their floors lock, resolve
@@ -1561,7 +1562,7 @@ both modes and Falcon TLS pass 137 and fail 10. Falcon h2c passes 136 and
 fails 11. All failures below belong to the
 [`http2` group](https://github.com/summerwind/h2spec/tree/70ac2294010887f48b18e2d64f5cccd48421fad1/http2).
 Numbers after the last slash are case ordinals. Classifications use the
-observed async-http 0.105.0 and protocol-http2 0.29.2 sources, our
+observed async-http 0.107.0 and protocol-http2 0.30.0 sources, our
 [connection](../gems/connectrpc-async/lib/connectrpc/async/connection.rb)
 and [ingress](../gems/connectrpc-async/lib/connectrpc/async/ingress.rb).
 The last frame h2spec prints need not be the frame that caused the failure.

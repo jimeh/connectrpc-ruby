@@ -96,8 +96,9 @@ module ConnectRPC
         cut_short unless buffer.empty? || @expired
       end
 
-      # As io-stream's, errors included, except for who waits. Bytes that have
-      # arrived are read without a wait.
+      # As io-stream's, except for who waits. Bytes that have arrived are read
+      # without a wait. sysread_nonblock raises a read's errors as io-stream's
+      # own sysread does, so only a wait on a closed descriptor is left.
       def sysread(size, buffer)
         return super unless (reader = @reader)
 
@@ -105,11 +106,6 @@ module ConnectRPC
           reader.wait_ready(@io, result)
         end
         result
-      rescue ::OpenSSL::SSL::SSLError => e
-        raise ::IO::Stream::ConnectionResetError, "Connection reset by peer!" if
-          e.message.include?("unexpected eof while reading")
-      rescue Errno::ECONNRESET
-        raise ::IO::Stream::ConnectionResetError, "Connection reset by peer!"
       rescue Errno::EBADF
         raise ::IOError, "stream closed"
       rescue ResponseBodyTimeout => e

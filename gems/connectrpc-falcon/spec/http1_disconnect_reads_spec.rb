@@ -75,40 +75,6 @@ RSpec.describe "Falcon HTTP/1.1 body read failures and hard stop" do
     end
   end
 
-  # Before 0.42, protocol-http1 reads a request whose transfer coding is not
-  # chunked to EOF (its Remainder), so these run in the dependency floors lane.
-  # Later versions answer it with 400. Its reads report like framed input, but
-  # its framing never completes, so no watcher starts.
-  { reset: "canceled", half_close: "OK" }.each do |how, code|
-    it "finishes #{code} when the client #{how.to_s.tr('_', '-')}s during a read-to-EOF body",
-       unless: Protocol::HTTP1.const_defined?(:DEFAULT_HEAD_SIZE_LIMIT) do
-      reactor do |task|
-        probe = cancellation_probe
-        watchers = observe_watchers
-        with_cancellation_host(probe) do |_host, peer|
-          peer.write("POST #{HTTP1CancellationHelpers::COLLECT.path} HTTP/1.1\r\nHost: localhost\r\n" \
-                     "Content-Type: application/connect+proto\r\nTransfer-Encoding: gzip\r\n\r\n#{envelope('a')}")
-          expect(probe[:entered].dequeue).to eq("collect")
-          probe[:release]["collect"].enqueue(true)
-          wait_event(task, probe, [:received, "a"])
-          depart(peer, how)
-          if how == :half_close
-            expect(probe[:entered].dequeue).to eq("collect-eof")
-            probe[:release]["collect-eof"].enqueue(true)
-            expect(peer.head.first).to eq(200)
-            expect(peer.body).to include("a")
-          end
-          wait_until(task, "processing finished; events #{probe[:events]}") { probe[:outcomes].size == 1 }
-          expect(probe[:outcomes].first.code).to eq(code)
-          trace = how == :reset ? cancelled_first("collect") : uncancelled("collect")
-          expect(call_trace(probe, "collect")).to eq(trace)
-          expect(probe[:errors]).to eq([])
-          expect(watchers).to eq([])
-        end
-      end
-    end
-  end
-
   describe "the failed-read decision" do
     let(:resource_type) { ConnectRPC::Falcon.const_get(:HTTP1Resource) }
 

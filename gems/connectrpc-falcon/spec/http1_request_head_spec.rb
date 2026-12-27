@@ -107,12 +107,10 @@ RSpec.describe "Falcon HTTP/1 request head limit" do
   end
 
   it "keeps the upstream line length failure when a line exceeds both limits" do
-    # A BadRequest since protocol-http1 0.42, which async-http answers.
-    answered = Protocol::HTTP1::LineLengthError.include?(Protocol::HTTP::BadRequest)
     reactor do
       with_host(server, false, http1_max_request_head_bytes: 100) do |_host, peer|
         peer.write("#{prefix}X-Pad: #{'x' * 8192}\r\n")
-        expect(through_close(peer)).to answered ? start_with("HTTP/1.1 400 ") : eq("")
+        expect(through_close(peer)).to start_with("HTTP/1.1 400 ")
       end
     end
   end
