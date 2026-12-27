@@ -919,8 +919,10 @@ it. It does not have to be right for every input that a reviewer can construct.
 1. For each case, name what triggers it in real use and what it costs then. A
    hang, crash, leak, security problem, wrong or lost data, protocol violation or
    regression with a plausible trigger needs a fix. The hosts are exposed
-   directly, so what a hostile client can do is plausible. What only unusual
-   application code can cause usually is not.
+   directly, so what a hostile client can do is plausible. That includes a hang
+   or a leak that a client can bring about at will once an application has
+   ordinary code such as a cleanup that raises. What takes unusual application
+   code and unlucky timing usually is not.
 2. Build the smallest fix first, starting with the direction in the issue, and
    test it. List what it leaves uncovered. Design something larger only if a case
    on that list passes the test in step 1.
