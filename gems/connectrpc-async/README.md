@@ -2183,6 +2183,25 @@ A chance for other tasks to run after a raw socket failure does not mark
 completion. Disposal and the publication of retirement still wait for every
 retained task join.
 
+Async cancels the children of a task only if that task ends with its cancel.
+When a connection ends, the joins therefore also cancel the non-transient
+children of each cancelled task that ended otherwise, such as a handler whose
+`ensure` raised. They cannot tell whether such a child, or a task below it, was
+cancelled before, for example by the `barrier.stop` of the handler itself. It
+then gets a second cancel, which can interrupt its own cleanup, as Async's cancel
+of children can. This does not always take an error. On Falcon, a request's task
+can end normally after its cancel. And a child can end by itself during the
+handler's cleanup and leave a task running, which Async then cancels as well.
+
+The joins wait for one task at a time, so a child that is left running gets its
+cancel only once the task they wait for has ended. If that task's cleanup waits
+without a timeout for something that the child holds, such as the last place in
+a shared semaphore, neither ends, and the connection keeps its descriptor and
+its place in `max_connections`.
+
+The reset of one stream does not cancel what its response body leaves running.
+Those tasks go on until they end or the connection does.
+
 These joins require cooperative tasks, which yield to the scheduler, and a live
 application reactor. A handler or native operation that never yields can delay
 them indefinitely. Cleanup survives ordinary cancellation of the owner while an

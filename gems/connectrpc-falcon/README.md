@@ -726,7 +726,10 @@ settled: each task's block, `ensure` included, has returned. A join keeps every
 child it has seen joined, through reparenting or a transient flag, and walks
 the tree again after each wake, so it also joins a task created while the tree
 unwinds. Async may still be stopping a settled task's children or clearing its
-fiber, which runs no application code.
+fiber, which runs no application code. When a connection ends, they also cancel
+what a cancelled handler leaves running, as the Async guide's
+[task joins](https://github.com/jimeh/connectrpc-ruby/blob/main/gems/connectrpc-async/README.md#task-joins)
+describe.
 A scheduling opportunity after raw failure establishes no completion boundary;
 all retained task joins still precede disposal and retirement publication.
 

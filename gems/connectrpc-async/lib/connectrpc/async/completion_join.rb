@@ -25,11 +25,14 @@ module ConnectRPC
         # One non-yielding pass over the target and every identity already
         # retained, returning each unsettled task. Every non-transient child
         # seen is retained, so it stays joined after it is reparented away or
-        # flagged transient. A transient child's subtree is skipped.
+        # flagged transient. A transient child's subtree is skipped. A task comes
+        # before those below it, as a child can depend on its parent's end for its
+        # cancel. The last child comes first: Async cancels them in order, so the
+        # others have often ended by then, and the join wakes less often.
         def self.unsettled(target, retained)
           pending = []
           seen = {}.compare_by_identity
-          stack = [target, *retained.keys]
+          stack = [target, *retained.keys].reverse
           while (node = stack.pop)
             next if seen.key?(node)
 
@@ -45,11 +48,39 @@ module ConnectRPC
           pending
         end
 
+        # Async cancels a task's children only if the task ends with its cancel.
+        # Cancels the children of a task that ended otherwise, such as by a
+        # cleanup that raised. `cancelled` maps each task that a cancel reached to
+        # whether it still ran then. Returns an interruption that this let in.
+        def self.cancel_orphans(tasks, cancelled)
+          escapes = []
+          tasks.each do |task|
+            next unless cancelled[task] && settled?(task)
+
+            cancelled[task] = false
+            task.children&.to_a&.each do |child|
+              next if child.transient?
+
+              if task.cancelled?
+                # Async cancels this one. If it started late, it is not known yet.
+                cancelled[child] = true unless cancelled.key?(child)
+              else
+                # The children of one that ended by itself or failed are next in
+                # line. Async cancels those of one that had been cancelled again.
+                cancelled[child] = true
+                escapes << Teardown.capture { child.cancel } unless child.completed? || child.failed?
+              end
+            end
+          end
+          escapes.compact.first
+        end
+
         # A join retains its caller's first interruption until every task it
         # joins has settled, then raises it. An interruptible join raises it
         # at once and leaves the tasks running on their own. A task's own
-        # failure is never raised: the task that failed reports it.
-        def self.call(task, interruptible: false)
+        # failure is never raised: the task that failed reports it. With
+        # `cancelled`, it also cancels what Async leaves running; see above.
+        def self.call(task, interruptible: false, cancelled: nil)
           interruption = nil
           begin
             yield if block_given?
@@ -66,6 +97,8 @@ module ConnectRPC
             # start it.
             waiting = pending.first
             begin
+              escape = cancel_orphans([task, *retained.keys], cancelled) if cancelled
+              interruption ||= escape
               waiting.wait
             rescue Exception => e # rubocop:disable Lint/RescueException -- repeated interruption cannot abandon retirement
               next if waiting.failed? && waiting.result.equal?(e)
