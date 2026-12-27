@@ -54,10 +54,11 @@ optional Async package; read its README before changing those source-coupled pat
 
 Keep a bug fix in proportion to the bug. Build and test the smallest fix first,
 usually the direction in the issue, and fix our side of a boundary instead of
-repairing a dependency's semantics. Cover cases with a plausible real trigger and
-a real cost, and document the rest, also when a review finds them. When reviews
-keep finding bugs in machinery that the fix itself added, stop and offer the
-maintainer the smaller option instead of another correction. See
+repairing a dependency's semantics. Cover cases with a plausible real trigger,
+which includes anything a hostile client can do, and a real cost. Document the
+rest, also when a review finds them. When reviews keep finding bugs in machinery
+that the fix itself added, stop and offer the maintainer the smaller option
+instead of another correction. See
 [proportionate fixes](docs/development.md#proportionate-fixes).
 
 Use RSpec for observable behavior. Choose tests for concrete success, failure,
