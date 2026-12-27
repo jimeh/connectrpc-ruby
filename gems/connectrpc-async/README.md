@@ -2183,6 +2183,14 @@ A chance for other tasks to run after a raw socket failure does not mark
 completion. Disposal and the publication of retirement still wait for every
 retained task join.
 
+Async cancels the children of a task only if that task ends with its cancel.
+When a connection ends, the joins therefore also cancel the non-transient
+children of each cancelled task that ended otherwise, such as a handler whose
+`ensure` raised. If the application had already cancelled such a child, that is
+a second cancel, which can interrupt its cleanup. The reset of one stream does
+not do this: tasks that its response body leaves running can go on until they
+end or the connection does.
+
 These joins require cooperative tasks, which yield to the scheduler, and a live
 application reactor. A handler or native operation that never yields can delay
 them indefinitely. Cleanup survives ordinary cancellation of the owner while an

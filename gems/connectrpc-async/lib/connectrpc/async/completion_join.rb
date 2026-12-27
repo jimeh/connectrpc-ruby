@@ -45,11 +45,37 @@ module ConnectRPC
           pending
         end
 
+        # Async cancels a task's children only if the task ends with its cancel.
+        # Cancels the children of a task that ended otherwise, such as by a
+        # cleanup that raised. `cancelled` maps each task that a cancel reached to
+        # whether it still ran then. Returns an interruption that this let in.
+        def self.cancel_orphans(tasks, cancelled)
+          escapes = []
+          tasks.each do |task|
+            next unless cancelled[task] && settled?(task)
+
+            cancelled[task] = false
+            task.children&.to_a&.each do |child|
+              next if child.transient?
+
+              if task.cancelled?
+                # Async cancels this one. If it started late, it is not known yet.
+                cancelled[child] = true unless cancelled.key?(child)
+              else
+                cancelled[child] = !settled?(child)
+                escapes << Teardown.capture { child.cancel }
+              end
+            end
+          end
+          escapes.compact.first
+        end
+
         # A join retains its caller's first interruption until every task it
         # joins has settled, then raises it. An interruptible join raises it
         # at once and leaves the tasks running on their own. A task's own
-        # failure is never raised: the task that failed reports it.
-        def self.call(task, interruptible: false)
+        # failure is never raised: the task that failed reports it. With
+        # `cancelled`, it also cancels what Async leaves running; see above.
+        def self.call(task, interruptible: false, cancelled: nil)
           interruption = nil
           begin
             yield if block_given?
@@ -66,6 +92,7 @@ module ConnectRPC
             # start it.
             waiting = pending.first
             begin
+              interruption ||= cancel_orphans([task, *retained.keys], cancelled) if cancelled
               waiting.wait
             rescue Exception => e # rubocop:disable Lint/RescueException -- repeated interruption cannot abandon retirement
               next if waiting.failed? && waiting.result.equal?(e)

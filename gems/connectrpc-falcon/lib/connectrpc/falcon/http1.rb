@@ -1330,7 +1330,7 @@ module ConnectRPC
           # complete. Raw half-close preserves the HTTP wire-completion boundary.
           @raw.shutdown(Socket::SHUT_WR)
           cancel_root(@task)
-          join(@task)
+          CompletionJoin.call(@task, cancelled: @cancelled_roots)
           discard
         rescue EOFError
           # A local raw failure also surfaces as EOF.
@@ -1480,8 +1480,10 @@ module ConnectRPC
         task.cancel
       end
 
+      # The value tells the joins whether to cancel what the task leaves running;
+      # see CompletionJoin.cancel_orphans.
       def mark_cancelled(task)
-        @cancelled_roots[task] = true
+        @cancelled_roots[task] = !CompletionJoin.settled?(task) unless @cancelled_roots.key?(task)
         task.children&.to_a&.each { |child| mark_cancelled(child) unless child.transient? }
       end
 
@@ -1521,8 +1523,8 @@ module ConnectRPC
           # A join retains an interruption until its member has settled. A
           # join's own failure, such as joining the current task, still
           # escapes: retrying that member would never end.
-          @retirement_members.keys.reverse_each do |task|
-            join(task)
+          @retirement_members.dup.each_key do |task|
+            CompletionJoin.call(task, cancelled: @cancelled_roots)
           rescue StandardError
             raise
           rescue Exception => e # rubocop:disable Lint/RescueException -- the member has settled; retirement continues

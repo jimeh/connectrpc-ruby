@@ -2776,7 +2776,7 @@ module ConnectRPC
           @raw.shutdown(Socket::SHUT_WR)
           reader = @connection.reader_task
           cancel_root(reader)
-          Internal.join_complete(reader) if reader
+          Internal.join_complete(reader, cancelled: @cancelled_roots) if reader
           # Discard unread inbound control bytes before closing TCP, so
           # the peer receives the complete response/GOAWAY rather than RST.
           # Retirement closes raw only after this read has left it.
@@ -2842,12 +2842,21 @@ module ConnectRPC
         end
 
         def retirement_roots
-          [*@connection&.writer_tasks, @connection&.reader_task, *@tasks, *@maintenance, *@controls, *@supervisors,
-           @task, *@connection&.output_tasks].compact.uniq
+          [*@connection&.writer_tasks, *owned_roots].uniq
         end
 
+        def owned_roots
+          [@connection&.reader_task, *@tasks, *@maintenance, *@controls, *@supervisors, @task,
+           *@connection&.output_tasks].compact.uniq
+        end
+
+        # Whether the task is a root only because it writes a frame. It can then be a
+        # client caller's own, and its children are the caller's.
+        def borrowed?(task) = !!@connection&.writer_tasks&.include?(task) && !owned_roots.include?(task)
+
         def capture_retirement
-          retirement_roots.each { |task| capture_task(task) }
+          # The joins need a parent before its child, which can be a writer.
+          (owned_roots | retirement_roots).each { |task| capture_task(task) }
           members = @retirement_members.keys
           members.each { |task| capture_task(task) }
         end
@@ -2879,7 +2888,7 @@ module ConnectRPC
           return if !task || @cancelled_roots.key?(task) || task.finished?
 
           # Record cascade coverage before cancellation can reenter or reparent.
-          mark_cancelled(task)
+          mark_cancelled(task, !borrowed?(task))
           task.cancel
           # The first request can remain deferred by the pinned frame/response
           # guard. Deliver it now, once, rather than waiting on that guard.
@@ -2893,9 +2902,11 @@ module ConnectRPC
           task.cancel
         end
 
-        def mark_cancelled(task)
-          @cancelled_roots[task] = true
-          task.children&.to_a&.each { |child| mark_cancelled(child) unless child.transient? }
+        # The value tells the joins whether to cancel what the task leaves
+        # running; see CompletionJoin.cancel_orphans.
+        def mark_cancelled(task, owned)
+          @cancelled_roots[task] = owned && !CompletionJoin.settled?(task) unless @cancelled_roots.key?(task)
+          task.children&.to_a&.each { |child| mark_cancelled(child, owned) unless child.transient? }
         end
 
         def retire(error)
@@ -2940,8 +2951,8 @@ module ConnectRPC
             # A join retains an interruption until its member has settled. A
             # join's own failure, such as joining the current task, still
             # escapes: retrying that member would never end.
-            @retirement_members.keys.reverse_each do |task|
-              Internal.join_complete(task)
+            @retirement_members.dup.each_key do |task|
+              Internal.join_complete(task, cancelled: @cancelled_roots)
             rescue StandardError
               raise
             rescue Exception => e # rubocop:disable Lint/RescueException -- the member has settled; retirement continues

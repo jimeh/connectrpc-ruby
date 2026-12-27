@@ -107,6 +107,14 @@ The [changelog](../CHANGELOG.md) lists every change.
   had passed in real time. `ThreadedTransport` calls, and `PerCallTransport` calls
   from a plain thread, still give up in real time, with `deadline_exceeded`. See
   [Deadlines](unary.md#deadlines).
+- On the Async `Host` and Falcon, a connection that ends no longer waits for the
+  tasks that a handler left running. This happened when a cancelled handler ended
+  with an error of its own, for example because its `ensure` raised, or caught the
+  cancel. Async then does not cancel the tasks that the handler started, so the
+  connection kept its descriptor and its place in `max_connections`, and
+  `close(grace:)` did not return until those tasks ended by themselves. They are
+  now cancelled. The same goes for tasks that a Rack response body leaves running
+  on HTTP/1.1. A transient task is left alone, as before.
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an
   application's own `with_timeout`, or by the cancellation of its task. The
