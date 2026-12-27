@@ -23,6 +23,21 @@ class TaskTree
       expect(tree.cancels(*names)).to eq(names.to_h { |name| [name, 1] })
     end
 
+    # Runs the block, and returns once retirement waits for one of the tasks.
+    def until_joining(task, resource)
+      joined = false
+      trace = TracePoint.new(:call) do |event|
+        next unless event.defined_class == Async::Task && event.method_id == :wait
+
+        joined ||= tree.tasks.value?(event.self) &&
+                   Async::Task.current?.equal?(resource.instance_variable_get(:@cleanup))
+      end
+      trace.enable
+      yield.tap { wait_until(task, "retirement to wait for a task") { joined } }
+    ensure
+      trace&.disable
+    end
+
     def expect_retired(task, resource)
       wait_until(task, "retirement") { retirement_complete?(resource) }
       expect(resource.raw).to be_closed

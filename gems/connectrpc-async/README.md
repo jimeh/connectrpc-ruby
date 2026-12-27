@@ -2186,8 +2186,9 @@ retained task join.
 Async cancels the children of a task only if that task ends with its cancel.
 When a connection ends, the joins therefore also cancel the non-transient
 children of each cancelled task that ended otherwise, such as a handler whose
-`ensure` raised. If the application had already cancelled such a child, that is
-a second cancel, which can interrupt its cleanup. The reset of one stream does
+`ensure` raised. A task that was already cancelled, or that a child left running
+when it ended by itself during the handler's cleanup, can get a second cancel
+that way, which can interrupt its own cleanup. The reset of one stream does
 not do this: tasks that its response body leaves running can go on until they
 end or the connection does.
 

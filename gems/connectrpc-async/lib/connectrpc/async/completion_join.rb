@@ -25,12 +25,14 @@ module ConnectRPC
         # One non-yielding pass over the target and every identity already
         # retained, returning each unsettled task. Every non-transient child
         # seen is retained, so it stays joined after it is reparented away or
-        # flagged transient. A transient child's subtree is skipped.
+        # flagged transient. A transient child's subtree is skipped. A task comes
+        # before those below it: a child can depend on its parent's end for its
+        # cancel.
         def self.unsettled(target, retained)
           pending = []
           seen = {}.compare_by_identity
-          stack = [target, *retained.keys]
-          while (node = stack.pop)
+          queue = [target, *retained.keys]
+          while (node = queue.shift)
             next if seen.key?(node)
 
             seen[node] = true
@@ -39,7 +41,7 @@ module ConnectRPC
               next if child.transient?
 
               retained[child] = true
-              stack << child
+              queue << child
             end
           end
           pending
@@ -92,7 +94,8 @@ module ConnectRPC
             # start it.
             waiting = pending.first
             begin
-              interruption ||= cancel_orphans([task, *retained.keys], cancelled) if cancelled
+              escape = cancel_orphans([task, *retained.keys], cancelled) if cancelled
+              interruption ||= escape
               waiting.wait
             rescue Exception => e # rubocop:disable Lint/RescueException -- repeated interruption cannot abandon retirement
               next if waiting.failed? && waiting.result.equal?(e)

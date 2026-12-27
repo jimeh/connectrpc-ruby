@@ -24,7 +24,7 @@ RSpec.describe "The tasks below a Falcon handler whose cleanup raises" do
     wait_until(task, "the handler and its children") { tree.ready?(*names) }
     session = host.instance_variable_get(:@session)
     resource = session.instance_variable_get(:@resources).first
-    closing = task.async(finished: false) { host.close(grace: 0.05) }
+    closing = until_joining(task, resource) { task.async(finished: false) { host.close(grace: 0.05) } }
     expect_one_cancel_each(task, *names)
     expect(task.with_timeout(2) { closing.wait }).to be(false)
     expect_retired(task, resource)

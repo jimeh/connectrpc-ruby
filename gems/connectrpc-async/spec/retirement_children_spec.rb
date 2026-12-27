@@ -92,6 +92,19 @@ RSpec.describe "The tasks below a handler whose connection ends" do
     end
   end
 
+  # Retirement already waits when the handler ends, and again when the child does,
+  # so each end has to wake it before it can cancel the next task.
+  it "end when the cleanups of the handler and a child both take time and then raise" do
+    with_handler(tree.method(:family), waiting: -> { tree.wait(:handler, :raise) }) do |task, state|
+      state.fetch(:gate).release
+      resource = state.fetch(:resource)
+      aborter = until_joining(task, resource) { task.async(finished: false) { resource.abort } }
+      expect_one_cancel_each(task, :handler, :child, :grandchild)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, resource)
+    end
+  end
+
   # Async passes the handler's cancel on to the late child, which then raises.
   it "end below a child that the handler's cleanup starts and whose own cleanup raises" do
     with_handler(-> {}) do |task, state|
