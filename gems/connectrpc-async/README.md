@@ -2195,7 +2195,8 @@ there after its cancel.
 The joins wait for one task at a time, so a child that is left running gets its
 cancel only once the task they wait for has ended. If that task's cleanup waits
 without a timeout for something that the child holds, such as the last place in
-a shared semaphore, neither ends, and the connection stays open.
+a shared semaphore, neither ends, and the connection keeps its descriptor and
+its place in `max_connections`.
 
 The reset of one stream does not cancel what its response body leaves running.
 Those tasks go on until they end or the connection does.

@@ -26,13 +26,14 @@ module ConnectRPC
         # retained, returning each unsettled task. Every non-transient child
         # seen is retained, so it stays joined after it is reparented away or
         # flagged transient. A transient child's subtree is skipped. A task comes
-        # before those below it: a child can depend on its parent's end for its
-        # cancel.
+        # before those below it, as a child can depend on its parent's end for its
+        # cancel. The last child comes first: Async cancels them in order, so the
+        # others have often ended by then, and the join wakes less often.
         def self.unsettled(target, retained)
           pending = []
           seen = {}.compare_by_identity
-          queue = [target, *retained.keys]
-          while (node = queue.shift)
+          stack = [target, *retained.keys].reverse
+          while (node = stack.pop)
             next if seen.key?(node)
 
             seen[node] = true
@@ -41,7 +42,7 @@ module ConnectRPC
               next if child.transient?
 
               retained[child] = true
-              queue << child
+              stack << child
             end
           end
           pending
@@ -64,9 +65,10 @@ module ConnectRPC
                 # Async cancels this one. If it started late, it is not known yet.
                 cancelled[child] = true unless cancelled.key?(child)
               else
-                # The children of one that has ended are next in line.
+                # The children of one that ended by itself or failed are next in
+                # line. Async cancels those of one that had been cancelled again.
                 cancelled[child] = true
-                escapes << Teardown.capture { child.cancel } unless settled?(child)
+                escapes << Teardown.capture { child.cancel } unless child.completed? || child.failed?
               end
             end
           end

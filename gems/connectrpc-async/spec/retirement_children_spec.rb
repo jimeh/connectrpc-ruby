@@ -133,6 +133,20 @@ RSpec.describe "The tasks below a handler or body whose connection ends" do
     end
   end
 
+  it "end below a child that the handler stopped earlier, whose own child then raised" do
+    with_handler(-> { tree.start(:stopped) { tree.family } }) do |task, state|
+      tree.release(:stopped, :child)
+      tree.tasks.fetch(:stopped).cancel
+      wait_until(task, "the end of the stopped tasks") { tree.settled?(:stopped, :child) }
+      expect(tree.cancelled?(:grandchild)).to be(false)
+      state[:on_cleanup] = -> { raise TaskTree::Failure, "handler" }
+      aborter = task.async(finished: false) { state.fetch(:resource).abort }
+      expect_one_cancel_each(task, :grandchild)
+      join_retirement_tasks(task, aborter)
+      expect_retired(task, state.fetch(:resource))
+    end
+  end
+
   # Async's own cascade goes through the ended child, so the relay must not.
   it "get one cancel below a child that ended by itself, once the handler has unwound" do
     with_handler(-> { tree.start(:child, nil) { tree.start(:grandchild) } }) do |task, state|
