@@ -921,15 +921,18 @@ it. It does not have to be right for every input that a reviewer can construct.
    regression with a plausible trigger needs a fix. The hosts are exposed
    directly, so what a hostile client can do is plausible. That includes a hang
    or a leak that a client can bring about at will once an application has
-   ordinary code such as a cleanup that raises. What takes unusual application
-   code and unlucky timing usually is not.
+   ordinary code such as a cleanup that raises. Rare timing alone is no reason to
+   skip a case: load makes it common, and a client can choose the order of its
+   streams. That it takes an unusual combination of application code usually is
+   one.
 2. Build the smallest fix first, starting with the direction in the issue, and
    test it. List what it leaves uncovered. Design something larger only if a case
    on that list passes the test in step 1.
 3. Fix our side of a boundary. Do not repair or emulate the semantics of Async or
    another dependency for all cases. That belongs upstream.
-4. Hold review findings to step 1 as well. Document the others as limits or file
-   them. A true finding is not always one to fix.
+4. Hold review findings to step 1 as well. A true finding is not always one to
+   fix. Document the others as limits or file them, and list them in the PR, so
+   the maintainer can disagree.
 5. If a review finds bugs in machinery that the fix added, question the design
    before you patch it. If that happens twice, or the change has grown far beyond
    the bug, stop. Compare it with the smallest fix and give the maintainer both
@@ -943,7 +946,7 @@ cancel in all cases, down to tasks that move between parents and to exact cancel
 counts. Four rounds of review each found real defects, mostly in the tracking
 itself, and each correction added more of it, up to about 2,500 lines. The small
 fix was only tried after the maintainer asked whether this was overcomplicated.
-It took about 50 lines of library code.
+It took about 70 lines of library code.
 
 ## Optional Rails development
 
