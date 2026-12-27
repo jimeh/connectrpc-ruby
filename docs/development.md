@@ -879,7 +879,8 @@ non-writing pre-commit check if contributors repeatedly miss checks, after
 measuring warm runtime and validating worktree/partial-staging behavior. No
 pre-push hook is installed.
 
-Keep PRs scoped. Describe the concrete result, relevant design boundaries,
+Keep PRs scoped, and their size in proportion to the bug; see
+[proportionate fixes](#proportionate-fixes). Describe the concrete result, relevant design boundaries,
 commands and results (including RSpec example counts), and remaining limits.
 Approved merges use squash merging; merge authorization remains separate.
 Reuse valid evidence. Design changes should update [design.md](design.md).
@@ -909,6 +910,37 @@ Keep markers out of headings, so anchors stay stable, and keep them after the
 release, so readers on older installs can tell what they lack. Fixes and behavior changes to existing
 features need no marker; breaking minors also need migration notes in
 [upgrading.md](upgrading.md).
+
+### Proportionate fixes
+
+A bug fix covers what can realistically happen, with the least code that does
+it. It does not have to be right for every input that a reviewer can construct.
+
+1. For each case, name what triggers it in real use and what it costs then. A
+   hang, crash, leak, security problem or regression with a plausible trigger
+   needs a fix. The hosts are exposed directly, so what a hostile client can do
+   is plausible. What only unusual application code can cause usually is not.
+2. Build the smallest fix first, starting with the direction in the issue, and
+   test it. List what it leaves uncovered. Design something larger only if a case
+   on that list passes the test in step 1.
+3. Fix our side of a boundary. Do not repair or emulate the semantics of Async or
+   another dependency for all cases. That belongs upstream.
+4. Hold review findings to step 1 as well. Document the others as limits or file
+   them. A true finding is not always one to fix.
+5. If a review finds bugs in machinery that the fix added, question the design
+   before you patch it. If that happens twice, or the change has grown far beyond
+   the bug, stop. Compare it with the smallest fix and give the maintainer both
+   options.
+
+[#419](https://github.com/jimeh/connectrpc-ruby/pull/419) is why this is written
+down. A cancelled handler whose cleanup raised left its child tasks running, and
+the connection waited for them. The issue suggested a small fix in the code that
+ends a connection. The first version instead tracked every task to repair Async's
+cancel in all cases, down to tasks that move between parents and to exact cancel
+counts. Four rounds of review each found real defects, mostly in the tracking
+itself, and each correction added more of it, up to about 2,500 lines. The small
+fix was only tried after the maintainer asked whether this was overcomplicated.
+It took about 50 lines of library code.
 
 ## Optional Rails development
 

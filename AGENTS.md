@@ -52,6 +52,14 @@ keep generated files outside Zeitwerk-managed paths and all hooks/handlers
 private. HTTP/2 ownership, TLS snapshots and cancellation wrappers stay in the
 optional Async package; read its README before changing those source-coupled paths. Service generation composes existing unary metadata/client/handler APIs. Reject unsupported transport capabilities explicitly.
 
+Keep a bug fix in proportion to the bug. Build and test the smallest fix first,
+usually the direction in the issue, and fix our side of a boundary instead of
+repairing a dependency's semantics. Cover cases with a plausible real trigger and
+a real cost, and document the rest, also when a review finds them. When reviews
+keep finding bugs in machinery that the fix itself added, stop and offer the
+maintainer the smaller option instead of another correction. See
+[proportionate fixes](docs/development.md#proportionate-fixes).
+
 Use RSpec for observable behavior. Choose tests for concrete success, failure,
 boundary, and regression risks; do not treat a green smoke suite or coverage
 percentage as interoperability evidence. Start SimpleCov before requiring the
