@@ -2346,7 +2346,7 @@ module ConnectRPC
             retry
           end
           stop_once(output) if !closing && body.closing?
-          Internal.join_complete(output)
+          @resource.join_cancelled(output)
           raise interruption if interruption
         end
 
@@ -2631,6 +2631,10 @@ module ConnectRPC
         # abort does.
         def cancel_processing = @connection ? @connection.cancel_processing : []
 
+        # Joins a task that the end of the connection cancelled, and cancels what
+        # it leaves running.
+        def join_cancelled(task) = Internal.join_complete(task, cancelled: @cancelled_roots)
+
         # An interruptible caller raises an interruption at once and leaves
         # retirement to the cleanup task.
         def abort(error = IOError.new("HTTP/2 connection closed"), interruptible: false)
@@ -2776,7 +2780,7 @@ module ConnectRPC
           @raw.shutdown(Socket::SHUT_WR)
           reader = @connection.reader_task
           cancel_root(reader)
-          Internal.join_complete(reader, cancelled: @cancelled_roots) if reader
+          join_cancelled(reader) if reader
           # Discard unread inbound control bytes before closing TCP, so
           # the peer receives the complete response/GOAWAY rather than RST.
           # Retirement closes raw only after this read has left it.
@@ -2952,7 +2956,7 @@ module ConnectRPC
             # join's own failure, such as joining the current task, still
             # escapes: retrying that member would never end.
             @retirement_members.dup.each_key do |task|
-              Internal.join_complete(task, cancelled: @cancelled_roots)
+              join_cancelled(task)
             rescue StandardError
               raise
             rescue Exception => e # rubocop:disable Lint/RescueException -- the member has settled; retirement continues

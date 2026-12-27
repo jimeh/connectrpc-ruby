@@ -871,7 +871,7 @@ module ConnectRPC
                 retry
               end
               stop_once(task) unless closing
-              Internal.join_complete(task)
+              @connection.resource.join_cancelled(task)
               raise interruption if interruption
             end
 

@@ -236,6 +236,7 @@
     "ConnectRPC::Async::Internal::Resource#generation": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#generation=": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#initialize": {"kind":"method","visibility":"public","parameters":"progress:, generation: nil, snapshot: nil","classification":"internal"},
+    "ConnectRPC::Async::Internal::Resource#join_cancelled": {"kind":"method","visibility":"public","parameters":"task","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#keep_alive": {"kind":"method","visibility":"public","parameters":"parent, clock:, time:, timeout:, always:","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#keepalive": {"kind":"attribute","visibility":"public","classification":"internal"},
     "ConnectRPC::Async::Internal::Resource#maintain": {"kind":"method","visibility":"public","parameters":"task, control: false, supervisor: false","classification":"internal"},

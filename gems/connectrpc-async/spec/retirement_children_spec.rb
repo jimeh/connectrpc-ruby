@@ -1,13 +1,15 @@
 # frozen_string_literal: true
 
 require_relative "support/engine_probe"
+require_relative "support/keepalive_client"
 require_relative "support/retirement_helpers"
 require_relative "support/task_tree"
 
 # Async cancels the children of a task only if that task ends with its cancel. A
-# handler whose cleanup raises or that catches the cancel ends otherwise, and its
-# children must still end with the connection.
-RSpec.describe "The tasks below a handler whose connection ends" do
+# handler or body whose cleanup raises or that catches the cancel ends otherwise,
+# and its children must still end with the connection.
+RSpec.describe "The tasks below a handler or body whose connection ends" do
+  include KeepaliveClient
   include RetirementHelpers
   include TaskTree::Expectations
 
@@ -159,6 +161,36 @@ RSpec.describe "The tasks below a handler whose connection ends" do
       expect_retired(task, state.fetch(:resource))
       expect(tree.cancelled?(:transient)).to be(false)
       expect(tree.tasks.fetch(:transient)).to be_alive
+    end
+  end
+
+  # The worker that sends the response waits for the body's task and those below
+  # it, and retirement waits for the worker.
+  it "end with an HTTP/2 response body whose close takes time and then raises" do
+    found = tree
+    body = Class.new(Protocol::HTTP::Body::Readable) do
+      define_method(:read) do
+        found.family
+        Async::Condition.new.wait
+      end
+      define_method(:close) { |_error = nil| found.wait(:close, :raise) }
+    end.new
+    reactor do |task|
+      fallback = ->(_request) { Protocol::HTTP::Response[200, {}, body] }
+      host = ConnectRPC::Async::Host.new(server: server, fallback: fallback).start
+      client = keepalive_client(task, host.port)
+      raw_headers(client, client.connection.next_stream_id,
+                  [[":method", "GET"], [":scheme", "http"], [":authority", "127.0.0.1"], [":path", "/"]],
+                  end_stream: true)
+      wait_until(task, "the body's tasks") { tree.ready?(:child, :grandchild) }
+      resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
+      AsyncHelpers::INTERNAL.raw_close(client.raw)
+      expect_one_cancel_each(task, :close, :child, :grandchild)
+      expect_retired(task, resource)
+    ensure
+      tree.stop
+      close_keepalive_client(client)
+      host&.close(grace: 0)
     end
   end
 
