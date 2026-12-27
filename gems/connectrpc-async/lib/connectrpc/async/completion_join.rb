@@ -64,8 +64,9 @@ module ConnectRPC
                 # Async cancels this one. If it started late, it is not known yet.
                 cancelled[child] = true unless cancelled.key?(child)
               else
-                cancelled[child] = !settled?(child)
-                escapes << Teardown.capture { child.cancel }
+                # The children of one that has ended are next in line.
+                cancelled[child] = true
+                escapes << Teardown.capture { child.cancel } unless settled?(child)
               end
             end
           end

@@ -113,8 +113,13 @@ The [changelog](../CHANGELOG.md) lists every change.
   cancel. Async then does not cancel the tasks that the handler started, so the
   connection kept its descriptor and its place in `max_connections`, and
   `close(grace:)` did not return until those tasks ended by themselves. They are
-  now cancelled. The same goes for tasks that a Rack response body leaves running
-  on HTTP/1.1. A transient task is left alone, as before.
+  now cancelled, and so are those that a response body leaves running. A
+  transient task is left alone, as before. On Falcon, a task that a Rack
+  application had already cancelled itself, for example with `barrier.stop` in an
+  `ensure`, can now get a second cancel when the connection ends, as it already
+  could on the Async `Host`. If its own cleanup has to finish, wrap that in
+  `defer_cancel`. See [Task
+  joins](../gems/connectrpc-async/README.md#task-joins).
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an
   application's own `with_timeout`, or by the cancellation of its task. The

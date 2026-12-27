@@ -85,10 +85,11 @@ RSpec.describe "The tasks below a handler or body whose connection ends" do
     with_handler(-> {}) do |task, state|
       state[:on_cleanup] = lambda do
         tree.start(:late)
+        tree.start(:ended, nil) { tree.family }
         raise TaskTree::Failure, "handler"
       end
       aborter = task.async(finished: false) { state.fetch(:resource).abort }
-      expect_one_cancel_each(task, :late)
+      expect_one_cancel_each(task, :late, :child, :grandchild)
       join_retirement_tasks(task, aborter)
       expect_retired(task, state.fetch(:resource))
     end

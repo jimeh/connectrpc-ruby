@@ -2186,11 +2186,19 @@ retained task join.
 Async cancels the children of a task only if that task ends with its cancel.
 When a connection ends, the joins therefore also cancel the non-transient
 children of each cancelled task that ended otherwise, such as a handler whose
-`ensure` raised. A task that was already cancelled, or that a child left running
-when it ended by itself during the handler's cleanup, can get a second cancel
-that way, which can interrupt its own cleanup. The reset of one stream does
-not do this: tasks that its response body leaves running can go on until they
-end or the connection does.
+`ensure` raised. They cannot tell whether such a child was cancelled before, for
+example by the `barrier.stop` of the handler itself. It then gets a second
+cancel, which can interrupt its own cleanup, as Async's cancel of children can.
+On Falcon this does not take an error, as a request's task can end normally
+there after its cancel.
+
+The joins wait for one task at a time, so a child that is left running gets its
+cancel only once the task they wait for has ended. If that task's cleanup waits
+without a timeout for something that the child holds, such as the last place in
+a shared semaphore, neither ends, and the connection stays open.
+
+The reset of one stream does not cancel what its response body leaves running.
+Those tasks go on until they end or the connection does.
 
 These joins require cooperative tasks, which yield to the scheduler, and a live
 application reactor. A handler or native operation that never yields can delay
