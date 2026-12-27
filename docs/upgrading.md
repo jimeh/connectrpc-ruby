@@ -117,8 +117,8 @@ The [changelog](../CHANGELOG.md) lists every change.
   transient task is left alone, as before. On Falcon, a task that a Rack
   application had already cancelled itself, for example with `barrier.stop` in an
   `ensure`, can now get a second cancel when the connection ends, as it already
-  could on the Async `Host`. If its own cleanup has to finish, wrap that in
-  `defer_cancel`. See [Task
+  could on the Async `Host`. If its own cleanup has to finish, wrap the cleanup,
+  not the whole task, in `defer_cancel`. See [Task
   joins](../gems/connectrpc-async/README.md#task-joins).
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an
