@@ -123,11 +123,8 @@ RSpec.describe "Shared retirement output and client consumers" do
         disposals = []
         cancellations = []
         engine_probe(resource.connection).on_dispose { |error| disposals << error }
-        # Async's own `cancel`, not the CancelRelay override around it.
         trace = TracePoint.new(:call) do |event|
-          next unless event.self.equal?(output) && event.method_id == :cancel
-
-          cancellations << output.finished? if event.defined_class == Async::Task
+          cancellations << output.finished? if event.self.equal?(output) && event.method_id == :cancel
         end
         trace.enable
         aborter = task.async(finished: false) { resource.abort(first_error) }

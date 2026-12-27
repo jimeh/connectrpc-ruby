@@ -6,8 +6,7 @@ module AsyncHelpers
   ECHO = Example::V1::EchoService
   MESSAGE = Example::V1::EchoMessage
 
-  # `failures` matches those that the example expects, and asserts itself.
-  def reactor(failures: nil, &block)
+  def reactor(&block)
     unhandled = []
     # Observe the stack's unhandled-task warning hook without changing Console
     # or any runtime class. A background output failure must fail the example.
@@ -21,9 +20,9 @@ module AsyncHelpers
         task.children&.to_a&.each { |child| INTERNAL.cancel(child) }
       end.wait
     end
-    unexpected = unhandled.map { |task| task.instance_variable_get(:@promise).value }.grep_v(failures)
+    raise unhandled.first.instance_variable_get(:@promise).value unless unhandled.empty?
 
-    unexpected.empty? ? result : raise(unexpected.first)
+    result
   ensure
     trace&.disable
   end

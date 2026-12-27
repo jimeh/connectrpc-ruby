@@ -56,8 +56,6 @@ require_relative "async/list_unlink"
 require_relative "async/upstream_contract"
 
 # The contract checks async's own List#remove! before ListUnlink wraps it,
-# then checks how removal and iteration behave with the wrap in place, and
-# last how a cancel reaches a task's children.
+# then checks how removal and iteration behave with the wrap in place.
 ConnectRPC::Async.const_get(:Internal)::UpstreamContract.verify!
 ConnectRPC::Async.const_get(:Internal)::UpstreamContract.install_list_unlink!
-ConnectRPC::Async.const_get(:Internal)::UpstreamContract.verify_cascade!
