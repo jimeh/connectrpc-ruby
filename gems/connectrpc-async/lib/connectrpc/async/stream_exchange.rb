@@ -135,12 +135,13 @@ module ConnectRPC
           response.body = CompletionBody.new(@body, self) if response
           @head.resolve([:response, response])
           @head_ready = true
-          @body&.close(@abandoned) if @abandoned
           nil
         rescue StandardError => e
           @body = response&.body
           complete(e)
           raise
+        else
+          abandon(@abandoned) if @abandoned
         end
 
         def complete(error = nil)
@@ -184,8 +185,7 @@ module ConnectRPC
           begin
             tag, value = @head.wait
           rescue Exception => e # rubocop:disable Lint/RescueException -- a cancellation ends the wait too
-            @abandoned = e
-            @body&.close(e)
+            abandon(e)
             raise
           end
           raise value if tag == :error
@@ -196,6 +196,18 @@ module ConnectRPC
         def wait
           error = @completion.wait
           raise error if error
+        end
+
+        private
+
+        # Gives up the body before it closes, so that `complete` does not close one
+        # again whose close raises.
+        def abandon(error)
+          @abandoned = error
+          body = @body
+          @body = nil
+          body&.close(error)
+          nil
         end
       end
 
