@@ -30,6 +30,7 @@ RSpec.describe "A cancelled Falcon HTTP/1.1 streaming handler that had sent noth
       message = frame("request")
       peer.write(request_head(rpc, :fixed, length: message.bytesize) + message)
       task.with_timeout(2) { probe[:entered].dequeue }
+      @resource = host.instance_variable_get(:@session).instance_variable_get(:@resources).first
       yield host, origin
     ensure
       # One that still waits would hold up the host's own close below.
@@ -44,8 +45,18 @@ RSpec.describe "A cancelled Falcon HTTP/1.1 streaming handler that had sent noth
     ending.wait
   end
 
+  # Waits, in the cleanup of a handler, until nothing waits for its response.
+  def outlast_connection_task
+    settled = AsyncHelpers::INTERNAL.const_get(:CompletionJoin).method(:settled?)
+    wait_until(Async::Task.current, "the end of the connection's task") { settled.call(@resource.task) }
+  end
+
   {
     "raises" => [ConnectRPC::ClientStreamMethod, ->(_writer) { raise failure }],
+    "raises after a cleanup that waits" => [ConnectRPC::ClientStreamMethod, lambda { |_writer|
+      outlast_connection_task
+      raise failure
+    }],
     "returns its message" => [ConnectRPC::ClientStreamMethod, ->(_writer) { late }],
     "sends its first message" => [ConnectRPC::ServerStreamMethod, ->(writer) { writer.send_message(late) }]
   }.each do |label, (type, ending)|
@@ -56,7 +67,7 @@ RSpec.describe "A cancelled Falcon HTTP/1.1 streaming handler that had sent noth
           expect(ended(task, "the close") { host.close(grace: 0.05) }).to be(false)
           outcome = probe[:outcomes].fetch(0)
           expect(outcome.code).to eq("canceled")
-          expect(outcome.error).to equal(failure) if label == "raises"
+          expect(outcome.error).to equal(failure) if label.start_with?("raises")
           expect(probe[:deliveries]).to eq([:aborted])
         end
       end
