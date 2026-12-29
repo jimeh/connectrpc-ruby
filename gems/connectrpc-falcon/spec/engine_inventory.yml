@@ -87,6 +87,7 @@ files:
   http1_retirement_spec.rb: { role: none, peer: none, engine: none }
   http1_streaming_spec.rb: { role: none, peer: none, engine: none }
   http1_unary_spec.rb: { role: none, peer: none, engine: none }
+  http1_unread_response_spec.rb: { role: none, peer: none, engine: none }
   http1_watcher_spec.rb: { role: none, peer: none, engine: none }
   ingress_spec.rb:
     role: server

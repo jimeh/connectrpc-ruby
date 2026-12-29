@@ -135,6 +135,7 @@ module ConnectRPC
           response.body = CompletionBody.new(@body, self) if response
           @head.resolve([:response, response])
           @head_ready = true
+          @body&.close(@abandoned) if @abandoned
           nil
         rescue StandardError => e
           @body = response&.body
@@ -176,8 +177,17 @@ module ConnectRPC
         # Whether processing has completed, without an error.
         def succeeded? = !!@succeeded
 
+        # Whoever stops waiting here never reads the body, also not one that is
+        # published later. It is closed then, so that writes to it raise instead of
+        # waiting for a reader.
         def response
-          tag, value = @head.wait
+          begin
+            tag, value = @head.wait
+          rescue Exception => e # rubocop:disable Lint/RescueException -- a cancellation ends the wait too
+            @abandoned = e
+            @body&.close(e)
+            raise
+          end
           raise value if tag == :error
 
           value

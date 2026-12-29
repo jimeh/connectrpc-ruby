@@ -120,6 +120,13 @@ The [changelog](../CHANGELOG.md) lists every change.
   could on the Async `Host`. If its own cleanup has to finish, wrap the cleanup,
   not the whole task, in `defer_cancel`. See [Task
   joins](../gems/connectrpc-async/README.md#task-joins).
+- On Falcon's HTTP/1.1, `close(grace:)` and `drain_tls(grace:)` no longer wait
+  without limit for a streaming Connect handler that had sent nothing when their
+  grace ran out. This happened when the cancelled handler ended with an error of
+  its own, for example because its `ensure` raised, or caught the cancel and
+  returned or sent a message. Until then the connection also kept its place in
+  `max_connections`. It now ends as soon as the handler does, and a message that
+  the handler sends after its cancel raises.
 - On Falcon's HTTP/1.1, nothing follows response bytes that were lost because
   their write was interrupted, such as by `request_body_deadline:`, by an
   application's own `with_timeout`, or by the cancellation of its task. The
