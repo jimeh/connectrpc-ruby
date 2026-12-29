@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.5.10](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.9...v0.5.10) (2026-12-29)
+
+
+### Bug Fixes
+
+* **async:** end every call on a failing HTTP/2 connection ([#415](https://github.com/jimeh/connectrpc-ruby/issues/415)) ([e72825f](https://github.com/jimeh/connectrpc-ruby/commit/e72825f59a540758cccb98275417ef4f8f400b04))
+* **async:** limit response headers and name TLS failures with async-http 0.107 ([#411](https://github.com/jimeh/connectrpc-ruby/issues/411)) ([4ea9aba](https://github.com/jimeh/connectrpc-ruby/commit/4ea9aba69d857c99f49d0e4f3d9bbf919ba695af))
+* **async:** report deadline_exceeded whenever a call's deadline ends it ([#418](https://github.com/jimeh/connectrpc-ruby/issues/418)) ([1f0c527](https://github.com/jimeh/connectrpc-ruby/commit/1f0c5270a96c5ac26eb9abed607e4b43994d571f))
+* **falcon:** end HTTP/1.1 responses whose client stops reading ([#408](https://github.com/jimeh/connectrpc-ruby/issues/408)) ([333c937](https://github.com/jimeh/connectrpc-ruby/commit/333c9378c088ffe1e597b1fad12afd6879fb0565))
+* **server:** cancel what a handler leaves running when its connection ends ([#419](https://github.com/jimeh/connectrpc-ruby/issues/419)) ([a482677](https://github.com/jimeh/connectrpc-ruby/commit/a482677bd8102a3c8c977efdb730e1f4281ebf96))
+* **server:** end a connection whose cancelled streaming handler had sent nothing ([#423](https://github.com/jimeh/connectrpc-ruby/issues/423)) ([26dd64a](https://github.com/jimeh/connectrpc-ruby/commit/26dd64a727bf26895796cd830910989abfeb7074))
+* **server:** end a response that fails inside a message without a status ([#412](https://github.com/jimeh/connectrpc-ruby/issues/412)) ([6fe1128](https://github.com/jimeh/connectrpc-ruby/commit/6fe1128fd39269594bcd05daf4366ab710e7e991))
+
 ## [0.5.9](https://github.com/jimeh/connectrpc-ruby/compare/v0.5.8...v0.5.9) (2026-12-24)
 
 
