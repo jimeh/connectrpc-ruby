@@ -495,10 +495,12 @@ Over HTTP/1.1 the admission slot is free once the response has ended, even if
 for the details, which hold here too over HTTP/2.
 
 Completion runs at most once, including for a cached response's shared copies.
-It does not run for a response lost inside the session's dispatch after the
-Falcon server returned it: the request task waits until retirement cancels it
-and then exits without completion, as before the request task existed. It also
-does not run for an app-raised `Async::Stop`, described below.
+If the connection ends just after the Falcon server returned the response, that
+can be lost inside the session's dispatch. Over HTTP/2, completion then runs with
+the cancellation as the error. Over HTTP/1.1 it does not run: the request task
+waits until retirement cancels it and then exits without completion, as before
+the request task existed. It also does not run for an app-raised `Async::Stop`,
+described below.
 
 An app that raises a `StandardError` has its registered callbacks run on its
 own fiber with a nil status and headers and the error, as protocol-rack does,

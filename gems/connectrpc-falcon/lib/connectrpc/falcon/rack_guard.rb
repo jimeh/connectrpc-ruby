@@ -86,9 +86,10 @@ module ConnectRPC
       # fallback call has returned or failed. An exception that leaves the
       # server after this guard produced a response, such as a failing response
       # middleware, abandons the body before any transport owns it, so it is
-      # closed here with that error. A response lost later, inside the session's
-      # dispatch, stays parked until retirement cancels the request task, which
-      # then exits without completion, as before this request task existed.
+      # closed here with that error. If a response is lost later, inside the
+      # session's dispatch, its publication closes it over HTTP/2. Over HTTP/1.1
+      # it stays parked until retirement cancels the request task, which then
+      # exits without completion, as before this request task existed.
       def settle(error)
         body = @produced.delete(::Async::Task.current?)
         abandon(body, error) if body && error

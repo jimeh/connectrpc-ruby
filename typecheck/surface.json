@@ -1092,6 +1092,7 @@
     "ConnectRPC::Async::Internal::OutputBody#rpc_complete?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::OutputBody#write": {"kind":"method","visibility":"public","parameters":"bytes, timeout: nil","classification":"internal"},
     "ConnectRPC::Async::Internal::OutputBody#write_closed?": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
+    "ConnectRPC::Async::Internal::Publication#abandon": {"kind":"method","visibility":"private","parameters":"error","classification":"internal"},
     "ConnectRPC::Async::Internal::Publication#complete": {"kind":"method","visibility":"public","parameters":"error = nil","classification":"internal"},
     "ConnectRPC::Async::Internal::Publication#initialize": {"kind":"method","visibility":"public","parameters":"","classification":"internal"},
     "ConnectRPC::Async::Internal::Publication#on_publish": {"kind":"method","visibility":"public","parameters":"&transform","classification":"internal"},

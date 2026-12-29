@@ -62,6 +62,12 @@ changes:
     owned engine reads nothing from that connection for three times the CPU time
     the list took. Today its reader only yields.
 files:
+  abandoned_response_spec.rb:
+    role: both
+    peer: own
+    engine: any
+    except:
+      - { match: "has its body closed once if a fallback", role: server, peer: async-http }
   application_spec.rb: { role: none, peer: none, engine: none }
   backend_headers_spec.rb:
     role: server
